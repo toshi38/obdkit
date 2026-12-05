@@ -12,7 +12,7 @@ import pytest
 
 from test_stnflash import FakeDevice, connected, make_file, s, spec_crc, spec_frame
 
-RERUN = "run the same update command again"
+RERUN = "--recover --execute"
 UNTOUCHED = "existing firmware is still valid"
 
 
@@ -24,6 +24,7 @@ def cli(monkeypatch, tmp_path):
     monkeypatch.setattr(s, "_clock", device.clock)
     monkeypatch.setattr(s, "_sleep", device.sleep)
     monkeypatch.setattr(s, "keep_awake", contextlib.nullcontext)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "flash")
 
     def run(*argv, body=b"\x77" * 4096, device_ids=(0x2232,)):
         path = tmp_path / "fw.bin"

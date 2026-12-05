@@ -9,18 +9,25 @@ Speaks the STN bootloader protocol (see docs/firmware-update.md).
 
     stnflash.py inspect FILE.bin            parse a firmware file, no device needed
     stnflash.py info [--port DEV]           read device details, in firmware and in bootloader
-    stnflash.py update FILE.bin [--port DEV] [--execute]
+    stnflash.py update FILE.bin [--port DEV] [--sha256 HEX] [--execute]
 
 `update` is a dry run unless --execute is given: it enters the bootloader,
 checks that the file fits the device, then resets the device without writing.
+
+`info` and `update` talk only to a port with the adapter's USB ID, and reset what is on it
+only after its firmware has named an STN chip. --recover (with --port) is for an adapter
+that waits in its bootloader after an interrupted update and cannot answer that question.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import glob
+import hashlib
 import os
+import re
+import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -74,8 +81,12 @@ UPLOAD_MODE_DEFAULT = 0x01
 REQUEST_RETRIES = 5
 STALE_REPLY_LIMIT = 8
 CHUNK_ALIGNMENT = 16
+MAX_CHUNKS = 0x10000
 DEFAULT_CHUNK_SIZE = 1024
 FIRMWARE_BAUD = 115200
+ADAPTER_USB_ID = (0x0403, 0x6015)
+IDENTITY_QUERY = "STDIX"
+IDENTITY_ATTEMPTS = 3
 SUPPORTED_BOOTLOADER_MAJORS = (2, 3, 4)
 
 
@@ -209,12 +220,21 @@ class FirmwareImage:
 class FirmwareFile:
     device_ids: tuple[int, ...]
     images: tuple[FirmwareImage, ...]
+    declares_lengths: bool
+    """Whether the file has image descriptors. Without them the image is the rest of the file."""
 
     def supports(self, device_id: int) -> bool:
         return device_id in self.device_ids
 
 
 def parse_firmware(blob: bytes) -> FirmwareFile:
+    """Parse a firmware file and refuse one that cannot be complete.
+
+    The format has no checksum, and a file without image descriptors has no length either.
+    What can be checked: the header, that every image lies inside the file and is a whole
+    number of 16 byte blocks (the unit the bootloader takes chunks in), and that a file with
+    descriptors ends where its last image ends.
+    """
     if not blob.startswith(b"STNFWv"):
         raise FirmwareFileError("not an STN firmware file (no STNFWv signature)")
     if blob[6:8] != b"05":
@@ -241,6 +261,7 @@ def parse_firmware(blob: bytes) -> FirmwareFile:
         descriptors.append((raw[0], raw[2], raw[3],
                             int.from_bytes(raw[4:8], "big"), int.from_bytes(raw[8:12], "big")))
     header_end = pos
+    declares_lengths = bool(descriptors)
     if not descriptors:
         descriptors = [(IMAGE_NORMAL, 0xFF, 0xFF, header_end, len(blob) - header_end)]
 
@@ -260,14 +281,20 @@ def parse_firmware(blob: bytes) -> FirmwareFile:
         if size > 0xFFFFFF:
             raise FirmwareFileError(f"image {index} is too large for StartUpload ({size} bytes)")
         if offset < header_end or offset + size > len(blob):
-            raise FirmwareFileError(f"image {index} lies outside the file body")
+            raise FirmwareFileError(f"image {index} lies outside the file body: the file is truncated or damaged")
+        if size % CHUNK_ALIGNMENT:
+            raise FirmwareFileError(f"image {index} is {size} bytes, not a multiple of {CHUNK_ALIGNMENT}: "
+                                    "the file is truncated or damaged")
         images.append(FirmwareImage(
             index=index, type=kind, offset=offset, data=blob[offset:offset + size],
             next_index=link(index, "next", nxt),
             error_index=link(index, "error", err) if kind == IMAGE_VALIDATION else None))
 
+    extra = len(blob) - max(image.offset + len(image.data) for image in images)
+    if extra:
+        raise FirmwareFileError(f"the file has {extra} bytes after its last image: it is damaged")
     _reject_cycles(images)
-    return FirmwareFile(device_ids=device_ids, images=tuple(images))
+    return FirmwareFile(device_ids=device_ids, images=tuple(images), declares_lengths=declares_lengths)
 
 
 def _reject_cycles(images: list[FirmwareImage]) -> None:
@@ -285,8 +312,6 @@ def _reject_cycles(images: list[FirmwareImage]) -> None:
         state[index] = 2
 
     visit(0)
-
-
 
 
 # --------------------------------------------------------------------------
@@ -325,6 +350,8 @@ class Bootloader:
         self._scanner = FrameScanner()
         self._pending = bytearray()
         self.chunks_acknowledged = 0
+        # True from the first Connect sent until the device is known to be out of its bootloader.
+        self.maybe_in_bootloader = False
 
     # ---- link
 
@@ -424,6 +451,7 @@ class Bootloader:
         next_send = self._clock()
         while self._clock() < deadline:
             if self._clock() >= next_send:
+                self.maybe_in_bootloader = True
                 self.port.write(frame)
                 next_send = self._clock() + interval
             response = self._read_frame(min(deadline, next_send))
@@ -446,8 +474,9 @@ class Bootloader:
     def connect(self, resets: int = 3) -> None:
         """Enter bootloader mode: reset the firmware with ATZ and send Connect in the startup window.
 
-        Nothing is written here, so any failure once the device may have accepted Connect
-        sends it back to its firmware before the error is passed on.
+        With `resets=0` no ATZ is sent: only a device that is already waiting in its
+        bootloader is found. Nothing is written here, so any failure once the device may have
+        accepted Connect sends it back to its firmware before the error is passed on.
         """
         saved_timeout = self.port.timeout
         self.port.timeout = 0.005
@@ -484,6 +513,7 @@ class Bootloader:
             self._sleep(0.025)
             connected = self._poll_connect(1.0)
         if not connected:
+            self.maybe_in_bootloader = False
             raise ConnectError("the bootloader did not answer Connect; check the port and that nothing else has it open")
 
     def read_info(self) -> DeviceInfo:
@@ -529,9 +559,10 @@ class Bootloader:
         """
         try:
             self.request(CMD_RESET, timeout=0.5, retries=1, can_resend_last=False)
-            return True
         except (StnError, *PORT_ERRORS):
             return False
+        self.maybe_in_bootloader = False
+        return True
 
     # ---- upload
 
@@ -559,7 +590,7 @@ class Bootloader:
         if chunk == 0:
             raise StnError(f"bootloader accepts chunks of at most {max_chunk} bytes, below the minimum of 16")
         total = (size + chunk - 1) // chunk
-        if total > 0x10000:
+        if total > MAX_CHUNKS:
             raise StnError(f"image {image.index} needs {total} chunks, more than the protocol can number")
         self.log(f"image {image.index} ({IMAGE_TYPE_NAMES[image.type]}): {size} bytes in {total} chunks of {chunk}")
 
@@ -595,30 +626,88 @@ def firmware_command(port, command: str, timeout: float = 3.0) -> str | None:
     return None
 
 
+def is_stn_identity(reply: str) -> bool:
+    """Whether a reply to the identity query names an STN chip, such as STN2232."""
+    return re.search(r"\bSTN\d{4}\b", reply) is not None
+
+
 def firmware_identity(port) -> str | None:
-    if firmware_command(port, "ATE0", timeout=1.5) is None:
-        return None
-    return firmware_command(port, "STDIX")
+    """Ask running firmware what it is. Returns its reply, or None if no prompt came.
+
+    These are the first bytes the tool sends to a port. The query only prints: it changes
+    no setting, and it does not start with AT, so a modem does not act on it. It is sent a
+    second time when nothing answers, because an adapter that is still starting does not
+    hear the first one, and up to three times when the reply does not name an STN chip,
+    because input left on the adapter's line makes the first query unreadable.
+    """
+    reply = None
+    for attempt in range(IDENTITY_ATTEMPTS):
+        reply = firmware_command(port, IDENTITY_QUERY, timeout=1.5)
+        if reply is None and attempt == 0:
+            continue
+        if reply is None or is_stn_identity(reply):
+            break
+    return reply
 
 
 # --------------------------------------------------------------------------
-# CLI
+# Serial ports
 
-RECOVERY_ADVICE = (
-    "The update did not finish, so the adapter may have no working firmware. It is designed to wait in "
-    "its bootloader in that state: leave it plugged in (or replug it) and run the same update command "
-    "again. If that keeps failing, use the vendor's updater on Windows or Android.")
+@dataclass(frozen=True)
+class SerialPortInfo:
+    device: str
+    vid: int | None
+    pid: int | None
+    product: str
+
+    def is_adapter(self) -> bool:
+        return (self.vid, self.pid) == ADAPTER_USB_ID
+
+    def describe(self) -> str:
+        usb = "not USB" if self.vid is None or self.pid is None else f"{self.vid:04x}:{self.pid:04x}"
+        return f"{self.device}  {usb}  {self.product}".rstrip()
+
+
+def list_serial_ports() -> list[SerialPortInfo]:
+    """The serial ports of this system with their USB IDs. Opens no port and sends nothing."""
+    from serial.tools import list_ports  # imported here so the protocol code can be tested without pyserial
+
+    return [SerialPortInfo(port.device, port.vid, port.pid, port.product or "")
+            for port in sorted(list_ports.comports(), key=lambda port: port.device)]
 
 
 def find_port(requested: str | None) -> str:
+    """The port to talk to. It must have the adapter's USB ID, and be the only one that has
+    unless it is named with --port. Sends nothing."""
+    ports = list_serial_ports()
+    wanted = f"{ADAPTER_USB_ID[0]:04x}:{ADAPTER_USB_ID[1]:04x}"
+    listing = "Serial ports found:\n" + ("\n".join("  " + port.describe() for port in ports) or "  (none)")
     if requested:
+        real = os.path.realpath(requested)
+        match = next((port for port in ports
+                      if port.device == requested or os.path.realpath(port.device) == real), None)
+        if match is None:
+            raise StnError(f"{requested} is not a serial port this system lists, so nothing was sent to it. {listing}")
+        if not match.is_adapter():
+            raise StnError(f"{requested} does not have the adapter's USB ID {wanted}, so nothing was sent to it. "
+                           f"{listing}")
         return requested
-    candidates = sorted(glob.glob("/dev/cu.usbserial-*"))
+    candidates = [port for port in ports if port.is_adapter()]
     if len(candidates) == 1:
-        return candidates[0]
+        return candidates[0].device
+    if not ports:
+        raise StnError("no serial port found; plug the adapter in")
     if not candidates:
-        raise StnError("no /dev/cu.usbserial-* device found; plug the adapter in or pass --port")
-    raise StnError("several serial devices found, pass --port: " + ", ".join(candidates))
+        raise StnError(f"no serial port with the adapter's USB ID {wanted} found, so nothing was sent. "
+                       f"Plug the adapter in. {listing}")
+    raise StnError(f"several serial ports have the adapter's USB ID {wanted}; name the adapter's with --port. "
+                   f"{listing}")
+
+
+def select_port(args) -> str:
+    if args.recover and not args.port:
+        raise StnError("--recover needs --port: name the port of the adapter that is waiting in its bootloader")
+    return find_port(args.port)
 
 
 def open_port(path: str, baud: int = FIRMWARE_BAUD):
@@ -628,6 +717,104 @@ def open_port(path: str, baud: int = FIRMWARE_BAUD):
         return serial.Serial(path, baud, timeout=0.02, write_timeout=5)
     except PORT_ERRORS as error:
         raise StnError(f"cannot open {path}: {error}") from error
+
+
+# --------------------------------------------------------------------------
+# Being stopped
+
+class Interrupted(KeyboardInterrupt):
+    """A signal asked the tool to stop. It takes the same path as Ctrl-C."""
+
+    def __init__(self, signum: int):
+        super().__init__()
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def stop_signals_as_interrupts():
+    """Turn SIGHUP (the terminal went away) and SIGTERM into the interrupt that Ctrl-C raises.
+
+    A signal that was being ignored when the tool started stays ignored, so a run under
+    `nohup` is not stopped by a closed terminal.
+    """
+    def stop(signum, frame):
+        raise Interrupted(signum)
+
+    saved = {}
+    for name in ("SIGHUP", "SIGTERM"):
+        signum = getattr(signal, name, None)
+        if signum is None or signal.getsignal(signum) is signal.SIG_IGN:
+            continue
+        with contextlib.suppress(ValueError):  # only the main thread can set handlers
+            saved[signum] = signal.signal(signum, stop)
+    try:
+        yield
+    finally:
+        for signum, previous in saved.items():
+            signal.signal(signum, previous)
+
+
+def stop_name(stop: KeyboardInterrupt) -> str:
+    signum = getattr(stop, "signum", None)
+    return "interrupted" if signum is None else f"interrupted by {signal.Signals(signum).name}"
+
+
+def _tell(message: str = "", file=None) -> None:
+    """Print for the paths that run while the tool is stopping, where the terminal may be gone."""
+    with contextlib.suppress(OSError, ValueError):
+        print(message, file=file or sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# CLI
+
+NOTHING_WRITTEN = "Nothing was written to the adapter."
+STILL_IN_BOOTLOADER = (
+    "Nothing was written to the adapter, but it may still be in its bootloader: replug it to start its "
+    "firmware.")
+RESET_NOT_ACKNOWLEDGED = (
+    "warning: the adapter did not acknowledge the reset and may still be in its bootloader; "
+    "replug it to start its firmware")
+VERIFIED_NOT_RESTARTED = (
+    "The new firmware is written and verified: the bootloader confirmed that it is valid. The adapter "
+    "may still be in its bootloader: replug it, then run `info` to see the version it runs.")
+
+
+def command_line(args, path: str, *, recover: bool) -> str:
+    """The command that repeats this run on the same port, for the user to copy."""
+    script = os.path.abspath(__file__)
+    with contextlib.suppress(ValueError):
+        script = os.path.relpath(script)
+    words = ["uv", "run", script, args.command]
+    update = args.command == "update"
+    if update:
+        words.append(args.file)
+    words += ["--port", path]
+    if args.baud != FIRMWARE_BAUD:
+        words += ["--baud", str(args.baud)]
+    if update:
+        if args.chunk_size != DEFAULT_CHUNK_SIZE:
+            words += ["--chunk-size", str(args.chunk_size)]
+        if args.force:
+            words.append("--force")
+        if args.sha256:
+            words += ["--sha256", args.sha256]
+    if recover:
+        words.append("--recover")
+    if update and args.execute:
+        words.append("--execute")
+    return shlex.join(words)
+
+
+def recovery_advice(command: str) -> str:
+    return (
+        "The update did not finish, so the adapter may have no working firmware. By the vendor's design it "
+        "waits in its bootloader in that state, where it answers no AT command, and can be flashed again. "
+        "Leave it plugged in (or replug it) and run:\n\n"
+        f"    {command}\n\n"
+        "If that fails in the same way, the file may be damaged: download it again and compare its SHA-256 "
+        "with a value you trust before another try. If it keeps failing, use the vendor's updater on Windows "
+        "or Android.")
 
 
 @contextlib.contextmanager
@@ -645,8 +832,9 @@ def keep_awake():
             helper.wait()
 
 
-def describe_firmware(firmware: FirmwareFile, size: int) -> str:
+def describe_firmware(firmware: FirmwareFile, size: int, digest: str) -> str:
     lines = [f"File size:    {size} bytes",
+             f"SHA-256:      {digest}",
              "Device IDs:   " + ", ".join(f"0x{i:04X}" for i in firmware.device_ids),
              f"Images:       {len(firmware.images)}"]
     for image in firmware.images:
@@ -669,7 +857,11 @@ def describe_device(info: DeviceInfo) -> str:
 
 
 def fit_problem(firmware: FirmwareFile, info: DeviceInfo, force: bool) -> str | None:
-    """Why this file must not be flashed to this device, or None if it may be."""
+    """Why this file must not be flashed to this device, or None if it may be.
+
+    `force` allows a bootloader major version the tool has not been used with. It has no
+    effect on the device ID check.
+    """
     if not firmware.supports(info.device_id):
         return (f"this file is for device ID(s) {', '.join(f'0x{i:04X}' for i in firmware.device_ids)}, "
                 f"the device is 0x{info.device_id:04X}")
@@ -679,19 +871,55 @@ def fit_problem(firmware: FirmwareFile, info: DeviceInfo, force: bool) -> str | 
     return None
 
 
-def load_firmware(path: str) -> tuple[FirmwareFile, int]:
+def chunking_problem(firmware: FirmwareFile, chunk_size: int) -> str | None:
+    """Why this file cannot be sent in chunks of this size, or None if it can."""
+    for image in firmware.images:
+        total = (len(image.data) + chunk_size - 1) // chunk_size
+        if total > MAX_CHUNKS:
+            return (f"image {image.index} needs {total} chunks of {chunk_size} bytes, more than the protocol "
+                    "can number; pass a larger --chunk-size")
+    return None
+
+
+def load_firmware(path: str) -> tuple[FirmwareFile, int, str]:
+    """Read and check a firmware file. Returns it with its size and its SHA-256."""
     try:
         with open(path, "rb") as handle:
             blob = handle.read()
     except OSError as error:
         raise StnError(f"cannot read {path}: {error}") from error
-    return parse_firmware(blob), len(blob)
+    return parse_firmware(blob), len(blob), hashlib.sha256(blob).hexdigest()
 
 
-def leave_bootloader(bootloader: Bootloader) -> None:
-    """Reset the device out of its bootloader, and warn if it does not seem to have left."""
+def confirm_unpinned(firmware: FirmwareFile, digest: str) -> None:
+    """Say what could not be checked about a file that is not pinned, and ask before flashing it."""
+    if firmware.declares_lengths:
+        gap = ("This firmware file carries no checksum, so the tool cannot tell a file with damaged bytes "
+               "from a good one.")
+    else:
+        gap = ("This firmware file carries no length and no checksum, so the tool cannot tell a complete "
+               "file from one that was cut short on a 16 byte boundary or has damaged bytes.")
+    print(f"\n{gap} The bootloader checks the image and rejects a bad one, but that can be after the "
+          "existing firmware is gone, which leaves the adapter waiting in its bootloader until a good file "
+          "is flashed.\n"
+          f"SHA-256 of this file: {digest}\n"
+          "Compare it with a value you trust (docs/firmware-update.md), or pass it with --sha256 to pin "
+          "the file, which also skips this question.")
+    try:
+        answer = input("Type flash to continue: ")
+    except EOFError:
+        answer = ""
+    if answer.strip() != "flash":
+        raise StnError("not confirmed, so nothing was sent to the adapter")
+
+
+def leave_bootloader(bootloader: Bootloader, warn: bool = True) -> bool:
+    """Reset the device out of its bootloader. Returns whether it is known to have left.
+
+    Never raises StnError or a port error. With `warn`, an unconfirmed exit is reported.
+    """
     if bootloader.reset():
-        return
+        return True
     # No acknowledgement. Either the reset never happened, or it did and the reply was lost.
     # In the second case the firmware is running: clear its input line and see if it answers.
     try:
@@ -699,14 +927,59 @@ def leave_bootloader(bootloader: Bootloader) -> None:
         bootloader.port.write(b"\r")
         _sleep(0.2)
         if firmware_identity(bootloader.port) is not None:
-            return
+            bootloader.maybe_in_bootloader = False
+            return True
     except PORT_ERRORS:
         pass
-    print("warning: the adapter did not acknowledge the reset and may still be in its bootloader; "
-          "replug it to start its firmware", file=sys.stderr)
+    if warn:
+        _tell(RESET_NOT_ACKNOWLEDGED)
+    return False
 
 
-def failed_upload_advice(bootloader: Bootloader) -> str:
+@contextlib.contextmanager
+def nothing_written(bootloader: Bootloader):
+    """Around the steps that write nothing: if they are stopped, say where that leaves the adapter."""
+    try:
+        yield
+    except BaseException as error:
+        if bootloader.maybe_in_bootloader:
+            _tell(STILL_IN_BOOTLOADER)
+        elif isinstance(error, KeyboardInterrupt):
+            _tell(NOTHING_WRITTEN)
+        raise
+
+
+def enter_bootloader(bootloader: Bootloader, path: str, args) -> None:
+    """Find out what is on the port, and enter its bootloader only if it is the adapter.
+
+    Running firmware has to name an STN chip before it is reset. When nothing answers, the
+    port gets nothing more unless --recover says an adapter is waiting in its bootloader
+    there, and then only Connect packets.
+    """
+    identity = firmware_identity(bootloader.port)
+    if identity is None:
+        if not args.recover:
+            raise StnError(
+                f"no answer to the identity query on {path}, so nothing else was sent. Check that nothing "
+                "else has the port open, and pass --baud if the adapter's baud rate was changed. An adapter "
+                "that is waiting in its bootloader after an interrupted update cannot answer. If that is "
+                "what is on this port, run:\n\n"
+                f"    {command_line(args, path, recover=True)}\n")
+        print(f"No answer from firmware on {path}. Looking for a waiting bootloader, as --recover asks.")
+        try:
+            bootloader.connect(resets=0)
+        except ConnectError as error:
+            raise StnError(f"no bootloader answered on {path}. Replug the adapter and run the command "
+                           "again.") from error
+    elif not is_stn_identity(identity):
+        raise StnError(f"the device on {path} answered the identity query but is not an STN adapter, so "
+                       f"nothing else was sent. It said:\n{identity}")
+    else:
+        print("Firmware reports:\n" + identity)
+        bootloader.connect()
+
+
+def failed_upload_advice(bootloader: Bootloader, recovery: str) -> str:
     """What to tell the user after an upload failed.
 
     The adapter is restarted only when no chunk was accepted and the bootloader still reports
@@ -714,13 +987,17 @@ def failed_upload_advice(bootloader: Bootloader) -> str:
     accepted the adapter is left in its bootloader for the update to be run again.
     """
     if bootloader.chunks_acknowledged:
-        return RECOVERY_ADVICE
+        return recovery_advice(recovery)
     try:
         if not bootloader.firmware_valid():
-            return RECOVERY_ADVICE
-        leave_bootloader(bootloader)
+            return recovery_advice(recovery)
+        restarted = leave_bootloader(bootloader, warn=False)
     except (StnError, KeyboardInterrupt, *PORT_ERRORS):
-        return RECOVERY_ADVICE
+        return recovery_advice(recovery)
+    if not restarted:
+        return ("Nothing was written: the bootloader reports that the existing firmware is still valid. The "
+                "adapter did not acknowledge the reset and may still be in its bootloader: replug it to start "
+                "its firmware.")
     return ("Nothing was written: the bootloader reports that the existing firmware is still valid, "
             "so the adapter was restarted. Run `info` to confirm the version it is running.")
 
@@ -731,23 +1008,24 @@ def _close(port) -> None:
 
 
 def cmd_inspect(args) -> int:
-    firmware, size = load_firmware(args.file)
-    print(describe_firmware(firmware, size))
+    firmware, size, digest = load_firmware(args.file)
+    print(describe_firmware(firmware, size, digest))
     return 0
 
 
 def cmd_info(args) -> int:
-    port = open_port(find_port(args.port), args.baud)
+    path = select_port(args)
+    port = open_port(path, args.baud)
+    bootloader = Bootloader(port, _logger(args.verbose))
     try:
-        identity = firmware_identity(port)
-        print("Firmware reports:")
-        print(identity if identity else "  (no answer; the device may already be in bootloader mode)")
-        bootloader = Bootloader(port, _logger(args.verbose))
-        bootloader.connect()
-        try:
-            print("\nBootloader reports:")
-            print(describe_device(bootloader.read_info()))
-        finally:
+        with nothing_written(bootloader):
+            enter_bootloader(bootloader, path, args)
+            try:
+                print("\nBootloader reports:")
+                print(describe_device(bootloader.read_info()))
+            except BaseException:
+                leave_bootloader(bootloader, warn=False)
+                raise
             leave_bootloader(bootloader)
     finally:
         _close(port)
@@ -755,73 +1033,91 @@ def cmd_info(args) -> int:
 
 
 def cmd_update(args) -> int:
-    firmware, size = load_firmware(args.file)
-    print(describe_firmware(firmware, size))
-    port = open_port(find_port(args.port), args.baud)
+    firmware, size, digest = load_firmware(args.file)
+    print(describe_firmware(firmware, size, digest))
+    if args.sha256 and digest != args.sha256:
+        raise StnError(f"the SHA-256 of {args.file} is not the one given with --sha256, so nothing was sent "
+                       "to the adapter. The file is damaged or is not the file that was pinned.")
+    problem = chunking_problem(firmware, args.chunk_size)
+    if problem:
+        raise StnError("nothing sent: " + problem)
+    path = select_port(args)
+    if args.execute and not args.sha256:
+        confirm_unpinned(firmware, digest)
+
+    port = open_port(path, args.baud)
+    bootloader = Bootloader(port, _logger(args.verbose))
     try:
-        identity = firmware_identity(port)
-        if identity:
-            print("\nCurrent firmware reports:\n" + identity)
-        bootloader = Bootloader(port, _logger(args.verbose))
-        bootloader.connect()
+        # Nothing is written in this block, so any failure puts the device back into its firmware.
+        with nothing_written(bootloader):
+            enter_bootloader(bootloader, path, args)
+            try:
+                info = bootloader.read_info()
+                print("\nBootloader reports:\n" + describe_device(info))
+                problem = fit_problem(firmware, info, args.force)
+            except BaseException:
+                leave_bootloader(bootloader, warn=False)
+                raise
+            if problem:
+                leave_bootloader(bootloader)
+                raise StnError("nothing written: " + problem)
+            if not args.execute:
+                leave_bootloader(bootloader)
+                print("\nDry run: the file fits this device. Nothing was written. Add --execute to flash.")
+                return 0
 
-        # Nothing has been written yet, so any failure here puts the device back into its firmware.
-        try:
-            info = bootloader.read_info()
-            print("\nBootloader reports:\n" + describe_device(info))
-            problem = fit_problem(firmware, info, args.force)
-        except BaseException:
-            leave_bootloader(bootloader)
-            raise
-        if problem:
-            leave_bootloader(bootloader)
-            raise StnError("nothing written: " + problem)
-        if not args.execute:
-            leave_bootloader(bootloader)
-            print("\nDry run: the file fits this device. Nothing was written. Add --execute to flash.")
-            return 0
-
+        recovery = command_line(args, path, recover=True)
         print("\nFlashing. Do not unplug the adapter.")
         started = _clock()
         try:
             with keep_awake():
                 bootloader.upload(firmware, args.chunk_size, _progress_printer())
-                print()
+                _tell(file=sys.stdout)
                 valid = bootloader.firmware_valid()
         except KeyboardInterrupt as error:
-            print()
-            raise StnError("interrupted.\n" + failed_upload_advice(bootloader)) from error
+            advice = failed_upload_advice(bootloader, recovery)
+            _tell(file=sys.stdout)
+            raise StnError(f"{stop_name(error)}.\n{advice}") from error
         except (StnError, *PORT_ERRORS) as error:
-            print()
-            raise StnError(f"{error}\n{failed_upload_advice(bootloader)}") from error
+            advice = failed_upload_advice(bootloader, recovery)
+            _tell(file=sys.stdout)
+            raise StnError(f"{error}\n{advice}") from error
         if not valid:
-            raise StnError("the upload finished but the bootloader says the firmware is not valid.\n" + RECOVERY_ADVICE)
-        print(f"Bootloader confirms the firmware is valid ({_clock() - started:.1f} s).")
+            raise StnError("the upload finished but the bootloader says the firmware is not valid.\n"
+                           + recovery_advice(recovery))
 
         # The firmware is written and verified. Trouble from here on is reported, not treated as failure.
-        identity = None
         try:
-            leave_bootloader(bootloader)
-            _sleep(1.5)
-            identity = firmware_identity(port)
-        except PORT_ERRORS as error:
-            print(f"warning: lost the serial port after the update ({error})")
-        print("\nNew firmware reports:\n" + (identity or "  (no answer; replug the adapter and run `info`)"))
+            print(f"Bootloader confirms the firmware is valid ({_clock() - started:.1f} s).")
+            print(f"SHA-256 of the file that was flashed: {digest}")
+            identity = None
+            try:
+                leave_bootloader(bootloader)
+                _sleep(1.5)
+                identity = firmware_identity(port)
+            except PORT_ERRORS as error:
+                _tell(f"warning: lost the serial port after the update ({error})")
+            print("\nNew firmware reports:\n" + (identity or "  (no answer; replug the adapter and run `info`)"))
+        except KeyboardInterrupt:
+            _tell(VERIFIED_NOT_RESTARTED)
+            raise
     finally:
         _close(port)
     return 0
 
 
 def _logger(verbose: bool):
-    return (lambda message: print(f"  [{message}]", file=sys.stderr)) if verbose else (lambda message: None)
+    return (lambda message: _tell(f"  [{message}]")) if verbose else (lambda message: None)
 
 
 def _progress_printer():
     def show(image: int, done: int, total: int) -> None:
         width = 30
         filled = width * done // total
-        print(f"\r  image {image} [{'#' * filled}{'.' * (width - filled)}] {done}/{total} chunks",
-              end="", flush=True)
+        # A terminal that has gone away must not stop an upload.
+        with contextlib.suppress(OSError, ValueError):
+            print(f"\r  image {image} [{'#' * filled}{'.' * (width - filled)}] {done}/{total} chunks",
+                  end="", flush=True)
     return show
 
 
@@ -829,6 +1125,13 @@ def _chunk_size(text: str) -> int:
     value = int(text)
     if value <= 0 or value % CHUNK_ALIGNMENT:
         raise argparse.ArgumentTypeError("must be a positive multiple of 16")
+    return value
+
+
+def _sha256(text: str) -> str:
+    value = text.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError("must be 64 hexadecimal digits")
     return value
 
 
@@ -842,9 +1145,13 @@ def main(argv: list[str] | None = None) -> int:
     inspect.set_defaults(func=cmd_inspect)
 
     def add_port_options(command) -> None:
-        command.add_argument("--port", help="serial device (default: the only /dev/cu.usbserial-*)")
+        command.add_argument("--port", help="serial device of the adapter (default: the only one with "
+                                            "the adapter's USB ID)")
         command.add_argument("--baud", type=int, default=FIRMWARE_BAUD,
                              help=f"baud rate the firmware is set to (default {FIRMWARE_BAUD})")
+        command.add_argument("--recover", action="store_true",
+                             help="the adapter on --port is waiting in its bootloader and cannot say what "
+                                  "it is: look for the bootloader there without an answer from firmware")
 
     info = sub.add_parser("info", help="read device details (restarts the adapter, writes nothing)")
     add_port_options(info)
@@ -854,23 +1161,27 @@ def main(argv: list[str] | None = None) -> int:
     update.add_argument("file")
     add_port_options(update)
     update.add_argument("--execute", action="store_true", help="actually write the firmware")
-    update.add_argument("--force", action="store_true", help="allow an untested bootloader major version")
+    update.add_argument("--sha256", type=_sha256, metavar="HEX",
+                        help="refuse the file unless this is its SHA-256")
+    update.add_argument("--force", action="store_true",
+                        help="allow an untested bootloader major version (skips no other check)")
     update.add_argument("--chunk-size", type=_chunk_size, default=DEFAULT_CHUNK_SIZE,
                         help=f"bytes per chunk, a multiple of 16 (default {DEFAULT_CHUNK_SIZE})")
     update.set_defaults(func=cmd_update)
 
     args = parser.parse_args(argv)
     try:
-        return args.func(args)
+        with stop_signals_as_interrupts():
+            return args.func(args)
     except StnError as error:
-        print(f"error: {error}", file=sys.stderr)
+        _tell(f"error: {error}")
         return 1
     except PORT_ERRORS as error:
-        print(f"error: serial port failure: {error}", file=sys.stderr)
+        _tell(f"error: serial port failure: {error}")
         return 1
-    except KeyboardInterrupt:
-        print("\ninterrupted", file=sys.stderr)
-        return 130
+    except KeyboardInterrupt as stop:
+        _tell(f"\n{stop_name(stop)}")
+        return 128 + getattr(stop, "signum", signal.SIGINT)
 
 
 if __name__ == "__main__":
