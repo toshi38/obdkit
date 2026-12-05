@@ -1,0 +1,34 @@
+# obdkit
+
+Open tools for vehicle diagnostics, starting with the OBDLink EX USB adapter on macOS.
+
+The adapter is an FTDI USB serial device (0403:6015) with an STN2232 chip. macOS exposes it
+as `/dev/cu.usbserial-<serial>` with no extra driver. It takes ELM327 AT commands plus the
+OBDLink ST command set at 115200 baud by default.
+
+## Contents
+
+- `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
+- `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
+  and the bootloader protocol.
+- `local/`: everything personal or not ours to share (which vehicles and adapter are in use,
+  VINs, captures, downloaded firmware, factory-derived data). Ignored by git.
+- `tests/`: protocol tests, including a simulated bootloader.
+
+## Requirements
+
+[`uv`](https://docs.astral.sh/uv/). The tool declares its one dependency (pyserial) inline,
+so `uv run tools/stnflash.py ...` needs no setup.
+
+## Reference
+
+- OBDLink Family Reference and Programming Manual (AT and ST commands):
+  <https://www.obdlink.com/frpm/>
+- STN bootloader specification: <https://www.scantool.net/downloads/111/stn_bl.pdf>
+- Firmware downloads: <https://www.scantool.net/scantool/downloads/firmware-updates>
+
+## Licence
+
+MIT, see `LICENSE`. This project is not affiliated with OBD Solutions or any vehicle
+manufacturer. Flashing firmware and talking to vehicle control units carries risk, and you
+use these tools at your own risk.

@@ -1,0 +1,8 @@
+# Personal and non-redistributable material: vehicles owned, VINs, serial numbers,
+# captures, downloaded firmware, factory-derived data.
+/local/
+
+__pycache__/
+.pytest_cache/
+.venv/
+.DS_Store
