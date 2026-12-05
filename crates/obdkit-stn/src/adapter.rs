@@ -2,7 +2,7 @@
 
 use crate::channel::Channel;
 use crate::error::{Error, Fault, Result};
-use crate::isotp::{reassemble, CanFrame, Message};
+use crate::isotp::{reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
@@ -22,26 +22,69 @@ const SETUP_ATTEMPTS: usize = 3;
 const DIAGNOSTIC_IDS: std::ops::RangeInclusive<u32> = 0x700..=0x7FF;
 const OBD_FUNCTIONAL_REQUEST: u32 = 0x7DF;
 const OBD_RESPONSES: std::ops::RangeInclusive<u32> = 0x7E8..=0x7EF;
+/// The tester's address in ISO 15765-4 normal fixed addressing. Every 29-bit request is
+/// sent from it and every 29-bit answer is addressed to it.
+const TESTER_ADDRESS: u32 = 0xF1;
+/// The address that stands for every emissions-related control unit.
+const OBD_FUNCTIONAL_ADDRESS: u32 = 0x33;
+/// The J1939 address that every node listens on, and the one that means "no address".
+/// 29-bit diagnostic identifiers share the J1939 identifier layout.
+const J1939_GLOBAL_ADDRESS: u32 = 0xFF;
+const J1939_NULL_ADDRESS: u32 = 0xFE;
+/// A 29-bit physical request to the control unit at address 00: priority 6, physical
+/// addressing (DA), from the tester. The target address goes in the third byte.
+const PHYSICAL_REQUEST_29BIT: u32 = 0x18DA_00F1;
+/// A 29-bit answer from the control unit at address 00 to the tester. The answering
+/// address goes in the last byte.
+const PHYSICAL_RESPONSE_29BIT: u32 = 0x18DA_F100;
+const PHYSICAL_RESPONSE_29BIT_MASK: u32 = 0x1FFF_FF00;
+const OBD_FUNCTIONAL_REQUEST_29BIT: u32 = 0x18DB_33F1;
 
-/// An 11-bit CAN identifier.
+/// A CAN identifier, 11 or 29 bits long.
+///
+/// An 11-bit identifier and a 29-bit identifier with the same value are different
+/// identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CanId(u32);
+pub struct CanId {
+    raw: u32,
+    bits: IdBits,
+}
 
 impl CanId {
-    /// `None` if `id` is above 7FF.
+    /// An 11-bit identifier. `None` if `id` is above 7FF.
     pub fn new(id: u32) -> Option<CanId> {
-        (id <= 0x7FF).then_some(CanId(id))
+        (id <= 0x7FF).then_some(CanId {
+            raw: id,
+            bits: IdBits::Eleven,
+        })
+    }
+
+    /// A 29-bit identifier. `None` if `id` is above 1FFFFFFF.
+    pub fn extended(id: u32) -> Option<CanId> {
+        (id <= 0x1FFF_FFFF).then_some(CanId {
+            raw: id,
+            bits: IdBits::TwentyNine,
+        })
     }
 
     /// The identifier value.
     pub fn raw(self) -> u32 {
-        self.0
+        self.raw
+    }
+
+    /// How long the identifier is.
+    pub fn bits(self) -> IdBits {
+        self.bits
     }
 }
 
+/// Three hex digits for an 11-bit identifier, eight for a 29-bit one.
 impl fmt::Display for CanId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:03X}", self.0)
+        match self.bits {
+            IdBits::Eleven => write!(f, "{:03X}", self.raw),
+            IdBits::TwentyNine => write!(f, "{:08X}", self.raw),
+        }
     }
 }
 
@@ -52,14 +95,23 @@ pub enum Responders {
     One(CanId),
     /// The legislated OBD response identifiers, 7E8 to 7EF.
     ObdFunctional,
+    /// The legislated 29-bit OBD response identifiers, 18DAF100 to 18DAF1FF.
+    ObdFunctional29Bit,
 }
 
 impl Responders {
-    /// Whether an answer from `id` belongs to this set.
-    pub fn accepts(self, id: u32) -> bool {
+    /// Whether an answer from `id` belongs to this set. An identifier of another length
+    /// never does, whatever its value.
+    pub fn accepts(self, id: CanId) -> bool {
         match self {
-            Responders::One(response) => response.raw() == id,
-            Responders::ObdFunctional => OBD_RESPONSES.contains(&id),
+            Responders::One(response) => response == id,
+            Responders::ObdFunctional => {
+                id.bits() == IdBits::Eleven && OBD_RESPONSES.contains(&id.raw())
+            }
+            Responders::ObdFunctional29Bit => {
+                id.bits() == IdBits::TwentyNine
+                    && id.raw() & PHYSICAL_RESPONSE_29BIT_MASK == PHYSICAL_RESPONSE_29BIT
+            }
         }
     }
 }
@@ -74,9 +126,30 @@ pub struct CanTarget {
 impl CanTarget {
     /// One control unit: requests on `request`, answers on `response`.
     ///
-    /// Both must be diagnostic identifiers (700 to 7FF) and differ. The functional address
-    /// 7DF is refused here; use [`CanTarget::obd_functional`].
+    /// With 11-bit identifiers, both must be diagnostic identifiers (700 to 7FF) and
+    /// differ. The functional address 7DF is refused here; use
+    /// [`CanTarget::obd_functional`].
+    ///
+    /// With 29-bit identifiers, the pair must follow ISO 15765-4 normal fixed addressing
+    /// with the tester at address F1: the request is `18DA tt F1` and the response is
+    /// `18DA F1 tt` for the same control unit address `tt`. Four addresses are not one
+    /// control unit and are refused: F1 (the tester), 33 (the functional address), FF (the
+    /// J1939 global address) and FE (the J1939 null address). So is any other 29-bit
+    /// identifier. For the functional address use [`CanTarget::obd_functional_29bit`].
+    ///
+    /// Two identifiers of different lengths are refused.
     pub fn physical(request: CanId, response: CanId) -> Result<CanTarget> {
+        match (request.bits(), response.bits()) {
+            (IdBits::Eleven, IdBits::Eleven) => {}
+            (IdBits::TwentyNine, IdBits::TwentyNine) => {
+                return Self::physical_29bit(request, response)
+            }
+            _ => {
+                return Err(Error::RequestRefused(format!(
+                    "{request} and {response} are identifiers of different lengths"
+                )))
+            }
+        }
         for id in [request, response] {
             if !DIAGNOSTIC_IDS.contains(&id.raw()) {
                 return Err(Error::RequestRefused(format!(
@@ -100,12 +173,66 @@ impl CanTarget {
         })
     }
 
+    fn physical_29bit(request: CanId, response: CanId) -> Result<CanTarget> {
+        let address = (request.raw() >> 8) & 0xFF;
+        if request.raw() != PHYSICAL_REQUEST_29BIT | address << 8 {
+            return Err(Error::RequestRefused(format!(
+                "{request} is not a physical diagnostic request from the tester (18DA tt F1)"
+            )));
+        }
+        if address == TESTER_ADDRESS {
+            return Err(Error::RequestRefused(
+                "F1 is the tester's own address, not a control unit".into(),
+            ));
+        }
+        if address == OBD_FUNCTIONAL_ADDRESS {
+            return Err(Error::RequestRefused(
+                "33 is the functional address, not one control unit".into(),
+            ));
+        }
+        if address == J1939_GLOBAL_ADDRESS || address == J1939_NULL_ADDRESS {
+            return Err(Error::RequestRefused(format!(
+                "{address:02X} is a J1939 global or null address, not one control unit"
+            )));
+        }
+        if response.raw() != PHYSICAL_RESPONSE_29BIT | address {
+            return Err(Error::RequestRefused(format!(
+                "answers to {request} come from 18DAF1{address:02X}, not {response}"
+            )));
+        }
+        Ok(CanTarget {
+            request,
+            responders: Responders::One(response),
+        })
+    }
+
     /// The legislated OBD functional address: request 7DF, answers from 7E8 to 7EF.
     pub fn obd_functional() -> CanTarget {
         CanTarget {
-            request: CanId(OBD_FUNCTIONAL_REQUEST),
+            request: CanId {
+                raw: OBD_FUNCTIONAL_REQUEST,
+                bits: IdBits::Eleven,
+            },
             responders: Responders::ObdFunctional,
         }
+    }
+
+    /// The legislated OBD functional address with 29-bit identifiers: request 18DB33F1,
+    /// answers from 18DAF100 to 18DAF1FF.
+    pub fn obd_functional_29bit() -> CanTarget {
+        CanTarget {
+            request: CanId {
+                raw: OBD_FUNCTIONAL_REQUEST_29BIT,
+                bits: IdBits::TwentyNine,
+            },
+            responders: Responders::ObdFunctional29Bit,
+        }
+    }
+
+    /// How long the target's identifiers are. A request is only sent on a protocol with
+    /// identifiers of the same length.
+    pub fn id_bits(&self) -> IdBits {
+        self.request.bits()
     }
 
     /// The identifier requests are sent on.
@@ -119,15 +246,19 @@ impl CanTarget {
     }
 }
 
-/// An ISO 15765 protocol preset with 11-bit identifiers: which transceiver and bit rate.
+/// An ISO 15765 protocol preset: which transceiver, bit rate and identifier length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
-    /// High speed CAN (OBD pins 6 and 14) at 500 kbps.
+    /// High speed CAN (OBD pins 6 and 14) at 500 kbps, 11-bit identifiers.
     HsCan500Kbps,
-    /// High speed CAN at 250 kbps.
+    /// High speed CAN at 250 kbps, 11-bit identifiers.
     HsCan250Kbps,
-    /// Medium speed CAN (OBD pins 3 and 11) at 125 kbps.
+    /// Medium speed CAN (OBD pins 3 and 11) at 125 kbps, 11-bit identifiers.
     MsCan125Kbps,
+    /// High speed CAN at 500 kbps, 29-bit identifiers.
+    HsCan500Kbps29Bit,
+    /// High speed CAN at 250 kbps, 29-bit identifiers.
+    HsCan250Kbps29Bit,
 }
 
 impl Protocol {
@@ -137,6 +268,18 @@ impl Protocol {
             Protocol::HsCan500Kbps => 33,
             Protocol::HsCan250Kbps => 35,
             Protocol::MsCan125Kbps => 53,
+            Protocol::HsCan500Kbps29Bit => 34,
+            Protocol::HsCan250Kbps29Bit => 36,
+        }
+    }
+
+    /// How long the identifiers are on this protocol.
+    pub fn id_bits(self) -> IdBits {
+        match self {
+            Protocol::HsCan500Kbps | Protocol::HsCan250Kbps | Protocol::MsCan125Kbps => {
+                IdBits::Eleven
+            }
+            Protocol::HsCan500Kbps29Bit | Protocol::HsCan250Kbps29Bit => IdBits::TwentyNine,
         }
     }
 }
@@ -291,6 +434,9 @@ impl Adapter {
     /// complete answers from the target is an error: a fault reported by the adapter, a
     /// frame from an identifier outside the target, or frames that do not form complete
     /// messages. After any error the target is set up afresh on the next request.
+    ///
+    /// A target whose identifiers are not as long as the selected protocol's is refused
+    /// before anything is sent.
     pub fn can_request(
         &mut self,
         target: &CanTarget,
@@ -299,8 +445,16 @@ impl Adapter {
         if !self.ready {
             return Err(Error::AdapterReset);
         }
-        if self.protocol.is_none() {
+        let Some(protocol) = self.protocol else {
             return Err(Error::RequestRefused("no protocol selected".into()));
+        };
+        if target.id_bits() != protocol.id_bits() {
+            return Err(Error::RequestRefused(format!(
+                "the target {} has {} identifiers and the selected protocol has {}",
+                target.request,
+                target.id_bits(),
+                protocol.id_bits()
+            )));
         }
         let result = self.exchange_request(target, request);
         if result.is_err() {
@@ -355,13 +509,17 @@ impl Adapter {
                     return Err(Error::AdapterReset);
                 }
                 None => {
-                    let frame = CanFrame::parse_line(line)?;
-                    if !target.responders.accepts(frame.id) {
+                    let frame = CanFrame::parse_line(line, target.id_bits())?;
+                    let sender = match frame.bits {
+                        IdBits::Eleven => CanId::new(frame.id),
+                        IdBits::TwentyNine => CanId::extended(frame.id),
+                    };
+                    if !sender.is_some_and(|id| target.responders.accepts(id)) {
                         return Err(Error::UnexpectedReply {
                             command,
                             reply: format!(
-                                "frame from {:03X}, which is not part of the target",
-                                frame.id
+                                "frame from {}, which is not part of the target",
+                                frame.bits.format_id(frame.id)
                             ),
                         });
                     }
@@ -382,13 +540,23 @@ impl Adapter {
         self.expect_ok("STCFCPC")?;
         match target.responders {
             Responders::One(response) => {
-                self.expect_ok(&format!("STFFCA {response}, 7FF"))?;
+                let mask = match response.bits() {
+                    IdBits::Eleven => "7FF",
+                    IdBits::TwentyNine => "1FFFFFFF",
+                };
+                self.expect_ok(&format!("STFFCA {response}, {mask}"))?;
                 self.expect_ok(&format!("STCFCPA {request}, {response}"))?;
             }
             Responders::ObdFunctional => {
                 // With no address pairs set, the adapter sends each flow control frame on
                 // the answering identifier minus 8: 7E0 to 7E7 for these answers.
                 self.expect_ok("STFFCA 7E8, 7F8")?;
+            }
+            Responders::ObdFunctional29Bit => {
+                // With no address pairs set, the adapter sends each flow control frame on
+                // the answering identifier with its last two bytes swapped: 18DA tt F1
+                // for an answer from 18DA F1 tt.
+                self.expect_ok("STFFCA 18DAF100, 1FFFFF00")?;
             }
         }
         Ok(())
@@ -516,16 +684,25 @@ mod tests {
 
     #[test]
     fn responders_accept_only_their_own_identifiers() {
-        let one = Responders::One(CanId::new(0x7AE).unwrap());
-        assert!(one.accepts(0x7AE));
-        assert!(!one.accepts(0x7AF) && !one.accepts(0x7A6));
+        let short = |raw| CanId::new(raw).unwrap();
+        let one = Responders::One(short(0x7AE));
+        assert!(one.accepts(short(0x7AE)));
+        assert!(!one.accepts(short(0x7AF)) && !one.accepts(short(0x7A6)));
+        // The same value 29 bits long is another identifier.
+        assert!(!one.accepts(CanId::extended(0x7AE).unwrap()));
         let functional = CanTarget::obd_functional();
         assert_eq!(functional.request_id().raw(), 0x7DF);
         for id in 0..=0x7FFu32 {
             assert_eq!(
-                functional.responders().accepts(id),
+                functional.responders().accepts(short(id)),
                 (0x7E8..=0x7EF).contains(&id),
                 "{id:03X}"
+            );
+            assert!(
+                !functional
+                    .responders()
+                    .accepts(CanId::extended(id).unwrap()),
+                "{id:08X}"
             );
         }
     }
@@ -535,5 +712,230 @@ mod tests {
         assert_eq!(Protocol::HsCan500Kbps.preset(), 33);
         assert_eq!(Protocol::HsCan250Kbps.preset(), 35);
         assert_eq!(Protocol::MsCan125Kbps.preset(), 53);
+        assert_eq!(Protocol::HsCan500Kbps29Bit.preset(), 34);
+        assert_eq!(Protocol::HsCan250Kbps29Bit.preset(), 36);
+    }
+
+    #[test]
+    fn each_protocol_has_one_identifier_length() {
+        for protocol in [
+            Protocol::HsCan500Kbps,
+            Protocol::HsCan250Kbps,
+            Protocol::MsCan125Kbps,
+        ] {
+            assert_eq!(protocol.id_bits(), IdBits::Eleven, "{protocol:?}");
+        }
+        for protocol in [Protocol::HsCan500Kbps29Bit, Protocol::HsCan250Kbps29Bit] {
+            assert_eq!(protocol.id_bits(), IdBits::TwentyNine, "{protocol:?}");
+        }
+    }
+
+    fn extended(raw: u32) -> CanId {
+        CanId::extended(raw).unwrap()
+    }
+
+    fn refused(request: CanId, response: CanId) -> bool {
+        matches!(
+            CanTarget::physical(request, response),
+            Err(Error::RequestRefused(_))
+        )
+    }
+
+    #[test]
+    fn extended_can_ids_are_range_checked_and_printed_as_eight_digits() {
+        assert_eq!(extended(0x1FFF_FFFF).raw(), 0x1FFF_FFFF);
+        assert!(CanId::extended(0x2000_0000).is_none());
+        assert!(CanId::extended(u32::MAX).is_none());
+        assert_eq!(extended(0x18DA10F1).to_string(), "18DA10F1");
+        assert_eq!(extended(0x7E0).to_string(), "000007E0");
+        assert_eq!(extended(0x7E0).bits(), IdBits::TwentyNine);
+        assert_eq!(CanId::new(0x7E0).unwrap().bits(), IdBits::Eleven);
+        // The same value with a different length is a different identifier, also as a key.
+        assert_ne!(extended(0x7E0), CanId::new(0x7E0).unwrap());
+        let ids: std::collections::HashSet<CanId> = [
+            CanId::new(0x7E0).unwrap(),
+            extended(0x7E0),
+            CanId::new(0x7E0).unwrap(),
+            extended(0x7E0),
+            extended(0x18DA10F1),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&extended(0x7E0)) && ids.contains(&CanId::new(0x7E0).unwrap()));
+        assert!(!ids.contains(&CanId::new(0x0F1).unwrap()));
+    }
+
+    #[test]
+    fn a_29_bit_physical_target_exists_for_every_address_that_is_one_control_unit() {
+        // Written out here, not taken from the constants: the tester, the functional
+        // address, and the J1939 null and global addresses.
+        let not_one_unit = [0xF1u32, 0x33, 0xFE, 0xFF];
+        let mut accepted = 0;
+        for address in 0..=0xFFu32 {
+            accepted += u32::from(!not_one_unit.contains(&address));
+            let request = extended(0x18DA_00F1 | address << 8);
+            let response = extended(0x18DA_F100 | address);
+            match CanTarget::physical(request, response) {
+                Ok(target) => {
+                    assert!(!not_one_unit.contains(&address), "{address:02X}");
+                    assert_eq!(target.request_id(), request);
+                    assert_eq!(target.responders(), Responders::One(response));
+                    assert_eq!(target.id_bits(), IdBits::TwentyNine);
+                }
+                Err(Error::RequestRefused(_)) => {
+                    assert!(not_one_unit.contains(&address), "{address:02X}");
+                }
+                Err(other) => panic!("{address:02X}: {other:?}"),
+            }
+            // Only the unit's own answering identifier goes with its request identifier.
+            for other in 0..=0xFFu32 {
+                if other != address {
+                    assert!(
+                        refused(request, extended(0x18DA_F100 | other)),
+                        "{address:02X} answered by {other:02X}"
+                    );
+                }
+            }
+        }
+        assert_eq!(accepted, 252);
+    }
+
+    #[test]
+    fn every_29_bit_request_identifier_outside_normal_fixed_addressing_is_refused() {
+        // Every value of the five priority and page bits and of the format byte, for a
+        // fixed target and source: only priority 6 with format DA (18DA) is a physical
+        // diagnostic request.
+        for top in 0..=0x1Fu32 {
+            for format in 0..=0xFFu32 {
+                let raw = top << 24 | format << 16 | 0x10F1;
+                let accepted = CanTarget::physical(extended(raw), extended(0x18DAF110)).is_ok();
+                assert_eq!(accepted, raw == 0x18DA10F1, "{raw:08X}");
+            }
+        }
+        // Every source address: only the tester's, F1.
+        for source in 0..=0xFFu32 {
+            let raw = 0x18DA_1000 | source;
+            let accepted = CanTarget::physical(extended(raw), extended(0x18DAF110)).is_ok();
+            assert_eq!(accepted, source == 0xF1, "{raw:08X}");
+        }
+        // Every single bit flipped in a good request or response identifier.
+        for bit in 0..29 {
+            let request = extended(0x18DA10F1 ^ 1 << bit);
+            assert!(refused(request, extended(0x18DAF110)), "request bit {bit}");
+            let response = extended(0x18DAF110 ^ 1 << bit);
+            assert!(
+                refused(extended(0x18DA10F1), response),
+                "response bit {bit}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifiers_that_are_not_diagnostic_ones_cannot_become_29_bit_targets() {
+        for (request, response) in [
+            // J1939: engine speed, engine temperature, a request and an address claim.
+            (0x0CF00400, 0x0CF00400),
+            (0x18FEEE00, 0x18FEEEF1),
+            (0x18EAFFF9, 0x18EAF9FF),
+            (0x18EEFF00, 0x18DAF100),
+            // The right shape with another priority.
+            (0x0CDA10F1, 0x0CDAF110),
+            (0x1CDA10F1, 0x1CDAF110),
+            (0x00DA10F1, 0x00DAF110),
+            // The data page or extended data page bit set.
+            (0x19DA10F1, 0x19DAF110),
+            (0x1ADA10F1, 0x1ADAF110),
+            // Another tester address.
+            (0x18DA10F2, 0x18DAF210),
+            (0x18DA10FA, 0x18DAFA10),
+            // Mixed addressing (CE, CD) and neighbouring formats.
+            (0x18CE10F1, 0x18CEF110),
+            (0x18CD10F1, 0x18CDF110),
+            (0x18D910F1, 0x18D9F110),
+            // The functional address, in every position a physical target could take it.
+            (0x18DB33F1, 0x18DAF110),
+            (0x18DB10F1, 0x18DBF110),
+            (0x18DA33F1, 0x18DAF133),
+            // The J1939 global and null addresses.
+            (0x18DAFFF1, 0x18DAF1FF),
+            (0x18DAFEF1, 0x18DAF1FE),
+            // The tester talking to itself, and request and response swapped or equal.
+            (0x18DAF1F1, 0x18DAF1F1),
+            (0x18DAF110, 0x18DA10F1),
+            (0x18DA10F1, 0x18DA10F1),
+            // An answer from another unit, and arbitrary identifiers.
+            (0x18DA10F1, 0x18DAF111),
+            (0x18DA10F1, 0x18DBF110),
+            (0x000007E0, 0x000007E8),
+            (0x00000000, 0x00000001),
+            (0x1FFFFFFF, 0x1FFFFFFE),
+            (0x12345678, 0x12345679),
+        ] {
+            assert!(
+                refused(extended(request), extended(response)),
+                "{request:08X} -> {response:08X}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_cannot_mix_identifier_lengths() {
+        let short = |raw| CanId::new(raw).unwrap();
+        assert!(refused(short(0x7E0), extended(0x18DAF110)));
+        assert!(refused(extended(0x18DA10F1), short(0x7E8)));
+        assert!(refused(short(0x7E0), extended(0x7E8)));
+        assert!(refused(extended(0x7E0), short(0x7E8)));
+        // 11-bit diagnostic values are not diagnostic identifiers when 29 bits long.
+        assert!(refused(extended(0x7E0), extended(0x7E8)));
+        assert_eq!(
+            CanTarget::physical(short(0x7E0), short(0x7E8))
+                .unwrap()
+                .id_bits(),
+            IdBits::Eleven
+        );
+        assert_eq!(CanTarget::obd_functional().id_bits(), IdBits::Eleven);
+    }
+
+    #[test]
+    fn the_29_bit_functional_target_is_18db33f1_answered_from_18daf1xx() {
+        let functional = CanTarget::obd_functional_29bit();
+        assert_eq!(functional.request_id(), extended(0x18DB33F1));
+        assert_eq!(functional.id_bits(), IdBits::TwentyNine);
+        assert_eq!(functional.responders(), Responders::ObdFunctional29Bit);
+        let accepts = |responders: Responders, id: u32| responders.accepts(extended(id));
+        for id in 0x18DAF100..=0x18DAF1FFu32 {
+            assert!(accepts(functional.responders(), id), "{id:08X}");
+            // The low 11 bits of an answering identifier, as an 11-bit identifier.
+            let short = CanId::new(id & 0x7FF).unwrap();
+            assert!(!functional.responders().accepts(short), "{short}");
+        }
+        // Everything else within reach of one changed byte or bit, and some known others.
+        for bit in 8..29 {
+            let id = 0x18DAF110 ^ 1 << bit;
+            assert!(!accepts(functional.responders(), id), "{id:08X}");
+        }
+        for id in [
+            0x18DA10F1u32,
+            0x18DB33F1,
+            0x18DBF110,
+            0x18DAF010,
+            0x18DAF210,
+            0x0CDAF110,
+            0x18FEEE00,
+            0x7E8,
+            0,
+            0x1FFFFFFF,
+        ] {
+            assert!(!accepts(functional.responders(), id), "{id:08X}");
+        }
+        // A value above 29 bits is not an identifier at all, so it cannot be offered.
+        for raw in [0xF8DAF110u32, 0x38DAF110, 0x98DAF110, 0x2000_0000] {
+            assert!(CanId::extended(raw).is_none(), "{raw:08X}");
+        }
+        let one = Responders::One(extended(0x18DAF110));
+        assert!(accepts(one, 0x18DAF110));
+        assert!(!accepts(one, 0x18DAF111) && !accepts(one, 0x18DA10F1) && !accepts(one, 0x110));
+        assert!(!one.accepts(CanId::new(0x110).unwrap()));
     }
 }

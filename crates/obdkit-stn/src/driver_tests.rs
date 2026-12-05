@@ -1013,6 +1013,699 @@ fn unprompted_input_before_a_request_makes_the_target_be_set_up_again() {
     assert!(setup < request, "{commands:?}");
 }
 
+// ---- 29-bit identifiers
+
+fn engine_29bit() -> Ecu {
+    Ecu::new_29bit(0x10)
+        .answer(&[0x01, 0x00], &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13])
+        .answer(&[0x09, 0x02], &number_answer())
+        .answer(
+            &[0x22, 0xF1, 0x90],
+            &[&[0x62, 0xF1, 0x90][..], NUMBER].concat(),
+        )
+        .answer(&[0x22, 0x02, 0x00], &long_answer())
+        .answer(&[0x22, 0x0F, 0xFF], &longest_answer())
+}
+
+fn gearbox_29bit() -> Ecu {
+    Ecu::new_29bit(0x18)
+        .answer(&[0x01, 0x00], &[0x41, 0x00, 0x80, 0x00, 0x00, 0x01])
+        .answer(
+            &[0x09, 0x02],
+            &[&[0x49, 0x02, 0x01][..], b"GEARBOX-SIM-NUM-2"].concat(),
+        )
+}
+
+/// A unit that does not answer the functional address.
+fn body_29bit() -> Ecu {
+    let mut body = Ecu::new_29bit(0x40).answer(
+        &[0x22, 0x1D, 0xD0],
+        &[&[0x62, 0x1D, 0xD0][..], &[7u8; 20]].concat(),
+    );
+    body.functional = false;
+    body
+}
+
+fn extended(raw: u32) -> CanId {
+    CanId::extended(raw).unwrap()
+}
+
+fn engine_target_29bit() -> CanTarget {
+    CanTarget::physical(extended(0x18DA10F1), extended(0x18DAF110)).unwrap()
+}
+
+/// A bus carrying control units with 29-bit identifiers and, beside them, the ones with
+/// 11-bit identifiers, with a 29-bit protocol selected.
+fn vehicle_29bit_with(prepare: impl FnOnce(&mut Sim)) -> (SimLink, Adapter) {
+    let (link, mut adapter) = vehicle_with(|sim| {
+        sim.bus
+            .as_mut()
+            .unwrap()
+            .extend([engine_29bit(), gearbox_29bit(), body_29bit()]);
+        prepare(sim);
+    });
+    adapter.set_protocol(Protocol::HsCan500Kbps29Bit).unwrap();
+    (link, adapter)
+}
+
+fn vehicle_29bit() -> (SimLink, Adapter) {
+    vehicle_29bit_with(|_| {})
+}
+
+#[test]
+fn the_29_bit_presets_are_selected_as_documented() {
+    let (link, mut adapter) = vehicle();
+    let from = mark(&link);
+    adapter.set_protocol(Protocol::HsCan500Kbps29Bit).unwrap();
+    adapter.set_protocol(Protocol::HsCan250Kbps29Bit).unwrap();
+    assert_eq!(sent(&link, from), ["STP 34", "STP 36"]);
+}
+
+#[test]
+fn a_29_bit_physical_request_sets_up_the_target_then_sends_the_bytes() {
+    let (link, mut adapter) = vehicle_29bit();
+    let from = mark(&link);
+    let answers = adapter
+        .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 18DA10F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF110, 1FFFFFFF",
+            "STCFCPA 18DA10F1, 18DAF110",
+            "0100"
+        ]
+    );
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, 0x18DAF110);
+    assert_eq!(answers[0].data, [0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13]);
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [(0x18DA10F1, single_frame(&[0x01, 0x00]))]
+    );
+}
+
+#[test]
+fn a_29_bit_functional_request_sets_up_the_obd_response_range() {
+    let (link, mut adapter) = vehicle_29bit();
+    let from = mark(&link);
+    let answers = adapter
+        .can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 18DB33F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF100, 1FFFFF00",
+            "0100"
+        ]
+    );
+    // The units with 11-bit identifiers on the same bus do not hear a 29-bit request.
+    assert_eq!(
+        answers.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [0x18DAF110, 0x18DAF118]
+    );
+    assert_eq!(answers[0].data, [0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13]);
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [(0x18DB33F1, single_frame(&[0x01, 0x00]))]
+    );
+}
+
+#[test]
+fn multi_frame_answers_on_a_29_bit_physical_target_are_reassembled() {
+    let (link, mut adapter) = vehicle_29bit();
+    let answers = adapter
+        .can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90]))
+        .unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, 0x18DAF110);
+    assert_eq!(answers[0].data, [&[0x62, 0xF1, 0x90][..], NUMBER].concat());
+    // The flow control frame goes out on the request identifier.
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DA10F1, single_frame(&[0x22, 0xF1, 0x90])),
+            (0x18DA10F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+    let answers = adapter
+        .can_request(&engine_target_29bit(), &read(&[0x22, 0x02, 0x00]))
+        .unwrap();
+    assert_eq!(answers[0].data, long_answer());
+    let answers = adapter
+        .can_request(&engine_target_29bit(), &read(&[0x22, 0x0F, 0xFF]))
+        .unwrap();
+    assert_eq!(answers[0].data, longest_answer());
+
+    // A unit that only answers when addressed physically.
+    let body = CanTarget::physical(extended(0x18DA40F1), extended(0x18DAF140)).unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    let answers = adapter
+        .can_request(&body, &read(&[0x22, 0x1D, 0xD0]))
+        .unwrap();
+    assert_eq!(answers[0].id, 0x18DAF140);
+    assert_eq!(answers[0].data.len(), 23);
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DA40F1, single_frame(&[0x22, 0x1D, 0xD0])),
+            (0x18DA40F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+}
+
+#[test]
+fn multi_frame_answers_on_the_29_bit_functional_target_are_reassembled() {
+    let (link, mut adapter) = vehicle_29bit();
+    let mut numbers = adapter
+        .can_request(&CanTarget::obd_functional_29bit(), &read(&[0x09, 0x02]))
+        .unwrap();
+    numbers.sort_by_key(|m| m.id);
+    assert_eq!(
+        numbers.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [0x18DAF110, 0x18DAF118]
+    );
+    assert_eq!(numbers[0].data, number_answer());
+    assert_eq!(&numbers[1].data[3..], b"GEARBOX-SIM-NUM-2");
+    // Each answering unit gets its flow control frame on its own physical identifier.
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DB33F1, single_frame(&[0x09, 0x02])),
+            (0x18DA10F1, FLOW_CONTROL.to_vec()),
+            (0x18DA18F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+}
+
+#[test]
+fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
+    let (link, mut adapter) = vehicle_29bit();
+    // Traffic that is not diagnostic, and a diagnostic answer from another unit.
+    link.0.borrow_mut().chatter_extended = vec![
+        (0x18FEEE00, vec![0x02, 0x50, 0x01, 0, 0, 0, 0, 0]),
+        (0x18DAF119, vec![0x02, 0x50, 0x01, 0, 0, 0, 0, 0]),
+    ];
+    let from = mark(&link);
+    let heard = adapter
+        .can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(
+        heard.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [0x18DAF110, 0x18DAF118, 0x18DAF119]
+    );
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 18DB33F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF100, 1FFFFF00",
+            "0100"
+        ]
+    );
+
+    let gearbox = CanTarget::physical(extended(0x18DA18F1), extended(0x18DAF118)).unwrap();
+    let from = mark(&link);
+    let heard = adapter.can_request(&gearbox, &read(&[0x01, 0x00])).unwrap();
+    assert_eq!(heard.iter().map(|m| m.id).collect::<Vec<_>>(), [0x18DAF118]);
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 18DA18F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF118, 1FFFFFFF",
+            "STCFCPA 18DA18F1, 18DAF118",
+            "0100"
+        ]
+    );
+
+    let nobody = CanTarget::physical(extended(0x18DA77F1), extended(0x18DAF177)).unwrap();
+    let from = mark(&link);
+    assert!(adapter
+        .can_request(&nobody, &read(&[0x01, 0x00]))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 18DA77F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF177, 1FFFFFFF",
+            "STCFCPA 18DA77F1, 18DAF177",
+            "0100"
+        ]
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DB33F1, single_frame(&[0x01, 0x00])),
+            (0x18DA18F1, single_frame(&[0x01, 0x00])),
+            (0x18DA77F1, single_frame(&[0x01, 0x00]))
+        ]
+    );
+}
+
+#[test]
+fn a_frame_from_outside_a_29_bit_target_is_an_error() {
+    let foreign = [
+        // Not diagnostic at all, then a diagnostic answer from another unit, then a
+        // request from the tester's own address.
+        (engine_target_29bit(), 0x18FEEE00u32),
+        (engine_target_29bit(), 0x18DAF118),
+        (engine_target_29bit(), 0x18DA10F1),
+        (CanTarget::obd_functional_29bit(), 0x18FEEE00),
+        (CanTarget::obd_functional_29bit(), 0x18DBF110),
+        (CanTarget::obd_functional_29bit(), 0x0CDAF110),
+        (CanTarget::obd_functional_29bit(), 0x000007E8),
+    ];
+    for (target, id) in foreign {
+        let (link, mut adapter) = vehicle_29bit();
+        link.0.borrow_mut().ignore_filters = true;
+        link.0.borrow_mut().chatter_extended = vec![(id, vec![0x02, 0x50, 0x01, 0, 0, 0, 0, 0])];
+        let result = adapter.can_request(&target, &read(&[0x01, 0x00]));
+        match result {
+            Err(Error::UnexpectedReply { reply, .. }) => {
+                // The identifier is named with all eight digits.
+                assert!(reply.contains(&format!("frame from {id:08X},")), "{reply}");
+            }
+            other => panic!("{id:08X}: {other:?}"),
+        }
+        // The target is set up again for the next request.
+        link.0.borrow_mut().ignore_filters = false;
+        let from = mark(&link);
+        adapter.can_request(&target, &read(&[0x01, 0x00])).unwrap();
+        assert!(sent(&link, from)[0].starts_with("ATSH 18D"), "{id:08X}");
+    }
+}
+
+#[test]
+fn a_target_is_refused_on_a_protocol_with_identifiers_of_another_length() {
+    let short = [
+        Protocol::HsCan500Kbps,
+        Protocol::HsCan250Kbps,
+        Protocol::MsCan125Kbps,
+    ];
+    let long = [Protocol::HsCan500Kbps29Bit, Protocol::HsCan250Kbps29Bit];
+    let cases = [
+        (engine_target(), &long[..]),
+        (CanTarget::obd_functional(), &long[..]),
+        (engine_target_29bit(), &short[..]),
+        (CanTarget::obd_functional_29bit(), &short[..]),
+    ];
+    for (target, protocols) in cases {
+        for protocol in protocols {
+            // The simulated adapter, like the real one, would accept this target's header
+            // on this protocol. Only the driver stands in the way.
+            let (link, mut adapter) = vehicle_29bit();
+            adapter.set_protocol(*protocol).unwrap();
+            let from = mark(&link);
+            let written = link.0.borrow().written.len();
+            let result = adapter.can_request(&target, &read(&[0x01, 0x00]));
+            assert!(
+                matches!(result, Err(Error::RequestRefused(_))),
+                "{target:?} on {protocol:?}: {result:?}"
+            );
+            assert_eq!(mark(&link), from, "{target:?} on {protocol:?}");
+            assert_eq!(
+                link.0.borrow().written.len(),
+                written,
+                "not one byte is written to the adapter"
+            );
+            assert!(link.0.borrow().transmitted.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_refused_target_does_not_replace_the_one_the_adapter_is_set_up_for() {
+    let (link, mut adapter) = vehicle_29bit();
+    adapter
+        .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+        Err(Error::RequestRefused(_))
+    ));
+    let from = mark(&link);
+    let answers = adapter
+        .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(answers[0].id, 0x18DAF110);
+    // Nothing was sent for the refused target, so the setup in the adapter still stands.
+    assert_eq!(sent(&link, from), ["0100"]);
+}
+
+#[test]
+fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
+    let (link, mut adapter) = vehicle_29bit();
+    let from = mark(&link);
+    let long = adapter
+        .can_request(&CanTarget::obd_functional_29bit(), &read(&[0x09, 0x02]))
+        .unwrap();
+    assert_eq!(
+        long.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [0x18DAF110, 0x18DAF118]
+    );
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 18DB33F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF100, 1FFFFF00",
+            "0902"
+        ]
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DB33F1, single_frame(&[0x09, 0x02])),
+            (0x18DA10F1, FLOW_CONTROL.to_vec()),
+            (0x18DA18F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+
+    // 29-bit to 11-bit: nothing of the 29-bit setup is relied on.
+    link.0.borrow_mut().transmitted.clear();
+    let from = mark(&link);
+    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+    let short = adapter
+        .can_request(&CanTarget::obd_functional(), &read(&[0x09, 0x02]))
+        .unwrap();
+    assert_eq!(
+        short.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [0x7E8, 0x7E9]
+    );
+    assert_eq!(
+        sent(&link, from),
+        [
+            "STP 33",
+            "ATSH 7DF",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7E8, 7F8",
+            "0902"
+        ]
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x7DF, single_frame(&[0x09, 0x02])),
+            (0x7E0, FLOW_CONTROL.to_vec()),
+            (0x7E1, FLOW_CONTROL.to_vec())
+        ]
+    );
+
+    // 11-bit to 29-bit at the other bit rate, one control unit.
+    link.0.borrow_mut().transmitted.clear();
+    let from = mark(&link);
+    adapter.set_protocol(Protocol::HsCan250Kbps29Bit).unwrap();
+    let answers = adapter
+        .can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90]))
+        .unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, 0x18DAF110);
+    assert_eq!(answers[0].data.len(), 20);
+    assert_eq!(
+        sent(&link, from),
+        [
+            "STP 36",
+            "ATSH 18DA10F1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 18DAF110, 1FFFFFFF",
+            "STCFCPA 18DA10F1, 18DAF110",
+            "22F190"
+        ]
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DA10F1, single_frame(&[0x22, 0xF1, 0x90])),
+            (0x18DA10F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+
+    // And back to one control unit with 11-bit identifiers.
+    link.0.borrow_mut().transmitted.clear();
+    let from = mark(&link);
+    adapter.set_protocol(Protocol::HsCan250Kbps).unwrap();
+    let answers = adapter
+        .can_request(&engine_target(), &read(&[0x22, 0xF1, 0x90]))
+        .unwrap();
+    assert_eq!(answers[0].id, 0x7E8);
+    assert_eq!(
+        sent(&link, from),
+        [
+            "STP 35",
+            "ATSH 7E0",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7E8, 7FF",
+            "STCFCPA 7E0, 7E8",
+            "22F190"
+        ]
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x7E0, single_frame(&[0x22, 0xF1, 0x90])),
+            (0x7E0, FLOW_CONTROL.to_vec())
+        ]
+    );
+}
+
+/// Sends one command straight to a simulated adapter and returns everything it prints.
+fn typed(link: &mut SimLink, command: &str) -> String {
+    link.write_all(format!("{command}\r").as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    let mut buffer = [0u8; 64];
+    while !reply.contains(&b'>') {
+        let count = link
+            .read(&mut buffer, std::time::Duration::from_millis(1))
+            .unwrap();
+        assert!(count > 0, "no prompt after {command}");
+        reply.extend_from_slice(&buffer[..count]);
+    }
+    String::from_utf8(reply).unwrap()
+}
+
+#[test]
+fn the_adapter_itself_accepts_a_header_of_the_other_length() {
+    // As a real adapter does. The driver's own check is the only guard: see
+    // `a_target_is_refused_on_a_protocol_with_identifiers_of_another_length`.
+    let mut link = SimLink::new(Sim::new());
+    for (command, expected) in [
+        ("STP 34", "OK"),
+        ("STPRS", "HS CAN (ISO 15765, 500K/29B)"),
+        ("ATSH 7E0", "OK"),
+        ("ATSH 18DA10F1", "OK"),
+        ("STP 36", "OK"),
+        ("STPRS", "HS CAN (ISO 15765, 250K/29B)"),
+        ("STP 33", "OK"),
+        ("ATSH 18DA10F1", "OK"),
+        ("ATSH 7E0", "OK"),
+    ] {
+        let reply = typed(&mut link, command);
+        assert!(reply.contains(expected), "{command}: {reply:?}");
+        assert!(!reply.contains('?'), "{command}: {reply:?}");
+    }
+}
+
+#[test]
+fn a_29_bit_frame_that_passes_an_11_bit_filter_is_an_error_not_an_answer() {
+    // A two byte filter is compared with the first two identifier bytes of a 29-bit
+    // frame, so 07E8xxxx passes the filter for the 11-bit functional answers.
+    let (link, mut adapter) = vehicle();
+    link.0.borrow_mut().chatter_extended =
+        vec![(0x07E8_1234, vec![0x02, 0x50, 0x01, 0, 0, 0, 0, 0])];
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+    // One control unit's filter, 07E8 exactly, is passed by 07E8xxxx as well.
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+    // Frames with 11-bit identifiers do not pass a four byte filter.
+    let (link, mut adapter) = vehicle_29bit();
+    link.0.borrow_mut().chatter = vec![
+        (0x7E8, vec![0x02, 0x50, 0x01, 0, 0, 0, 0, 0]),
+        (0x0DA, vec![0xF1, 0x10, 0x01, 0, 0, 0, 0, 0]),
+    ];
+    let heard = adapter
+        .can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(
+        heard.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [0x18DAF110, 0x18DAF118]
+    );
+}
+
+#[test]
+fn a_refused_29_bit_protocol_leaves_no_protocol_selected() {
+    let (link, mut adapter) = vehicle();
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("STP34".into(), vec!["?".into()]));
+    assert!(matches!(
+        adapter.set_protocol(Protocol::HsCan500Kbps29Bit),
+        Err(Error::Fault {
+            fault: Fault::UnknownCommand,
+            ..
+        })
+    ));
+    // The 11-bit protocol selected before is not fallen back on either.
+    for target in [
+        engine_target_29bit(),
+        CanTarget::obd_functional_29bit(),
+        engine_target(),
+    ] {
+        let from = mark(&link);
+        assert!(matches!(
+            adapter.can_request(&target, &read(&[0x01, 0x00])),
+            Err(Error::RequestRefused(_))
+        ));
+        assert_eq!(mark(&link), from, "{target:?}");
+    }
+    assert!(link.0.borrow().transmitted.is_empty());
+}
+
+#[test]
+fn a_reply_line_is_read_with_the_identifier_length_of_the_protocol() {
+    // An 11-bit frame line in answer to a request on a 29-bit protocol, and the reverse.
+    let (link, mut adapter) = vehicle_29bit();
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("0100".into(), vec!["7E8064100BE3FA813".into()]));
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+    let (link, mut adapter) = vehicle();
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("0100".into(), vec!["18DAF110064100BE3FA813".into()]));
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+    // A line that is whole under both lengths is read as the protocol says, and then it
+    // is a frame from outside the target.
+    let (link, mut adapter) = vehicle_29bit();
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("0100".into(), vec!["000007E8064100BE3FA813".into()]));
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00])),
+        Err(Error::UnexpectedReply { .. })
+    ));
+}
+
+#[test]
+fn the_length_digit_left_on_does_not_break_29_bit_answers() {
+    let (_, mut adapter) = vehicle_29bit_with(|sim| sim.default_length_digit = true);
+    assert_eq!(
+        adapter
+            .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+            .unwrap()[0]
+            .id,
+        0x18DAF110
+    );
+}
+
+#[test]
+fn a_29_bit_setup_command_answered_with_anything_but_ok_fails_the_request() {
+    for (command, functional) in [
+        ("ATSH18DA10F1", false),
+        ("STFFCA18DAF110,1FFFFFFF", false),
+        ("STCFCPA18DA10F1,18DAF110", false),
+        ("ATSH18DB33F1", true),
+        ("STFFCA18DAF100,1FFFFF00", true),
+    ] {
+        let (link, mut adapter) = vehicle_29bit();
+        link.0
+            .borrow_mut()
+            .overrides
+            .push((command.into(), vec!["?".into()]));
+        let target = if functional {
+            CanTarget::obd_functional_29bit()
+        } else {
+            engine_target_29bit()
+        };
+        assert!(
+            adapter.can_request(&target, &read(&[0x01, 0x00])).is_err(),
+            "{command}"
+        );
+        assert_eq!(link.0.borrow().count("0100"), 0, "{command}");
+        assert!(link.0.borrow().transmitted.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn a_missing_consecutive_frame_from_a_29_bit_unit_is_an_error() {
+    let (link, mut adapter) = vehicle_29bit();
+    link.0.borrow_mut().drop_consecutive = Some(1);
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90])),
+        Err(Error::Reassembly(_))
+    ));
+}
+
+#[test]
+fn a_restart_with_no_banner_on_a_29_bit_protocol_is_caught_by_the_first_reply() {
+    let (link, mut adapter) = vehicle_29bit();
+    adapter
+        .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().silent_restart();
+    link.0.borrow_mut().transmitted.clear();
+
+    // The restarted adapter, back on its defaults, broadcasts the request on the 29-bit
+    // functional identifier and answers the engine's first frame with a flow control
+    // frame. Then the echo in its reply gives the restart away.
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90])),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DB33F1, single_frame(&[0x22, 0xF1, 0x90])),
+            (0x18DA10F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+    let from = mark(&link);
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x01, 0x00])),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(mark(&link), from);
+}
+
 // ---- time
 
 #[test]

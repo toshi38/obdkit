@@ -27,8 +27,8 @@
 ## Layout and checks
 
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
-  diagnostic services to 11-bit diagnostic identifiers; keep it that way (`src/request.rs`,
-  `CanTarget`, and the private `link` and `channel` modules).
+  diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
+  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules).
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
 - Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`.
