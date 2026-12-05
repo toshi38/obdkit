@@ -53,15 +53,17 @@ let everyone = CanTarget::obd_functional_29bit();
     legislated OBD functional address (7DF, with answers from 7E8 to 7EF).
   - 29-bit: ISO 15765-4 normal fixed addressing with the tester at address F1, and nothing
     else. One control unit at address `tt` is the request identifier `18DA tt F1` paired
-    with the response identifier `18DA F1 tt`. `tt` can be anything but F1 (the tester) and
-    33 (the functional address). The legislated OBD functional address is `18DB33F1`, with
+    with the response identifier `18DA F1 tt`. `tt` can be anything but F1 (the tester),
+    33 (the functional address), FF (the J1939 global address) and FE (the J1939 null
+    address). The legislated OBD functional address is `18DB33F1`, with
     answers from `18DAF100` to `18DAF1FF`. Every other 29-bit identifier is refused when
     the target is built: another priority, a set data page bit, another source address,
     mixed addressing, J1939 parameter groups, a response that does not belong to the
     request.
   - A target is only used on a protocol with identifiers of the same length. An 11-bit
     target on a 29-bit protocol, or the reverse, is refused before a byte is written to
-    the adapter.
+    the adapter. This check in the driver is the only guard: the adapter itself answers
+    `OK` to an 11-bit header on a 29-bit preset and to a 29-bit header on an 11-bit one.
 
 The serial link and the command channel are private to the crate, so code using the crate
 cannot send the adapter bytes or commands of its own. The guarantee covers this crate's
@@ -71,7 +73,10 @@ The adapter also transmits one kind of frame on its own: a flow control frame in
 the first frame of a long answer. For a single control unit it goes out on the request
 identifier. For the OBD functional address it goes out on the answering identifier minus
 8, which is 7E0 to 7E7. For the 29-bit OBD functional address it goes out on the answering
-unit's own request identifier: `18DA tt F1` for an answer from `18DA F1 tt`.
+unit's own request identifier: `18DA tt F1` for an answer from `18DA F1 tt`. The 29-bit
+functional target accepts answers from the whole range `18DAF100` to `18DAF1FF`, so a
+first frame from any source address in that range makes the adapter send a flow control
+frame on the identifier with the last two bytes swapped.
 
 One case sends a request somewhere other than its target. If the adapter restarts and the
 driver has not seen it by the time the next request is written, that request reaches an
@@ -122,14 +127,19 @@ not eight apart. The setup is cached. It is sent again when the target or protoc
 after `close_protocol`, and after any request that failed for any reason.
 
 **29-bit identifiers.** Everything in this note follows the OBDLink Family Reference and
-Programming Manual and has only run against the simulated adapter. None of it is confirmed
-on a real bus.
+Programming Manual. A real adapter with no bus attached has accepted each command named
+here. Everything about received frames, filters and flow control has only run against the
+simulated adapter and is not confirmed on a real bus.
 
 - *Protocols.* `STP 34` is ISO 15765 with 29-bit identifiers at 500 kbps and `STP 36` the
   same at 250 kbps (the manual's `STP` table; they correspond to ELM protocols 7 and 9).
+  The adapter describes them as `HS CAN (ISO 15765, 500K/29B)` and
+  `HS CAN (ISO 15765, 250K/29B)`.
 - *Transmit identifier.* `ATSH 18DA10F1`: on a 29-bit protocol `ATSH` takes all four bytes
   at once (the manual's example is `ATSH 18 DB 33 F1`). The driver always sends all four,
-  so the priority bits never depend on an earlier `ATCP`.
+  so the priority bits never depend on an earlier `ATCP`. The adapter also accepts a
+  three digit header on a 29-bit preset and an eight digit one on an 11-bit preset. What
+  it would transmit then is not known, and the driver never sends either.
 - *Filters.* `STFFCA pattern, mask` with eight digits each: "for 29-bit CAN, the first
   four bytes are CAN ID" (`STFPA`, whose syntax `STFFCA` shares). One control unit is
   `STFFCA 18DAF110, 1FFFFFFF`. The functional target is `STFFCA 18DAF100, 1FFFFF00`, the
@@ -153,6 +163,14 @@ on a real bus.
   on an 11-bit protocol, eight on a 29-bit one. The length of the line is never used to
   guess. With whole data bytes an 11-bit line has an odd number of digits and a 29-bit line
   an even number, so a line of the other kind is an error.
+- *Frames of the other length.* The manual says every CAN preset receives both 11-bit and
+  29-bit frames, and that a filter is a pattern of bytes compared with the start of the
+  frame (four identifier bytes for 29-bit, two for 11-bit). Read that way, the two byte
+  filters the driver sets for 11-bit targets also let through a 29-bit frame whose first
+  two identifier bytes fit, such as `07E8xxxx`. The simulated adapter models this and
+  prints such a frame with eight identifier digits, which the driver reports as an error.
+  Whether a real adapter behaves this way, and whether it would answer such a first frame
+  with a flow control frame, is not known.
 
 **Answers are checked against the target.** A frame from an identifier outside the target
 is an error, not an extra answer.
@@ -219,16 +237,23 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
 - Initialisation, identity, voltage and protocol description (`obdkit-adapter info`).
 - Protocol selection, the setup for the OBD functional target, and a request ending in the
   adapter's CAN error (`obdkit-adapter probe`).
+- The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
+  `STP 36` with the protocol descriptions quoted under "29-bit identifiers", and on preset
+  34 `ATSH 18DA10F1`, `ATSH 18DB33F1`, `STFAC`, `STFFCA 18DAF110, 1FFFFFFF`,
+  `STFFCA 18DAF100, 1FFFFF00`, `STCFCPC` and `STCFCPA 18DA10F1, 18DAF110`. Also that
+  `ATSH 7E0` on preset 34 and `ATSH 18DA10F1` on preset 33 are answered `OK`. The driver
+  itself has not been run against the adapter with a 29-bit target.
 - The simulated adapter reproduces behaviour recorded from the same adapter: the reply
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
 
 Run only against the simulated adapter, and still to be confirmed on a vehicle:
 
-- Everything about 29-bit identifiers: the two 29-bit presets, the setup commands for
-  29-bit targets, the format of received 29-bit frame lines, the filters, and which
-  identifier the adapter sends flow control frames on. These follow the adapter manual;
-  see "29-bit identifiers" above. No 29-bit command has been sent to a real adapter.
+- For 29-bit identifiers, everything beyond the adapter accepting the commands: the
+  format of received 29-bit frame lines, which frames the filters let through, which
+  identifier the adapter sends flow control frames on, what a 29-bit preset transmits, and
+  how frames of the other identifier length are treated. These follow the adapter manual;
+  see "29-bit identifiers" above.
 - Everything about answers: the format of received frame lines, which frames the filters
   let through, the adapter's flow control frames, and multi-frame answers. These follow the
   adapter manual.

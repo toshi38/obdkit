@@ -17,6 +17,17 @@ pub enum IdBits {
     TwentyNine,
 }
 
+impl IdBits {
+    /// `id` as the adapter writes an identifier of this length: three hex digits for 11
+    /// bits, eight for 29.
+    pub fn format_id(self, id: u32) -> String {
+        match self {
+            IdBits::Eleven => format!("{id:03X}"),
+            IdBits::TwentyNine => format!("{id:08X}"),
+        }
+    }
+}
+
 impl fmt::Display for IdBits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -26,11 +37,12 @@ impl fmt::Display for IdBits {
     }
 }
 
-/// A CAN frame as printed by the adapter. How long its identifier is follows from the
-/// protocol it was received on.
+/// A CAN frame as printed by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanFrame {
-    /// The identifier: 0 to 7FF on an 11-bit protocol, 0 to 1FFFFFFF on a 29-bit one.
+    /// How long the identifier is: that of the protocol the frame was received on.
+    pub bits: IdBits,
+    /// The identifier: 0 to 7FF when 11 bits long, 0 to 1FFFFFFF when 29.
     pub id: u32,
     /// The data bytes, 1 to 8.
     pub data: Vec<u8>,
@@ -76,20 +88,22 @@ impl CanFrame {
             .step_by(2)
             .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("checked hex digits"))
             .collect();
-        Ok(CanFrame { id, data })
+        Ok(CanFrame { bits, id, data })
     }
 }
 
 /// A complete diagnostic message from one sender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
-    /// The identifier the message came from.
+    /// The identifier the message came from. It is as long as the identifiers of the
+    /// target the request was sent to.
     pub id: u32,
     /// The payload, without protocol control information or padding.
     pub data: Vec<u8>,
 }
 
 struct Partial {
+    bits: IdBits,
     id: u32,
     expected: usize,
     data: Vec<u8>,
@@ -105,12 +119,14 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
     let mut partials: Vec<Partial> = Vec::new();
 
     for frame in frames {
-        let sender = format!("{:03X}", frame.id);
+        let sender = frame.bits.format_id(frame.id);
         let bad = |why: String| Error::Reassembly(format!("from {sender}: {why}"));
         let Some(&pci) = frame.data.first() else {
             return Err(bad("frame without data".into()));
         };
-        let open = partials.iter().position(|partial| partial.id == frame.id);
+        let open = partials
+            .iter()
+            .position(|partial| partial.bits == frame.bits && partial.id == frame.id);
 
         match pci >> 4 {
             0x0 => {
@@ -146,6 +162,7 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
                     )));
                 }
                 partials.push(Partial {
+                    bits: frame.bits,
                     id: frame.id,
                     expected,
                     data: frame.data[2..].to_vec(),
@@ -189,8 +206,8 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
 
     if let Some(partial) = partials.first() {
         return Err(Error::Reassembly(format!(
-            "from {:03X}: message incomplete, {} of {} bytes received",
-            partial.id,
+            "from {}: message incomplete, {} of {} bytes received",
+            partial.bits.format_id(partial.id),
             partial.data.len(),
             partial.expected
         )));
@@ -202,8 +219,14 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
 mod tests {
     use super::*;
 
+    /// A frame whose identifier is 29 bits long if it does not fit in 11.
     fn frame(id: u32, data: &[u8]) -> CanFrame {
         CanFrame {
+            bits: if id > 0x7FF {
+                IdBits::TwentyNine
+            } else {
+                IdBits::Eleven
+            },
             id,
             data: data.to_vec(),
         }
@@ -305,7 +328,11 @@ mod tests {
         );
         assert_eq!(
             CanFrame::parse_line("0000000001", IdBits::TwentyNine).unwrap(),
-            frame(0, &[0x01])
+            CanFrame {
+                bits: IdBits::TwentyNine,
+                id: 0,
+                data: vec![0x01]
+            }
         );
     }
 
@@ -367,7 +394,11 @@ mod tests {
         assert!(CanFrame::parse_line(line, IdBits::Eleven).is_err());
         assert_eq!(
             CanFrame::parse_line(line, IdBits::TwentyNine).unwrap(),
-            frame(0x700, &[1, 2, 3, 4, 5, 6, 7])
+            CanFrame {
+                bits: IdBits::TwentyNine,
+                id: 0x700,
+                data: vec![1, 2, 3, 4, 5, 6, 7]
+            }
         );
         assert_eq!(IdBits::Eleven.to_string(), "11-bit");
         assert_eq!(IdBits::TwentyNine.to_string(), "29-bit");
@@ -389,6 +420,37 @@ mod tests {
         assert_eq!(messages[1].id, 0x18DAF110);
         assert_eq!(messages[1].data, long);
         assert!(error_text(&a[..2]).contains("from 18DAF110: message incomplete"));
+    }
+
+    #[test]
+    fn errors_name_the_sender_with_the_length_of_its_identifier() {
+        let long = |id: u32, data: &[u8]| CanFrame {
+            bits: IdBits::TwentyNine,
+            id,
+            data: data.to_vec(),
+        };
+        let first = [0x10, 0x14, 1, 2, 3, 4, 5, 6];
+        assert!(error_text(&[long(0x7E8, &first)]).contains("from 000007E8: message incomplete"));
+        assert!(error_text(&[frame(0x7E8, &first)]).contains("from 7E8: message incomplete"));
+        assert!(error_text(&[long(0x7E8, &[0x21, 1])]).contains("from 000007E8: consecutive"));
+        assert!(error_text(&[frame(0x10, &[0x21, 1])]).contains("from 010: consecutive"));
+        assert_eq!(IdBits::Eleven.format_id(0x10), "010");
+        assert_eq!(IdBits::TwentyNine.format_id(0x10), "00000010");
+    }
+
+    #[test]
+    fn the_same_identifier_value_with_another_length_is_another_sender() {
+        // A consecutive frame from the 29-bit 000007E8 does not continue a message that
+        // the 11-bit 7E8 started.
+        let frames = [
+            frame(0x7E8, &[0x10, 0x08, 1, 2, 3, 4, 5, 6]),
+            CanFrame {
+                bits: IdBits::TwentyNine,
+                id: 0x7E8,
+                data: vec![0x21, 7, 8, 0, 0, 0, 0, 0],
+            },
+        ];
+        assert!(error_text(&frames).contains("from 000007E8: consecutive frame without"));
     }
 
     #[test]
