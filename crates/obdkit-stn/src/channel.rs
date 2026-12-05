@@ -24,7 +24,7 @@
 
 use crate::error::{Error, Result};
 use crate::link::Link;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Longest reply accepted, to bound memory if something other than an adapter is talking.
 pub(crate) const MAX_REPLY_BYTES: usize = 1 << 20;
@@ -200,8 +200,8 @@ impl Channel {
         self.check_restart()?;
         // A space interrupts a running command and is ignored at the start of an idle line.
         self.link.write_all(b" ")?;
-        let quiet_until = Instant::now() + QUIET;
-        while Instant::now() < quiet_until {
+        let quiet_until = self.link.now() + QUIET;
+        while self.link.now() < quiet_until {
             if self.pull(READ_SLICE)?.contains(&b'>') {
                 break;
             }
@@ -285,10 +285,10 @@ impl Channel {
     /// Reads and drops input until nothing has arrived for the quiet period. Fails if the
     /// adapter restarted, or if it is still sending when the limit is reached.
     fn wait_for_quiet(&mut self) -> Result<()> {
-        let give_up = Instant::now() + SETTLE_LIMIT;
-        let mut quiet_until = Instant::now() + QUIET;
-        while Instant::now() < quiet_until {
-            if Instant::now() >= give_up {
+        let give_up = self.link.now() + SETTLE_LIMIT;
+        let mut quiet_until = self.link.now() + QUIET;
+        while self.link.now() < quiet_until {
+            if self.link.now() >= give_up {
                 self.check_restart()?;
                 return Err(Error::UnexpectedReply {
                     command: "(between commands)".into(),
@@ -296,19 +296,19 @@ impl Channel {
                 });
             }
             if !self.pull(READ_SLICE)?.is_empty() {
-                quiet_until = Instant::now() + QUIET;
+                quiet_until = self.link.now() + QUIET;
             }
         }
         self.check_restart()
     }
 
     fn read_to_prompt(&mut self, command: &str, patience: Patience) -> Result<Vec<u8>> {
-        let give_up = Instant::now() + patience.limit;
-        let mut silent_since = Instant::now();
+        let give_up = self.link.now() + patience.limit;
+        let mut silent_since = self.link.now();
         let mut reply = Vec::new();
         self.trailing_input = false;
         loop {
-            let now = Instant::now();
+            let now = self.link.now();
             let deadline = give_up.min(silent_since + patience.silence);
             if now >= deadline {
                 return Err(Error::Timeout {
@@ -317,7 +317,7 @@ impl Channel {
             }
             let chunk = self.pull((deadline - now).min(READ_SLICE))?;
             if !chunk.is_empty() {
-                silent_since = Instant::now();
+                silent_since = self.link.now();
             }
             if let Some(prompt) = chunk.iter().position(|&byte| byte == b'>') {
                 reply.extend_from_slice(&chunk[..prompt]);
@@ -970,13 +970,14 @@ mod tests {
     fn a_reply_without_a_prompt_is_bounded_in_time_and_size() {
         let mut sim = Sim::new();
         sim.hang_on = Some("ATRV".into());
-        let (_, mut silent) = channel(sim);
-        let started = Instant::now();
+        let (link, mut silent) = channel(sim);
+        let started = link.now();
         assert!(matches!(
             silent.command("ATRV", Duration::from_millis(40)),
             Err(Error::Timeout { .. })
         ));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // The 40 ms allowed, after a millisecond spent checking that the line was idle.
+        assert_eq!(link.now() - started, Duration::from_millis(41));
 
         let mut sim = Sim::new();
         sim.flood_on = Some("ATRV".into());
@@ -988,16 +989,102 @@ mod tests {
         ));
     }
 
+    /// A channel to an adapter on a bus with one control unit, which answers `22 F1 00`
+    /// with "response pending" 5, 105 and 205 ms after the request and in full after
+    /// 305 ms. The adapter listens for 150 ms after each pending answer and for its
+    /// response timeout of 102 ms after the answer, so its reply comes in four lines
+    /// 100 ms apart and a prompt 102 ms after the last.
+    fn channel_with_a_slow_unit() -> (SimLink, Channel) {
+        let mut sim = Sim::new();
+        sim.bus = Some(vec![crate::sim::Ecu::new(0x7E0, 0x7E8)
+            .answer(&[0x22, 0xF1, 0x00], &[0x62, 0xF1, 0x00])
+            .timed(&[5, 105, 205], 305)]);
+        sim.pending_wait = Some(Duration::from_millis(150));
+        let (link, mut channel) = channel(sim);
+        for command in ["ATH1", "STP 33"] {
+            assert_eq!(channel.command(command, SECOND).unwrap(), ["OK"]);
+        }
+        (link, channel)
+    }
+
+    fn patience(silence: u64, limit: u64) -> Patience {
+        Patience {
+            silence: Duration::from_millis(silence),
+            limit: Duration::from_millis(limit),
+        }
+    }
+
+    const SLOW_REPLY: [&str; 4] = [
+        "7E8 03 7F 22 78 55 55 55 55",
+        "7E8 03 7F 22 78 55 55 55 55",
+        "7E8 03 7F 22 78 55 55 55 55",
+        "7E8 03 62 F1 00 55 55 55 55",
+    ];
+
+    #[test]
+    fn a_plain_duration_is_a_wait_with_no_separate_silence() {
+        let patience = Patience::from(Duration::from_millis(40));
+        assert_eq!(patience.silence, Duration::from_millis(40));
+        assert_eq!(patience.limit, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn every_byte_received_starts_the_silence_again() {
+        // The reply takes over 400 ms, four times the silence allowed, and the longest
+        // silence in it is 102 ms.
+        let (_, mut channel) = channel_with_a_slow_unit();
+        assert_eq!(
+            channel
+                .command_if_idle("22F100", patience(103, 10_000))
+                .unwrap(),
+            SLOW_REPLY
+        );
+    }
+
+    #[test]
+    fn a_silence_longer_than_allowed_is_a_timeout_measured_from_the_last_byte() {
+        let (link, mut channel) = channel_with_a_slow_unit();
+        let started = link.now();
+        assert!(matches!(
+            channel.command_if_idle("22F100", patience(99, 10_000)),
+            Err(Error::Timeout { .. })
+        ));
+        // A millisecond checking that the line was idle, the first line after 5 ms, and
+        // 99 ms of silence after it.
+        assert_eq!(link.now() - started, Duration::from_millis(105));
+        // The rest of the reply is not taken for the answer to the next command.
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+    }
+
+    #[test]
+    fn the_limit_ends_the_wait_however_much_keeps_arriving() {
+        let (link, mut channel) = channel_with_a_slow_unit();
+        let started = link.now();
+        assert!(matches!(
+            channel.command_if_idle("22F100", patience(150, 250)),
+            Err(Error::Timeout { .. })
+        ));
+        assert_eq!(link.now() - started, Duration::from_millis(251));
+        // With the limit beyond the end of the reply, the same silence is enough.
+        let (_, mut channel) = channel_with_a_slow_unit();
+        assert_eq!(
+            channel
+                .command_if_idle("22F100", patience(150, 450))
+                .unwrap(),
+            SLOW_REPLY
+        );
+    }
+
     #[test]
     fn an_adapter_that_never_stops_talking_is_given_up_on() {
         let (link, mut channel) = channel(Sim::new());
         link.0.borrow_mut().babble = true;
-        let started = Instant::now();
+        let started = link.now();
         assert!(matches!(
             channel.command("ATRV", SECOND),
             Err(Error::UnexpectedReply { .. })
         ));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(link.now() - started < Duration::from_secs(5));
         assert!(log(&link).is_empty());
     }
 }

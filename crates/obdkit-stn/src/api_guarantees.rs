@@ -122,7 +122,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Written out here, not taken from the driver.
     const READ_ONLY: [u8; 17] = [
@@ -165,6 +165,10 @@ mod tests {
         /// The command answered with an endless stream and no prompt.
         flood_on: Option<&'static str>,
         flooding: bool,
+        /// The device's own clock, which the driver reads through the link. It moves when
+        /// a read finds nothing to read and, a little, while a flood is read, never with
+        /// real time.
+        clock: Instant,
     }
 
     impl Device {
@@ -179,6 +183,7 @@ mod tests {
                 oddity,
                 flood_on: None,
                 flooding: false,
+                clock: Instant::now(),
             }
         }
 
@@ -281,10 +286,14 @@ mod tests {
                 // An odd size, so the total never lands exactly on a limit.
                 let count = buf.len().min(7);
                 buf[..count].fill(b'A');
+                // The flood is far faster than a serial line, so that the size limit is
+                // reached before any timeout. It still takes some time, so that a wait
+                // measured on the clock ends.
+                device.clock += Duration::from_micros(1);
                 return Ok(count);
             }
             if device.out.is_empty() {
-                std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                device.clock += timeout;
                 return Ok(0);
             }
             let count = buf.len().min(device.out.len());
@@ -292,6 +301,10 @@ mod tests {
                 *slot = device.out.pop_front().unwrap();
             }
             Ok(count)
+        }
+
+        fn now(&self) -> Instant {
+            self.0.borrow().clock
         }
     }
 
@@ -435,6 +448,31 @@ mod tests {
             .collect()
     }
 
+    /// Whether the lines written during one call end in a whole target setup followed
+    /// directly by the request: the transmit identifier, normal addressing, the filters
+    /// and pairs cleared, a filter and, for one control unit, a pair.
+    fn ends_in_a_full_setup_and_the_request(during: &[String]) -> bool {
+        let Some((request, before)) = during.split_last() else {
+            return false;
+        };
+        let Some(header) = before
+            .iter()
+            .rposition(|line| matches!(classify(line), Sent::Header(_)))
+        else {
+            return false;
+        };
+        let setup = &before[header + 1..];
+        matches!(classify(request), Sent::Request(_))
+            && setup.len() >= 4
+            && setup[..3] == ["STCAF 0", "STFAC", "STCFCPC"]
+            && matches!(classify(&setup[3]), Sent::Filter(..))
+            && match &setup[4..] {
+                [] => true,
+                [pair] => matches!(classify(pair), Sent::Pair(..)),
+                _ => false,
+            }
+    }
+
     /// Checks everything written while one request was made: the adapter must have been
     /// pointed at `target`, by the last setup before it, when the request line went out.
     fn check_request_was_aimed(all: &[String], target: &CanTarget, request: &ReadRequest) {
@@ -536,6 +574,8 @@ mod tests {
             random_target(&mut random, bits),
         ];
         let mut restarted = false;
+        // Whether a call has failed after writing to the adapter since the last request.
+        let mut failed_since_request = false;
 
         for _ in 0..steps {
             let before = device.borrow().written.len();
@@ -585,6 +625,12 @@ mod tests {
                     assert!(requests <= 1, "one call sent {requests} requests");
                     if requests == 1 {
                         check_request_was_aimed(&all, &target, &request);
+                        assert!(
+                            !failed_since_request || ends_in_a_full_setup_and_the_request(&during),
+                            "a request after a failed call went out without a full setup: \
+                             {during:?}"
+                        );
+                        failed_since_request = false;
                     }
                     result.map(|_| ())
                 }
@@ -605,6 +651,9 @@ mod tests {
             }
             if matches!(result, Err(Error::AdapterReset)) {
                 restarted = true;
+            }
+            if result.is_err() && device.borrow().written.len() > before {
+                failed_since_request = true;
             }
         }
 
@@ -628,6 +677,18 @@ mod tests {
             requests += session(seed, 40, 40);
         }
         assert!(requests > 10, "only {requests} requests were sent");
+    }
+
+    #[test]
+    fn the_same_holds_over_many_sessions_with_occasional_odd_answers() {
+        // Many sessions, so that the rarer sequences turn up: among them a setting that
+        // is answered oddly between two requests to the same target, which the check for
+        // a full setup after a failed call is there for.
+        let mut requests = 0;
+        for seed in 0..60 {
+            requests += session(0x0BD0_1000 + seed, 25, 150);
+        }
+        assert!(requests > 1000, "only {requests} requests were sent");
     }
 
     #[test]

@@ -461,6 +461,35 @@ fn the_link_and_the_channel_stay_private() {
 }
 
 #[test]
+fn the_driver_and_its_simulator_tests_do_not_use_the_system_clock() {
+    // The driver measures every wait on the clock of its link, so that the simulated
+    // adapter can supply one that does not depend on how fast a test runs.
+    for (name, text) in [
+        ("channel.rs", include_str!("../src/channel.rs")),
+        ("adapter.rs", include_str!("../src/adapter.rs")),
+    ] {
+        for clock in ["Instant::now", "SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+    // The stand-ins for hardware read the system clock once, to start a clock of their
+    // own, and never sleep.
+    for (name, text) in [
+        ("sim.rs", include_str!("../src/sim.rs")),
+        ("driver_tests.rs", include_str!("../src/driver_tests.rs")),
+        (
+            "api_guarantees.rs",
+            include_str!("../src/api_guarantees.rs"),
+        ),
+    ] {
+        assert_eq!(text.matches("Instant::now").count(), 1, "{name}");
+        for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+}
+
+#[test]
 fn the_signatures_that_carry_requests_take_the_checked_types() {
     let _: fn(&[u8]) -> Result<ReadRequest, Error> = ReadRequest::new;
     let _: fn(&mut Adapter, &CanTarget, &ReadRequest) -> Result<Vec<Message>, Error> =

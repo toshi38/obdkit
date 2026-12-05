@@ -487,6 +487,10 @@ impl Adapter {
     /// reading is right, off together with a response timeout longer than a control unit
     /// takes keeps the adapter listening after a "response pending" answer. The manual
     /// does not say so itself, and it has not been tried on a bus.
+    ///
+    /// After a call that failed, which mode the adapter is in is not known. The target is
+    /// set up afresh on the next request, and the wait for a request does not depend on
+    /// the mode.
     pub fn set_adaptive_timing(&mut self, on: bool) -> Result<()> {
         self.expect_ok(if on { "ATAT1" } else { "ATAT0" })
     }
