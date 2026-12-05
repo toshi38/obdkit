@@ -94,6 +94,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "obdkit-diag"
+version = "0.1.0"
+dependencies = [
+ "obdkit-stn",
+]
+
+[[package]]
 name = "obdkit-stn"
 version = "0.1.0"
 dependencies = [
