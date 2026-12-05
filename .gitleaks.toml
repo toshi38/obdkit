@@ -1,0 +1,11 @@
+title = "obdkit"
+
+[extend]
+useDefault = true
+
+# Vehicle identification numbers belong in local/, never in tracked files.
+# 17 characters without I, O or Q, ending in four digits.
+[[rules]]
+id = "vehicle-vin"
+description = "Vehicle identification number (VIN)"
+regex = '''\b[A-HJ-NPR-Z0-9]{13}[0-9]{4}\b'''
