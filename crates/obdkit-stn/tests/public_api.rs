@@ -535,6 +535,7 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "preset",
             "id_bits",
             "open",
+            "open_recording",
             "reinitialise",
             "identity",
             "voltage",
@@ -592,6 +593,69 @@ fn the_link_and_the_channel_stay_private() {
 }
 
 #[test]
+fn recording_adds_nothing_that_writes_to_an_adapter() {
+    // Outside the crate a recording can be made, by opening the adapter with one, and
+    // scrubbed, which is text in and text out. The link that records, the link that
+    // replays and the file format are for the crate alone.
+    let _: fn(&str, u32, &std::path::Path) -> Result<Adapter, Error> = Adapter::open_recording;
+    let _: fn(&str) -> Result<obdkit_stn::recording::Scrubbed, obdkit_stn::recording::Refused> =
+        obdkit_stn::recording::scrub;
+    assert_eq!(
+        public_functions(include_str!("../src/recording/scrub.rs")),
+        ["scrub"]
+    );
+    let module = include_str!("../src/recording/mod.rs");
+    let public: Vec<&str> = module
+        .lines()
+        .filter(|line| line.starts_with("pub ") || line.starts_with("pub("))
+        .collect();
+    assert_eq!(
+        public,
+        [
+            "pub(crate) mod replay;",
+            "pub(crate) use record::RecordingLink;",
+            "pub use scrub::{scrub, Refused, Scrubbed};",
+        ]
+    );
+    assert!(module.contains("#[cfg(test)]\npub(crate) mod replay;"));
+    for (name, source) in [
+        ("format.rs", include_str!("../src/recording/format.rs")),
+        ("record.rs", include_str!("../src/recording/record.rs")),
+        ("replay.rs", include_str!("../src/recording/replay.rs")),
+    ] {
+        for line in source.lines().map(str::trim_start) {
+            assert!(
+                !line.starts_with("pub ") && !line.starts_with("pub(super)"),
+                "{name}: `{line}` is visible outside the crate's own modules"
+            );
+        }
+    }
+    // The replay shares nothing with the simulated adapter, and the scrubber touches no
+    // link at all.
+    let replay = include_str!("../src/recording/replay.rs");
+    assert!(!replay.contains("sim::") && !replay.contains("channel::"));
+    let scrubber = include_str!("../src/recording/scrub.rs");
+    assert!(!scrubber.contains("link::") && !scrubber.contains("dyn Link"));
+}
+
+#[test]
+fn opening_with_a_recording_sends_nothing_when_the_port_cannot_be_opened() {
+    let missing = std::env::temp_dir().join("obdkit-no-such-port");
+    let recording =
+        std::env::temp_dir().join(format!("obdkit-recording-{}.rec", std::process::id()));
+    let _ = std::fs::remove_file(&recording);
+    match Adapter::open_recording(missing.to_str().unwrap(), 115_200, &recording) {
+        Err(Error::Io(_)) => {}
+        Err(other) => panic!("expected an I/O error, got {other:?}"),
+        Ok(_) => panic!("opened a port that does not exist"),
+    }
+    assert!(
+        !recording.exists(),
+        "no recording is started without a port"
+    );
+}
+
+#[test]
 fn the_driver_and_its_simulator_tests_do_not_use_the_system_clock() {
     // The driver measures every wait on the clock of its link, so that the simulated
     // adapter can supply one that does not depend on how fast a test runs.
@@ -614,6 +678,33 @@ fn the_driver_and_its_simulator_tests_do_not_use_the_system_clock() {
         ),
     ] {
         assert_eq!(text.matches("Instant::now").count(), 1, "{name}");
+        for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+    // A recording is stamped by the clock of the link it records, and a replay keeps a
+    // clock of its own.
+    for (name, text, system_clock_reads) in [
+        ("record.rs", include_str!("../src/recording/record.rs"), 0),
+        ("format.rs", include_str!("../src/recording/format.rs"), 0),
+        ("scrub.rs", include_str!("../src/recording/scrub.rs"), 0),
+        ("replay.rs", include_str!("../src/recording/replay.rs"), 1),
+        (
+            "replay_tests.rs",
+            include_str!("../src/recording/replay_tests.rs"),
+            0,
+        ),
+        (
+            "scrub_tests.rs",
+            include_str!("../src/recording/scrub_tests.rs"),
+            0,
+        ),
+    ] {
+        assert_eq!(
+            text.matches("Instant::now").count(),
+            system_clock_reads,
+            "{name}"
+        );
         for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
             assert!(!text.contains(clock), "{name} uses {clock}");
         }

@@ -19,6 +19,8 @@
 //!   control frames and segments long requests; the host only puts the frames back
 //!   together.
 //! - [`request`]: the read-only request type.
+//! - [`recording`]: recordings of the bytes exchanged with an adapter. Opening an adapter
+//!   can make one, the scrubber makes it fit to publish, and tests in this crate replay it.
 //!
 //! The link and the channel are private so that code using this crate has no way to send
 //! the adapter bytes or commands of its own.
@@ -29,6 +31,7 @@ mod channel;
 pub mod error;
 pub mod isotp;
 mod link;
+pub mod recording;
 pub mod request;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};

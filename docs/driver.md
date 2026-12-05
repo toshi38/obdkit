@@ -11,7 +11,10 @@ cargo run --bin obdkit-adapter -- info     # identity, supply voltage, selected 
 cargo run --bin obdkit-adapter -- probe    # OBD service 01 PID 00 on 500 kbps CAN
 ```
 
-Both take `--port /dev/cu.usbserial-XXXX` and `--baud N` (the rate the adapter is set to;
+`obdkit-adapter run SCENARIO` goes through one of a few fixed sequences of calls and prints
+how each ended. They exist to be recorded: see "Recording and replay".
+
+All of these take `--port /dev/cu.usbserial-XXXX` and `--baud N` (the rate the adapter is set to;
 115200 unless it has been changed). With no vehicle attached `probe` ends with a CAN error,
 which is the adapter saying it has no bus.
 
@@ -133,6 +136,7 @@ other units on it.
 | `isotp` | Parses the frame lines the adapter prints and reassembles multi-frame messages. |
 | `request` | The read-only request type. |
 | `error` | Errors, including every fault message in the adapter manual. |
+| `recording` | Recordings of the bytes exchanged with an adapter: making one, scrubbing it for publication and, in tests, replaying it. |
 
 ## Design notes
 
@@ -512,20 +516,37 @@ produces a timeout.
 
 Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
 
-- Initialisation, identity, voltage and protocol description (`obdkit-adapter info`),
-  with every setting but the length digit.
-- The length digit setting, typed by hand after `ATWS`, `ATE0`, `ATL0`, `ATS0` and
-  `ATH1`: `ATD1`, `ATD0` and `ATD1` again are each answered `OK`. The driver's own
-  initialisation with `ATD1` in it has not been run against the adapter, and no frame
-  line has been seen with the digit on.
-- Protocol selection, the setup for the OBD functional target, and a request ending in the
-  adapter's CAN error (`obdkit-adapter probe`).
+- Recorded from that adapter and replayed in the tests (`tests/fixtures`, see "Recording
+  and replay"), so the driver is checked against these exchanges on every run:
+  - Initialisation as the driver does it, the length digit setting (`ATD1`) included,
+    identity, voltage and protocol description (`info`).
+  - Protocol selection, the setup for the OBD functional target, and a request ending in
+    the adapter's CAN error, on the 11-bit preset 33 (`probe`) and the 29-bit preset 34
+    (`probe-29bit`).
+  - The setup for a single control unit, a request ending in the CAN error, and closing
+    the protocol, for 7E0 answered on 7E8 (`unit`) and for `18DA10F1` answered on
+    `18DAF110` (`unit-29bit`).
+  - A response timeout of 1000 ms and adaptive timing off, a request, and both set back
+    (`timing`). The CAN error came about 30 ms after the request, as it did with the
+    default settings.
+  - A second initialisation in the same session: the warm reset banner, echo back on
+    after it, and the protocol preset still selected (`reset`).
+
+  All of it is the adapter talking to the driver with no bus: every command was accepted
+  and every request ended in `CAN ERROR`. No frame was received, so no frame line has
+  been seen, with the length digit or without. In every recording the adapter had been
+  left with echo off by an earlier run. An adapter that starts with echo on, as after
+  power-on, is not among the fixtures.
+- With the bytes of the recordings the simulated adapter agrees: a test makes the same
+  calls against it and compares what was written and what was read. Times are not
+  compared. The real adapter took about 15 ms to answer a command over USB, 80 ms to
+  print its banner after `ATWS` and 30 ms to report the CAN error. The simulated one
+  answers at once unless a test says otherwise.
 - The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
   `STP 36` with the protocol descriptions quoted under "29-bit identifiers", and on preset
   34 `ATSH 18DA10F1`, `ATSH 18DB33F1`, `STFAC`, `STFFCA 18DAF110, 1FFFFFFF`,
   `STFFCA 18DAF100, 1FFFFF00`, `STCFCPC` and `STCFCPA 18DA10F1, 18DAF110`. Also that
-  `ATSH 7E0` on preset 34 and `ATSH 18DA10F1` on preset 33 are answered `OK`. The driver
-  itself has not been run against the adapter with a 29-bit target.
+  `ATSH 7E0` on preset 34 and `ATSH 18DA10F1` on preset 33 are answered `OK`.
 - The timing commands, typed by hand: `ATAT0`, `ATAT1` and `ATAT2` are answered `OK`, as
   are `STPTO 5100`, `STPTO 102`, `STPTO 0`, `STPTO 65535`, `ATST 19` and `ATST 00`.
   `STPTO 65536` is answered `?`. `ATPPS` lists programmable parameter 2A with the value 04
@@ -576,8 +597,9 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 - Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next
   to other lines, and flow control frames from a control unit are errors. Whether a real
   adapter ever prints any of these has not been seen.
-- The setup for a single control unit, response timeout changes, switching adaptive timing
-  and closing the protocol.
+- What the setup for a single control unit, a response timeout change and switching
+  adaptive timing do on a bus. The adapter accepted the commands (see the recordings
+  above).
 - Everything about time on the bus beyond the adapter accepting the commands. The
   simulated adapter follows the manual for the response timeout before the first frame
   (`STPTO`, `ATST`, the 102 ms default) and for the existence of a fixed wait with adaptive
@@ -646,8 +668,102 @@ medium speed CAN, extended addressing, requests longer than one frame other than
 22 with several identifiers, long requests to a functional address, raw CAN, K-line and
 J1850 protocols, bus monitoring, and changing the adapter's baud rate.
 
-The serial link is tested over a pseudo-terminal, not a real serial port. The command-line
+The serial link is tested over a pseudo-terminal, not a real serial port. Opening the
+adapter with a recording (`Adapter::open_recording`) has run on the real adapter, which is
+how the fixtures were made. The scrubber's handling of frames from a vehicle has only met
+recordings made by hand and recordings of the simulated adapter. The command-line
 tool has tests for its argument handling and port discovery, not for its actions.
+
+## Recording and replay
+
+The simulated adapter is written from the manual, by the same hand as the driver. A
+recording is the other kind of evidence: the bytes a real adapter exchanged with the
+driver, kept and played back to the driver in the tests.
+
+**Making a recording.** `Adapter::open_recording(port, baud, file)` opens the adapter as
+`Adapter::open` does and writes every byte the driver sends and every byte it receives to
+`file`, which must not exist yet. The command-line tool takes `--record FILE` with `info`,
+`probe` and `run`. What is sent to the adapter, and when, is the same with or without a
+recording. Without one the link is the plain serial port. Recording is the only thing
+added to the public interface: it gives no way to send anything.
+
+**The format** is text, one line for each write and for each read that returned bytes,
+with the time on the clock of the link. It is described at the top of
+`src/recording/mod.rs`. A reply that arrived in several reads is recorded as several
+lines, and replayed that way.
+
+**Privacy.** A raw recording holds the adapter's serial number. With a vehicle attached it
+also holds whatever the control units sent: vehicle identification numbers, control unit
+serial numbers and names. So:
+
+- Raw recordings live under `local/captures/`, which git ignores, and nowhere else. Never
+  write one inside the tracked tree. The recorder does not put the name of the serial
+  device into the file, because on macOS that name contains a serial number too.
+- Only a scrubbed recording is tracked. `obdkit-adapter scrub RAW FIXTURE` makes one, and
+  prints what it replaced.
+- The scrubber passes only what it knows. It follows the recording command by command.
+  Every command must be one the driver sends, and every line of every reply must be of a
+  kind it knows for that command: the echo, `OK`, the adapter's own messages, the banner,
+  the firmware and hardware names, a voltage, a protocol name. The serial number (`STSN`)
+  is replaced by `X` of the same length. In a frame from a control unit the identifier,
+  the length digit and the ISO 15765-2 control bytes are kept, so the frames still fit
+  together and the fixture still replays. Three kinds of answer are kept whole: a
+  negative response, the answer to tester present, and the supported-PID masks of OBD
+  service 01. Of any other answer only the response service byte and the bytes that
+  repeat the request are kept. Every byte after them is replaced by `58`, an `X`. That
+  covers service 09 (vehicle identification number, control unit name), UDS identifiers
+  such as F18C and F190, and every other value.
+- It fails closed. An unknown command, a reply line of an unknown kind, a frame it
+  cannot read with the settings the recording shows, bytes that are not text, a replaced
+  value that still occurs elsewhere, or a line with the shape of a vehicle identification
+  number: each makes it refuse, and no fixture is written. The last check is the leak
+  scanner's rule, and like it can be wrong about a frame of exactly seventeen hex digits
+  that starts a line of the fixture. Such a recording is refused too.
+- A test scrubs every tracked fixture again and requires the result to be the fixture
+  itself, so a file in `tests/fixtures` that the scrubber would change or refuse fails
+  the tests. The pre-commit hook refuses a staged file that is marked as a raw recording.
+  gitleaks, with its rule for vehicle identification numbers, runs over the fixtures as
+  over everything else.
+- Read a fixture before committing it. The scrubber is a filter, not a proof.
+
+**Replay.** `src/recording/replay.rs` is a link that plays a recording back, for tests
+inside the crate. It shares no code with the simulated adapter and knows nothing about
+adapters. It is strict about what the driver writes: each write must be the bytes the
+recording has next, and nothing may be written while the recording has bytes that were
+read first. Anything else stops the test and shows the recorded bytes, the written bytes,
+where they first differ, and the entries before. A driver that stops before the end of
+the recording fails the test as well, and so does one that goes on after it.
+
+It is faithful about when bytes can be read. It has a clock of its own, which the driver
+reads through `Link::now`. A read returns the next recorded bytes if their time lies
+within the read's timeout, and otherwise returns nothing and moves the clock on by the
+timeout, so a timeout in the driver takes no real time to reach. The recorder stamps each
+read with the time at which a replay hands it over: the time the read returned, kept
+within the span of that read's own timeout. Recording a replay therefore gives back the
+recording, which is tested for every fixture.
+
+**The fixtures** are in `crates/obdkit-stn/tests/fixtures`, and
+`src/recording/replay_tests.rs` makes, for each, the calls that were made when it was
+recorded. They come from an OBDLink EX with no bus attached; the Status section lists
+what they cover.
+
+**Recording them again.** Every fixture starts with the driver's initialisation, so a
+change to what the driver sends there, or in a target setup, makes the replay tests fail
+until the fixtures are recorded again. With the adapter plugged in, no vehicle attached
+and nothing else using the port:
+
+```sh
+tools/record-fixtures.sh
+cargo test -p obdkit-stn
+```
+
+The script records each scenario into `local/captures/` of the main checkout and scrubs
+it into `tests/fixtures`. If a recording shows the adapter doing something new, the
+replay tests or the comparison with the simulated adapter say so. Do not edit a fixture
+by hand to make a test pass. `tools/record-fixtures.sh --replugged`, run right after
+unplugging the adapter and plugging it in again, also records `info-echo-on`, the `info`
+scenario on an adapter that starts with echo on. That fixture needs an entry in the table
+in `replay_tests.rs`.
 
 ## Tests
 

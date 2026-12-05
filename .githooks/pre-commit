@@ -1,9 +1,17 @@
 #!/bin/sh
-# Blocks commits that contain secrets or VINs, or that stage anything from local/.
+# Blocks commits that contain secrets, VINs or a raw adapter recording, or that stage
+# anything from local/.
 # Enable once per clone with: git config core.hooksPath .githooks
 
 if git diff --cached --name-only | grep -q '^local/'; then
     echo "pre-commit: files under local/ are staged; local/ must never be committed" >&2
+    exit 1
+fi
+
+# A raw recording of an adapter holds its serial number and whatever a vehicle sent.
+if git grep --cached -l -e '^obdkit-stn recording [0-9]* raw$' -- ':(exclude).githooks' >/dev/null; then
+    echo "pre-commit: a raw recording is in the index; only scrubbed recordings are committed" >&2
+    git grep --cached -l -e '^obdkit-stn recording [0-9]* raw$' -- ':(exclude).githooks' >&2
     exit 1
 fi
 
