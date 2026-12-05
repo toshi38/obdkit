@@ -43,6 +43,26 @@ const RESTART_MARKERS: [&[u8]; 2] = [b"LV RESET", b"ELM327"];
 /// Bytes kept from one read to the next so a marker split across reads is still found.
 const SCAN_OVERLAP: usize = 7;
 
+/// How long a reply is waited for.
+///
+/// A plain `Duration` converts to a fixed wait: no prompt within that time is a timeout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Patience {
+    /// The longest silence accepted. Every byte received starts it again.
+    pub(crate) silence: Duration,
+    /// The longest wait in all, however much arrives.
+    pub(crate) limit: Duration,
+}
+
+impl From<Duration> for Patience {
+    fn from(timeout: Duration) -> Self {
+        Patience {
+            silence: timeout,
+            limit: timeout,
+        }
+    }
+}
+
 /// The command/reply channel to an adapter.
 pub(crate) struct Channel {
     link: Box<dyn Link>,
@@ -102,7 +122,7 @@ impl Channel {
     pub(crate) fn command(&mut self, command: &str, timeout: Duration) -> Result<Vec<String>> {
         validate(command)?;
         self.prepare()?;
-        self.send(command, timeout)
+        self.send(command, timeout.into())
     }
 
     /// Like [`Channel::command`], but refuses to send if the line turns out not to be idle.
@@ -112,7 +132,7 @@ impl Channel {
     pub(crate) fn command_if_idle(
         &mut self,
         command: &str,
-        timeout: Duration,
+        patience: impl Into<Patience>,
     ) -> Result<Vec<String>> {
         validate(command)?;
         if self.prepare()? {
@@ -121,7 +141,7 @@ impl Channel {
                 reply: "the adapter was not idle, so the request was not sent".into(),
             });
         }
-        self.send(command, timeout)
+        self.send(command, patience.into())
     }
 
     /// Makes sure the adapter is at an idle prompt, resynchronising if a command timed out
@@ -156,9 +176,9 @@ impl Channel {
         self.resynchronisations
     }
 
-    fn send(&mut self, command: &str, timeout: Duration) -> Result<Vec<String>> {
+    fn send(&mut self, command: &str, patience: Patience) -> Result<Vec<String>> {
         self.in_sync = false;
-        let lines = self.exchange(command, timeout)?;
+        let lines = self.exchange(command, patience)?;
         // Anything that came after the prompt was not asked for: resynchronise next time.
         self.in_sync = !self.trailing_input;
         Ok(lines)
@@ -212,12 +232,12 @@ impl Channel {
     fn identify(&mut self) -> Result<()> {
         let mut last = Vec::new();
         for _ in 0..IDENTIFY_ATTEMPTS {
-            last = self.exchange("ATI", IDENTIFY_TIMEOUT)?;
+            last = self.exchange("ATI", IDENTIFY_TIMEOUT.into())?;
             if is_identity(&last) && !self.trailing_input {
                 if !self.echo_off {
                     return Ok(());
                 }
-                last = self.exchange("ATI", IDENTIFY_TIMEOUT)?;
+                last = self.exchange("ATI", IDENTIFY_TIMEOUT.into())?;
                 if is_identity(&last) && !self.trailing_input {
                     return Ok(());
                 }
@@ -231,12 +251,12 @@ impl Channel {
     }
 
     /// Writes a command and reads its reply.
-    fn exchange(&mut self, command: &str, timeout: Duration) -> Result<Vec<String>> {
+    fn exchange(&mut self, command: &str, patience: Patience) -> Result<Vec<String>> {
         let mut line = Vec::with_capacity(command.len() + 1);
         line.extend_from_slice(command.as_bytes());
         line.push(b'\r');
         self.link.write_all(&line)?;
-        let raw = self.read_to_prompt(command, timeout);
+        let raw = self.read_to_prompt(command, patience);
         self.check_restart()?;
         let mut lines = reply_lines(&raw?);
         self.last_echoed = lines.first().map(String::as_str) == Some(command.trim());
@@ -282,18 +302,23 @@ impl Channel {
         self.check_restart()
     }
 
-    fn read_to_prompt(&mut self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
-        let deadline = Instant::now() + timeout;
+    fn read_to_prompt(&mut self, command: &str, patience: Patience) -> Result<Vec<u8>> {
+        let give_up = Instant::now() + patience.limit;
+        let mut silent_since = Instant::now();
         let mut reply = Vec::new();
         self.trailing_input = false;
         loop {
             let now = Instant::now();
+            let deadline = give_up.min(silent_since + patience.silence);
             if now >= deadline {
                 return Err(Error::Timeout {
                     command: command.into(),
                 });
             }
             let chunk = self.pull((deadline - now).min(READ_SLICE))?;
+            if !chunk.is_empty() {
+                silent_since = Instant::now();
+            }
             if let Some(prompt) = chunk.iter().position(|&byte| byte == b'>') {
                 reply.extend_from_slice(&chunk[..prompt]);
                 self.trailing_input = prompt + 1 < chunk.len();

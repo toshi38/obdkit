@@ -415,6 +415,7 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "set_protocol",
             "protocol_description",
             "set_response_timeout",
+            "set_adaptive_timing",
             "close_protocol",
             "can_request",
         ]
@@ -469,6 +470,7 @@ fn the_signatures_that_carry_requests_take_the_checked_types() {
     let _: fn(u32) -> Option<CanId> = CanId::extended;
     let _: fn(&mut Adapter, Protocol) -> Result<(), Error> = Adapter::set_protocol;
     let _: fn(&mut Adapter, u16) -> Result<(), Error> = Adapter::set_response_timeout;
+    let _: fn(&mut Adapter, bool) -> Result<(), Error> = Adapter::set_adaptive_timing;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::close_protocol;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::reinitialise;
 }
