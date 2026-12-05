@@ -23,6 +23,10 @@ cargo run --bin obdkit-defs -- import-obdb local/data/obdb/Volkswagen-e-Golf/def
     --out local/data/volkswagen-e-golf.obdkit.json
 ```
 
+`import-obdb` does not replace an existing file unless `--force` is given, never writes over
+the signalset it is reading, and warns when the output is inside a git work tree at a path
+git does not ignore.
+
 ```rust
 use obdkit_defs::{Decoded, Definitions};
 
@@ -38,7 +42,7 @@ match voltage.decode(&answer)? {
 }
 ```
 
-## The three rules
+## The four rules
 
 - **Read-only.** A value can only name a service on the read-only list, the same list the
   driver enforces (`crates/obdkit-stn/src/request.rs`; a test compares the two). A file
@@ -50,6 +54,12 @@ match voltage.decode(&answer)? {
   with an entry that lacks one is refused, as is one whose provenance names a source the
   file does not describe, or whose source lacks a name, a reference, a licence or a
   retrieval date.
+- **Addresses the driver accepts.** A control unit's identifiers are 11-bit, in 700 to 7FF,
+  different from each other, and never 7DF, which is the functional address and not one
+  control unit. This is the rule the driver applies to a single control unit with 11-bit
+  identifiers (`CanTarget::physical`), and a test compares the two over every pair of
+  identifiers. The driver also takes 29-bit identifiers. Definitions do not: a definitions
+  file is 11-bit only.
 - **No guessing when decoding.** An answer that is too short, an answer to a different
   request, a negative response, a bit field that cannot exist, a zero divisor, a result
   outside the stated range, and an enumeration number without a label are each a distinct
@@ -69,7 +79,9 @@ source has an optional `note`.
 
 Identifiers are written as hexadecimal text without a prefix, the way diagnostic documents
 write them: `"7E5"`, `"22"`, `"1E3B"`. Unknown fields are refused everywhere, so a
-misspelt field cannot be silently ignored.
+misspelt field cannot be silently ignored. A key that appears twice in one object is refused
+too, wherever it is, so a second `mul` cannot quietly replace the first. Numbers load as
+the nearest 64-bit floating point value.
 
 ### Top level
 
@@ -77,7 +89,7 @@ misspelt field cannot be silently ignored.
 | ----- | ------- |
 | `format` | Always `"obdkit-definitions"`. |
 | `version` | Always `1`. |
-| `title` | What the file covers, for people. |
+| `title` | What the file covers, for people. Not empty. |
 | `sources` | Where entries came from, by key. See below. |
 | `control_units` | List of control units. May be omitted when empty. |
 | `values` | List of readable values. May be omitted when empty. |
@@ -92,7 +104,7 @@ A source is described once and referred to by key:
 | `name` | What the source is called. |
 | `reference` | A URL, or another reference that lets a reader find it. |
 | `licence` | The licence it is published under, as an SPDX identifier where one exists. |
-| `retrieved` | The day the material was taken from it, `YYYY-MM-DD`. |
+| `retrieved` | The day the material was taken from it, `YYYY-MM-DD`. It must be a day that exists. |
 | `note` | Optional. |
 
 Every entry carries a `provenance`:
@@ -114,8 +126,8 @@ is per entry, because values are confirmed one at a time.
 | `name` | A name for people. |
 | `protocol` | `"iso15765-can-11bit"`: ISO 15765-4 on CAN with 11-bit identifiers and normal addressing. The only one so far. |
 | `bit_rate` | Bits per second, or `null` or absent when the source does not say. |
-| `request_id` | The identifier requests are sent to, three hexadecimal digits. |
-| `response_id` | The identifier the unit answers from, or `null` when the source does not say. It must be present. A unit with `null` cannot be queried until the identifier is known. |
+| `request_id` | The identifier requests are sent to, three hexadecimal digits, 700 to 7FF and not 7DF. |
+| `response_id` | The identifier the unit answers from, under the same limits and different from `request_id`, or `null` when the source does not say. It must be present. A unit with `null` cannot be queried until the identifier is known. |
 | `provenance` | As above. |
 
 ### Values
@@ -208,8 +220,12 @@ Left out, and listed in the import report with the reason:
 - Commands whose service is not read-only, and commands that ask for a diagnostic session
   (`din`, `dout`, or a signalset-wide `diagnosticLevel`), because entering a session takes
   a service that is not read-only. `ImportReport::write_capable` lists these.
+  A command is reported this way whatever else is wrong with it: every key of `cmd` is
+  looked at before any other check.
 - Commands for anything other than 11-bit CAN with normal addressing: four-digit `hdr`,
   `eax`, `pri`, `tst`, `baud`, `init`, or a `proto` other than `15765-4-11bit`.
+- Commands whose `hdr` or `rax` is not an identifier a control unit can have here: outside
+  700 to 7FF, the functional address 7DF, or the same for both.
 - Read-only services that the schema defines no layout for.
 - Signals whose unit is `ascii` or `hex` (not numbers), or is not in the schema's list.
 - Enumerations that also carry scaling, a sign, a byte order or null bounds. The reference
@@ -217,7 +233,12 @@ Left out, and listed in the import report with the reason:
 - `blsb` on a field that is not whole bytes.
 - A model year filter whose `from` equals `to`, which the reference decoder reads as every
   year.
-- A second signal with an identifier already imported.
+- A second signal with an identifier already imported. Values are keyed by signal
+  identifier alone, so when two commands define a signal with the same identifier (usually
+  the same reading at different addresses or for different model years) the first in the
+  file is imported and each later one is reported. OBDb's reference decoder keeps them
+  apart by command, and where two commands compete it prefers the later one, so check the
+  report before relying on such a value.
 - `synthetics`, which are computed from other signals.
 - Any command, signal, format or filter with a field the importer does not know, and any
   entry that does not follow the schema.
@@ -226,24 +247,36 @@ An unknown field at the top level of the signalset refuses the whole import.
 
 Ignored, because they do not change what a value means: `notice`, `signalGroups`, `freq`,
 `tmo`, `fcm1`, `dbg`, `dbgfilter`, `path`, `hidden`, `suggestedMetric`, `omin`, `omax`,
-`oval`, and `max` and `unit` on an enumeration.
+`oval`, and `min`, `max` and `unit` on an enumeration.
+
+Entries of the `ecu` list that carry a `filter` or an `eax`, or whose identifiers are not
+11-bit, are passed over: they name nothing the importer brings in. A control unit that no
+remaining entry names is called by its request identifier.
+
+A signalset with a key that appears twice in one object is refused, as a definitions file
+is.
 
 ## Licences
 
 OBDb's vehicle repositories are licensed CC BY-SA 4.0 (checked for `Volkswagen-e-Golf`,
-`Hyundai-IONIQ-5`, `Toyota-RAV4`, `SAEJ1979` and `.schemas` on 2026-12-05; check the `LICENSE` of the repository you fetch
-from and pass `--licence` if it differs). obdkit is MIT. This is how the project keeps the
-two apart, and it is not legal advice:
+`Hyundai-IONIQ-5`, `Toyota-RAV4`, `SAEJ1979` and `.schemas` on 2026-12-05; check the
+`LICENSE` of the repository you fetch from and pass `--licence` if it differs). obdkit is
+MIT. This is how the project keeps the two apart, and it is not legal advice:
 
-- No OBDb file is in the tracked tree, and none may be added. Fetch signalsets into
+- No OBDb data file is in the tracked tree, and none may be added. Fetch signalsets into
   `local/data/`, which git ignores. The convention is
   `local/data/obdb/<repository>/default.json`.
+- What the tracked tree does contain from OBDb is the vocabulary of its schema: the field
+  names of a signalset and the list of unit names, in `crates/obdkit-defs/src/obdb.rs`.
+  They are the identifiers a program needs in order to read the format. No signal
+  definition, address or scaling from any OBDb repository is tracked.
 - A converted definitions file is adapted from OBDb data. Keep it under `local/data/` too.
   If you share one, share it under CC BY-SA 4.0, credit the OBDb and its contributors with
   a link to the database and the licence, and say that it was converted. The file's
   `sources` entry already records the name, reference, licence and retrieval date.
-- The signalsets under `crates/obdkit-defs/tests/fixtures/` are written by hand for the
-  tests. They use the schema's field names and contain no OBDb data.
+  `import-obdb` warns when it writes inside a git work tree at a path git does not ignore.
+- The signalsets under `crates/obdkit-defs/tests/` are written by hand for the tests. They
+  use the schema's field names and contain no OBDb data.
 - Definitions that describe your own vehicles, or that come from material that may not be
   redistributed, also belong in `local/data/`.
 
@@ -251,18 +284,22 @@ two apart, and it is not legal advice:
 
 Nothing in this crate has been checked against a vehicle or a real control unit.
 
-- The format, the checks on loading and the decoder have run against hand-written tests
-  only.
-- The importer has run against hand-written signalsets in the tests, and by hand against
-  four real signalsets fetched on 2026-12-05 (Volkswagen e-Golf, Hyundai IONIQ 5, Toyota
-  RAV4 and the SAE J1979 set): all four import into valid definitions files. For every
-  imported signal the decoder's results on generated answers matched a second decoder
-  written separately from the schema. OBDb's own reference decoder was read, not run.
+- The format, the checks on loading, the decoder and the importer have run against the
+  tests in the repository only. Those tests use files and signalsets written by hand.
+- `tests/differential.rs` compares the decoder with a second decoder in the test tree,
+  built differently and working straight from the OBDb format fields, over a grid of
+  hand-written signal formats and generated answers. It shows the two agree with each
+  other and with the reading of the OBDb schema they share. It does not run OBDb's own
+  decoder.
+- Real OBDb signalsets are not part of the test suite. `tests/obdb_real.rs` imports and
+  checks whatever signalsets it is pointed at, and does nothing otherwise.
 - No imported value has been compared with what a vehicle reports. Whether OBDb's
   definitions are right for a given vehicle is exactly what `verification` records, and
   everything imported starts as `unverified`.
-- Definitions are not yet connected to the driver: nothing builds a driver request from a
-  value or feeds the driver's answers to `decode`.
+- Definitions are not connected to the driver: nothing builds a driver request from a
+  value or feeds the driver's answers to `decode`. The importer drops `freq`, `tmo` and
+  `fcm1`, which say how often to ask, how long to wait and whether a long answer needs
+  flow control.
 
 ## Tests
 
@@ -270,6 +307,10 @@ Nothing in this crate has been checked against a vehicle or a real control unit.
 cargo test -p obdkit-defs
 ```
 
-`tests/obdb_real.rs` imports every signalset it finds at
-`local/data/obdb/<repository>/default.json` and checks the result. With none there it
-passes without doing anything, which is what happens in CI.
+To run the importer over real signalsets fetched into `local/data/obdb/`:
+
+```sh
+OBDKIT_OBDB_SIGNALSETS=local/data/obdb cargo test -p obdkit-defs --test obdb_real -- --nocapture
+```
+
+Without the variable that test does nothing, which is what happens in CI.

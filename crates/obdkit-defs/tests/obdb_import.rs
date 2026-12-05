@@ -620,7 +620,6 @@ fn malformed_entries_are_skipped_with_the_reason() {
         json!({ "hdr": "XYZ" }),
         json!({ "hdr": "FFF" }),
         json!({ "hdr": 2021 }),
-        json!({ "rax": "7E5" }),
         json!({ "rax": "18DAF110" }),
         json!({ "rax": 2029 }),
         json!({ "cmd": {} }),
@@ -765,4 +764,187 @@ fn every_skip_reason_says_what_it_is() {
     ] {
         assert!(reason.to_string().contains(text), "{reason}");
     }
+}
+
+#[test]
+fn a_write_is_reported_as_a_write_whatever_else_is_wrong_with_the_command() {
+    for command in [
+        // An unknown field beside it.
+        json!({ "hdr": "7E0", "rax": "7E8", "cmd": { "2E": "1234" }, "foo": 1 }),
+        // A malformed service before it.
+        json!({ "cmd": { "1": "x", "2E": "1234" } }),
+        json!({ "cmd": { "zz": "x", "2E": "1234" } }),
+        // Everything else wrong at once.
+        json!({ "hdr": "nowhere", "rax": 5, "eax": "2A", "proto": "9141-2", "filter": 3,
+                "cmd": { "22": "1234", "2E": 7 }, "signals": [] }),
+    ] {
+        let reason = skip_reason(command.clone(), plain_fmt());
+        assert_eq!(
+            reason,
+            SkipReason::NotReadOnly { service: 0x2E },
+            "{command}"
+        );
+        assert!(reason.is_write_capable());
+    }
+    // A service written loosely is still read as the service it is.
+    for (key, service) in [("4", 0x04), ("0x2E", 0x2E), (" 2e ", 0x2E), ("0X31", 0x31)] {
+        assert_eq!(
+            skip_reason(json!({ "cmd": { key: "1234" }, "foo": 1 }), plain_fmt()),
+            SkipReason::NotReadOnly { service },
+            "{key}"
+        );
+    }
+    // The same for a session change.
+    let reason = skip_reason(
+        json!({ "din": "03", "foo": 1, "cmd": { "1": "x" } }),
+        plain_fmt(),
+    );
+    assert_eq!(reason, SkipReason::NeedsDiagnosticSession);
+    // With nothing that writes, the other problems are reported as themselves.
+    assert_eq!(
+        skip_reason(json!({ "cmd": { "22": "1234" }, "foo": 1 }), plain_fmt()),
+        SkipReason::UnknownField("foo".into())
+    );
+    assert!(matches!(
+        skip_reason(json!({ "cmd": { "1": "x", "22": "1234" } }), plain_fmt()),
+        SkipReason::Malformed(_)
+    ));
+}
+
+#[test]
+fn commands_for_identifiers_the_driver_refuses_are_skipped_and_reported() {
+    let outside = |id: &str| format!("{id} is outside the diagnostic identifier range 700 to 7FF");
+    let functional = "7DF is the functional address, not one control unit".to_owned();
+    for (command, problem) in [
+        (json!({ "hdr": "123", "rax": "456" }), outside("123")),
+        (json!({ "hdr": "000", "rax": "001" }), outside("000")),
+        (json!({ "hdr": "6F1", "rax": "7E8" }), outside("6F1")),
+        (json!({ "hdr": "7E0", "rax": "612" }), outside("612")),
+        (json!({ "hdr": "7DF", "rax": "7E8" }), functional.clone()),
+        (json!({ "hdr": "7E0", "rax": "7DF" }), functional.clone()),
+        (
+            json!({ "hdr": "7E5", "rax": "7E5" }),
+            "the request and response identifiers are the same".to_owned(),
+        ),
+    ] {
+        let reason = skip_reason(command, plain_fmt());
+        assert_eq!(reason, SkipReason::NotAControlUnitAddress(problem));
+        assert!(!reason.is_write_capable());
+        assert!(reason
+            .to_string()
+            .starts_with("not the address of one control unit: "));
+    }
+    // Without `rax`, the request identifier alone is checked.
+    for hdr in ["123", "7DF"] {
+        let text = json!({ "commands": [{
+            "hdr": hdr, "cmd": {"22": "1234"}, "freq": 1,
+            "signals": [{ "id": "SIG", "name": "Signal", "fmt": plain_fmt() }]
+        }]})
+        .to_string();
+        let result = import(&text, &origin()).unwrap();
+        assert!(result.definitions.values.is_empty());
+        assert!(result.definitions.control_units.is_empty());
+        assert!(matches!(
+            result.report.skipped[0].reason,
+            SkipReason::NotAControlUnitAddress(_)
+        ));
+    }
+}
+
+#[test]
+fn a_bit_position_past_the_end_of_the_number_range_skips_only_that_signal() {
+    let scaled = |bix: u64| json!({ "bix": bix, "len": 8, "max": 255, "unit": "scalar" });
+    let signalset = json!({ "commands": [{
+        "hdr": "7E5", "rax": "7ED", "cmd": {"22": "1234"}, "freq": 1,
+        "signals": [
+            { "id": "FAR", "name": "Far", "fmt": scaled(4294967295) },
+            { "id": "FAR_MAP", "name": "Far", "fmt": { "bix": 4294967290u64, "len": 8, "map": { "1": "ON" } } },
+            { "id": "TOO_FAR", "name": "Too far", "fmt": scaled(4294967296) },
+            { "id": "EDGE", "name": "Edge", "fmt": scaled(4294967287) },
+            { "id": "NEAR", "name": "Near", "fmt": plain_fmt() }
+        ]
+    }]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    let ids: Vec<_> = result
+        .definitions
+        .values
+        .iter()
+        .map(|value| value.id.as_str())
+        .collect();
+    assert_eq!(ids, ["EDGE", "NEAR"]);
+    let skipped: Vec<_> = result
+        .report
+        .skipped
+        .iter()
+        .map(|skipped| skipped.item.as_str())
+        .collect();
+    assert_eq!(skipped, ["signal FAR", "signal FAR_MAP", "signal TOO_FAR"]);
+    for skipped in &result.report.skipped {
+        assert!(
+            matches!(skipped.reason, SkipReason::Malformed(_)),
+            "{skipped:?}"
+        );
+    }
+    // The one at the edge imports and decodes to an error, since no answer is that long.
+    assert!(matches!(
+        result.definitions.values[0].decode(&[0x62, 0x12, 0x34, 0x00]),
+        Err(DecodeError::TooShort { .. })
+    ));
+}
+
+#[test]
+fn a_signalset_with_a_repeated_key_is_refused() {
+    let text = r#"{"commands": [{"hdr": "7E5", "cmd": {"2E": "1234"}, "cmd": {"22": "1234"}, "freq": 1, "signals": []}]}"#;
+    assert!(matches!(
+        import(text, &origin()),
+        Err(ImportError::Json(message)) if message.contains("appears twice")
+    ));
+}
+
+#[test]
+fn of_two_signals_with_one_id_the_first_is_kept_and_the_second_reported() {
+    let signalset = json!({ "commands": [
+        { "hdr": "7E5", "rax": "7ED", "cmd": {"22": "1111"}, "freq": 1, "filter": { "to": 2016 },
+          "signals": [{ "id": "SAME", "name": "First", "fmt": plain_fmt() }] },
+        { "hdr": "7E5", "rax": "7ED", "cmd": {"22": "2222"}, "freq": 1, "filter": { "from": 2017 },
+          "signals": [{ "id": "SAME", "name": "Second", "fmt": plain_fmt() }] }
+    ]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    assert_eq!(result.definitions.values.len(), 1);
+    let kept = result.definitions.value("SAME").unwrap();
+    assert_eq!(kept.name, "First");
+    assert_eq!(kept.request.bytes(), [0x22, 0x11, 0x11]);
+    assert_eq!(result.report.skipped.len(), 1);
+    assert_eq!(result.report.skipped[0].item, "signal SAME");
+    assert_eq!(result.report.skipped[0].reason, SkipReason::DuplicateId);
+    assert!(result.report.to_string().contains("skipped signal SAME: "));
+}
+
+#[test]
+fn an_enumeration_ignores_min_max_and_unit() {
+    let fmt = json!({ "len": 8, "min": 5, "max": 6, "unit": "volts", "map": { "1": "ON" } });
+    assert_eq!(
+        decode(fmt, &[0x01]),
+        Ok(Decoded::Label {
+            raw: 1,
+            label: "ON".into()
+        })
+    );
+}
+
+#[test]
+fn ecu_entries_for_a_model_year_or_an_extended_address_name_nothing() {
+    let signalset = json!({
+        "ecu": [
+            { "hdr": "7E5", "filter": { "from": 2020 }, "type": "battery" },
+            { "hdr": "7E5", "eax": "2A", "type": "tpms" },
+            { "hdr": "123", "type": "gateway" }
+        ],
+        "commands": [{
+            "hdr": "7E5", "rax": "7ED", "cmd": {"22": "1234"}, "freq": 1,
+            "signals": [{ "id": "SIG", "name": "Signal", "fmt": plain_fmt() }]
+        }]
+    });
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    assert_eq!(result.definitions.control_units[0].name, "Control unit 7E5");
 }

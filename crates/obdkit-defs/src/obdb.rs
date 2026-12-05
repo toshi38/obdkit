@@ -13,7 +13,7 @@ use crate::model::{
     ModelYears, Provenance, Request, RequestError, Source, ValueDefinition, Verification,
     MAX_BIT_LENGTH,
 };
-use crate::{hex, service};
+use crate::{address, hex, service, strict_json};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -74,6 +74,9 @@ pub enum SkipReason {
     ExtendedAddressing,
     /// The command is not for CAN with 11-bit identifiers.
     UnsupportedBus(String),
+    /// The command's identifiers are not ones a single control unit can be addressed on:
+    /// outside 700 to 7FF, the functional address 7DF, or the same for request and answer.
+    NotAControlUnitAddress(String),
     /// The command or signal has a field this importer does not know.
     UnknownField(String),
     /// The signal's unit says it is not a number (`ascii`, `hex`).
@@ -89,7 +92,8 @@ pub enum SkipReason {
     /// The command's model year filter has the same year as `from` and `to`, which the
     /// reference decoder reads as every year.
     AmbiguousModelYears,
-    /// A signal with this identifier was already imported.
+    /// A signal with this identifier was already imported from an earlier command. The
+    /// first one is kept.
     DuplicateId,
     /// A signal computed from other signals. Only signals read from an answer are imported.
     Computed,
@@ -126,6 +130,9 @@ impl fmt::Display for SkipReason {
             SkipReason::ExtendedAddressing => write!(f, "uses extended addressing"),
             SkipReason::UnsupportedBus(what) => {
                 write!(f, "not CAN with 11-bit identifiers ({what})")
+            }
+            SkipReason::NotAControlUnitAddress(problem) => {
+                write!(f, "not the address of one control unit: {problem}")
             }
             SkipReason::UnknownField(field) => write!(f, "unknown field `{field}`"),
             SkipReason::NotANumber(unit) => write!(f, "unit `{unit}` is not a number"),
@@ -332,6 +339,7 @@ const TEXT_UNITS: &[&str] = &["ascii", "hex"];
 /// Converts the signalset in `json` into definitions whose every entry names `origin` as
 /// its source and is marked unverified.
 pub fn import(json: &str, origin: &Origin) -> Result<Import, ImportError> {
+    strict_json::check_no_duplicate_keys(json).map_err(ImportError::Json)?;
     let root: Value =
         serde_json::from_str(json).map_err(|error| ImportError::Json(error.to_string()))?;
     let root = root
@@ -494,6 +502,20 @@ fn command_label(command: &Value, index: usize) -> String {
     label
 }
 
+/// Reads a `cmd` key as a service even when it is not written as the schema asks: with
+/// spaces around it, with a `0x` prefix, or as a single digit.
+fn loose_service(key: &str) -> Option<u8> {
+    let digits = key.trim();
+    let digits = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+        .unwrap_or(digits);
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(digits, 16).ok()
+}
+
 struct Command<'a> {
     request_id: u16,
     response_id: Option<u16>,
@@ -510,28 +532,33 @@ fn read_command(command: &Value, session_for_all: bool) -> Result<Command<'_>, S
     let command = command
         .as_object()
         .ok_or_else(|| malformed("the command is not an object"))?;
+
+    // Anything that would write is reported as that, whatever else is wrong with the
+    // command. So every service is looked at before any other check, and read loosely:
+    // a key that is not two hexadecimal digits is malformed, but if it can be read as a
+    // service that writes it is reported as one.
+    let cmd = command.get("cmd").and_then(Value::as_object);
+    for key in cmd.into_iter().flat_map(|cmd| cmd.keys()) {
+        if let Some(service) = loose_service(key) {
+            if !service::is_read_only(service) {
+                return Err(SkipReason::NotReadOnly { service });
+            }
+        }
+    }
+    if session_for_all || command.contains_key("din") || command.contains_key("dout") {
+        return Err(SkipReason::NeedsDiagnosticSession);
+    }
+
     if let Some(field) = unknown_field(command, COMMAND_FIELDS) {
         return Err(SkipReason::UnknownField(field.into()));
     }
-
-    // The service comes first, so that a command which would write is reported as that
-    // whatever else is wrong with it.
-    let cmd = command
-        .get("cmd")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("`cmd` is not an object"))?;
+    let cmd = cmd.ok_or_else(|| malformed("`cmd` is not an object"))?;
     let mut services = Vec::new();
     for (key, parameter) in cmd {
         let service = hex::parse_fixed(key, 2)
             .ok_or_else(|| malformed(format!("service `{key}` is not two hexadecimal digits")))?
             as u8;
-        if !service::is_read_only(service) {
-            return Err(SkipReason::NotReadOnly { service });
-        }
         services.push((key, service, parameter));
-    }
-    if session_for_all || command.contains_key("din") || command.contains_key("dout") {
-        return Err(SkipReason::NeedsDiagnosticSession);
     }
     let [(key, service, parameter)] = services[..] else {
         return Err(malformed("`cmd` does not name exactly one service"));
@@ -593,8 +620,8 @@ fn read_command(command: &Value, session_for_all: bool) -> Result<Command<'_>, S
                 .ok_or_else(|| malformed(format!("`rax` {rax} is not an 11-bit identifier")))?,
         ),
     };
-    if response_id == Some(request_id) {
-        return Err(malformed("`hdr` and `rax` are the same"));
+    if let Err(error) = address::check(request_id, response_id) {
+        return Err(SkipReason::NotAControlUnitAddress(error.to_string()));
     }
 
     let model_years = match command.get("filter") {
@@ -731,6 +758,9 @@ fn read_signal(signal: &Value) -> Result<Signal, SkipReason> {
         )));
     }
     let offset = whole("bix")?.unwrap_or(0);
+    if offset.checked_add(length).is_none() {
+        return Err(malformed(format!("`bix` {offset} is too large")));
+    }
     let least_significant_byte_first = flag("blsb")?;
     let signed = flag("sign")?;
 

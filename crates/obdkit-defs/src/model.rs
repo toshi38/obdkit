@@ -1,7 +1,7 @@
 //! The definitions format: what is in a file and what makes it valid.
 
 use crate::error::DefinitionError;
-use crate::{hex, service};
+use crate::{address, hex, service, strict_json};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,7 +88,7 @@ pub struct ControlUnit {
     pub protocol: BusProtocol,
     /// Bits per second, when the source says. `null` when it does not.
     pub bit_rate: Option<u32>,
-    /// The identifier requests are sent to.
+    /// The identifier requests are sent to: 700 to 7FF, and not the functional address 7DF.
     #[serde(with = "hex::can_id")]
     pub request_id: u16,
     /// The identifier the unit answers from. `null` when the source does not say, in which
@@ -413,6 +413,7 @@ impl Definitions {
 
     /// Reads and checks a definitions file.
     pub fn from_json(text: &str) -> Result<Self, DefinitionError> {
+        strict_json::check_no_duplicate_keys(text).map_err(DefinitionError::Json)?;
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|error| DefinitionError::Json(error.to_string()))?;
         check_before_typing(&json)?;
@@ -456,6 +457,7 @@ impl Definitions {
         if self.version != VERSION {
             return Err(DefinitionError::UnsupportedVersion(self.version));
         }
+        non_empty("the file", "title", &self.title)?;
         for (key, source) in &self.sources {
             validate_source(key, source)?;
         }
@@ -468,22 +470,8 @@ impl Definitions {
             if !unit_ids.insert(unit.id.as_str()) {
                 return Err(DefinitionError::Duplicate { entry });
             }
-            for id in [Some(unit.request_id), unit.response_id]
-                .into_iter()
-                .flatten()
-            {
-                if id > 0x7FF {
-                    return Err(invalid(
-                        &entry,
-                        format!("0x{id:X} is not an 11-bit identifier"),
-                    ));
-                }
-            }
-            if unit.response_id == Some(unit.request_id) {
-                return Err(invalid(
-                    &entry,
-                    "the request and response identifiers are the same".into(),
-                ));
+            if let Err(error) = address::check(unit.request_id, unit.response_id) {
+                return Err(invalid(&entry, error.to_string()));
             }
             if unit.bit_rate == Some(0) {
                 return Err(invalid(&entry, "the bit rate is zero".into()));
@@ -635,7 +623,7 @@ fn validate_source(key: &str, source: &Source) -> Result<(), DefinitionError> {
     Ok(())
 }
 
-/// Whether `text` is a calendar-shaped date, `YYYY-MM-DD`.
+/// Whether `text` is a day of the calendar, written `YYYY-MM-DD`.
 pub(crate) fn is_date(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -649,10 +637,18 @@ pub(crate) fn is_date(text: &str) -> bool {
             .then(|| digits.parse().ok())
             .flatten()
     };
-    match (number(0..4), number(5..7), number(8..10)) {
-        (Some(_), Some(month), Some(day)) => (1..=12).contains(&month) && (1..=31).contains(&day),
-        _ => false,
-    }
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 fn is_trouble_code(code: &str) -> bool {

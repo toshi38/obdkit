@@ -640,3 +640,162 @@ fn errors_say_what_went_wrong() {
         "{error}"
     );
 }
+
+#[test]
+fn a_control_unit_has_only_identifiers_the_driver_accepts() {
+    // 700 to 7FF, and not the functional address 7DF.
+    for (request, response, problem) in [
+        (
+            "123",
+            json!("456"),
+            "123 is outside the diagnostic identifier range 700 to 7FF",
+        ),
+        (
+            "000",
+            json!("001"),
+            "000 is outside the diagnostic identifier range 700 to 7FF",
+        ),
+        (
+            "6FF",
+            Value::Null,
+            "6FF is outside the diagnostic identifier range 700 to 7FF",
+        ),
+        (
+            "7E0",
+            json!("6E8"),
+            "6E8 is outside the diagnostic identifier range 700 to 7FF",
+        ),
+        (
+            "7DF",
+            json!("7E8"),
+            "7DF is the functional address, not one control unit",
+        ),
+        (
+            "7DF",
+            Value::Null,
+            "7DF is the functional address, not one control unit",
+        ),
+        (
+            "7E0",
+            json!("7DF"),
+            "7DF is the functional address, not one control unit",
+        ),
+    ] {
+        let error = refusal(|json| {
+            json["control_units"][0]["request_id"] = json!(request);
+            json["control_units"][0]["response_id"] = response.clone();
+        });
+        assert_eq!(
+            error,
+            DefinitionError::Invalid {
+                entry: "control unit `battery`".into(),
+                problem: problem.into()
+            },
+            "{request} {response}"
+        );
+    }
+    for (request, response) in [
+        ("700", json!("7FF")),
+        ("7FF", Value::Null),
+        ("7E0", json!("7E8")),
+    ] {
+        let mut json = example();
+        json["control_units"][0]["request_id"] = json!(request);
+        json["control_units"][0]["response_id"] = response;
+        assert!(load(&json).is_ok(), "{request}");
+    }
+}
+
+#[test]
+fn retrieval_dates_are_days_of_the_calendar() {
+    for date in [
+        "2024-02-29",
+        "2000-02-29",
+        "2026-02-28",
+        "2026-12-31",
+        "2026-04-30",
+    ] {
+        let mut json = example();
+        json["sources"]["handbook"]["retrieved"] = json!(date);
+        assert!(load(&json).is_ok(), "{date}");
+    }
+    for date in [
+        "2026-01-00",
+        "2026-02-30",
+        "2026-02-29",
+        "2026-04-31",
+        "2100-02-29",
+        "2026-1-15 ",
+        "+026-01-15",
+    ] {
+        let error = refusal(|json| json["sources"]["handbook"]["retrieved"] = json!(date));
+        assert!(matches!(error, DefinitionError::Invalid { .. }), "{date}");
+    }
+}
+
+#[test]
+fn a_file_needs_a_title() {
+    for title in ["", "  "] {
+        let error = refusal(|json| json["title"] = json!(title));
+        assert_eq!(
+            error,
+            DefinitionError::Invalid {
+                entry: "the file".into(),
+                problem: "`title` is empty".into()
+            }
+        );
+    }
+    assert!(Definitions::new("").to_json().is_err());
+}
+
+#[test]
+fn a_repeated_key_is_refused_wherever_it_is() {
+    // Each of these would otherwise load, with the second field replacing the first.
+    for (find, with) in [
+        (r#""div": 4, "#, r#""div": 4, "div": 8, "#),
+        (r#""mul": 5,"#, r#""mul": 5, "mul": 50,"#),
+        (
+            r#""id": "PACK_VOLTAGE","#,
+            r#""id": "PACK_VOLTAGE", "id": "OTHER","#,
+        ),
+        (
+            r#""request": { "service": "22", "identifier": "1E3B" },"#,
+            r#""request": { "service": "22", "identifier": "1E3B", "service": "21" },"#,
+        ),
+        (r#""version": 1,"#, r#""version": 1, "version": 1,"#),
+        (
+            r#""0": { "label": "IDLE" },"#,
+            r#""0": { "label": "IDLE" }, "0": { "label": "BUSY" },"#,
+        ),
+        (r#""bench": {"#, r#""handbook": {}, "bench": {"#),
+    ] {
+        assert!(EXAMPLE.contains(find), "{find}");
+        let text = EXAMPLE.replacen(find, with, 1);
+        let error = Definitions::from_json(&text).expect_err(with);
+        assert!(
+            matches!(&error, DefinitionError::Json(message) if message.contains("appears twice")),
+            "{with}: {error}"
+        );
+    }
+    // Text after the file is refused too.
+    assert!(matches!(
+        Definitions::from_json(&format!("{EXAMPLE} {{}}")),
+        Err(DefinitionError::Json(_))
+    ));
+}
+
+#[test]
+fn numbers_load_as_the_nearest_floating_point_value() {
+    // A constant that a faster, less exact number parser reads one step off.
+    let text = EXAMPLE.replacen(r#""div": 4, "#, r#""div": -3.965435148300176e-254, "#, 1);
+    assert_ne!(text, EXAMPLE);
+    let definitions = Definitions::from_json(&text).unwrap();
+    let Interpretation::Scaled { div, .. } =
+        definitions.value("PACK_VOLTAGE").unwrap().interpretation
+    else {
+        panic!("scaled");
+    };
+    assert_eq!(div.to_bits(), (-3.965435148300176e-254f64).to_bits());
+    let again = Definitions::from_json(&definitions.to_json().unwrap()).unwrap();
+    assert_eq!(again, definitions);
+}
