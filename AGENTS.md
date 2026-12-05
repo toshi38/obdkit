@@ -18,6 +18,9 @@
 
 - Every change lands through a pull request, so CI (tests and gitleaks) runs before it
   reaches `main`. Open pull requests ready for review, not as drafts.
+- A ruleset on `main` enforces this: a pull request is required, the `rust`, `pytest` and
+  `gitleaks` checks must pass, and force pushes and deletion are blocked. Nobody can bypass
+  it, so a new required CI job has to be added to the ruleset as well.
 
 ## Layout and checks
 
