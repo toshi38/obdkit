@@ -3,7 +3,10 @@
 //! [`Adapter`] is the whole public surface for talking to a vehicle: open a serial port,
 //! initialise, identify, select a protocol, send a diagnostic request over CAN. The only
 //! request it accepts is a [`ReadRequest`], which admits read-only diagnostic services and
-//! nothing else, and the only targets it accepts are 11-bit diagnostic identifiers.
+//! nothing else, and the only targets it accepts are diagnostic identifiers: 11-bit ones
+//! from 700 to 7FF, and 29-bit ones in ISO 15765-4 normal fixed addressing with the tester
+//! at address F1 (`18DA tt F1` answered on `18DA F1 tt`, and the functional `18DB33F1`). A
+//! target is only used on a protocol with identifiers of the same length.
 //!
 //! Inside:
 //!
@@ -26,7 +29,7 @@ pub mod request;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use error::{Error, Fault};
-pub use isotp::{CanFrame, Message};
+pub use isotp::{CanFrame, IdBits, Message};
 pub use request::ReadRequest;
 
 #[cfg(test)]

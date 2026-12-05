@@ -1,4 +1,4 @@
-//! A simulated OBDLink adapter on a simulated CAN bus with 11-bit identifiers.
+//! A simulated OBDLink adapter on a simulated CAN bus with 11-bit or 29-bit identifiers.
 //!
 //! It is written from the OBDLink reference manual and from replies recorded from a real
 //! OBDLink EX (firmware 5.13.1) with no vehicle attached. It uses nothing from the driver
@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 pub struct Ecu {
     pub request_id: u32,
     pub response_id: u32,
-    /// Whether it also answers the functional address 7DF.
+    /// Whether its identifiers are 29 bits long. It then only hears 29-bit frames.
+    pub extended: bool,
+    /// Whether it also answers the functional address: 7DF, or 18DB33F1 with 29-bit
+    /// identifiers.
     pub functional: bool,
     /// Request prefix and the payload sent in answer.
     pub answers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -29,8 +32,20 @@ impl Ecu {
         Ecu {
             request_id,
             response_id,
+            extended: false,
             functional: true,
             answers: Vec::new(),
+        }
+    }
+
+    /// A control unit with 29-bit identifiers at `address`, in the normal fixed addressing
+    /// of ISO 15765-4: it hears the tester (F1) on 18DA `address` F1 and answers on
+    /// 18DA F1 `address`.
+    pub fn new_29bit(address: u8) -> Ecu {
+        let address = u32::from(address);
+        Ecu {
+            extended: true,
+            ..Ecu::new(0x18DA_00F1 | address << 8, 0x18DA_F100 | address)
         }
     }
 
@@ -49,8 +64,10 @@ pub struct Sim {
     protocol: Option<u8>,
     header: u32,
     automatic_filter: bool,
-    flow_control_filters: Vec<(u32, u32)>,
-    flow_control_pairs: Vec<(u32, u32)>,
+    /// Whether the identifier is 29 bits long, then pattern and mask.
+    flow_control_filters: Vec<(bool, u32, u32)>,
+    /// Whether the identifiers are 29 bits long, then transmit and receive identifier.
+    flow_control_pairs: Vec<(bool, u32, u32)>,
     last_command: Option<String>,
     line: Vec<u8>,
     out: VecDeque<u8>,
@@ -95,8 +112,11 @@ pub struct Sim {
     pub monitoring_residue: Vec<u8>,
     /// Control units on the bus, or `None` when the adapter is not plugged into a vehicle.
     pub bus: Option<Vec<Ecu>>,
-    /// Frames from other traffic on the bus, present during every request.
+    /// Frames with 11-bit identifiers from other traffic on the bus, present during every
+    /// request.
     pub chatter: Vec<(u32, Vec<u8>)>,
+    /// The same, with 29-bit identifiers.
+    pub chatter_extended: Vec<(u32, Vec<u8>)>,
     /// Every command line received, in order, exactly as typed.
     pub log: Vec<String>,
     /// How many times a running command was interrupted.
@@ -167,6 +187,7 @@ impl Sim {
             monitoring_residue: Vec::new(),
             bus: None,
             chatter: Vec::new(),
+            chatter_extended: Vec::new(),
             log: Vec::new(),
             interrupted: 0,
             is_stn: true,
@@ -246,10 +267,24 @@ impl Sim {
         self.extended_addressing = false;
         // The protocol preset is kept in non-volatile memory and survives a restart.
         self.protocol = self.stored_protocol;
-        self.header = 0x7DF;
+        self.header = self.default_header();
         self.automatic_filter = true;
         self.flow_control_filters.clear();
         self.flow_control_pairs.clear();
+    }
+
+    /// Whether the selected protocol uses 29-bit identifiers.
+    fn extended(&self) -> bool {
+        matches!(self.protocol, Some(34 | 36))
+    }
+
+    /// The header a protocol starts with: the functional address for its identifier length.
+    fn default_header(&self) -> u32 {
+        if self.extended() {
+            0x18DB_33F1
+        } else {
+            0x7DF
+        }
     }
 
     fn receive(&mut self, byte: u8) {
@@ -404,17 +439,28 @@ impl Sim {
                 }
                 if let Some(number) = compact.strip_prefix("STP") {
                     return match number.parse::<u8>() {
-                        Ok(preset) if [33, 35, 53].contains(&preset) => {
+                        Ok(preset) if [33, 34, 35, 36, 53].contains(&preset) => {
+                            let was_extended = self.extended();
                             self.protocol = Some(preset);
                             self.stored_protocol = Some(preset);
+                            if self.extended() != was_extended {
+                                self.header = self.default_header();
+                            }
                             ok()
                         }
                         _ => unknown(),
                     };
                 }
                 if let Some(digits) = compact.strip_prefix("ATSH") {
+                    // The manual gives the three digit form for 11-bit protocols and the
+                    // four byte form for 29-bit ones. What the adapter does with the
+                    // other form is not stated there; here it is refused.
                     return match (digits.len(), u32::from_str_radix(digits, 16)) {
-                        (3, Ok(id)) if id <= 0x7FF => {
+                        (3, Ok(id)) if id <= 0x7FF && !self.extended() => {
+                            self.header = id;
+                            ok()
+                        }
+                        (8, Ok(id)) if id <= 0x1FFF_FFFF && self.extended() => {
                             self.header = id;
                             ok()
                         }
@@ -422,7 +468,7 @@ impl Sim {
                     };
                 }
                 if let Some(rest) = compact.strip_prefix("STFFCA") {
-                    return match three_digit_pair(rest) {
+                    return match identifier_pair(rest) {
                         Some(filter) => {
                             self.automatic_filter = false;
                             self.flow_control_filters.push(filter);
@@ -432,7 +478,7 @@ impl Sim {
                     };
                 }
                 if let Some(rest) = compact.strip_prefix("STCFCPA") {
-                    return match three_digit_pair(rest) {
+                    return match identifier_pair(rest) {
                         Some(pair) => {
                             self.flow_control_pairs.push(pair);
                             ok()
@@ -449,18 +495,25 @@ impl Sim {
         ok()
     }
 
-    /// Whether a received frame is treated as an ISO 15765 frame and printed.
+    /// Whether a received frame is treated as an ISO 15765 frame and printed. Only frames
+    /// with identifiers as long as the protocol's reach this point.
     fn accepts(&self, id: u32) -> bool {
         if self.ignore_filters {
             return true;
         }
         if self.automatic_filter {
-            // The manual documents automatic filtering only for the default header.
-            return self.header == 0x7DF && id & 0x7F8 == 0x7E8;
+            // The manual documents automatic filtering only for the default headers.
+            return if self.extended() {
+                self.header == 0x18DB_33F1 && id & 0x1FFF_FF00 == 0x18DA_F100
+            } else {
+                self.header == 0x7DF && id & 0x7F8 == 0x7E8
+            };
         }
         self.flow_control_filters
             .iter()
-            .any(|(pattern, mask)| id & mask == pattern & mask)
+            .any(|(extended, pattern, mask)| {
+                *extended == self.extended() && id & mask == pattern & mask
+            })
     }
 
     /// The identifier a flow control frame goes out on in answer to a first frame.
@@ -469,12 +522,20 @@ impl Sim {
             return None;
         }
         if self.flow_control_pairs.is_empty() {
-            return response_id.checked_sub(8);
+            return if self.extended() {
+                // Normal fixed addressing: the last two bytes, target and source, swapped.
+                Some(
+                    response_id & 0x1FFF_0000 | (response_id & 0xFF) << 8 | response_id >> 8 & 0xFF,
+                )
+            } else {
+                response_id.checked_sub(8)
+            };
         }
+        // Once pairs have been added, only they are used, whatever the identifier length.
         self.flow_control_pairs
             .iter()
-            .find(|(_, rx)| *rx == response_id)
-            .map(|(tx, _)| *tx)
+            .find(|(extended, _, rx)| *extended == self.extended() && *rx == response_id)
+            .map(|(_, tx, _)| *tx)
     }
 
     fn request(&mut self, digits: &str) -> Vec<String> {
@@ -502,7 +563,9 @@ impl Sim {
         for ecu in self.bus.as_ref().unwrap() {
             // With extended addressing on, the frame carries an address byte no unit expects.
             let addressed = !self.extended_addressing
-                && (ecu.request_id == self.header || (ecu.functional && self.header == 0x7DF));
+                && ecu.extended == self.extended()
+                && (ecu.request_id == self.header
+                    || (ecu.functional && self.header == self.default_header()));
             let answer = ecu
                 .answers
                 .iter()
@@ -543,8 +606,12 @@ impl Sim {
         for id in flow_control_sent {
             self.transmitted.push((id, vec![0x30, 0, 0, 0, 0, 0, 0, 0]));
         }
-        let overheard: Vec<(u32, Vec<u8>)> = self
-            .chatter
+        let chatter = if self.extended() {
+            &self.chatter_extended
+        } else {
+            &self.chatter
+        };
+        let overheard: Vec<(u32, Vec<u8>)> = chatter
             .iter()
             .filter(|(id, _)| self.accepts(*id))
             .cloned()
@@ -565,7 +632,10 @@ impl Sim {
             .iter()
             .map(|(id, data)| {
                 let mut fields: Vec<String> = Vec::new();
-                if self.headers {
+                if self.headers && self.extended() {
+                    // A 29-bit identifier is printed as four bytes.
+                    fields.extend(id.to_be_bytes().iter().map(|byte| format!("{byte:02X}")));
+                } else if self.headers {
                     fields.push(format!("{id:03X}"));
                 }
                 if self.length_digit {
@@ -597,13 +667,17 @@ fn compact(command: &str) -> String {
         .collect()
 }
 
-/// Two 11-bit values of exactly three hex digits each, as the filter and pair commands take.
-fn three_digit_pair(text: &str) -> Option<(u32, u32)> {
+/// Two identifier values as the filter and pair commands take them: three hex digits each
+/// for 11-bit identifiers, or eight each for 29-bit ones. The first field says which.
+fn identifier_pair(text: &str) -> Option<(bool, u32, u32)> {
     let (left, right) = text.split_once(',')?;
-    if left.len() != 3 || right.len() != 3 {
-        return None;
-    }
+    let extended = match (left.len(), right.len()) {
+        (3, 3) => false,
+        (8, 8) => true,
+        _ => return None,
+    };
     Some((
+        extended,
         u32::from_str_radix(left, 16).ok()?,
         u32::from_str_radix(right, 16).ok()?,
     ))

@@ -25,6 +25,18 @@ let engine = CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).u
 let answers = adapter.can_request(&engine, &ReadRequest::new(&[0x22, 0xF1, 0x90])?)?;
 ```
 
+On a bus with 29-bit identifiers, select a 29-bit protocol and build the target from 29-bit
+identifiers:
+
+```rust
+adapter.set_protocol(Protocol::HsCan500Kbps29Bit)?;
+let engine = CanTarget::physical(
+    CanId::extended(0x18DA10F1).unwrap(),
+    CanId::extended(0x18DAF110).unwrap(),
+)?;
+let everyone = CanTarget::obd_functional_29bit();
+```
+
 ## What it will and will not send
 
 `Adapter` is the only way this crate talks to a vehicle, and it is limited on three sides:
@@ -36,9 +48,20 @@ let answers = adapter.can_request(&engine, &ReadRequest::new(&[0x22, 0xF1, 0x90]
   transfers are refused before anything is sent. Tester present does not change a control
   unit, but it does keep alive a session that another tester has opened.
 - **Size.** Requests are limited to 7 bytes, an ISO 15765-2 single frame.
-- **Identifiers.** Targets are 11-bit diagnostic identifiers, 700 to 7FF: one control unit
-  by request and response identifier, or the legislated OBD functional address (7DF, with
-  answers from 7E8 to 7EF).
+- **Identifiers.** Targets are diagnostic identifiers only.
+  - 11-bit: 700 to 7FF. One control unit by request and response identifier, or the
+    legislated OBD functional address (7DF, with answers from 7E8 to 7EF).
+  - 29-bit: ISO 15765-4 normal fixed addressing with the tester at address F1, and nothing
+    else. One control unit at address `tt` is the request identifier `18DA tt F1` paired
+    with the response identifier `18DA F1 tt`. `tt` can be anything but F1 (the tester) and
+    33 (the functional address). The legislated OBD functional address is `18DB33F1`, with
+    answers from `18DAF100` to `18DAF1FF`. Every other 29-bit identifier is refused when
+    the target is built: another priority, a set data page bit, another source address,
+    mixed addressing, J1939 parameter groups, a response that does not belong to the
+    request.
+  - A target is only used on a protocol with identifiers of the same length. An 11-bit
+    target on a 29-bit protocol, or the reverse, is refused before a byte is written to
+    the adapter.
 
 The serial link and the command channel are private to the crate, so code using the crate
 cannot send the adapter bytes or commands of its own. The guarantee covers this crate's
@@ -47,13 +70,16 @@ API. It does not cover a program that opens the serial device with something els
 The adapter also transmits one kind of frame on its own: a flow control frame in answer to
 the first frame of a long answer. For a single control unit it goes out on the request
 identifier. For the OBD functional address it goes out on the answering identifier minus
-8, which is 7E0 to 7E7.
+8, which is 7E0 to 7E7. For the 29-bit OBD functional address it goes out on the answering
+unit's own request identifier: `18DA tt F1` for an answer from `18DA F1 tt`.
 
 One case sends a request somewhere other than its target. If the adapter restarts and the
 driver has not seen it by the time the next request is written, that request reaches an
 adapter that is back on its defaults. It broadcasts the request on the functional address
 7DF and, if a control unit starts a long answer, sends a flow control frame on that unit's
-answering identifier minus 8. The reply then reveals the restart and everything stops. The
+answering identifier minus 8. (On a 29-bit protocol the manual gives the defaults as the
+functional address `18DB33F1`, and flow control on `18DA tt F1` for a long answer from
+`18DA F1 tt`.) The reply then reveals the restart and everything stops. The
 request is still one of the read-only services. This needs either a restart of which no
 byte reached the driver, or a banner arriving in the instant between the driver's last
 look at the line and its write. See "Adapter restarts" below.
@@ -94,6 +120,39 @@ flow control address pairs (`STCFCPC`), a flow control filter for the expected a
 frames go out on (`STCFCPA`). The pair matters when request and response identifiers are
 not eight apart. The setup is cached. It is sent again when the target or protocol changes,
 after `close_protocol`, and after any request that failed for any reason.
+
+**29-bit identifiers.** Everything in this note follows the OBDLink Family Reference and
+Programming Manual and has only run against the simulated adapter. None of it is confirmed
+on a real bus.
+
+- *Protocols.* `STP 34` is ISO 15765 with 29-bit identifiers at 500 kbps and `STP 36` the
+  same at 250 kbps (the manual's `STP` table; they correspond to ELM protocols 7 and 9).
+- *Transmit identifier.* `ATSH 18DA10F1`: on a 29-bit protocol `ATSH` takes all four bytes
+  at once (the manual's example is `ATSH 18 DB 33 F1`). The driver always sends all four,
+  so the priority bits never depend on an earlier `ATCP`.
+- *Filters.* `STFFCA pattern, mask` with eight digits each: "for 29-bit CAN, the first
+  four bytes are CAN ID" (`STFPA`, whose syntax `STFFCA` shares). One control unit is
+  `STFFCA 18DAF110, 1FFFFFFF`. The functional target is `STFFCA 18DAF100, 1FFFFF00`, the
+  same filter the manual lists as the automatic one for the default 29-bit header.
+- *Flow control.* The manual says a 29-bit identifier contains the address of the
+  transmitter, so by default the adapter answers a first frame on the received identifier
+  with its last two bytes swapped (sections 12.0 and 13.2): `18DA10F1` for a first frame
+  from `18DAF110`. The functional target relies on that default, after clearing the pairs
+  with `STCFCPC`. For one control unit the driver also adds the pair explicitly,
+  `STCFCPA 18DA10F1, 18DAF110` (the manual's own example). Section 13.0 says that once a
+  pair is added only the added pairs are used, while section 12.0 reads as if a 29-bit
+  first frame is always answered on the swapped identifier. The pair the driver adds is
+  the swapped identifier, so both readings put the flow control frame on the request
+  identifier.
+- *Received frames.* With headers on, spaces off and the length digit off, the driver
+  expects each frame as the identifier in eight hex digits followed by the data bytes,
+  for example `18DAF110064100BE3FA813`. The manual shows 29-bit identifiers as four bytes
+  wherever it writes one, but has no example of a received 29-bit ISO 15765 line, so this
+  format is the least certain point.
+- *Line parsing.* The selected protocol decides how a line is cut: three identifier digits
+  on an 11-bit protocol, eight on a 29-bit one. The length of the line is never used to
+  guess. With whole data bytes an 11-bit line has an odd number of digits and a 29-bit line
+  an even number, so a line of the other kind is an error.
 
 **Answers are checked against the target.** A frame from an identifier outside the target
 is an error, not an extra answer.
@@ -166,6 +225,10 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
 
 Run only against the simulated adapter, and still to be confirmed on a vehicle:
 
+- Everything about 29-bit identifiers: the two 29-bit presets, the setup commands for
+  29-bit targets, the format of received 29-bit frame lines, the filters, and which
+  identifier the adapter sends flow control frames on. These follow the adapter manual;
+  see "29-bit identifiers" above. No 29-bit command has been sent to a real adapter.
 - Everything about answers: the format of received frame lines, which frames the filters
   let through, the adapter's flow control frames, and multi-frame answers. These follow the
   adapter manual.
@@ -181,8 +244,10 @@ answers "response pending" and then takes longer than the timeout, and answers t
 arrive after the adapter has stopped listening. The adapter's own response timeout is not
 modelled either; tests only delay the adapter's replies as a whole.
 
-Not supported: 29-bit identifiers, extended addressing, requests longer than one frame, raw
-CAN, K-line and J1850 protocols, bus monitoring, and changing the adapter's baud rate.
+Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing with the
+tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on
+medium speed CAN, extended addressing, requests longer than one frame, raw CAN, K-line and
+J1850 protocols, bus monitoring, and changing the adapter's baud rate.
 
 The serial link is tested over a pseudo-terminal, not a real serial port. The command-line
 tool has tests for its argument handling and port discovery, not for its actions.
