@@ -25,6 +25,7 @@ def cli(monkeypatch, tmp_path):
     monkeypatch.setattr(s, "_sleep", device.sleep)
     monkeypatch.setattr(s, "keep_awake", contextlib.nullcontext)
     monkeypatch.setattr("builtins.input", lambda prompt="": "flash")
+    monkeypatch.setattr(s, "_is_terminal", lambda: True)
 
     def run(*argv, body=b"\x77" * 4096, device_ids=(0x2232,)):
         path = tmp_path / "fw.bin"

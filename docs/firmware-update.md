@@ -35,7 +35,8 @@ Options:
   with `STSBR`. The tool needs this to talk to the firmware; the bootloader itself detects
   the rate.
 - `--sha256 HEX` (`update`): refuse the file unless this is its SHA-256. Without it,
-  `--execute` asks for confirmation first.
+  `--execute` asks for confirmation first, which needs a terminal. An unattended run needs
+  `--sha256`.
 - `--chunk-size N` (`update`): bytes per chunk, a multiple of 16, default 1024.
 - `--force` (`update`): allow a bootloader major version other than 2, 3 or 4. That is all
   it does. It does not skip the device ID check, the checks on the file, `--sha256`, the
@@ -91,8 +92,10 @@ What the file format lets the tool check (all tested):
 - Every image is a multiple of 16 bytes. The bootloader takes chunks in multiples of 16
   bytes, and both STN2232 releases are a multiple of 16 bytes long after their header. Of
   the ways a download can be cut short, 15 in 16 fail this check.
-- A file with image descriptors ends exactly where its last image ends, so a file that is
-  too short or has extra bytes is refused.
+- A file with image descriptors that is too short is refused, because an image then lies
+  outside it. Bytes after the last image are reported as a warning and not refused: they
+  belong to no image, are never uploaded, and the specification does not say that a file
+  ends at its last image.
 - Image links point at images that exist and do not loop.
 - The image can be numbered in chunks of the chosen size (at most 65536 chunks).
 - The device ID read from the bootloader is listed in the file. This needs the adapter, and
@@ -121,9 +124,10 @@ print the SHA-256 of the file. The vendor publishes none, so the value has to co
   one is the hash of a file known to be good.
 
 Without `--sha256`, `update --execute` says which of the points above apply to the file,
-prints its SHA-256, and asks you to type `flash` before the port is opened. Anything else,
-or no terminal to ask on, stops the run. `--sha256` is the way to flash without the
-question, for example from a script.
+prints its SHA-256, and asks you to type `flash` before the port is opened. Anything else
+stops the run. The question is only asked on a terminal: when input or output is
+redirected (a script, `nohup`, a pipe) the tool refuses at once and says to pin the file.
+Unattended runs therefore need `--sha256`.
 
 ## Which port the tool talks to
 
@@ -135,21 +139,24 @@ vehicle's bus, a modem, the console of another device.
    README). This is read from the system's list of serial ports, which opens no
    port and sends nothing. With no `--port`, exactly one such port must exist. With several
    or none, the tool stops and lists the serial ports it found. A port named with `--port`
-   must be in that list with those IDs. Name it as the list shows it (`/dev/cu.usbserial-XXXX` on macOS).
+   must be in that list with those IDs. Name it as the list shows it
+   (`/dev/cu.usbserial-XXXX` on macOS).
 2. Other devices built on the same FTDI chips can have those IDs too, so the first bytes sent
    are an identity query, `STDIX` and a carriage return. It only prints, it changes no
    setting, and it does not start with `AT`, so a modem does not act on it. It is sent a
    second time if nothing answers, because an adapter that is still starting does not hear
-   the first one, and up to three times if the answer does not name an STN chip, because
-   input left on the adapter's line makes the first query unreadable.
-3. Only when the answer names an STN chip (for example `STN2232`) does the tool send
-   `ATZ` and Connect packets. If something else answers, the tool stops. If nothing
-   answers, the tool stops and prints the `--recover` command.
+   the first one, or if the answer does not name an STN chip, because input left on the
+   adapter's line makes the first query unreadable. Firmware that answers but does not
+   know `STDIX` is then asked once with `STI`, which has the same properties.
+3. Only when an answer names an STN chip (for example `STN2232`) does the tool send
+   `ATZ` and Connect packets. If something else answers both queries, the tool stops. If
+   nothing answers, the tool stops and prints the `--recover` command.
 4. With `--recover --port PORT` and no answer, the tool sends Connect packets for 300 ms
    and nothing else. It never sends `ATZ` on a port where no STN firmware answered.
 
 A port with the adapter's USB IDs that holds some other device therefore receives `STDIX`
-and a carriage return, at most three times, at the baud rate given. That much cannot be
+and a carriage return twice and, if it answered, `STI` and a carriage return once, at the
+baud rate given. That much cannot be
 avoided: the USB IDs do not say what is behind the FTDI chip. An adapter of another model
 with different USB IDs is refused; see the issues for that.
 
@@ -180,11 +187,18 @@ What the tool does:
   firmware, the old firmware is untouched: the tool restarts the adapter and says so. Once
   any chunk has been accepted it leaves the adapter in its bootloader and prints the
   recovery steps below (tested).
-- It treats SIGHUP (the terminal or the SSH session went away) and SIGTERM like Ctrl-C: the
-  port is closed and the state of the adapter and the command to recover are printed
-  (tested). A SIGHUP that is already ignored when the tool starts stays ignored, so
-  `nohup uv run tools/stnflash.py update ...` lets an upload finish when the terminal goes
-  away. A progress line that cannot be printed does not stop an upload.
+- It treats SIGTERM and SIGQUIT like Ctrl-C: the adapter is brought to rest, the port is
+  closed, and the state of the adapter and the command to recover are printed. Only the
+  first signal stops the tool. Later ones are ignored, so the advice cannot be lost to a
+  second Ctrl-C (tested).
+- SIGHUP (the terminal or the SSH session went away) stops the tool like Ctrl-C until the
+  upload starts. From StartUpload until the adapter has been reset it is ignored, and the
+  update finishes without the terminal (tested). By the specification an upload that stops
+  part way leaves no valid firmware and needs a second complete upload. Finishing takes
+  seconds and leaves a working adapter, and with the terminal gone there is nobody to read
+  recovery advice.
+- Output that cannot be printed, because the terminal went away or a pipe was closed, does
+  not stop an upload and is never taken for a failure of the port (tested).
 - It runs `caffeinate` to stop the Mac from idle-sleeping during the upload (not covered by
   tests). Closing the lid can still put the Mac to sleep, so leave it open.
 
@@ -206,8 +220,8 @@ that is running its firmware, `--recover` changes nothing. `info --port PORT --r
 shows `Firmware: NOT VALID` for a device in this state. Without `--recover`, both commands
 stop after the unanswered identity query and print the command to use.
 
-When an upload fails, is unplugged, or is stopped by Ctrl-C, a closed terminal (SIGHUP) or
-SIGTERM, the tool exits with status 1 and prints this advice with the exact command for
+When an upload fails, is unplugged, or is stopped by Ctrl-C, SIGTERM or SIGQUIT, the tool
+exits with status 1 and prints this advice with the exact command for
 that run: the same file, port and options, with `--recover`. If that fails in the same way,
 download the file again and compare its SHA-256 before another try. If it keeps failing,
 the fallback is the vendor's updater on Windows, or the OBDLink Android app over a USB OTG
@@ -220,12 +234,14 @@ What the tool says when it stops, by where it was:
 | Before the upload, and the adapter left its bootloader or never entered it | As it was | "Nothing was written to the adapter." |
 | Before the upload, and the reset was not confirmed | In its bootloader, firmware as it was | "Nothing was written ... may still be in its bootloader: replug it" |
 | During the upload, no chunk accepted, firmware still valid | Restarted on its old firmware | "Nothing was written ... the adapter was restarted" |
-| During the upload otherwise | In its bootloader without valid firmware | The recovery advice and command |
-| After the bootloader confirmed the new firmware | New firmware in place, perhaps still in its bootloader | "The new firmware is written and verified ... replug it, then run `info`" |
+| During the upload, before the last chunk was acknowledged | In its bootloader without valid firmware | The recovery advice and command |
+| After the last chunk, before the bootloader was asked | The tool asks the bootloader. Valid: reset, as in the last row. Not valid, or no answer: as in the row above | One of the two |
+| After the bootloader confirmed the new firmware | New firmware in place. The tool sends the reset if it had not yet | "The new firmware is written and verified" and either "The adapter was restarted" or "may still be in its bootloader: replug it, then run `info`" |
 
-An interrupt before the upload, or after the new firmware was confirmed, exits with status
-130 (Ctrl-C), 129 (SIGHUP) or 143 (SIGTERM). If the terminal is gone, the messages have nowhere to go: run `info`, and if
-nothing answers, `info --port PORT --recover`.
+A stop before the upload, or once the new firmware is confirmed, exits with status 130
+(Ctrl-C), 129 (SIGHUP), 131 (SIGQUIT) or 143 (SIGTERM). If the terminal went away during an
+upload, the update finished without it and nothing could be shown: run `info` to see the
+version, and if nothing answers, `info --port PORT --recover`.
 
 Flashing an older release uses the same command and has not been tried. The bootloader has
 a firmware version error code, so it may refuse a release that is too old. `info` prints
@@ -329,8 +345,8 @@ releases listed above have that shape: a 12 byte header for device 0x2232 follow
 
 1. Parse and check the file, compare it with `--sha256` or ask for confirmation, and choose
    the port by its USB IDs. Nothing has been sent at this point.
-2. Send `STDIX`. Stop unless the answer names an STN chip, or nothing answers and
-   `--recover` was given.
+2. Send `STDIX`, and `STI` if the answer does not name an STN chip. Stop unless an answer
+   names an STN chip, or nothing answers and `--recover` was given.
 3. Send Connect for 300 ms in case the device is already waiting in its bootloader. With
    `--recover` and no answer to `STDIX`, stop here if no bootloader acknowledges. Otherwise
    send `??` and a carriage return and wait for the prompt, so the firmware's input line is
@@ -344,7 +360,7 @@ releases listed above have that shape: a 12 byte header for device 0x2232 follow
 7. For each image: StartUpload, then SendChunk with consecutive chunk numbers from 0. Chunks
    are a multiple of 16 bytes, at most the size StartUpload returned, 1024 by default.
 8. GetFWStatus must report valid firmware.
-9. Reset, then ask the new firmware for its identity with `STDIX`.
+9. Reset, report the result, then ask the new firmware for its identity.
 
 Error recovery inside a session, for every command except Reset (which is simply sent up
 to twice):
@@ -373,9 +389,10 @@ Tested on OBDLink EX r2.7.1, STN2232, bootloader 4.4, macOS on Apple Silicon:
   lists it on macOS as USB 0403:6015 with the product name `OBDLink EX`. Both downloaded
   STN2232 files pass the file checks.
 - Run only against the simulated device in `tests/`: choosing the port from a list of
-  serial ports, `STDIX` as the first command sent, the refusal of a device that is silent
-  or is not an STN device, `--recover`, the confirmation step and `--sha256`, the handling
-  of SIGHUP and SIGTERM, every message about the state of the adapter, the recovery paths
+  serial ports, `STDIX` as the first command sent (with echo on and off), the `STI`
+  fallback, the refusal of a device that is silent or is not an STN device, `--recover`,
+  the confirmation step and `--sha256`, the handling of signals including an update that
+  finishes after SIGHUP, every message about the state of the adapter, the recovery paths
   listed above, multi-image files, a refused upload, and recovery of an interrupted update.
   The error codes injected are 0x01, 0x10, 0x50, 0x80, 0x90 and 0xA4.
 - Not run at all: the tool against a serial device of another kind. The tests use a
@@ -386,7 +403,9 @@ Tested on OBDLink EX r2.7.1, STN2232, bootloader 4.4, macOS on Apple Silicon:
 The simulated device shares no code or constants with the tool. It follows the
 specification, plus the vendor updater's behaviour for the commands the specification
 lacks (0x05, 0x0D, 0x22, 0x2E). Its replies are instantaneous, so late replies are not
-tested, and it assumes firmware becomes invalid at StartUpload.
+tested, and it assumes firmware becomes invalid at StartUpload. Its firmware echoes every
+character until `ATE0`, and again after a reset, as the adapter's manual describes. It
+prints no start-up text.
 
 Run the tests with:
 

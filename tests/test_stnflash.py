@@ -49,6 +49,8 @@ class FakeDevice:
         self.max_chunk = max_chunk
         self.firmware_version = firmware_version
         self.firmware_valid = True
+        self.echo = True
+        self.knows_stdix = True
         self.rx = bytearray()
         self.line = bytearray()
         self.lines = []
@@ -129,6 +131,7 @@ class FakeDevice:
 
     def _restart(self):
         self.mode = "startup"
+        self.echo = True  # a reset puts every setting back to its default, and echo is on by default
         self.boots_at = self.now + self.REBOOT_TIME
         self.startup_expires = self.boots_at + self.STARTUP_WINDOW if self.firmware_valid else None
         self.frame = None
@@ -136,6 +139,8 @@ class FakeDevice:
 
     # ---- firmware mode
     def _firmware_byte(self, byte):
+        if self.echo:
+            self.rx.append(byte)  # every character is sent back as it arrives
         if byte != 0x0D:
             self.line.append(byte)
             return
@@ -148,10 +153,13 @@ class FakeDevice:
         elif line == b"ATZ":
             self._restart()
         elif line == b"ATE0":
-            self.rx += b"ATE0\rOK\r\r>"
-        elif line == b"STDIX":
+            self.echo = False
+            self.rx += b"OK\r\r>"
+        elif line == b"STDIX" and self.knows_stdix:
             self.rx += (b"Device:       OBDLink EX r2.7.1\rFirmware:     STN2232 v"
                         + self.firmware_version.encode() + b"\r\r>")
+        elif line == b"STI":
+            self.rx += b"STN2232 v" + self.firmware_version.encode() + b"\r\r>"
         else:
             self.rx += b"?\r\r>"
 
@@ -289,7 +297,7 @@ class FakeDevice:
         if number != self.next_chunk or len(chunk) > remaining:
             self._nack(command, 0x30)
             return
-        if len(chunk) % 16 and len(chunk) != remaining:
+        if len(chunk) % 16:
             self._nack(command, 0x11)
             return
         if command in self.nack and self.nack[command][0] == number:
@@ -765,6 +773,7 @@ def cli(monkeypatch, tmp_path):
     monkeypatch.setattr(s, "_sleep", device.sleep)
     monkeypatch.setattr(s, "keep_awake", contextlib.nullcontext)
     monkeypatch.setattr("builtins.input", lambda prompt="": "flash")
+    monkeypatch.setattr(s, "_is_terminal", lambda: True)
 
     def run(*argv, body=b"\x77" * 4096, device_ids=(0x2232,)):
         path = tmp_path / "fw.bin"

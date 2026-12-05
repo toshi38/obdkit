@@ -86,7 +86,7 @@ DEFAULT_CHUNK_SIZE = 1024
 FIRMWARE_BAUD = 115200
 ADAPTER_USB_ID = (0x0403, 0x6015)
 IDENTITY_QUERY = "STDIX"
-IDENTITY_ATTEMPTS = 3
+FALLBACK_IDENTITY_QUERY = "STI"
 SUPPORTED_BOOTLOADER_MAJORS = (2, 3, 4)
 
 
@@ -222,6 +222,8 @@ class FirmwareFile:
     images: tuple[FirmwareImage, ...]
     declares_lengths: bool
     """Whether the file has image descriptors. Without them the image is the rest of the file."""
+    trailing_bytes: int
+    """Bytes after the last image. They belong to no image and are never uploaded."""
 
     def supports(self, device_id: int) -> bool:
         return device_id in self.device_ids
@@ -231,9 +233,8 @@ def parse_firmware(blob: bytes) -> FirmwareFile:
     """Parse a firmware file and refuse one that cannot be complete.
 
     The format has no checksum, and a file without image descriptors has no length either.
-    What can be checked: the header, that every image lies inside the file and is a whole
-    number of 16 byte blocks (the unit the bootloader takes chunks in), and that a file with
-    descriptors ends where its last image ends.
+    What can be checked: the header, and that every image lies inside the file and is a
+    whole number of 16 byte blocks (the unit the bootloader takes chunks in).
     """
     if not blob.startswith(b"STNFWv"):
         raise FirmwareFileError("not an STN firmware file (no STNFWv signature)")
@@ -290,11 +291,10 @@ def parse_firmware(blob: bytes) -> FirmwareFile:
             next_index=link(index, "next", nxt),
             error_index=link(index, "error", err) if kind == IMAGE_VALIDATION else None))
 
-    extra = len(blob) - max(image.offset + len(image.data) for image in images)
-    if extra:
-        raise FirmwareFileError(f"the file has {extra} bytes after its last image: it is damaged")
     _reject_cycles(images)
-    return FirmwareFile(device_ids=device_ids, images=tuple(images), declares_lengths=declares_lengths)
+    trailing = len(blob) - max(image.offset + len(image.data) for image in images)
+    return FirmwareFile(device_ids=device_ids, images=tuple(images), declares_lengths=declares_lengths,
+                        trailing_bytes=trailing)
 
 
 def _reject_cycles(images: list[FirmwareImage]) -> None:
@@ -350,6 +350,7 @@ class Bootloader:
         self._scanner = FrameScanner()
         self._pending = bytearray()
         self.chunks_acknowledged = 0
+        self.upload_complete = False
         # True from the first Connect sent until the device is known to be out of its bootloader.
         self.maybe_in_bootloader = False
 
@@ -580,6 +581,7 @@ class Bootloader:
                     index = image.error_index
                 else:
                     raise
+        self.upload_complete = True
 
     def _upload_image(self, image: FirmwareImage, chunk_size: int, progress) -> None:
         size = len(image.data)
@@ -627,27 +629,28 @@ def firmware_command(port, command: str, timeout: float = 3.0) -> str | None:
 
 
 def is_stn_identity(reply: str) -> bool:
-    """Whether a reply to the identity query names an STN chip, such as STN2232."""
+    """Whether a reply to an identity query names an STN chip, such as STN2232."""
     return re.search(r"\bSTN\d{4}\b", reply) is not None
 
 
 def firmware_identity(port) -> str | None:
     """Ask running firmware what it is. Returns its reply, or None if no prompt came.
 
-    These are the first bytes the tool sends to a port. The query only prints: it changes
-    no setting, and it does not start with AT, so a modem does not act on it. It is sent a
-    second time when nothing answers, because an adapter that is still starting does not
-    hear the first one, and up to three times when the reply does not name an STN chip,
-    because input left on the adapter's line makes the first query unreadable.
+    These are the first bytes the tool sends to a port. The queries only print: they change
+    no setting, and they do not start with AT, so a modem does not act on them. The first
+    query is sent a second time when nothing answers, because an adapter that is still
+    starting does not hear it, or when the reply does not name an STN chip, because input
+    left on the adapter's line makes the first query unreadable. Firmware that answers but
+    does not know that query is asked once with the shorter one.
     """
     reply = None
-    for attempt in range(IDENTITY_ATTEMPTS):
+    for _ in range(2):
         reply = firmware_command(port, IDENTITY_QUERY, timeout=1.5)
-        if reply is None and attempt == 0:
-            continue
-        if reply is None or is_stn_identity(reply):
-            break
-    return reply
+        if reply is not None and is_stn_identity(reply):
+            return reply
+    if reply is None:
+        return None
+    return firmware_command(port, FALLBACK_IDENTITY_QUERY, timeout=1.5)
 
 
 # --------------------------------------------------------------------------
@@ -730,54 +733,112 @@ class Interrupted(KeyboardInterrupt):
         self.signum = signum
 
 
-@contextlib.contextmanager
-def stop_signals_as_interrupts():
-    """Turn SIGHUP (the terminal went away) and SIGTERM into the interrupt that Ctrl-C raises.
+class StopSignals:
+    """Turns SIGINT, SIGHUP, SIGTERM and SIGQUIT into one interrupt per run.
 
-    A signal that was being ignored when the tool started stays ignored, so a run under
-    `nohup` is not stopped by a closed terminal.
+    Only the first signal raises. Later ones are ignored, so that what follows a stop
+    (bringing the adapter to rest, the advice, closing the port) cannot be cut short by a
+    second signal. While an upload is being finished, SIGHUP does not stop the tool at all.
+    A signal that was being ignored when the tool started stays ignored.
     """
-    def stop(signum, frame):
+
+    NAMES = ("SIGINT", "SIGHUP", "SIGTERM", "SIGQUIT")
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self._finishing = False
+        self._saved: dict = {}
+
+    def _handle(self, signum, frame) -> None:
+        if self.stopped or (self._finishing and signum == getattr(signal, "SIGHUP", None)):
+            return
+        self.stopped = True
         raise Interrupted(signum)
 
-    saved = {}
-    for name in ("SIGHUP", "SIGTERM"):
-        signum = getattr(signal, name, None)
-        if signum is None or signal.getsignal(signum) is signal.SIG_IGN:
-            continue
-        with contextlib.suppress(ValueError):  # only the main thread can set handlers
-            saved[signum] = signal.signal(signum, stop)
-    try:
-        yield
-    finally:
-        for signum, previous in saved.items():
-            signal.signal(signum, previous)
+    def done(self) -> None:
+        """From here on no signal stops the tool: it is already on its way out."""
+        self.stopped = True
+
+    @contextlib.contextmanager
+    def installed(self):
+        for name in self.NAMES:
+            signum = getattr(signal, name, None)
+            if signum is None or signal.getsignal(signum) is signal.SIG_IGN:
+                continue
+            with contextlib.suppress(ValueError):  # only the main thread can set handlers
+                self._saved[signum] = signal.signal(signum, self._handle)
+        try:
+            yield self
+        finally:
+            for signum, previous in self._saved.items():
+                # A handler that was not set from Python is reported as None and cannot be put back.
+                signal.signal(signum, signal.SIG_DFL if previous is None else previous)
+            self._saved.clear()
+
+    @contextlib.contextmanager
+    def finishing_upload(self):
+        """From StartUpload until the adapter is reset, a terminal that goes away stops nothing.
+
+        Stopping there leaves the adapter without firmware and needing a second full upload.
+        Finishing takes seconds and leaves it working.
+        """
+        self._finishing = True
+        try:
+            yield
+        finally:
+            self._finishing = False
 
 
 def stop_name(stop: KeyboardInterrupt) -> str:
     signum = getattr(stop, "signum", None)
-    return "interrupted" if signum is None else f"interrupted by {signal.Signals(signum).name}"
+    if signum is None or signum == signal.SIGINT:
+        return "interrupted"
+    return f"interrupted by {signal.Signals(signum).name}"
 
 
 def _tell(message: str = "", file=None) -> None:
-    """Print for the paths that run while the tool is stopping, where the terminal may be gone."""
+    """Print to stderr without failing when the terminal is gone."""
     with contextlib.suppress(OSError, ValueError):
         print(message, file=file or sys.stderr, flush=True)
+
+
+def _say(message: str = "") -> None:
+    """Print to stdout without failing when the terminal is gone."""
+    _tell(message, file=sys.stdout)
+
+
+def _is_terminal() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
 
 
 # --------------------------------------------------------------------------
 # CLI
 
+BEFORE, UPLOAD, VERIFIED = "before", "upload", "verified"
+
+NOTHING_SENT = "Nothing was sent to the adapter."
 NOTHING_WRITTEN = "Nothing was written to the adapter."
 STILL_IN_BOOTLOADER = (
     "Nothing was written to the adapter, but it may still be in its bootloader: replug it to start its "
     "firmware.")
-RESET_NOT_ACKNOWLEDGED = (
-    "warning: the adapter did not acknowledge the reset and may still be in its bootloader; "
-    "replug it to start its firmware")
-VERIFIED_NOT_RESTARTED = (
-    "The new firmware is written and verified: the bootloader confirmed that it is valid. The adapter "
-    "may still be in its bootloader: replug it, then run `info` to see the version it runs.")
+VERIFIED_NOTE = "The new firmware is written and verified: the bootloader confirmed that it is valid."
+VERIFIED_RESTARTED = "The adapter was restarted. Run `info` to see the version it runs."
+VERIFIED_REPLUG = (
+    "The adapter did not acknowledge the reset and may still be in its bootloader: replug it, then run "
+    "`info` to see the version it runs.")
+
+
+class Run:
+    """What this run has done to the adapter, for what to do and to say when it stops."""
+
+    def __init__(self, stops: StopSignals):
+        self.stops = stops
+        self.bootloader: Bootloader | None = None
+        self.stage = BEFORE
+        self.recovery = ""
 
 
 def command_line(args, path: str, *, recover: bool) -> str:
@@ -841,6 +902,9 @@ def describe_firmware(firmware: FirmwareFile, size: int, digest: str) -> str:
         nxt = "end" if image.next_index is None else f"image {image.next_index}"
         lines.append(f"  image {image.index}: {IMAGE_TYPE_NAMES[image.type]}, {len(image.data)} bytes "
                      f"at offset {image.offset}, then {nxt}")
+    if firmware.trailing_bytes:
+        lines.append(f"warning: the file has {firmware.trailing_bytes} bytes after its last image. "
+                     "They belong to no image and are not uploaded.")
     return "\n".join(lines)
 
 
@@ -899,6 +963,11 @@ def confirm_unpinned(firmware: FirmwareFile, digest: str) -> None:
     else:
         gap = ("This firmware file carries no length and no checksum, so the tool cannot tell a complete "
                "file from one that was cut short on a 16 byte boundary or has damaged bytes.")
+    if not _is_terminal():
+        raise StnError(
+            f"{gap} Flashing a file that is not pinned needs a confirmation, and there is no terminal to "
+            "ask on, so nothing was sent to the adapter. Compare the SHA-256 printed above with a value you "
+            "trust and pass it with --sha256 to flash unattended.")
     print(f"\n{gap} The bootloader checks the image and rejects a bad one, but that can be after the "
           "existing firmware is gone, which leaves the adapter waiting in its bootloader until a good file "
           "is flashed.\n"
@@ -913,10 +982,10 @@ def confirm_unpinned(firmware: FirmwareFile, digest: str) -> None:
         raise StnError("not confirmed, so nothing was sent to the adapter")
 
 
-def leave_bootloader(bootloader: Bootloader, warn: bool = True) -> bool:
+def leave_bootloader(bootloader: Bootloader) -> bool:
     """Reset the device out of its bootloader. Returns whether it is known to have left.
 
-    Never raises StnError or a port error. With `warn`, an unconfirmed exit is reported.
+    Never raises StnError or a port error, and prints nothing.
     """
     if bootloader.reset():
         return True
@@ -931,22 +1000,7 @@ def leave_bootloader(bootloader: Bootloader, warn: bool = True) -> bool:
             return True
     except PORT_ERRORS:
         pass
-    if warn:
-        _tell(RESET_NOT_ACKNOWLEDGED)
     return False
-
-
-@contextlib.contextmanager
-def nothing_written(bootloader: Bootloader):
-    """Around the steps that write nothing: if they are stopped, say where that leaves the adapter."""
-    try:
-        yield
-    except BaseException as error:
-        if bootloader.maybe_in_bootloader:
-            _tell(STILL_IN_BOOTLOADER)
-        elif isinstance(error, KeyboardInterrupt):
-            _tell(NOTHING_WRITTEN)
-        raise
 
 
 def enter_bootloader(bootloader: Bootloader, path: str, args) -> None:
@@ -965,17 +1019,17 @@ def enter_bootloader(bootloader: Bootloader, path: str, args) -> None:
                 "that is waiting in its bootloader after an interrupted update cannot answer. If that is "
                 "what is on this port, run:\n\n"
                 f"    {command_line(args, path, recover=True)}\n")
-        print(f"No answer from firmware on {path}. Looking for a waiting bootloader, as --recover asks.")
+        _say(f"No answer from firmware on {path}. Looking for a waiting bootloader, as --recover asks.")
         try:
             bootloader.connect(resets=0)
         except ConnectError as error:
             raise StnError(f"no bootloader answered on {path}. Replug the adapter and run the command "
                            "again.") from error
     elif not is_stn_identity(identity):
-        raise StnError(f"the device on {path} answered the identity query but is not an STN adapter, so "
+        raise StnError(f"the device on {path} answered the identity queries but is not an STN adapter, so "
                        f"nothing else was sent. It said:\n{identity}")
     else:
-        print("Firmware reports:\n" + identity)
+        _say("Firmware reports:\n" + identity)
         bootloader.connect()
 
 
@@ -991,7 +1045,7 @@ def failed_upload_advice(bootloader: Bootloader, recovery: str) -> str:
     try:
         if not bootloader.firmware_valid():
             return recovery_advice(recovery)
-        restarted = leave_bootloader(bootloader, warn=False)
+        restarted = leave_bootloader(bootloader)
     except (StnError, KeyboardInterrupt, *PORT_ERRORS):
         return recovery_advice(recovery)
     if not restarted:
@@ -1000,6 +1054,66 @@ def failed_upload_advice(bootloader: Bootloader, recovery: str) -> str:
                 "its firmware.")
     return ("Nothing was written: the bootloader reports that the existing firmware is still valid, "
             "so the adapter was restarted. Run `info` to confirm the version it is running.")
+
+
+def leave_untouched(bootloader: Bootloader) -> str:
+    """Leave the bootloader after a run that wrote nothing, and say where the adapter is."""
+    try:
+        if bootloader.maybe_in_bootloader:
+            leave_bootloader(bootloader)
+    except KeyboardInterrupt:
+        pass
+    return STILL_IN_BOOTLOADER if bootloader.maybe_in_bootloader else NOTHING_WRITTEN
+
+
+def state_after_stop(run: Run) -> str:
+    """Bring the adapter to rest after the tool was told to stop, and say where it is.
+
+    Runs after the first stop signal, when no further signal raises. An upload whose every
+    chunk was acknowledged is not a failed upload: the bootloader is asked whether the
+    firmware is valid, and if it is, the adapter is reset like after any finished update.
+    """
+    bootloader = run.bootloader
+    if run.stage == BEFORE:
+        return leave_untouched(bootloader)
+    if run.stage == UPLOAD and bootloader.upload_complete:
+        try:
+            if bootloader.firmware_valid():
+                run.stage = VERIFIED
+        except (StnError, KeyboardInterrupt, *PORT_ERRORS):
+            pass
+    if run.stage == UPLOAD:
+        return failed_upload_advice(bootloader, run.recovery)
+    try:
+        if bootloader.maybe_in_bootloader:
+            leave_bootloader(bootloader)
+    except KeyboardInterrupt:
+        pass
+    return VERIFIED_NOTE + " " + (VERIFIED_REPLUG if bootloader.maybe_in_bootloader else VERIFIED_RESTARTED)
+
+
+def run_on_port(args, path: str, body) -> int:
+    """Open the port, run `body`, and whatever ends it, leave the adapter in a known state and say which."""
+    run = args.run
+    port = open_port(path, args.baud)
+    run.bootloader = Bootloader(port, _logger(args.verbose))
+    try:
+        return body(run)
+    except KeyboardInterrupt as stop:
+        run.stops.done()
+        note = state_after_stop(run)
+        if run.stage == UPLOAD:
+            raise StnError(f"{stop_name(stop)}.\n{note}") from stop
+        _tell(note)
+        raise
+    except (StnError, *PORT_ERRORS):
+        run.stops.done()
+        if run.stage == BEFORE and leave_untouched(run.bootloader) is STILL_IN_BOOTLOADER:
+            _tell(STILL_IN_BOOTLOADER)
+        raise
+    finally:
+        run.stops.done()
+        _close(port)
 
 
 def _close(port) -> None:
@@ -1015,21 +1129,16 @@ def cmd_inspect(args) -> int:
 
 def cmd_info(args) -> int:
     path = select_port(args)
-    port = open_port(path, args.baud)
-    bootloader = Bootloader(port, _logger(args.verbose))
-    try:
-        with nothing_written(bootloader):
-            enter_bootloader(bootloader, path, args)
-            try:
-                print("\nBootloader reports:")
-                print(describe_device(bootloader.read_info()))
-            except BaseException:
-                leave_bootloader(bootloader, warn=False)
-                raise
-            leave_bootloader(bootloader)
-    finally:
-        _close(port)
-    return 0
+
+    def info(run: Run) -> int:
+        bootloader = run.bootloader
+        enter_bootloader(bootloader, path, args)
+        _say("\nBootloader reports:\n" + describe_device(bootloader.read_info()))
+        if not leave_bootloader(bootloader):
+            _tell(STILL_IN_BOOTLOADER)
+        return 0
+
+    return run_on_port(args, path, info)
 
 
 def cmd_update(args) -> int:
@@ -1045,65 +1154,54 @@ def cmd_update(args) -> int:
     if args.execute and not args.sha256:
         confirm_unpinned(firmware, digest)
 
-    port = open_port(path, args.baud)
-    bootloader = Bootloader(port, _logger(args.verbose))
-    try:
-        # Nothing is written in this block, so any failure puts the device back into its firmware.
-        with nothing_written(bootloader):
-            enter_bootloader(bootloader, path, args)
-            try:
-                info = bootloader.read_info()
-                print("\nBootloader reports:\n" + describe_device(info))
-                problem = fit_problem(firmware, info, args.force)
-            except BaseException:
-                leave_bootloader(bootloader, warn=False)
-                raise
-            if problem:
-                leave_bootloader(bootloader)
-                raise StnError("nothing written: " + problem)
-            if not args.execute:
-                leave_bootloader(bootloader)
-                print("\nDry run: the file fits this device. Nothing was written. Add --execute to flash.")
-                return 0
+    def update(run: Run) -> int:
+        bootloader = run.bootloader
+        run.recovery = command_line(args, path, recover=True)
 
-        recovery = command_line(args, path, recover=True)
-        print("\nFlashing. Do not unplug the adapter.")
+        # Nothing is written up to the upload, so any failure puts the device back into its firmware.
+        enter_bootloader(bootloader, path, args)
+        info = bootloader.read_info()
+        _say("\nBootloader reports:\n" + describe_device(info))
+        problem = fit_problem(firmware, info, args.force)
+        if problem:
+            raise StnError("nothing written: " + problem)
+        if not args.execute:
+            if not leave_bootloader(bootloader):
+                _tell(STILL_IN_BOOTLOADER)
+            _say("\nDry run: the file fits this device. Nothing was written. Add --execute to flash.")
+            return 0
+
+        _say("\nFlashing. Do not unplug the adapter.")
         started = _clock()
-        try:
-            with keep_awake():
+        with keep_awake(), run.stops.finishing_upload():
+            run.stage = UPLOAD
+            try:
                 bootloader.upload(firmware, args.chunk_size, _progress_printer())
-                _tell(file=sys.stdout)
-                valid = bootloader.firmware_valid()
-        except KeyboardInterrupt as error:
-            advice = failed_upload_advice(bootloader, recovery)
-            _tell(file=sys.stdout)
-            raise StnError(f"{stop_name(error)}.\n{advice}") from error
-        except (StnError, *PORT_ERRORS) as error:
-            advice = failed_upload_advice(bootloader, recovery)
-            _tell(file=sys.stdout)
-            raise StnError(f"{error}\n{advice}") from error
-        if not valid:
-            raise StnError("the upload finished but the bootloader says the firmware is not valid.\n"
-                           + recovery_advice(recovery))
+                _say()
+                if not bootloader.firmware_valid():
+                    raise StnError("the upload finished but the bootloader says the firmware is not valid.")
+            except (StnError, *PORT_ERRORS) as error:
+                run.stops.done()
+                raise StnError(f"{error}\n{failed_upload_advice(bootloader, run.recovery)}") from error
+            run.stage = VERIFIED
+            elapsed = _clock() - started
+            restarted = leave_bootloader(bootloader)
 
         # The firmware is written and verified. Trouble from here on is reported, not treated as failure.
+        _say(f"Bootloader confirms the firmware is valid ({elapsed:.1f} s).")
+        _say(f"SHA-256 of the file that was flashed: {digest}")
+        if not restarted:
+            _tell("warning: " + VERIFIED_REPLUG)
+        identity = None
         try:
-            print(f"Bootloader confirms the firmware is valid ({_clock() - started:.1f} s).")
-            print(f"SHA-256 of the file that was flashed: {digest}")
-            identity = None
-            try:
-                leave_bootloader(bootloader)
-                _sleep(1.5)
-                identity = firmware_identity(port)
-            except PORT_ERRORS as error:
-                _tell(f"warning: lost the serial port after the update ({error})")
-            print("\nNew firmware reports:\n" + (identity or "  (no answer; replug the adapter and run `info`)"))
-        except KeyboardInterrupt:
-            _tell(VERIFIED_NOT_RESTARTED)
-            raise
-    finally:
-        _close(port)
-    return 0
+            _sleep(1.5)
+            identity = firmware_identity(bootloader.port)
+        except PORT_ERRORS as error:
+            _tell(f"warning: lost the serial port after the update ({error})")
+        _say("\nNew firmware reports:\n" + (identity or "  (no answer; replug the adapter and run `info`)"))
+        return 0
+
+    return run_on_port(args, path, update)
 
 
 def _logger(verbose: bool):
@@ -1170,18 +1268,29 @@ def main(argv: list[str] | None = None) -> int:
     update.set_defaults(func=cmd_update)
 
     args = parser.parse_args(argv)
+    stops = StopSignals()
+    args.run = Run(stops)
     try:
-        with stop_signals_as_interrupts():
-            return args.func(args)
-    except StnError as error:
-        _tell(f"error: {error}")
-        return 1
-    except PORT_ERRORS as error:
-        _tell(f"error: serial port failure: {error}")
-        return 1
-    except KeyboardInterrupt as stop:
-        _tell(f"\n{stop_name(stop)}")
-        return 128 + getattr(stop, "signum", signal.SIGINT)
+        with stops.installed():
+            try:
+                return args.func(args)
+            except StnError as error:
+                stops.done()
+                _tell(f"error: {error}")
+                return 1
+            except PORT_ERRORS as error:
+                stops.done()
+                _tell(f"error: serial port failure: {error}")
+                return 1
+            except KeyboardInterrupt as stop:
+                stops.done()
+                if args.run.bootloader is None:
+                    _tell(NOTHING_SENT)
+                _tell(f"\n{stop_name(stop)}")
+                return 128 + getattr(stop, "signum", signal.SIGINT)
+    except KeyboardInterrupt:
+        # A signal that arrived while the tool was already returning.
+        return 128 + signal.SIGINT
 
 
 if __name__ == "__main__":

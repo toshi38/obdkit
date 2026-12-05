@@ -7,6 +7,7 @@ some other serial device. Nothing opens a real port.
 
 import contextlib
 import hashlib
+import os
 import shlex
 import signal
 
@@ -18,6 +19,7 @@ from test_stnflash_safety import on_command
 PORT = "/dev/cu.usbserial-TEST"
 CONNECT_FRAME = spec_frame(b"\x03\x00\x00")
 IDENTITY_QUERY = b"STDIX\r"
+SHORT_IDENTITY_QUERY = b"STI\r"
 RECOVER = "--recover --execute"
 MAYBE_IN_BOOTLOADER = "may still be in its bootloader"
 
@@ -66,6 +68,7 @@ class Rig:
         self.opened = []
         self.answers = []
         self.prompts = []
+        self.terminal = True
         self.path = tmp_path / "fw.bin"
         monkeypatch.setattr(s, "list_serial_ports", lambda: list(self.ports))
         monkeypatch.setattr(s, "open_port", self._open)
@@ -73,6 +76,7 @@ class Rig:
         monkeypatch.setattr(s, "_sleep", lambda seconds: self.device.sleep(seconds))
         monkeypatch.setattr(s, "keep_awake", contextlib.nullcontext)
         monkeypatch.setattr("builtins.input", self._input)
+        monkeypatch.setattr(s, "_is_terminal", lambda: self.terminal)
 
     def _open(self, path, baud=115200):
         self.opened.append(path)
@@ -128,13 +132,25 @@ def test_described_image_that_is_not_a_multiple_of_16_bytes_is_refused():
         s.parse_firmware(make_file(descriptors=[(0x00, 0xFF, 0xFF, b"A" * 40)]))
 
 
-def test_file_with_descriptors_must_end_where_its_last_image_ends():
+def test_file_with_descriptors_that_is_cut_short_is_refused():
     blob = make_file(descriptors=[(0x00, 1, 0xFF, b"A" * 32), (0x00, 0xFF, 0xFF, b"B" * 48)])
-    s.parse_firmware(blob)
-    with pytest.raises(s.FirmwareFileError, match="after its last image"):
-        s.parse_firmware(blob + b"\x00" * 16)
-    with pytest.raises(s.FirmwareFileError, match="outside the file"):
-        s.parse_firmware(blob[:-16])
+    assert s.parse_firmware(blob).trailing_bytes == 0
+    for cut in (1, 16, 47, 48, 60):
+        with pytest.raises(s.FirmwareFileError, match="outside the file"):
+            s.parse_firmware(blob[:-cut])
+
+
+def test_bytes_after_the_last_image_are_a_warning_and_are_never_uploaded(rig, capsys):
+    images = [(0x00, 1, 0xFF, b"A" * 32), (0x00, 0xFF, 0xFF, b"B" * 48)]
+    blob = make_file(descriptors=images) + b"\xEE" * 20
+    assert s.parse_firmware(blob).trailing_bytes == 20
+    assert rig.run("inspect", "FILE", blob=blob) == 0
+    assert "20 bytes after its last image" in capsys.readouterr().out
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    assert "20 bytes after its last image" in capsys.readouterr().out
+    assert [bytes(image) for image in rig.device.images] == [b"A" * 32, b"B" * 48]
+    assert rig.run("inspect", "FILE", blob=make_file(descriptors=images)) == 0
+    assert "after its last image" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("extra", [(), ("--force",), ("--execute",), ("--execute", "--force")])
@@ -270,7 +286,7 @@ def test_force_does_not_make_the_tool_talk_to_something_that_is_not_an_stn_devic
     rig.device = Bystander(reply=b"ELM327 v1.5\r\r>")
     assert rig.run("update", "FILE", "--sha256", "SHA", "--execute", "--force") == 1
     assert "not an STN" in capsys.readouterr().err
-    assert rig.device.received.replace(IDENTITY_QUERY, b"") == b""
+    assert bytes(rig.device.received) == IDENTITY_QUERY * 2 + SHORT_IDENTITY_QUERY
 
 
 # --------------------------------------------------------------------------
@@ -348,8 +364,7 @@ def test_device_that_answers_but_is_not_stn_gets_no_reset_and_no_frames(rig, cap
     extra = ("--port", PORT, "--recover") if recover else ()
     assert rig.run("update", "FILE", "--sha256", "SHA", "--execute", *extra) == 1
     assert "not an STN" in capsys.readouterr().err
-    received = bytes(rig.device.received)
-    assert received.replace(IDENTITY_QUERY, b"") == b"" and received.count(IDENTITY_QUERY) <= 3
+    assert bytes(rig.device.received) == IDENTITY_QUERY * 2 + SHORT_IDENTITY_QUERY
     assert rig.device.closed
 
 
@@ -450,47 +465,238 @@ def test_advice_says_to_fetch_the_file_again_if_it_fails_twice(rig, capsys):
     assert "authentication error" in err and "download it again" in err
 
 
-def signal_at_chunk(device, number, signum):
+def signal_at_chunk(device, number, *signums):
+    """Deliver signals to this process as the chunk arrives, before it is written."""
     original = device._chunk
 
     def chunk(data):
         if int.from_bytes(data[:2], "big") == number:
-            import os
-            os.kill(os.getpid(), signum)
+            for signum in signums:
+                os.kill(os.getpid(), signum)
         original(data)
 
     device._chunk = chunk
 
 
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def signal_on(device, command, signum, when=lambda: True):
+    on_command(device, command, lambda: os.kill(os.getpid(), signum) if when() else None)
+
+
+class Gone:
+    """A terminal that has gone away: every write fails."""
+
+    def write(self, text):
+        raise OSError(5, "Input/output error")
+
+    def flush(self):
+        raise OSError(5, "Input/output error")
+
+    def isatty(self):
+        return False
+
+
+def lose_terminal_at_chunk(rig, monkeypatch, number, *signums):
+    original = rig.device._chunk
+
+    def chunk(data):
+        if int.from_bytes(data[:2], "big") == number:
+            monkeypatch.setattr(s.sys, "stdout", Gone())
+            monkeypatch.setattr(s.sys, "stderr", Gone())
+            for signum in signums:
+                os.kill(os.getpid(), signum)
+        original(data)
+
+    rig.device._chunk = chunk
+
+
+STOPS = ["SIGINT", "SIGTERM", "SIGQUIT"]
+
+
+@pytest.mark.parametrize("name", STOPS)
 def test_signal_during_an_upload_is_handled_like_ctrl_c(rig, capsys, name):
     signum = getattr(signal, name)
     before = signal.getsignal(signum)
     signal_at_chunk(rig.device, 2, signum)
     assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
     err = capsys.readouterr().err
-    assert "interrupted" in err and name in err and RECOVER in err
+    assert "interrupted" in err and RECOVER in err and (name in err or name == "SIGINT")
     assert recovery_argv(err)[:4] == ["update", str(rig.path), "--port", PORT]
     assert 0x02 not in rig.device.commands and rig.device.closed
-    assert rig.device.chunk_writes <= 3 and not rig.device.firmware_valid
+    assert rig.device.chunk_writes == 2 and not rig.device.firmware_valid
     assert signal.getsignal(signum) is before
 
 
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("name", STOPS + ["SIGHUP"])
 def test_signal_before_the_upload_restarts_the_adapter_and_says_so(rig, capsys, name):
-    import os
     signum = getattr(signal, name)
-    on_command(rig.device, 0x0A, lambda: os.kill(os.getpid(), signum))
+    signal_on(rig.device, 0x0A, signum)
     assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 128 + signum
     err = capsys.readouterr().err
-    assert name in err and "Nothing was written" in err and MAYBE_IN_BOOTLOADER not in err
+    assert "interrupted" in err and "Nothing was written" in err and MAYBE_IN_BOOTLOADER not in err
     assert 0x30 not in rig.device.commands and rig.device.commands[-1] == 0x02 and rig.device.closed
+    assert rig.device.firmware_valid
+
+
+# A second signal must not cost the user the advice. `uv run` can pass a Ctrl-C on twice.
+
+@pytest.mark.parametrize("first", STOPS)
+@pytest.mark.parametrize("second", STOPS + ["SIGHUP"])
+def test_two_signals_at_once_during_an_upload_still_give_the_advice(rig, capsys, first, second):
+    signal_at_chunk(rig.device, 2, getattr(signal, first), getattr(signal, second))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
+    err = capsys.readouterr().err
+    assert "interrupted" in err and recovery_argv(err)[0] == "update"
+    assert 0x02 not in rig.device.commands and rig.device.closed
+
+
+@pytest.mark.parametrize("second", STOPS + ["SIGHUP"])
+def test_second_signal_while_the_advice_is_worked_out_still_gives_it(rig, capsys, second):
+    # Stopped before the first chunk is written, so the tool asks the bootloader whether the old
+    # firmware survived. The second signal arrives during that question.
+    signal_at_chunk(rig.device, 0, signal.SIGTERM)
+    asked = []
+    signal_on(rig.device, 0x0F, getattr(signal, second), when=lambda: bool(rig.device.images))
+    on_command(rig.device, 0x0F, lambda: asked.append(len(rig.device.images)))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
+    err = capsys.readouterr().err
+    assert asked[-1] == 1 and "SIGTERM" in err and recovery_argv(err)[0] == "update"
+    assert rig.device.chunk_writes == 0 and 0x02 not in rig.device.commands and rig.device.closed
+
+
+@pytest.mark.parametrize("second", STOPS + ["SIGHUP"])
+def test_second_signal_while_restoring_untouched_firmware_does_not_stop_the_restart(rig, capsys, second):
+    # The upload is refused, the old firmware is intact, and the tool restarts the adapter.
+    rig.device.refuse_start_upload = 0xA4
+    signal_on(rig.device, 0x30, signal.SIGINT)
+    signal_on(rig.device, 0x02, getattr(signal, second))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
+    err = capsys.readouterr().err
+    assert "existing firmware is still valid" in err and "was restarted" in err
+    assert rig.device.commands[-1] == 0x02 and rig.device.firmware_valid and rig.device.closed
+
+
+@pytest.mark.parametrize("second", STOPS + ["SIGHUP"])
+def test_second_signal_while_leaving_the_bootloader_before_the_upload_is_ignored(rig, capsys, second):
+    signal_on(rig.device, 0x0A, signal.SIGTERM)
+    signal_on(rig.device, 0x02, getattr(signal, second))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 128 + signal.SIGTERM
+    err = capsys.readouterr().err
+    assert "Nothing was written" in err and MAYBE_IN_BOOTLOADER not in err
+    assert rig.device.commands[-1] == 0x02 and 0x30 not in rig.device.commands and rig.device.closed
+
+
+@pytest.mark.parametrize("second", STOPS + ["SIGHUP"])
+def test_signal_while_a_failure_before_the_upload_is_handled_still_leaves_the_bootloader(rig, capsys, second):
+    rig.device.lose_request[0x07] = 1000
+    signal_on(rig.device, 0x02, getattr(signal, second))
+    assert rig.run("info") == 1
+    err = capsys.readouterr().err
+    assert "GetDevID" in err and MAYBE_IN_BOOTLOADER not in err
+    assert rig.device.commands[-1] == 0x02 and rig.device.closed
+
+
+# A stop after the last chunk is not a failed update.
+
+def after_the_last_chunk(rig):
+    return lambda: rig.device.chunk_writes == 4
+
+
+@pytest.mark.parametrize("signals", [("SIGTERM",), ("SIGINT", "SIGINT"), ("SIGQUIT", "SIGTERM")])
+def test_stop_after_the_last_chunk_asks_the_bootloader_and_reports_a_finished_update(rig, capsys, signals):
+    def stop():
+        if after_the_last_chunk(rig)():
+            for name in signals:
+                os.kill(os.getpid(), getattr(signal, name))
+
+    on_command(rig.device, 0x0F, stop)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 128 + getattr(signal, signals[0])
+    err = capsys.readouterr().err
+    assert "written and verified" in err and "was restarted" in err
+    assert RECOVER not in err and "did not finish" not in err
+    assert rig.device.commands[-2:] == [0x0F, 0x02] and rig.device.firmware_valid and rig.device.closed
+
+
+def test_stop_between_the_status_answer_and_the_reset_reports_a_finished_update(rig, capsys):
+    signal_on(rig.device, 0x02, signal.SIGTERM, when=after_the_last_chunk(rig))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 128 + signal.SIGTERM
+    err = capsys.readouterr().err
+    assert "written and verified" in err and "was restarted" in err and RECOVER not in err
+    assert rig.device.commands[-1] == 0x02 and rig.device.firmware_valid
+
+
+def test_stop_after_the_last_chunk_with_firmware_not_valid_gives_the_recovery_advice(rig, capsys):
+    original = rig.device._chunk
+
+    def chunk(data):
+        original(data)
+        rig.device.firmware_valid = False
+
+    rig.device._chunk = chunk
+    signal_on(rig.device, 0x0F, signal.SIGTERM, when=after_the_last_chunk(rig))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
+    err = capsys.readouterr().err
+    assert RECOVER in err and "written and verified" not in err and 0x02 not in rig.device.commands
+
+
+def test_stop_after_the_last_chunk_with_the_port_gone_gives_the_recovery_advice(rig, capsys):
+    def stop():
+        if after_the_last_chunk(rig)():
+            unplug(rig.device)
+            raise KeyboardInterrupt
+
+    on_command(rig.device, 0x0F, stop)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
+    err = capsys.readouterr().err
+    assert RECOVER in err and "written and verified" not in err
+
+
+# From StartUpload to the reset, a terminal that goes away does not stop the update (issue 60).
+
+@pytest.mark.parametrize("terminal_gone", [False, True])
+@pytest.mark.parametrize("at", [0, 2, 3])
+def test_sighup_during_an_upload_lets_it_finish_and_reset(rig, capsys, monkeypatch, terminal_gone, at):
+    before = signal.getsignal(signal.SIGHUP)
+    if terminal_gone:
+        lose_terminal_at_chunk(rig, monkeypatch, at, signal.SIGHUP, signal.SIGHUP)
+    else:
+        signal_at_chunk(rig.device, at, signal.SIGHUP, signal.SIGHUP)
+    signal_on(rig.device, 0x0F, signal.SIGHUP, when=after_the_last_chunk(rig))
+    signal_on(rig.device, 0x02, signal.SIGHUP)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    assert bytes(rig.device.images[0]) == b"\x77" * 4096 and rig.device.firmware_valid
+    assert rig.device.commands[-2:] == [0x0F, 0x02] and rig.device.closed
+    assert signal.getsignal(signal.SIGHUP) is before
+    if not terminal_gone:
+        out, err = capsys.readouterr()
+        assert "confirms the firmware is valid" in out and "interrupted" not in err
+
+
+def test_sighup_stops_the_tool_again_once_the_adapter_is_reset(rig, capsys, monkeypatch):
+    sleep = s._sleep
+
+    def waiting(seconds):
+        if seconds == 1.5:
+            os.kill(os.getpid(), signal.SIGHUP)
+        sleep(seconds)
+
+    monkeypatch.setattr(s, "_sleep", waiting)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 128 + signal.SIGHUP
+    err = capsys.readouterr().err
+    assert "written and verified" in err and "was restarted" in err and RECOVER not in err
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_sigterm_and_ctrl_c_still_stop_an_upload_after_a_sighup(rig, capsys, name):
+    signal_at_chunk(rig.device, 1, signal.SIGHUP)
+    signal_at_chunk(rig.device, 2, getattr(signal, name))
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
+    assert RECOVER in capsys.readouterr().err and rig.device.chunk_writes == 2
 
 
 def test_sighup_that_was_ignored_at_start_stays_ignored(rig, capsys):
     before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        signal_at_chunk(rig.device, 2, signal.SIGHUP)
+        signal_on(rig.device, 0x0A, signal.SIGHUP)
         assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
         assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
     finally:
@@ -499,33 +705,103 @@ def test_sighup_that_was_ignored_at_start_stays_ignored(rig, capsys):
 
 
 def test_stop_with_the_terminal_gone_still_closes_the_port(rig, monkeypatch):
-    class Gone:
-        def write(self, text):
-            raise OSError(5, "Input/output error")
-
-        def flush(self):
-            raise OSError(5, "Input/output error")
-
-    original = rig.device._chunk
-
-    def chunk(data):
-        if int.from_bytes(data[:2], "big") == 2:
-            import os
-            monkeypatch.setattr(s.sys, "stdout", Gone())
-            monkeypatch.setattr(s.sys, "stderr", Gone())
-            os.kill(os.getpid(), signal.SIGHUP)
-        original(data)
-
-    rig.device._chunk = chunk
+    lose_terminal_at_chunk(rig, monkeypatch, 2, signal.SIGTERM)
     assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 1
     assert rig.device.closed and 0x02 not in rig.device.commands
+
+
+# Output that cannot be printed is never taken for a failure of the port or of the update.
+
+@pytest.mark.parametrize("at", [0, 3])
+def test_terminal_gone_during_the_upload_does_not_change_the_result(rig, monkeypatch, at):
+    lose_terminal_at_chunk(rig, monkeypatch, at)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    assert bytes(rig.device.images[0]) == b"\x77" * 4096 and rig.device.firmware_valid
+    assert rig.device.commands[-2:] == [0x0F, 0x02] and rig.device.closed
+
+
+def test_terminal_gone_after_the_status_answer_still_resets_and_reports_success(rig, monkeypatch):
+    def lose():
+        if after_the_last_chunk(rig)():
+            monkeypatch.setattr(s.sys, "stdout", Gone())
+            monkeypatch.setattr(s.sys, "stderr", Gone())
+
+    on_command(rig.device, 0x0F, lose)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    assert rig.device.commands[-2:] == [0x0F, 0x02] and rig.device.closed
+
+
+def test_reset_is_sent_before_the_confirmation_is_printed(rig, capsys):
+    printed = []
+    on_command(rig.device, 0x02, lambda: printed.append(capsys.readouterr().out) if rig.device.images else None)
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    assert len(printed) == 1 and "confirms" not in printed[0]
+    assert "confirms the firmware is valid" in capsys.readouterr().out
+
+
+def test_terminal_gone_before_the_upload_never_starts_one(rig, monkeypatch):
+    def lose():
+        monkeypatch.setattr(s.sys, "stdout", Gone())
+        monkeypatch.setattr(s.sys, "stderr", Gone())
+
+    on_command(rig.device, 0x06, lose)
+    assert rig.run("update", "FILE") == 0
+    assert 0x30 not in rig.device.commands and rig.device.commands[-1] == 0x02 and rig.device.closed
+
+
+def test_signal_at_the_confirmation_question_stops_before_the_port_is_opened(rig, capsys, monkeypatch):
+    def asked(prompt=""):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return "flash"
+
+    monkeypatch.setattr("builtins.input", asked)
+    assert rig.run("update", "FILE", "--execute") == 128 + signal.SIGTERM
+    err = capsys.readouterr().err
+    assert "Nothing was sent" in err and "SIGTERM" in err and rig.opened == []
+
+
+def test_handlers_are_put_back_and_one_that_python_did_not_set_does_not_break_that(monkeypatch):
+    before = {name: signal.getsignal(getattr(signal, name)) for name in s.StopSignals.NAMES}
+    real = signal.signal
+    installs = []
+
+    def set_handler(signum, handler):
+        previous = real(signum, handler)
+        if signum == signal.SIGTERM and not installs:
+            installs.append(previous)
+            return None  # what Python reports for a handler installed from C
+        return previous
+
+    monkeypatch.setattr(s.signal, "signal", set_handler)
+    stops = s.StopSignals()
+    with stops.installed():
+        assert signal.getsignal(signal.SIGHUP) == stops._handle
+    monkeypatch.undo()
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    real(signal.SIGTERM, installs[0])
+    assert {name: signal.getsignal(getattr(signal, name)) for name in s.StopSignals.NAMES} == before
+
+
+def test_only_the_first_signal_raises():
+    stops = s.StopSignals()
+    with pytest.raises(s.Interrupted) as caught:
+        stops._handle(signal.SIGTERM, None)
+    assert caught.value.signum == signal.SIGTERM
+    for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT):
+        stops._handle(signum, None)
+
+    stops = s.StopSignals()
+    with stops.finishing_upload():
+        stops._handle(signal.SIGHUP, None)
+        assert not stops.stopped
+    with pytest.raises(s.Interrupted):
+        stops._handle(signal.SIGHUP, None)
 
 
 def test_ctrl_c_after_a_verified_flash_says_the_firmware_is_in_and_what_to_do(rig, capsys):
     on_command(rig.device, 0x02, lambda: interrupt() if rig.device.images else None)
     assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 130
-    out, err = capsys.readouterr()
-    assert "confirms the firmware is valid" in out
+    err = capsys.readouterr().err
     assert "written and verified" in err and "replug" in err and "info" in err
     assert RECOVER not in err and rig.device.firmware_valid and rig.device.closed
 
@@ -737,3 +1013,117 @@ def test_info_that_fails_while_reading_details_leaves_the_bootloader(rig, capsys
     err = capsys.readouterr().err
     assert "GetSerialNumber" in err and MAYBE_IN_BOOTLOADER not in err
     assert rig.device.commands[-1] == 0x02 and rig.device.closed
+
+
+def test_unconfirmed_reset_before_the_upload_is_reported_once(rig, capsys):
+    rig.device.lose_request[0x02] = 1000
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute",
+                   blob=make_file(device_ids=(0x2230,), body=b"\x77" * 64)) == 1
+    err = capsys.readouterr().err
+    assert "nothing written" in err and err.count(MAYBE_IN_BOOTLOADER) == 1
+    assert rig.run("update", "FILE") == 1
+    capsys.readouterr()
+    rig.device.lose_request.clear()
+    rig.device._restart()
+    rig.device.sleep(1.0)
+    rig.device.lose_request[0x02] = 1000
+    assert rig.run("info") == 0
+    assert capsys.readouterr().err.count(MAYBE_IN_BOOTLOADER) == 1
+
+
+# --------------------------------------------------------------------------
+# First contact with firmware that echoes, which is how an adapter starts
+
+def test_the_simulated_firmware_echoes_until_told_not_to():
+    device = FakeDevice()
+    device.write(b"STDIX\r")
+    assert bytes(device.rx).startswith(b"STDIX\rDevice:")
+    assert s.firmware_command(device, "ATE0") == "OK"
+    device.rx.clear()
+    device.write(b"STDIX\r")
+    assert bytes(device.rx).startswith(b"Device:")
+    device.write(b"ATZ\r")
+    assert device.echo
+
+
+@pytest.mark.parametrize("echo", [True, False])
+def test_info_and_a_full_update_with_and_without_echo(rig, capsys, echo):
+    rig.device.echo = echo
+    assert rig.run("info") == 0
+    out = capsys.readouterr().out
+    assert "Firmware reports:\nDevice:       OBDLink EX r2.7.1\nFirmware:     STN2232 v5.10.3\n" in out
+    rig.device.sleep(1.0)
+    rig.device.write(b"\r")
+    rig.device.echo = echo
+    rig.device.firmware_version = "5.13.1"
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    out = capsys.readouterr().out
+    assert "confirms the firmware is valid" in out
+    assert "New firmware reports:\nDevice:       OBDLink EX r2.7.1\nFirmware:     STN2232 v5.13.1\n" in out
+    assert bytes(rig.device.images[0]) == b"\x77" * 4096
+
+
+def test_what_the_firmware_is_sent_on_a_normal_run_and_in_which_order(rig):
+    assert rig.run("update", "FILE") == 0
+    lines = rig.device.lines
+    assert len(lines) == 3 and lines[0] == b"STDIX" and lines[2] == b"ATZ"
+    # The Connect packets of the first probe reach the firmware as text, and `??` ends that line.
+    probe, tail = lines[1][:-2], lines[1][-2:]
+    assert tail == b"??" and probe and probe.replace(CONNECT_FRAME, b"") == b""
+    rig.device.sleep(1.0)
+    rig.device.write(b"\r")
+    assert rig.device.lines[3:] == [b""]
+
+
+# --------------------------------------------------------------------------
+# Firmware that answers but does not know the first identity query
+
+def test_adapter_without_stdix_is_identified_through_sti(rig, capsys):
+    rig.device.knows_stdix = False
+    assert rig.run("info") == 0
+    out = capsys.readouterr().out
+    assert "Firmware reports:\nSTN2232 v5.10.3" in out and "0x2232" in out
+    assert rig.device.lines[:3] == [b"STDIX", b"STDIX", b"STI"]
+    assert rig.device.lines.count(b"ATZ") == 1
+
+
+def test_device_that_knows_neither_identity_query_is_refused(rig, capsys):
+    rig.device.knows_stdix = False
+    original = rig.device._firmware_byte
+
+    def firmware_byte(byte):
+        if byte == 0x0D and bytes(rig.device.line) == b"STI":
+            rig.device.line += b"X"  # the device takes it for a command it does not know
+        original(byte)
+
+    rig.device._firmware_byte = firmware_byte
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute", "--force") == 1
+    assert "not an STN" in capsys.readouterr().err
+    assert rig.device.lines == [b"STDIX", b"STDIX", b"STIX"] and rig.device.commands == []
+
+
+# --------------------------------------------------------------------------
+# The confirmation needs a terminal
+
+@pytest.mark.parametrize("extra", [(), ("--force",)])
+def test_unpinned_flash_without_a_terminal_is_refused_without_asking(rig, capsys, extra):
+    rig.terminal = False
+    rig.answers = ["flash"]
+    assert rig.run("update", "FILE", "--execute", *extra) == 1
+    err = capsys.readouterr().err
+    assert "--sha256" in err and "no terminal" in err and "nothing was sent" in err
+    assert rig.prompts == [] and rig.opened == []
+
+
+def test_pinned_flash_and_dry_run_need_no_terminal(rig):
+    rig.terminal = False
+    assert rig.run("update", "FILE") == 0
+    assert rig.run("update", "FILE", "--sha256", "SHA", "--execute") == 0
+    assert rig.prompts == []
+
+
+def test_sha256_is_accepted_with_surrounding_whitespace(rig):
+    rig.run("inspect", "FILE")
+    digest = hashlib.sha256(rig.path.read_bytes()).hexdigest()
+    assert rig.run("update", "FILE", "--sha256", f"  {digest}\n", "--execute") == 0
+    assert rig.prompts == []
