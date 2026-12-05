@@ -36,6 +36,10 @@
   only name a read-only service, and every entry carries provenance; keep both checks.
   Third-party data (OBDb signalsets, converted files) stays in `local/data/`; test
   fixtures are written by hand.
+- `crates/obdkit-cli`: the `obdkit` command-line tool, on the public APIs of the three
+  crates above. All logic is in its library and tested against the scripted adapter in
+  `src/fake.rs`. Every command reads, and output that can hold a VIN or a serial number goes
+  through `src/privacy.rs`; keep both.
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
 - Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`.

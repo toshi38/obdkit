@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/obdkit-defs", "crates/obdkit-diag", "crates/obdkit-stn"]
+members = ["crates/obdkit-cli", "crates/obdkit-defs", "crates/obdkit-diag", "crates/obdkit-stn"]
 
 [workspace.package]
 edition = "2021"

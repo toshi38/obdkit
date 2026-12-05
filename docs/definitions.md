@@ -301,10 +301,10 @@ Nothing in this crate has been checked against a vehicle or a real control unit.
 - No imported value has been compared with what a vehicle reports. Whether OBDb's
   definitions are right for a given vehicle is exactly what `verification` records, and
   everything imported starts as `unverified`.
-- Definitions are not connected to the driver: nothing builds a driver request from a
-  value or feeds the driver's answers to `decode`. The importer drops `freq`, `tmo` and
-  `fcm1`, which say how often to ask, how long to wait and whether a long answer needs
-  flow control.
+- This crate does not send anything. `obdkit-cli` builds driver requests from values and
+  decodes the answers (`docs/cli.md`, "Values from a definitions file"); that has run
+  against a scripted adapter only. The importer drops `freq`, `tmo` and `fcm1`, which say
+  how often to ask, how long to wait and whether a long answer needs flow control.
 
 ## Tests
 

@@ -16,6 +16,9 @@ OBDLink ST command set at 115200 baud by default.
 - `crates/obdkit-defs`: vehicle definitions as data (control units, readable values with
   scaling, trouble code text), each entry with its provenance, and an importer for OBDb
   signalsets. See `docs/definitions.md`.
+- `crates/obdkit-cli`: the `obdkit` command-line tool. It reads OBD-II and UDS data and the
+  values of a definitions file, and masks VINs and serial numbers in its output. See
+  `docs/cli.md`.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
