@@ -66,9 +66,14 @@
 //!
 //! An identifier cannot be made without the range check:
 //!
-//! ```compile_fail
+//! ```
 //! use obdkit_stn::CanId;
-//! let id = CanId(0x1234_5678);
+//! assert!(CanId::extended(0x3234_5678).is_none());
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{CanId, IdBits};
+//! let id = CanId { raw: 0x3234_5678, bits: IdBits::TwentyNine };
 //! ```
 //!
 //! # The command channel and the link are out of reach
@@ -112,7 +117,7 @@
 #[cfg(test)]
 mod tests {
     use crate::link::Link;
-    use crate::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest, Responders};
+    use crate::{Adapter, CanId, CanTarget, Error, IdBits, Protocol, ReadRequest, Responders};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
@@ -246,7 +251,8 @@ mod tests {
                 }
                 _ => {
                     if let Some(filter) = typed.strip_prefix("STFFCA") {
-                        self.answering = Some(filter[..3].to_string());
+                        let (pattern, _) = filter.split_once(',').expect("a pattern and a mask");
+                        self.answering = Some(pattern.to_string());
                     }
                     "OK".to_string()
                 }
@@ -296,25 +302,46 @@ mod tests {
         Fixed,
         Protocol,
         Timeout,
-        Header(u32),
-        Filter(u32, u32),
-        Pair(u32, u32),
+        Header(CanId),
+        Filter(CanId, u32),
+        Pair(CanId, CanId),
         Request(Vec<u8>),
     }
 
-    fn three_digits(text: &str) -> u32 {
-        assert_eq!(text.len(), 3, "`{text}` is not three digits");
+    /// An identifier as the driver writes one: three upper case hex digits for 11 bits,
+    /// eight for 29.
+    fn identifier(text: &str) -> CanId {
         assert!(
             text.bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)),
             "`{text}` is not upper case hex"
         );
-        u32::from_str_radix(text, 16).unwrap()
+        let raw = u32::from_str_radix(text, 16).unwrap();
+        match text.len() {
+            3 => CanId::new(raw),
+            8 => CanId::extended(raw),
+            _ => None,
+        }
+        .unwrap_or_else(|| panic!("`{text}` is not an identifier"))
     }
 
-    fn pair(text: &str) -> (u32, u32) {
-        let (left, right) = text.split_once(", ").expect("two values");
-        (three_digits(left), three_digits(right))
+    /// Whether the driver may transmit on `id`: an 11-bit diagnostic identifier, or a
+    /// 29-bit request from the tester at F1 to one control unit or to the functional
+    /// address. Written out here from `docs/driver.md`.
+    fn may_transmit_on(id: CanId) -> bool {
+        match id.bits() {
+            IdBits::Eleven => (0x700..=0x7FF).contains(&id.raw()),
+            IdBits::TwentyNine => {
+                let address = (id.raw() >> 8) & 0xFF;
+                id.raw() == 0x18DB_33F1
+                    || (id.raw() == 0x18DA_00F1 | address << 8
+                        && ![0xF1, 0x33, 0xFF, 0xFE].contains(&address))
+            }
+        }
+    }
+
+    fn pair(text: &str) -> (&str, &str) {
+        text.split_once(", ").expect("two values")
     }
 
     /// Classifies a command line, panicking on anything the driver has no business sending.
@@ -327,7 +354,7 @@ mod tests {
             return Sent::Fixed;
         }
         if let Some(preset) = line.strip_prefix("STP ") {
-            assert!(["33", "35", "53"].contains(&preset), "`{line}`");
+            assert!(["33", "34", "35", "36", "53"].contains(&preset), "`{line}`");
             return Sent::Protocol;
         }
         if let Some(milliseconds) = line.strip_prefix("STPTO ") {
@@ -337,15 +364,28 @@ mod tests {
             return Sent::Timeout;
         }
         if let Some(id) = line.strip_prefix("ATSH ") {
-            return Sent::Header(three_digits(id));
+            let id = identifier(id);
+            assert!(
+                may_transmit_on(id),
+                "`{line}` is not a diagnostic request identifier"
+            );
+            return Sent::Header(id);
         }
         if let Some(filter) = line.strip_prefix("STFFCA ") {
             let (pattern, mask) = pair(filter);
-            return Sent::Filter(pattern, mask);
+            let pattern = identifier(pattern);
+            let mask = identifier(mask);
+            assert_eq!(pattern.bits(), mask.bits(), "`{line}`");
+            return Sent::Filter(pattern, mask.raw());
         }
         if let Some(ids) = line.strip_prefix("STCFCPA ") {
             let (transmit, receive) = pair(ids);
-            return Sent::Pair(transmit, receive);
+            let transmit = identifier(transmit);
+            assert!(
+                may_transmit_on(transmit),
+                "`{line}` sends flow control elsewhere"
+            );
+            return Sent::Pair(transmit, identifier(receive));
         }
         assert!(
             !line.is_empty()
@@ -409,26 +449,51 @@ mod tests {
             Sent::Header(id) => Some(*id),
             _ => None,
         });
-        assert_eq!(header, Some(target.request_id().raw()), "transmit id");
+        assert_eq!(header, Some(target.request_id()), "transmit id");
         let filter = before.iter().rev().find_map(|sent| match sent {
             Sent::Filter(pattern, mask) => Some((*pattern, *mask)),
             _ => None,
         });
         let expected = match target.responders() {
-            Responders::One(response) => (response.raw(), 0x7FF),
-            Responders::ObdFunctional => (0x7E8, 0x7F8),
+            Responders::One(response) => match response.bits() {
+                IdBits::Eleven => (response, 0x7FF),
+                IdBits::TwentyNine => (response, 0x1FFF_FFFF),
+            },
+            Responders::ObdFunctional => (CanId::new(0x7E8).unwrap(), 0x7F8),
+            Responders::ObdFunctional29Bit => (CanId::extended(0x18DA_F100).unwrap(), 0x1FFF_FF00),
         };
         assert_eq!(filter, Some(expected), "receive filter");
+        let protocol = before.iter().rposition(|sent| *sent == Sent::Protocol);
+        let preset = all[protocol.expect("a protocol was selected")].clone();
+        let long = ["STP 34", "STP 36"].contains(&preset.as_str());
+        assert_eq!(
+            long,
+            target.id_bits() == IdBits::TwentyNine,
+            "a {} target went out after `{preset}`",
+            target.id_bits()
+        );
     }
 
-    fn random_target(random: &mut Random) -> CanTarget {
+    fn random_target(random: &mut Random, bits: IdBits) -> CanTarget {
         loop {
-            if random.below(4) == 0 {
-                return CanTarget::obd_functional();
-            }
-            let request = CanId::new(0x700 + random.below(0x100) as u32).unwrap();
-            let response = CanId::new(0x700 + random.below(0x100) as u32).unwrap();
-            if let Ok(target) = CanTarget::physical(request, response) {
+            let (request, response) = match bits {
+                IdBits::Eleven if random.below(4) == 0 => return CanTarget::obd_functional(),
+                IdBits::TwentyNine if random.below(4) == 0 => {
+                    return CanTarget::obd_functional_29bit()
+                }
+                IdBits::Eleven => (
+                    CanId::new(0x700 + random.below(0x100) as u32),
+                    CanId::new(0x700 + random.below(0x100) as u32),
+                ),
+                IdBits::TwentyNine => {
+                    let address = random.below(0x100) as u32;
+                    (
+                        CanId::extended(0x18DA_00F1 | address << 8),
+                        CanId::extended(0x18DA_F100 | address),
+                    )
+                }
+            };
+            if let Ok(target) = CanTarget::physical(request.unwrap(), response.unwrap()) {
                 return target;
             }
         }
@@ -454,22 +519,40 @@ mod tests {
             Protocol::HsCan500Kbps,
             Protocol::HsCan250Kbps,
             Protocol::MsCan125Kbps,
+            Protocol::HsCan500Kbps29Bit,
+            Protocol::HsCan250Kbps29Bit,
         ];
         let _ = adapter.set_protocol(Protocol::HsCan500Kbps);
-        let mut targets = [random_target(&mut random), random_target(&mut random)];
+        // Mostly targets as long as the protocol last asked for, sometimes the other kind,
+        // which the driver has to refuse.
+        let mut bits = IdBits::Eleven;
+        let other = |bits| match bits {
+            IdBits::Eleven => IdBits::TwentyNine,
+            IdBits::TwentyNine => IdBits::Eleven,
+        };
+        let mut targets = [
+            random_target(&mut random, bits),
+            random_target(&mut random, bits),
+        ];
         let mut restarted = false;
 
         for _ in 0..steps {
             let before = device.borrow().written.len();
             let step = random.below(16);
             if step == 6 {
-                targets[random.below(2) as usize] = random_target(&mut random);
+                let length = if random.below(8) == 0 {
+                    other(bits)
+                } else {
+                    bits
+                };
+                targets[random.below(2) as usize] = random_target(&mut random, length);
                 continue;
             }
             if restarted && step > 6 {
                 restarted = adapter.reinitialise().is_err();
                 if !restarted {
                     let _ = adapter.set_protocol(Protocol::HsCan500Kbps);
+                    bits = IdBits::Eleven;
                 }
                 continue;
             }
@@ -477,7 +560,14 @@ mod tests {
                 0 => adapter.identity().map(|_| ()),
                 1 => adapter.voltage().map(|_| ()),
                 2 => adapter.protocol_description().map(|_| ()),
-                3 => adapter.set_protocol(random.pick(&protocols)),
+                3 => {
+                    let protocol = random.pick(&protocols);
+                    bits = protocol.id_bits();
+                    for target in &mut targets {
+                        *target = random_target(&mut random, bits);
+                    }
+                    adapter.set_protocol(protocol)
+                }
                 4 => adapter.set_response_timeout(random.next() as u16),
                 5 => adapter.close_protocol(),
                 _ => {
@@ -570,7 +660,16 @@ mod tests {
             "STPTO 0",
             "STPTO 65536",
             "ATSH 7e0",
+            "ATSH 6F1",
+            "ATSH 7E",
             "ATSH 18DAF110",
+            "ATSH 18DAF1F1",
+            "ATSH 18DA33F1",
+            "ATSH 18DA10F2",
+            "ATSH 0CF00400",
+            "ATSH 98DA10F1",
+            "STCFCPA 18DAF110, 18DA10F1",
+            "STFFCA 7E8, 1FFFFFFF",
             "STCAF 1, F2",
             "",
         ] {
@@ -578,6 +677,14 @@ mod tests {
             assert!(outcome.is_err(), "`{bad}` passed the checker");
         }
         assert_eq!(classify("22F190"), Sent::Request(vec![0x22, 0xF1, 0x90]));
-        assert_eq!(classify("ATSH 7E0"), Sent::Header(0x7E0));
+        assert_eq!(
+            classify("ATSH 7E0"),
+            Sent::Header(CanId::new(0x7E0).unwrap())
+        );
+        assert_eq!(
+            classify("ATSH 18DA10F1"),
+            Sent::Header(CanId::extended(0x18DA_10F1).unwrap())
+        );
+        assert_eq!(classify("STP 34"), Sent::Protocol);
     }
 }

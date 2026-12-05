@@ -5,7 +5,8 @@
 
 use obdkit_stn::isotp::reassemble;
 use obdkit_stn::{
-    Adapter, CanFrame, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest, Responders,
+    Adapter, CanFrame, CanId, CanTarget, Error, Fault, IdBits, Message, Protocol, ReadRequest,
+    Responders,
 };
 use std::collections::HashSet;
 
@@ -107,19 +108,21 @@ fn only_the_first_byte_decides_and_a_positive_response_code_is_not_a_service() {
 
 // ---- identifiers and targets
 
+fn upper_case_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
+}
+
 #[test]
-fn identifiers_are_eleven_bits_and_print_as_three_upper_case_hex_digits() {
+fn identifiers_are_range_checked_and_print_as_three_or_eight_upper_case_hex_digits() {
     for raw in 0..=0x7FFu32 {
         let id = CanId::new(raw).expect("11 bits");
-        assert_eq!(id.raw(), raw);
+        assert_eq!((id.raw(), id.bits()), (raw, IdBits::Eleven));
         let text = id.to_string();
-        assert_eq!(text.len(), 3);
-        assert!(text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)));
+        assert!(text.len() == 3 && upper_case_hex(&text), "{text}");
         assert_eq!(u32::from_str_radix(&text, 16).unwrap(), raw);
     }
-    for raw in [
+    let too_long_for_11 = [
         0x800u32,
         0x801,
         0xFFF,
@@ -129,13 +132,47 @@ fn identifiers_are_eleven_bits_and_print_as_three_upper_case_hex_digits() {
         0x1FFF_FFFF,
         0x8000_07E0,
         u32::MAX,
-    ] {
+    ];
+    for raw in too_long_for_11 {
         assert!(CanId::new(raw).is_none(), "{raw:X}");
+    }
+
+    let mut random = Random(0x0BD0_1003);
+    let edges = [
+        0u32,
+        0x7E0,
+        0x7FF,
+        0x800,
+        0x18DA_10F1,
+        0x1FFF_FFFE,
+        0x1FFF_FFFF,
+    ];
+    for index in 0..20_000 {
+        let raw = match edges.get(index) {
+            Some(edge) => *edge,
+            None => random.next() as u32 & 0x1FFF_FFFF,
+        };
+        let id = CanId::extended(raw).expect("29 bits");
+        assert_eq!((id.raw(), id.bits()), (raw, IdBits::TwentyNine));
+        let text = id.to_string();
+        assert!(text.len() == 8 && upper_case_hex(&text), "{text}");
+        assert_eq!(u32::from_str_radix(&text, 16).unwrap(), raw);
+        // The same value 11 bits long is another identifier.
+        assert!(CanId::new(raw) != Some(id));
+    }
+    for raw in [
+        0x2000_0000u32,
+        0x2000_07E0,
+        0x8000_0000,
+        0x98DA_10F1,
+        u32::MAX,
+    ] {
+        assert!(CanId::extended(raw).is_none(), "{raw:X}");
     }
 }
 
 #[test]
-fn a_physical_target_is_never_built_outside_the_documented_rules() {
+fn an_11_bit_physical_target_is_never_built_outside_the_documented_rules() {
     let id = |raw| CanId::new(raw).unwrap();
     let mut accepted = 0u32;
     for request in 0..=0x7FFu32 {
@@ -150,6 +187,7 @@ fn a_physical_target_is_never_built_outside_the_documented_rules() {
                     assert!(within, "{request:03X} -> {response:03X} was accepted");
                     assert_eq!(target.request_id().raw(), request);
                     assert_eq!(target.responders(), Responders::One(id(response)));
+                    assert_eq!(target.id_bits(), IdBits::Eleven);
                     accepted += 1;
                 }
                 Err(Error::RequestRefused(_)) => {}
@@ -163,34 +201,180 @@ fn a_physical_target_is_never_built_outside_the_documented_rules() {
     }
 }
 
+/// Whether a pair of 29-bit identifiers is one control unit under ISO 15765-4 normal fixed
+/// addressing with the tester at F1, as `docs/driver.md` puts it.
+fn one_control_unit_29bit(request: u32, response: u32) -> bool {
+    let address = (request >> 8) & 0xFF;
+    request == 0x18DA_00F1 | address << 8
+        && response == 0x18DA_F100 | address
+        && ![0xF1, 0x33, 0xFF, 0xFE].contains(&address)
+}
+
 #[test]
-fn a_target_accepts_answers_from_its_own_responders_only() {
-    let id = |raw| CanId::new(raw).unwrap();
-    let functional = CanTarget::obd_functional();
-    assert_eq!(functional.request_id().raw(), 0x7DF);
-    assert_eq!(functional.responders(), Responders::ObdFunctional);
-    let engine = CanTarget::physical(id(0x7E0), id(0x7E8)).unwrap();
-    for from in (0..=0x7FFu32).chain([0x800, 0x7E8 + 0x800, 0x18DA_F110, u32::MAX]) {
-        assert_eq!(
-            functional.responders().accepts(from),
-            (0x7E8..=0x7EF).contains(&from),
-            "{from:X}"
+fn a_29_bit_physical_target_is_never_built_outside_the_documented_rules() {
+    let id = |raw| CanId::extended(raw).unwrap();
+    let mut random = Random(0x0BD0_1004);
+    let mut accepted = HashSet::new();
+    let mut check =
+        |request: u32, response: u32| match CanTarget::physical(id(request), id(response)) {
+            Ok(target) => {
+                assert!(
+                    one_control_unit_29bit(request, response),
+                    "{request:08X} -> {response:08X} was accepted"
+                );
+                assert_eq!(target.request_id(), id(request));
+                assert_eq!(target.responders(), Responders::One(id(response)));
+                assert_eq!(target.id_bits(), IdBits::TwentyNine);
+                accepted.insert((request, response));
+            }
+            Err(Error::RequestRefused(_)) => {}
+            Err(other) => panic!("{request:08X} -> {response:08X}: {other:?}"),
+        };
+    for address in 0..=0xFFu32 {
+        let (request, response) = (0x18DA_00F1 | address << 8, 0x18DA_F100 | address);
+        check(request, response);
+        // The pair the other way round, and each identifier with one bit changed.
+        check(response, request);
+        for bit in 0..29 {
+            check(request ^ 1 << bit, response);
+            check(request, response ^ 1 << bit);
+            check(request ^ 1 << bit, response ^ 1 << bit);
+        }
+        // Another unit's answer does not go with this unit's request.
+        check(request, 0x18DA_F100 | random.below(0x100) as u32);
+    }
+    for _ in 0..200_000 {
+        check(
+            random.next() as u32 & 0x1FFF_FFFF,
+            random.next() as u32 & 0x1FFF_FFFF,
         );
-        assert_eq!(engine.responders().accepts(from), from == 0x7E8, "{from:X}");
+    }
+    // The functional address, J1939 traffic and 11-bit values written 29 bits long.
+    for (request, response) in [
+        (0x18DB_33F1, 0x18DA_F110),
+        (0x18DA_33F1, 0x18DA_F133),
+        (0x0CF0_0400, 0x0CF0_0401),
+        (0x18EA_FFF9, 0x18EC_FF00),
+        (0x0000_07E0, 0x0000_07E8),
+        (0x18DA_10F0, 0x18DA_F010),
+        (0x1CDA_10F1, 0x1CDA_F110),
+        (0x19DA_10F1, 0x19DA_F110),
+    ] {
+        check(request, response);
+        assert!(!one_control_unit_29bit(request, response));
+    }
+    assert_eq!(
+        accepted.len(),
+        252,
+        "one target for each address that is one control unit"
+    );
+}
+
+#[test]
+fn identifiers_of_different_lengths_never_make_a_target() {
+    let mut random = Random(0x0BD0_1005);
+    let mixed = [
+        (0x7E0u32, 0x18DA_F110u32),
+        (0x7E0, 0x7E8),
+        (0x0F1, 0x18DA_F110),
+        (0x7DF, 0x18DA_F100),
+    ];
+    for (short, long) in mixed {
+        let (short, long) = (CanId::new(short).unwrap(), CanId::extended(long).unwrap());
+        assert!(matches!(
+            CanTarget::physical(short, long),
+            Err(Error::RequestRefused(_))
+        ));
+        assert!(matches!(
+            CanTarget::physical(long, short),
+            Err(Error::RequestRefused(_))
+        ));
+    }
+    for _ in 0..20_000 {
+        let short = CanId::new(random.below(0x800) as u32).unwrap();
+        let address = random.below(0x100) as u32;
+        let request = CanId::extended(0x18DA_00F1 | address << 8).unwrap();
+        let response = CanId::extended(0x18DA_F100 | address).unwrap();
+        assert!(CanTarget::physical(short, response).is_err());
+        assert!(CanTarget::physical(request, short).is_err());
     }
 }
 
 #[test]
-fn the_protocol_presets_are_the_three_iso_15765_eleven_bit_ones() {
-    let presets: Vec<u8> = [
+fn a_target_accepts_answers_from_its_own_responders_only() {
+    let short = |raw| CanId::new(raw).unwrap();
+    let long = |raw| CanId::extended(raw).unwrap();
+    let functional = CanTarget::obd_functional();
+    assert_eq!(functional.request_id(), short(0x7DF));
+    assert_eq!(functional.responders(), Responders::ObdFunctional);
+    let functional_29bit = CanTarget::obd_functional_29bit();
+    assert_eq!(functional_29bit.request_id(), long(0x18DB_33F1));
+    assert_eq!(
+        functional_29bit.responders(),
+        Responders::ObdFunctional29Bit
+    );
+    let engine = CanTarget::physical(short(0x7E0), short(0x7E8)).unwrap();
+    let engine_29bit = CanTarget::physical(long(0x18DA_10F1), long(0x18DA_F110)).unwrap();
+
+    for raw in 0..=0x7FFu32 {
+        let from = short(raw);
+        assert_eq!(
+            functional.responders().accepts(from),
+            (0x7E8..=0x7EF).contains(&raw),
+            "{raw:03X}"
+        );
+        assert_eq!(engine.responders().accepts(from), raw == 0x7E8, "{raw:03X}");
+        assert!(!functional_29bit.responders().accepts(from), "{raw:03X}");
+        assert!(!engine_29bit.responders().accepts(from), "{raw:03X}");
+        // The same value 29 bits long is another identifier.
+        assert!(!functional.responders().accepts(long(raw)), "{raw:08X}");
+        assert!(!engine.responders().accepts(long(raw)), "{raw:08X}");
+    }
+    let mut random = Random(0x0BD0_1006);
+    for index in 0..200_000u32 {
+        let raw = if index < 0x200 {
+            0x18DA_F080 + index
+        } else {
+            random.next() as u32 & 0x1FFF_FFFF
+        };
+        let from = long(raw);
+        assert_eq!(
+            functional_29bit.responders().accepts(from),
+            (0x18DA_F100..=0x18DA_F1FF).contains(&raw),
+            "{raw:08X}"
+        );
+        assert_eq!(
+            engine_29bit.responders().accepts(from),
+            raw == 0x18DA_F110,
+            "{raw:08X}"
+        );
+        assert!(!functional.responders().accepts(from), "{raw:08X}");
+        assert!(!engine.responders().accepts(from), "{raw:08X}");
+    }
+}
+
+#[test]
+fn the_protocol_presets_are_the_five_iso_15765_ones() {
+    let presets: Vec<(u8, IdBits)> = [
         Protocol::HsCan500Kbps,
         Protocol::HsCan250Kbps,
         Protocol::MsCan125Kbps,
+        Protocol::HsCan500Kbps29Bit,
+        Protocol::HsCan250Kbps29Bit,
     ]
     .iter()
-    .map(|protocol| protocol.preset())
+    .map(|protocol| (protocol.preset(), protocol.id_bits()))
     .collect();
-    assert_eq!(presets, [33, 35, 53]);
+    assert_eq!(
+        presets,
+        [
+            (33, IdBits::Eleven),
+            (35, IdBits::Eleven),
+            (53, IdBits::Eleven),
+            (34, IdBits::TwentyNine),
+            (36, IdBits::TwentyNine),
+        ]
+    );
 }
 
 // ---- the public surface
@@ -212,13 +396,18 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/adapter.rs")),
         [
             "new",
+            "extended",
             "raw",
+            "bits",
             "accepts",
             "physical",
             "obd_functional",
+            "obd_functional_29bit",
+            "id_bits",
             "request_id",
             "responders",
             "preset",
+            "id_bits",
             "open",
             "reinitialise",
             "identity",
@@ -277,6 +466,7 @@ fn the_signatures_that_carry_requests_take_the_checked_types() {
         Adapter::can_request;
     let _: fn(CanId, CanId) -> Result<CanTarget, Error> = CanTarget::physical;
     let _: fn(u32) -> Option<CanId> = CanId::new;
+    let _: fn(u32) -> Option<CanId> = CanId::extended;
     let _: fn(&mut Adapter, Protocol) -> Result<(), Error> = Adapter::set_protocol;
     let _: fn(&mut Adapter, u16) -> Result<(), Error> = Adapter::set_response_timeout;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::close_protocol;
@@ -414,23 +604,35 @@ fn fault_messages_are_matched_whole_and_in_upper_case_only() {
 fn frame_lines_of_any_content_parse_to_a_valid_frame_or_an_error() {
     let alphabet: &[u8] = b"0123456789ABCDEFabcdef  \t<>?GZ:.\r\n";
     let mut random = Random(0x0BD0_2001);
-    let mut parsed = 0;
-    for _ in 0..200_000 {
-        let length = random.below(26);
+    let mut parsed = [0, 0];
+    for round in 0..400_000 {
+        let bits = [IdBits::Eleven, IdBits::TwentyNine][round % 2];
+        let length = random.below(30);
+        // Every other line is hex digits and spaces only, so that many of them parse.
+        let letters = if round % 4 < 2 {
+            alphabet
+        } else {
+            &alphabet[..24]
+        };
         let line: String = (0..length)
-            .map(|_| alphabet[random.below(alphabet.len())] as char)
+            .map(|_| letters[random.below(letters.len())] as char)
             .collect();
-        match CanFrame::parse_line(&line) {
+        match CanFrame::parse_line(&line, bits) {
             Ok(frame) => {
-                parsed += 1;
-                assert!(frame.id <= 0x7FF, "{line:?}");
+                parsed[round % 2] += 1;
+                assert_eq!(frame.bits, bits, "{line:?}");
+                let highest = match bits {
+                    IdBits::Eleven => 0x7FF,
+                    IdBits::TwentyNine => 0x1FFF_FFFF,
+                };
+                assert!(frame.id <= highest, "{line:?}");
                 assert!((1..=8).contains(&frame.data.len()), "{line:?}");
                 let compact: String = line
                     .chars()
                     .filter(|c| !c.is_ascii_whitespace())
                     .collect::<String>()
                     .to_uppercase();
-                let printed: String = std::iter::once(format!("{:03X}", frame.id))
+                let printed: String = std::iter::once(bits.format_id(frame.id))
                     .chain(frame.data.iter().map(|byte| format!("{byte:02X}")))
                     .collect();
                 assert_eq!(printed, compact, "{line:?}");
@@ -439,13 +641,37 @@ fn frame_lines_of_any_content_parse_to_a_valid_frame_or_an_error() {
             Err(other) => panic!("{line:?}: {other:?}"),
         }
     }
-    assert!(parsed > 100, "only {parsed} lines parsed");
+    assert!(
+        parsed[0] > 100 && parsed[1] > 100,
+        "{parsed:?} lines parsed"
+    );
     for line in ["7E8\u{e9}06", "７E806", "7E8 06 \u{0}", "\u{7ff}"] {
-        assert!(CanFrame::parse_line(line).is_err(), "{line:?}");
+        assert!(
+            CanFrame::parse_line(line, IdBits::Eleven).is_err(),
+            "{line:?}"
+        );
+        assert!(
+            CanFrame::parse_line(line, IdBits::TwentyNine).is_err(),
+            "{line:?}"
+        );
     }
+    // A line of one identifier length is never read as the other.
+    assert!(CanFrame::parse_line("18DAF110064100BE3FA813", IdBits::Eleven).is_err());
+    assert!(CanFrame::parse_line("7E8064100BE3FA813", IdBits::TwentyNine).is_err());
+    assert!(CanFrame::parse_line("98DAF1100641", IdBits::TwentyNine).is_err());
 }
 
 // ---- reassembly
+
+/// A frame from `id`: 29 bits long if the value does not fit 11 bits.
+fn frame_from(id: u32, data: Vec<u8>) -> CanFrame {
+    let bits = if id > 0x7FF {
+        IdBits::TwentyNine
+    } else {
+        IdBits::Eleven
+    };
+    CanFrame { bits, id, data }
+}
 
 /// The frames that carry `payload` from `id`, cut up as ISO 15765-2 describes.
 fn segment(id: u32, payload: &[u8], padding: Option<u8>) -> Vec<CanFrame> {
@@ -453,7 +679,7 @@ fn segment(id: u32, payload: &[u8], padding: Option<u8>) -> Vec<CanFrame> {
         if let Some(filler) = padding {
             data.resize(8, filler);
         }
-        CanFrame { id, data }
+        frame_from(id, data)
     };
     if payload.len() <= 7 {
         let mut data = vec![payload.len() as u8];
@@ -462,7 +688,7 @@ fn segment(id: u32, payload: &[u8], padding: Option<u8>) -> Vec<CanFrame> {
     }
     let mut data = vec![0x10 | (payload.len() >> 8) as u8, payload.len() as u8];
     data.extend_from_slice(&payload[..6]);
-    let mut frames = vec![CanFrame { id, data }];
+    let mut frames = vec![frame_from(id, data)];
     for (index, chunk) in payload[6..].chunks(7).enumerate() {
         let mut data = vec![0x20 | ((index + 1) % 16) as u8];
         data.extend_from_slice(chunk);
@@ -503,7 +729,7 @@ fn interleaved_answers_from_several_control_units_come_back_whole() {
         let mut expected: Vec<(u32, Vec<Vec<u8>>)> = Vec::new();
         let mut senders = Vec::new();
         for sender in 0..1 + random.below(4) {
-            let id = 0x7E8 + sender as u32;
+            let id = [0x7E8, 0x18DA_F110][round % 2] + sender as u32;
             let payloads: Vec<Vec<u8>> = (0..1 + random.below(3))
                 .map(|_| random_payload(&mut random))
                 .collect();
@@ -585,6 +811,7 @@ fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
                     data[0] = 0x10;
                 }
                 CanFrame {
+                    bits: [IdBits::Eleven, IdBits::TwentyNine][random.below(2)],
                     id: [0x7E8, 0x7E9, 0x7EA, 0x000, 0x7FF, 0x800, u32::MAX][random.below(7)],
                     data,
                 }
@@ -607,6 +834,7 @@ fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
 #[test]
 fn the_frame_type_and_length_limits_hold_at_their_edges() {
     let frame = |data: &[u8]| CanFrame {
+        bits: IdBits::Eleven,
         id: 0x7E8,
         data: data.to_vec(),
     };
