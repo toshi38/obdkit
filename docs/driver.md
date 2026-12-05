@@ -103,17 +103,27 @@ channel refuses any command without a letter or digit in it, and any command con
 control character.
 
 **Resynchronising.** A character arriving while a command runs interrupts it. Before the
-first command, and after a timeout, the channel sends a single space (which interrupts a
-running command and is ignored at the start of an idle line) and then `ATI`, and checks
-the answer. A late reply to the timed-out command can arrive first, so after a wrong answer
-the driver waits for the line to go quiet and asks again, three attempts in all. Once echo
-is off, a good answer is confirmed by asking a second time: the banner of an adapter that
-has just restarted reads the same as the answer, but a restarted adapter echoes the
-question. An adapter found streaming (left in a monitoring mode) is stopped by the space.
+first command, after a timeout, and whenever input arrives unprompted (including bytes that
+follow a prompt in the same read), the channel waits for the line to go quiet, sends a
+single space (which interrupts a running command and is ignored at the start of an idle
+line) and then `ATI`, and checks the answer. A late reply to an earlier command can arrive
+first, so after a wrong answer the driver waits for a full quiet period and asks again,
+three attempts in all. An adapter found streaming (left in a monitoring mode) is stopped
+by the space.
 
-A request is never sent straight after a resynchronisation. If the line turns out not to
-be idle when a request is about to go out, the request is refused and the target is set up
-afresh for the next one.
+Once echo is off, a good identity answer is confirmed by asking a second time: the banner
+of an adapter that has just restarted reads the same as the answer, but a restarted adapter
+echoes the question. This narrows the window without closing it, since the adapter could
+restart between the two questions. What keeps a request off the bus in that case is the
+next rule.
+
+**No request on a setup made before a resynchronisation.** The channel counts its
+resynchronisations. The target setup is trusted only while that count is unchanged since
+the setup was completed, so a resynchronisation during any command, or in the middle of
+the setup itself, makes the driver set the target up again (three attempts, then an
+error). If the line turns out not to be idle at the moment the request is about to be
+written, the request is refused. So the first command after any resynchronisation is a
+setup command, never a request, and a restarted adapter gives itself away by echoing it.
 
 **Adapter restarts.** If the adapter loses power briefly, or wakes from sleep, it restarts
 with its default settings and prints a banner unprompted. The stored protocol preset

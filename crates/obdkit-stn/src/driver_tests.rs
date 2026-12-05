@@ -118,7 +118,7 @@ fn init_refuses_anything_that_is_not_a_well_behaved_stn_adapter() {
     let cases: [(&str, Prepare); 8] = [
         ("no ST commands", |sim| sim.is_stn = false),
         ("firmware is not STN", |sim| {
-            sim.firmware_id = "ELM327 v2.1".into()
+            sim.firmware_id = "ACME v2.1".into()
         }),
         ("no banner", |sim| {
             sim.overrides.push(("ATWS".into(), vec!["OK".into()]))
@@ -671,13 +671,119 @@ fn reinitialising_forgets_the_protocol_and_the_target() {
     adapter
         .can_request(&engine_target(), &read(&[0x01, 0x00]))
         .unwrap();
+    let from = mark(&link);
     adapter.reinitialise().unwrap();
+    assert_eq!(sent(&link, from), INIT);
     let from = mark(&link);
     assert!(matches!(
         adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
         Err(Error::RequestRefused(_))
     ));
     assert_eq!(mark(&link), from);
+}
+
+#[test]
+fn reinitialising_restores_the_default_response_timeout() {
+    let (link, mut adapter) = vehicle();
+    adapter.set_response_timeout(1500).unwrap();
+    adapter.reinitialise().unwrap();
+    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    // Within the allowance a 1500 ms response timeout gives, beyond the default one.
+    link.0.borrow_mut().reply_delay = std::time::Duration::from_millis(2500);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+        Err(Error::Timeout { .. })
+    ));
+}
+
+#[test]
+fn a_request_is_not_sent_when_something_arrives_after_the_last_setup_command() {
+    let (link, mut adapter) = vehicle();
+    link.0.borrow_mut().noise_after =
+        Some(("STCFCPA7E0,7E8".into(), b"7E8 03 41 0C 00\r\r>".to_vec()));
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+        Err(Error::UnexpectedReply { .. })
+    ));
+    assert_eq!(link.0.borrow().count("0100"), 0);
+    assert!(link.0.borrow().transmitted.is_empty());
+
+    let from = mark(&link);
+    assert_eq!(
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+}
+
+#[test]
+fn a_resynchronisation_during_another_command_makes_the_next_request_set_up_again() {
+    let (link, mut adapter) = vehicle();
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().inject(b"noise\r\r>");
+    assert_eq!(adapter.voltage().unwrap(), 12.6);
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+}
+
+#[test]
+fn a_resynchronisation_in_the_middle_of_the_setup_starts_the_setup_again() {
+    let (link, mut adapter) = vehicle();
+    link.0.borrow_mut().noise_after = Some(("ATSH7E0".into(), b"noise\r\r>".to_vec()));
+    let from = mark(&link);
+    assert_eq!(
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap()
+            .len(),
+        1
+    );
+    let commands = sent(&link, from);
+    // The identifier set before the resynchronisation is not relied on: it is set again,
+    // and the whole setup follows it without interruption before the request goes out.
+    let last_setup = commands
+        .iter()
+        .rposition(|line| line == "ATSH 7E0")
+        .unwrap();
+    assert_eq!(
+        commands.iter().filter(|line| *line == "ATSH 7E0").count(),
+        2
+    );
+    assert_eq!(
+        commands[last_setup..],
+        [
+            "ATSH 7E0",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7E8, 7FF",
+            "STCFCPA 7E0, 7E8",
+            "0100"
+        ]
+    );
+}
+
+#[test]
+fn an_adapter_that_will_not_stay_idle_during_setup_is_given_up_on() {
+    let (link, mut adapter) = vehicle();
+    link.0.borrow_mut().noise_after_every = Some(("ATSH7E0".into(), b"noise\r\r>".to_vec()));
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+        Err(Error::UnexpectedReply { .. })
+    ));
+    assert_eq!(link.0.borrow().count("0100"), 0);
+    assert_eq!(link.0.borrow().count("ATSH"), 3);
 }
 
 #[test]
@@ -873,8 +979,11 @@ fn a_failed_reinitialisation_leaves_the_adapter_refusing_everything() {
     link.0
         .borrow_mut()
         .overrides
-        .push(("STI".into(), vec!["ELM327 v2.1".into()]));
-    assert!(adapter.reinitialise().is_err());
+        .push(("STI".into(), vec!["ACME v2.1".into()]));
+    assert!(matches!(
+        adapter.reinitialise(),
+        Err(Error::UnexpectedReply { .. })
+    ));
     link.0.borrow_mut().overrides.clear();
     let from = mark(&link);
     assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
