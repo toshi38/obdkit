@@ -1,0 +1,104 @@
+{
+  "format": "obdkit-definitions",
+  "version": 1,
+  "title": "Example electric vehicle",
+  "sources": {
+    "handbook": {
+      "name": "Example workshop handbook",
+      "reference": "https://example.org/handbook",
+      "licence": "CC0-1.0",
+      "retrieved": "2026-01-15"
+    },
+    "bench": {
+      "name": "Readings taken with obdkit",
+      "reference": "local/captures",
+      "licence": "MIT",
+      "retrieved": "2026-02-01",
+      "note": "Identifiers confirmed against the answers of a real control unit."
+    }
+  },
+  "control_units": [
+    {
+      "id": "battery",
+      "name": "Battery management",
+      "protocol": "iso15765-can-11bit",
+      "bit_rate": 500000,
+      "request_id": "7E5",
+      "response_id": "7ED",
+      "provenance": { "source": "bench", "verification": "observed-on-vehicle" }
+    },
+    {
+      "id": "charger",
+      "name": "On-board charger",
+      "protocol": "iso15765-can-11bit",
+      "bit_rate": null,
+      "request_id": "744",
+      "response_id": null,
+      "provenance": {
+        "source": "handbook",
+        "verification": "unverified",
+        "note": "The handbook does not give the answering identifier."
+      }
+    }
+  ],
+  "values": [
+    {
+      "id": "PACK_VOLTAGE",
+      "name": "Battery pack voltage",
+      "control_unit": "battery",
+      "request": { "service": "22", "identifier": "1E3B" },
+      "bits": { "offset": 0, "length": 16 },
+      "interpretation": { "kind": "scaled", "div": 4, "unit": "volts", "min": 0, "max": 500 },
+      "provenance": { "source": "bench", "verification": "observed-on-vehicle" }
+    },
+    {
+      "id": "PACK_CURRENT",
+      "name": "Battery pack current",
+      "description": "Positive while charging.",
+      "control_unit": "battery",
+      "request": { "service": "22", "identifier": "1E3D" },
+      "model_years": { "from": 2017 },
+      "bits": { "offset": 0, "length": 16, "signed": true, "byte_order": "little" },
+      "interpretation": {
+        "kind": "scaled",
+        "mul": 5,
+        "div": 100,
+        "add": -2,
+        "unit": "amps",
+        "min": -1500,
+        "max": 1500,
+        "not_available_at_or_above": 1500
+      },
+      "provenance": { "source": "handbook", "verification": "unverified" }
+    },
+    {
+      "id": "CHARGE_STATE",
+      "name": "Charging state",
+      "control_unit": "charger",
+      "request": { "service": "21", "identifier": "04" },
+      "bits": { "offset": 12, "length": 4 },
+      "interpretation": {
+        "kind": "enumeration",
+        "labels": {
+          "0": { "label": "IDLE" },
+          "1": { "label": "CHARGING", "description": "Current is flowing into the pack" },
+          "2": { "label": "FAULT" }
+        }
+      },
+      "provenance": { "source": "handbook", "verification": "unverified" }
+    }
+  ],
+  "trouble_codes": [
+    {
+      "code": "P0A80",
+      "text": "Replace hybrid battery pack",
+      "provenance": { "source": "handbook", "verification": "unverified" }
+    },
+    {
+      "code": "U0111",
+      "text": "Lost communication with the battery energy control module",
+      "control_unit": "charger",
+      "provenance": { "source": "handbook", "verification": "unverified" }
+    }
+  ]
+}

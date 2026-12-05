@@ -29,6 +29,10 @@
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
   diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
   (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules).
+- `crates/obdkit-defs`: vehicle definitions as data, and the OBDb importer. A definition can
+  only name a read-only service, and every entry carries provenance; keep both checks.
+  Third-party data (OBDb signalsets, converted files) stays in `local/data/`; test
+  fixtures are written by hand.
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
 - Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`.
