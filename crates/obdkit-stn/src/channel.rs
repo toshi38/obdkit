@@ -55,6 +55,9 @@ pub(crate) struct Channel {
     tail: Vec<u8>,
     /// Whether the reply to the most recent command began with an echo of it.
     last_echoed: bool,
+    /// Whether bytes followed the prompt of the most recent reply in the same read.
+    trailing_input: bool,
+    resynchronisations: u64,
 }
 
 impl Channel {
@@ -68,6 +71,8 @@ impl Channel {
             restart_seen: false,
             tail: Vec::new(),
             last_echoed: false,
+            trailing_input: false,
+            resynchronisations: 0,
         }
     }
 
@@ -145,10 +150,17 @@ impl Channel {
         self.last_echoed
     }
 
+    /// How many times the adapter has had to be resynchronised. A caller that set the
+    /// adapter up for something compares this before relying on that setup.
+    pub(crate) fn resynchronisations(&self) -> u64 {
+        self.resynchronisations
+    }
+
     fn send(&mut self, command: &str, timeout: Duration) -> Result<Vec<String>> {
         self.in_sync = false;
         let lines = self.exchange(command, timeout)?;
-        self.in_sync = true;
+        // Anything that came after the prompt was not asked for: resynchronise next time.
+        self.in_sync = !self.trailing_input;
         Ok(lines)
     }
 
@@ -156,15 +168,17 @@ impl Channel {
     /// still identifies itself.
     fn resync(&mut self) -> Result<()> {
         self.in_sync = false;
-        // A space interrupts a running command and is ignored at the start of an idle line.
+        self.resynchronisations += 1;
         // If the adapter is streaming (left in a monitoring mode, say) the line never goes
-        // quiet by itself, and the space is what stops it.
+        // quiet by itself. Only that case is let through: the space below is what stops it.
         match self.settle() {
             Err(Error::UnexpectedReply { .. }) => {}
             other => {
                 other?;
             }
         }
+        self.check_restart()?;
+        // A space interrupts a running command and is ignored at the start of an idle line.
         self.link.write_all(b" ")?;
         let quiet_until = Instant::now() + QUIET;
         while Instant::now() < quiet_until {
@@ -187,25 +201,28 @@ impl Channel {
     }
 
     /// Asks the adapter to identify itself. A late reply to an earlier command can arrive
-    /// first, so a wrong answer is retried once the line has gone quiet again.
+    /// first, so after a wrong answer the line is left to go quiet before asking again.
     ///
     /// With echo off, one good answer is not enough: the banner of an adapter that has just
     /// restarted looks exactly like it. The question is asked again, and a restarted
-    /// adapter gives itself away by echoing it.
+    /// adapter gives itself away by echoing it. This narrows the window without closing
+    /// it: a restart between the two questions can still pass. What keeps a request off
+    /// the bus in that case is that no request is ever the first command after a
+    /// resynchronisation, and the command that is first comes back echoed.
     fn identify(&mut self) -> Result<()> {
         let mut last = Vec::new();
         for _ in 0..IDENTIFY_ATTEMPTS {
             last = self.exchange("ATI", IDENTIFY_TIMEOUT)?;
-            if is_identity(&last) {
+            if is_identity(&last) && !self.trailing_input {
                 if !self.echo_off {
                     return Ok(());
                 }
                 last = self.exchange("ATI", IDENTIFY_TIMEOUT)?;
-                if is_identity(&last) {
+                if is_identity(&last) && !self.trailing_input {
                     return Ok(());
                 }
             }
-            self.settle()?;
+            self.wait_for_quiet()?;
         }
         Err(Error::UnexpectedReply {
             command: "ATI".into(),
@@ -241,10 +258,18 @@ impl Channel {
             self.check_restart()?;
             return Ok(false);
         }
+        self.wait_for_quiet()?;
+        Ok(true)
+    }
+
+    /// Reads and drops input until nothing has arrived for the quiet period. Fails if the
+    /// adapter restarted, or if it is still sending when the limit is reached.
+    fn wait_for_quiet(&mut self) -> Result<()> {
         let give_up = Instant::now() + SETTLE_LIMIT;
         let mut quiet_until = Instant::now() + QUIET;
         while Instant::now() < quiet_until {
             if Instant::now() >= give_up {
+                self.check_restart()?;
                 return Err(Error::UnexpectedReply {
                     command: "(between commands)".into(),
                     reply: "the adapter keeps sending without being asked".into(),
@@ -254,13 +279,13 @@ impl Channel {
                 quiet_until = Instant::now() + QUIET;
             }
         }
-        self.check_restart()?;
-        Ok(true)
+        self.check_restart()
     }
 
     fn read_to_prompt(&mut self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
         let mut reply = Vec::new();
+        self.trailing_input = false;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -271,6 +296,7 @@ impl Channel {
             let chunk = self.pull((deadline - now).min(READ_SLICE))?;
             if let Some(prompt) = chunk.iter().position(|&byte| byte == b'>') {
                 reply.extend_from_slice(&chunk[..prompt]);
+                self.trailing_input = prompt + 1 < chunk.len();
                 return Ok(reply);
             }
             reply.extend_from_slice(&chunk);
@@ -434,13 +460,201 @@ mod tests {
     #[test]
     fn invalid_commands_are_not_sent() {
         let (link, mut channel) = channel(Sim::new());
+        let before = link.0.borrow().written.len();
         for bad in ["", "  ", ",", "ATI\r", "AT\nI"] {
             assert!(matches!(
                 channel.command(bad, SECOND),
                 Err(Error::InvalidCommand(_))
             ));
+            assert!(matches!(
+                channel.command_if_idle(bad, SECOND),
+                Err(Error::InvalidCommand(_))
+            ));
         }
         assert!(log(&link).is_empty());
+        assert_eq!(link.0.borrow().written.len(), before);
+    }
+
+    fn written(link: &SimLink) -> usize {
+        link.0.borrow().written.len()
+    }
+
+    #[test]
+    fn a_request_is_refused_after_a_timeout_forced_a_resynchronisation() {
+        let mut sim = Sim::new();
+        sim.hang_on = Some("0100".into());
+        let (link, mut channel) = channel(sim);
+        assert!(matches!(
+            channel.command_if_idle("0100", Duration::from_millis(40)),
+            Err(Error::Timeout { .. })
+        ));
+        link.0.borrow_mut().hang_on = None;
+        let before = channel.resynchronisations();
+        assert!(matches!(
+            channel.command_if_idle("22F190", SECOND),
+            Err(Error::UnexpectedReply { .. })
+        ));
+        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(channel.resynchronisations(), before + 1);
+        assert_eq!(channel.command_if_idle("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.resynchronisations(), before + 1);
+    }
+
+    #[test]
+    fn the_identity_answer_must_be_right_both_times_once_echo_is_off() {
+        // First answer good, second not: not believed, and asked again from the start.
+        let (link, mut channel) = channel(Sim::new());
+        link.0.borrow_mut().inject(b"noise\r\r>");
+        link.0.borrow_mut().ati_answers =
+            [vec!["ELM327 v1.4b".to_string()], vec!["OK".to_string()]].into();
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(log(&link), [" ATI", "ATI", "ATI", "ATI", "ATRV"]);
+    }
+
+    #[test]
+    fn a_device_that_never_identifies_is_asked_a_fixed_number_of_times() {
+        let mut sim = Sim::new();
+        sim.overrides.push(("ATI".into(), vec!["OK".into()]));
+        let link = SimLink::new(sim);
+        let mut channel = Channel::new(Box::new(link.clone()));
+        assert!(matches!(
+            channel.command("ATRV", SECOND),
+            Err(Error::UnexpectedReply { .. })
+        ));
+        assert_eq!(link.0.borrow().count("ATI"), 3);
+        assert_eq!(link.0.borrow().count("ATRV"), 0);
+    }
+
+    #[test]
+    fn a_stray_line_during_the_identity_check_does_not_leave_an_answer_in_flight() {
+        // The adapter answers slowly and a stray line follows its first identity answer.
+        // The second question then reads the stray line. Asking again without waiting for
+        // quiet would leave the driver one answer behind, and the leftover identity answer
+        // would later be taken for a restart banner.
+        let (link, mut channel) = channel(Sim::new());
+        {
+            let mut sim = link.0.borrow_mut();
+            sim.inject(b"noise\r\r>");
+            sim.reply_delay = Duration::from_millis(30);
+            sim.read_chunk = 15;
+            sim.noise_after = Some(("ATI".into(), b"STRAY\r\r>".to_vec()));
+        }
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(
+            channel.command("STDI", SECOND).unwrap(),
+            ["OBDLink EX r2.7.1"]
+        );
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.resynchronisations(), 2, "only the two at the start");
+    }
+
+    #[test]
+    fn an_identity_answer_with_something_after_its_prompt_is_not_accepted() {
+        let mut sim = Sim::new();
+        sim.read_chunk = 512;
+        let (link, mut channel) = channel(sim);
+        link.0.borrow_mut().inject(b"noise\r\r>");
+        link.0.borrow_mut().noise_after = Some(("ATI".into(), b"EXTRA\r\r>".to_vec()));
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        // The first answer came with something after it, so the question was asked again,
+        // and then once more to confirm.
+        assert_eq!(log(&link), [" ATI", "ATI", "ATI", "ATRV"]);
+    }
+
+    #[test]
+    fn nothing_is_written_once_a_banner_is_pending_even_after_a_timeout() {
+        for banner in [
+            &b"\r\rLV RESET\r\rELM327 v1.4b\r\r>"[..],
+            b"\r\rELM327 v1.4b\r\r>",
+            b"\r\rLV RESET\r\r>",
+        ] {
+            for read_chunk in [1, 3, 512] {
+                let mut sim = Sim::new();
+                sim.hang_on = Some("0100".into());
+                sim.read_chunk = read_chunk;
+                let (link, mut channel) = channel(sim);
+                assert!(matches!(
+                    channel.command("0100", Duration::from_millis(30)),
+                    Err(Error::Timeout { .. })
+                ));
+                link.0.borrow_mut().reboot(banner);
+                let before = written(&link);
+                assert!(matches!(
+                    channel.command("ATRV", SECOND),
+                    Err(Error::AdapterReset)
+                ));
+                assert_eq!(written(&link), before, "chunk {read_chunk}, {banner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_when_a_banner_arrives_between_commands_in_small_pieces() {
+        for banner in [&b"\r\rELM327 v1.4b\r\r>"[..], b"\r\rLV RESET\r\r>"] {
+            let mut sim = Sim::new();
+            sim.read_chunk = 1;
+            let (link, mut channel) = channel(sim);
+            assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+            link.0.borrow_mut().reboot(banner);
+            let before = written(&link);
+            assert!(matches!(
+                channel.command("ATRV", SECOND),
+                Err(Error::AdapterReset)
+            ));
+            assert_eq!(written(&link), before, "{banner:?}");
+        }
+    }
+
+    #[test]
+    fn a_banner_in_a_stream_that_never_stops_is_reported_as_a_restart_and_nothing_is_written() {
+        let (link, mut channel) = channel(Sim::new());
+        link.0.borrow_mut().babble_text = Some(b"ELM327 ".to_vec());
+        let before = written(&link);
+        assert!(matches!(
+            channel.command("ATRV", SECOND),
+            Err(Error::AdapterReset)
+        ));
+        assert_eq!(written(&link), before);
+    }
+
+    #[test]
+    fn input_right_after_a_prompt_forces_a_resynchronisation_before_the_next_command() {
+        let mut sim = Sim::new();
+        sim.read_chunk = 512;
+        sim.noise_after = Some(("ATRV".into(), b"HELLO\r\r>".to_vec()));
+        let (link, mut channel) = channel(sim);
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        let before = channel.resynchronisations();
+        assert!(matches!(
+            channel.command_if_idle("22F190", SECOND),
+            Err(Error::UnexpectedReply { .. })
+        ));
+        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(channel.resynchronisations(), before + 1);
+    }
+
+    #[test]
+    fn a_command_that_failed_because_the_line_was_busy_is_followed_by_a_resynchronisation() {
+        let (link, mut channel) = channel(Sim::new());
+        link.0.borrow_mut().babble = true;
+        assert!(channel.command("ATRV", SECOND).is_err());
+        link.0.borrow_mut().babble = false;
+        link.0.borrow_mut().log.clear();
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(log(&link).last().unwrap(), "ATRV");
+        assert!(log(&link).len() > 1, "a resynchronisation came first");
+    }
+
+    #[test]
+    fn stream_data_still_arriving_after_the_stop_is_not_taken_for_an_answer() {
+        let mut sim = Sim::new();
+        sim.monitoring = true;
+        sim.monitoring_residue = b"7E8 03 41 0C 00\r7E8 03 41 0D 00\r".to_vec();
+        let link = SimLink::new(sim);
+        let mut channel = Channel::new(Box::new(link.clone()));
+        channel.begin_initialisation().unwrap();
+        assert_eq!(link.0.borrow().count("ATI"), 1);
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
     }
 
     #[test]

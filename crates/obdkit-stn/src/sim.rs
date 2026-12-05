@@ -54,7 +54,8 @@ pub struct Sim {
     last_command: Option<String>,
     line: Vec<u8>,
     out: VecDeque<u8>,
-    available_at: Option<Instant>,
+    /// Output that is still on its way: each piece becomes readable at its own time.
+    in_flight: VecDeque<(Instant, Vec<u8>)>,
     busy: bool,
     /// The protocol preset kept in the adapter's non-volatile memory.
     stored_protocol: Option<u8>,
@@ -71,6 +72,9 @@ pub struct Sim {
     pub restart_after: Option<String>,
     /// The adapter sends without pause and without being asked.
     pub babble: bool,
+    /// The same, repeating this text.
+    pub babble_text: Option<Vec<u8>>,
+    babble_at: usize,
     /// The adapter was left monitoring: it streams until any character interrupts it.
     pub monitoring: bool,
     /// The next command line is lost (the adapter is still starting up) and these bytes
@@ -78,6 +82,17 @@ pub struct Sim {
     pub lose_next_command_and_print: Option<Vec<u8>>,
     /// Programmable default restored by a reset: whether commands are echoed.
     pub default_echo: bool,
+    /// Every byte written to the adapter, exactly as sent.
+    pub written: Vec<u8>,
+    /// After answering this command the adapter prints these bytes unprompted, once.
+    pub noise_after: Option<(String, Vec<u8>)>,
+    /// The same, every time the command is answered.
+    pub noise_after_every: Option<(String, Vec<u8>)>,
+    /// Successive answers to `ATI`, used up one per question, before the real answer.
+    pub ati_answers: VecDeque<Vec<String>>,
+    /// Stream data still in flight when monitoring is interrupted: it arrives after the
+    /// `STOPPED` prompt.
+    pub monitoring_residue: Vec<u8>,
     /// Control units on the bus, or `None` when the adapter is not plugged into a vehicle.
     pub bus: Option<Vec<Ecu>>,
     /// Frames from other traffic on the bus, present during every request.
@@ -131,7 +146,7 @@ impl Sim {
             last_command: None,
             line: Vec::new(),
             out: VecDeque::new(),
-            available_at: None,
+            in_flight: VecDeque::new(),
             busy: false,
             stored_protocol: None,
             transmitted: Vec::new(),
@@ -140,9 +155,16 @@ impl Sim {
             restart_on: None,
             restart_after: None,
             babble: false,
+            babble_text: None,
+            babble_at: 0,
             monitoring: false,
             lose_next_command_and_print: None,
             default_echo: true,
+            written: Vec::new(),
+            noise_after: None,
+            noise_after_every: None,
+            ati_answers: VecDeque::new(),
+            monitoring_residue: Vec::new(),
             bus: None,
             chatter: Vec::new(),
             log: Vec::new(),
@@ -190,12 +212,28 @@ impl Sim {
         self.line.clear();
         self.last_command = None;
         self.out.clear();
+        self.in_flight.clear();
     }
 
     fn emit(&mut self, bytes: &[u8]) {
-        self.out.extend(bytes);
-        if !self.reply_delay.is_zero() {
-            self.available_at = Some(Instant::now() + self.reply_delay);
+        if self.reply_delay.is_zero() && self.in_flight.is_empty() {
+            self.out.extend(bytes);
+        } else {
+            // Each piece of output takes the delay from when it was produced, and pieces
+            // arrive in the order they were produced.
+            self.in_flight
+                .push_back((Instant::now() + self.reply_delay, bytes.to_vec()));
+        }
+    }
+
+    fn land(&mut self) {
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|(at, _)| Instant::now() >= *at)
+        {
+            let (_, bytes) = self.in_flight.pop_front().unwrap();
+            self.out.extend(bytes);
         }
     }
 
@@ -219,7 +257,10 @@ impl Sim {
             self.monitoring = false;
             self.interrupted += 1;
             self.out.clear();
+            self.in_flight.clear();
             self.emit(b"STOPPED\r\r>");
+            let residue = std::mem::take(&mut self.monitoring_residue);
+            self.emit(&residue);
             return;
         }
         if self.busy {
@@ -264,14 +305,33 @@ impl Sim {
             self.reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
             return;
         }
-        let overridden = self
-            .overrides
-            .iter()
-            .find(|(name, _)| *name == compact)
-            .map(|(_, lines)| lines.clone());
+        let scripted = if compact == "ATI" {
+            self.ati_answers.pop_front()
+        } else {
+            None
+        };
+        let overridden = scripted.or_else(|| {
+            self.overrides
+                .iter()
+                .find(|(name, _)| *name == compact)
+                .map(|(_, lines)| lines.clone())
+        });
         let echoed = self.echo;
         let lines = overridden.unwrap_or_else(|| self.execute(&compact));
         self.reply(echoed, &typed, &lines);
+        if self
+            .noise_after
+            .as_ref()
+            .is_some_and(|(name, _)| *name == compact)
+        {
+            let (_, noise) = self.noise_after.take().unwrap();
+            self.emit(&noise);
+        }
+        if let Some((name, noise)) = self.noise_after_every.clone() {
+            if name == compact {
+                self.emit(&noise);
+            }
+        }
         if self.restart_after.as_deref() == Some(compact.as_str()) {
             self.restart_after = None;
             self.restore_defaults();
@@ -562,6 +622,7 @@ impl SimLink {
 impl Link for SimLink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut sim = self.0.borrow_mut();
+        sim.written.extend_from_slice(bytes);
         for &byte in bytes {
             sim.receive(byte);
         }
@@ -570,16 +631,21 @@ impl Link for SimLink {
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         let mut sim = self.0.borrow_mut();
+        if let Some(text) = sim.babble_text.clone() {
+            buf[0] = text[sim.babble_at % text.len()];
+            sim.babble_at += 1;
+            return Ok(1);
+        }
         if sim.babble || sim.monitoring {
             buf[0] = b'!';
             return Ok(1);
         }
-        let held = sim.available_at.is_some_and(|at| Instant::now() < at);
+        sim.land();
         let stalled = sim.stall_after == Some(0);
         if stalled {
             sim.stall_after = None;
         }
-        if sim.out.is_empty() || held || stalled {
+        if sim.out.is_empty() || stalled {
             std::thread::sleep(timeout.min(Duration::from_millis(1)));
             return Ok(0);
         }

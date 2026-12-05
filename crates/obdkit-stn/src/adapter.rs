@@ -15,6 +15,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_SLACK: Duration = Duration::from_secs(2);
 /// The adapter's power-on response timeout in milliseconds.
 const DEFAULT_RESPONSE_TIMEOUT_MS: u16 = 102;
+/// How many times a target setup is started before giving up on an adapter that keeps
+/// needing to be resynchronised.
+const SETUP_ATTEMPTS: usize = 3;
 /// 11-bit diagnostic identifiers lie in this range.
 const DIAGNOSTIC_IDS: std::ops::RangeInclusive<u32> = 0x700..=0x7FF;
 const OBD_FUNCTIONAL_REQUEST: u32 = 0x7DF;
@@ -155,7 +158,10 @@ pub struct Adapter {
     /// False after the adapter restarted, until it has been initialised again.
     ready: bool,
     protocol: Option<Protocol>,
-    configured: Option<CanTarget>,
+    /// The target the adapter is set up for, and how many resynchronisations the channel
+    /// had seen when that setup was completed. The setup is trusted only while that count
+    /// is unchanged.
+    configured: Option<(CanTarget, u64)>,
     response_timeout_ms: u16,
 }
 
@@ -308,14 +314,24 @@ impl Adapter {
         target: &CanTarget,
         request: &ReadRequest,
     ) -> Result<Vec<Message>> {
-        if self.prepare()? {
-            // The line was not idle: do not rely on a setup made before that.
+        self.prepare()?;
+        // A resynchronisation, here or during any earlier command, means the adapter may not
+        // be set up as it was left. The setup must also complete without one.
+        let mut attempts = 0;
+        while self.configured != Some((*target, self.channel.resynchronisations())) {
             self.configured = None;
-        }
-        if self.configured != Some(*target) {
-            self.configured = None;
+            if attempts == SETUP_ATTEMPTS {
+                return Err(Error::UnexpectedReply {
+                    command: format!("setup for {}", target.request),
+                    reply: "the adapter would not stay idle while being set up".into(),
+                });
+            }
+            attempts += 1;
+            let before = self.channel.resynchronisations();
             self.configure(target)?;
-            self.configured = Some(*target);
+            if self.channel.resynchronisations() == before {
+                self.configured = Some((*target, before));
+            }
         }
 
         let command: String = request
