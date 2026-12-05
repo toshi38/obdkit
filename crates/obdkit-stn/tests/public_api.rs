@@ -909,7 +909,8 @@ fn a_damaged_multi_frame_answer_is_an_error_never_a_shorter_message() {
 fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
     let mut random = Random(0x0BD0_3003);
     let mut complete = 0;
-    for _ in 0..100_000 {
+    let mut long_complete = 0;
+    for round in 0..100_000 {
         let frames: Vec<CanFrame> = (0..random.below(12))
             .map(|_| {
                 let length = random.below(11);
@@ -929,8 +930,31 @@ fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
                 }
             })
             .collect();
+        // In every fourth round a whole long answer from a sender of its own runs through
+        // the arbitrary frames, so that long messages complete among them.
+        let long = (round % 4 == 0).then(|| {
+            let length = 8 + random.below(120);
+            random.bytes(length)
+        });
+        let frames = match &long {
+            Some(payload) => {
+                let padding = [None, Some(0x55)][random.below(2)];
+                let whole = segment(0x7EB, payload, padding);
+                interleave(&mut random, vec![whole, frames])
+            }
+            None => frames,
+        };
         let carried: usize = frames.iter().map(|frame| frame.data.len()).sum();
         if let Ok(messages) = reassemble(&frames) {
+            // The long answer comes back once, whole and unchanged, and nothing else is
+            // attributed to its sender.
+            let from_long: Vec<&Vec<u8>> = messages
+                .iter()
+                .filter(|message| message.id == 0x7EB)
+                .map(|message| &message.data)
+                .collect();
+            assert_eq!(from_long, long.iter().collect::<Vec<_>>(), "{frames:02X?}");
+            long_complete += from_long.len();
             // Frames are never passed over: only no frames at all make no messages, and
             // no flow control frame is among frames that were accepted.
             assert_eq!(messages.is_empty(), frames.is_empty(), "{frames:02X?}");
@@ -948,6 +972,10 @@ fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
         }
     }
     assert!(complete > 400, "only {complete} messages completed");
+    assert!(
+        long_complete > 1000,
+        "only {long_complete} long messages completed"
+    );
 }
 
 #[test]

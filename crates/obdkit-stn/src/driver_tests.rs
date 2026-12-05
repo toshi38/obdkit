@@ -485,6 +485,86 @@ fn an_adapter_that_does_not_print_the_length_digit_gives_errors_not_data() {
 }
 
 #[test]
+fn an_adapter_that_leaves_padding_off_the_line_gives_errors_that_name_the_mismatch() {
+    // The frame has 8 data bytes and the line carries the 7 that are not padding.
+    let (_, mut adapter) = vehicle_with(|sim| sim.omit_padding = true);
+    match adapter.can_request(&engine_target(), &read(&[0x01, 0x00])) {
+        Err(Error::Reassembly(text)) => assert_eq!(
+            text,
+            "`7E88064100BE3FA813`: the length digit says 8 data bytes but the line carries 7: \
+             characters were lost, or the adapter leaves bytes off the line"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // A shorter answer, and the functional target.
+    match adapter.can_request(&engine_target(), &read(&[0x3E, 0x00])) {
+        Err(Error::Reassembly(text)) => assert!(
+            text.contains(
+                "`7E88027E00`: the length digit says 8 data bytes but the line carries 3"
+            ),
+            "{text}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+    let (_, mut adapter) = vehicle_29bit_with(|sim| sim.omit_padding = true);
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+}
+
+#[test]
+fn a_fault_the_adapter_reports_comes_before_anything_else_in_the_reply() {
+    let (link, mut adapter) = vehicle();
+    let request = read(&[0x01, 0x00]);
+    let frame = "7E88064100BE3FA81355";
+    for (lines, expected) in [
+        // A line that cannot be read, then the adapter's own account of why.
+        (&["7E88064100BE", "BUFFER FULL"][..], Fault::BufferFull),
+        (&["GARBAGE", "CAN ERROR"], Fault::CanError),
+        (&["7E883000000000000000", "<RX ERROR"], Fault::RxError),
+        // A frame from outside the target, then a fault.
+        (&["7B08064100BE3FA81355", "BUFFER FULL"], Fault::BufferFull),
+        (&["NO DATA", frame, "BUS BUSY"], Fault::BusBusy),
+        (
+            &[frame, "7E88064100BE <DATA ERROR"],
+            Fault::ResponseChecksum,
+        ),
+    ] {
+        let mut sim = link.0.borrow_mut();
+        sim.overrides.clear();
+        sim.overrides.push((
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+        drop(sim);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Fault { fault, command }) => {
+                assert_eq!((fault, command.as_str()), (expected, "0100"), "{lines:?}")
+            }
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // A restart reported after an unreadable line stops everything, as it does alone.
+    for lines in [&["GARBAGE", "LV RESET"][..], &["GARBAGE", "SEARCHING..."]] {
+        let (link, mut adapter) = vehicle();
+        link.0.borrow_mut().overrides.push((
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &request),
+            Err(Error::AdapterReset)
+        ));
+        assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
+    }
+}
+
+#[test]
 fn only_the_adapters_no_data_message_alone_means_no_answer() {
     let (link, mut adapter) = vehicle();
     let answer_with = |link: &SimLink, lines: &[&str]| {

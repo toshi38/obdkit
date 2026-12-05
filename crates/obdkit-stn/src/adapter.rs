@@ -187,12 +187,14 @@ impl CanTarget {
         }
         if OBD_RESPONSES.contains(&request.raw()) {
             return Err(Error::RequestRefused(format!(
-                "{request} is an OBD response identifier (7E8 to 7EF): control units                  transmit on it, a tester does not"
+                "{request} is an OBD response identifier (7E8 to 7EF): control units \
+                 transmit on it, a tester does not"
             )));
         }
         if OBD_REQUESTS.contains(&response.raw()) {
             return Err(Error::RequestRefused(format!(
-                "{response} is an OBD request identifier (7E0 to 7E7), which no control                  unit answers on"
+                "{response} is an OBD request identifier (7E0 to 7E7), which no control \
+                 unit answers on"
             )));
         }
         if OBD_REQUESTS.contains(&request.raw())
@@ -641,18 +643,27 @@ impl Adapter {
                 reply: "nothing before the prompt".into(),
             });
         }
+        // What the adapter itself says went wrong comes before anything read from the
+        // other lines, wherever in the reply it stands.
+        let fault_in = |line: &String| {
+            Fault::from_line(line)
+                .or_else(|| Fault::from_line_suffix(line))
+                .filter(|fault| *fault != Fault::NoData)
+        };
+        if lines.iter().any(|line| line.starts_with("SEARCHING")) {
+            // The adapter is hunting for a protocol, so it is not set up as this driver
+            // left it.
+            self.ready = false;
+            return Err(Error::AdapterReset);
+        }
+        if let Some(fault) = lines.iter().find_map(fault_in) {
+            return Err(self.fault(&command, fault));
+        }
         let mut no_data = false;
         let mut frames = Vec::new();
         for line in &lines {
-            match Fault::from_line(line).or_else(|| Fault::from_line_suffix(line)) {
-                Some(Fault::NoData) => no_data = true,
-                Some(fault) => return Err(self.fault(&command, fault)),
-                None if line.starts_with("SEARCHING") => {
-                    // The adapter is hunting for a protocol, so it is not set up as this
-                    // driver left it.
-                    self.ready = false;
-                    return Err(Error::AdapterReset);
-                }
+            match Fault::from_line(line) {
+                Some(_) => no_data = true,
                 None => {
                     let frame = CanFrame::parse_line(line, target.id_bits())?;
                     let sender = match frame.bits {
@@ -922,10 +933,17 @@ mod tests {
             Err(Error::RequestRefused(why)) => why,
             other => panic!("{request:03X} -> {response:03X}: {other:?}"),
         };
-        assert!(why(0x7E8, 0x7E0).contains("7E8 is an OBD response identifier"));
-        assert!(why(0x744, 0x7E3).contains("7E3 is an OBD request identifier"));
-        assert!(why(0x7E0, 0x7E9).contains("answers to 7E0 come from 7E8, not 7E9"));
-        assert!(why(0x744, 0x7E9).contains("7E9 answers requests on 7E1, not 744"));
+        assert_eq!(
+            why(0x7E8, 0x7E0),
+            "7E8 is an OBD response identifier (7E8 to 7EF): control units transmit on it, \
+             a tester does not"
+        );
+        assert_eq!(
+            why(0x744, 0x7E3),
+            "7E3 is an OBD request identifier (7E0 to 7E7), which no control unit answers on"
+        );
+        assert_eq!(why(0x7E0, 0x7E9), "answers to 7E0 come from 7E8, not 7E9");
+        assert_eq!(why(0x744, 0x7E9), "7E9 answers requests on 7E1, not 744");
     }
 
     #[test]

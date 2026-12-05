@@ -142,15 +142,38 @@ where it should end, so the driver has the adapter print the data length code of
 frame (`ATD1`). The manual: "Turn printing of CAN DLC on or off. The DLC will be printed
 between the CAN ID and data bytes, but only if the headers are on (ATH1)." A line is
 read as the identifier, one length digit, and data bytes, and it is a frame only if the
-digit is 1 to 8 and exactly that many whole bytes follow. A line that lost characters
-between the adapter and the host is then an error. Without the digit it could pass as a
-shorter frame, and where the lost bytes were covered by padding, as a complete answer with
-other data. A line printed without the digit is an error as well, so an adapter that did
-not apply the setting gives errors, not data. The manual does not say how many characters
-the length takes or show such a line: one digit is this driver's reading, and the same
-as the ELM327 the command comes from. What is left: a line damaged in two places that
-happens to shorten the data by as many bytes as it lowers the digit, and changed (not
-lost) characters, which nothing on a serial line without a checksum can show.
+digit is 1 to 8 and exactly that many whole bytes follow. The manual does not say how
+many characters the length takes or show such a line: one digit is this driver's reading,
+and the same as the ELM327 the command comes from.
+
+What the digit catches: a line that lost characters from its data bytes between the
+adapter and the host, with the identifier and the digit left as they were and the loss
+inside the one line. That is always an error. Without the digit such a line could pass
+as a shorter frame, and where the lost bytes were covered by padding, as a complete
+answer with other data. A whole line printed without the digit is always an error too
+(half a byte is left over), so an adapter that did not apply the setting gives errors,
+not data.
+
+What it does not catch. Each of these still reads as whole frames and returns data that
+no control unit sent:
+
+- One run of lost characters that takes the length digit, when the digit that moves into
+  its place counts the bytes left. `7E88064603010A0B0C55` (the answer
+  `46 03 01 0A 0B 0C`) without `8064` is `7E8603010A0B0C55`, which reads as the answer
+  `01 0A 0B`.
+- The same in the last line of a long answer: `7E882727E25555555555`, the eighth frame
+  of a 50 byte answer, without `82` is `7E8727E25555555555`, and the answer comes back
+  whole with its last two bytes wrong.
+- One run that spans two lines: the end of one, the carriage return and the start of the
+  next. `7E88064100BE3FA81355` followed by `7E98064100981880115A`, without the 21
+  characters in the middle, is `7E88064100981880115A`: the answer of 7E9 under the
+  identifier 7E8, and one answer fewer.
+- A line damaged in more than one place so that the data shrinks by as many bytes as the
+  digit drops.
+- Characters that were changed and not lost, which nothing on a serial line without a
+  checksum can show.
+
+The first three are pinned by tests named `known_limitation_...` in `src/isotp.rs`.
 
 **Per-target setup.** For each new target the driver sends, in this order: the transmit
 identifier (`ATSH`), normal addressing (`STCAF 0`), clear all filters (`STFAC`), clear the
@@ -193,7 +216,7 @@ simulated adapter and is not confirmed on a real bus.
   identifier.
 - *Received frames.* With headers on, spaces off and the length digit on, the driver
   expects each frame as the identifier in eight hex digits, the length digit and the data
-  bytes, for example `18DAF1107064100BE3FA813`. The manual shows 29-bit identifiers as
+  bytes, for example `18DAF1108064100BE3FA81355`. The manual shows 29-bit identifiers as
   four bytes wherever it writes one, but has no example of a received 29-bit ISO 15765
   line, so this format is the least certain point.
 - *Line parsing.* The selected protocol decides how a line is cut: three identifier digits
@@ -276,14 +299,22 @@ message is an error that says what was received:
 - A reply with nothing before the prompt (`Error::UnexpectedReply`). The adapter is not
   documented to answer a request that way. It is what a prompt belonging to something
   else looks like, with the real reply still to come.
-- `NO DATA` together with any other line, frames included (`Error::UnexpectedReply`,
-  with all the lines). The data is not returned.
+- `NO DATA` together with frames or with another `NO DATA` (`Error::UnexpectedReply`,
+  with all the lines). The data is not returned. `NO DATA` together with a fault message
+  is that fault (`Error::Fault`), and together with a line that is not a frame it is the
+  error for that line (`Error::Reassembly`).
 - A flow control frame, alone or among other frames (`Error::Reassembly`, with the
   frame). A control unit sends one in answer to the first frame of a long request, and
   every request this driver sends is a single frame.
 
 So a list of messages is empty only after `NO DATA`, and never because frames were
 passed over.
+
+**The adapter's own fault message comes first.** A reply is searched for fault messages,
+on lines of their own or appended to a frame line, before any line is read as a frame.
+A reply of a line that cannot be read followed by `BUFFER FULL` is reported as the
+fault, which says why the line is damaged, not as the damaged line. The same holds for a
+restart reported anywhere in the reply.
 
 **Messages are returned, not interpreted.** `can_request` returns every complete message
 the adapter received before it stopped listening, in the order they were completed, each
@@ -371,7 +402,11 @@ seconds in silence, would produce a timeout, not a short answer.
 Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
 
 - Initialisation, identity, voltage and protocol description (`obdkit-adapter info`),
-  with every setting but the length digit: `ATD1` has not been sent to the adapter.
+  with every setting but the length digit.
+- The length digit setting, typed by hand after `ATWS`, `ATE0`, `ATL0`, `ATS0` and
+  `ATH1`: `ATD1`, `ATD0` and `ATD1` again are each answered `OK`. The driver's own
+  initialisation with `ATD1` in it has not been run against the adapter, and no frame
+  line has been seen with the digit on.
 - Protocol selection, the setup for the OBD functional target, and a request ending in the
   adapter's CAN error (`obdkit-adapter probe`).
 - The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
@@ -389,6 +424,22 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
 
+**The first thing to check on a bus: what a frame line looks like with the length digit
+on.** The driver reads no answer at all unless the digit equals the number of data bytes
+printed on the line. The manual's one example of a received line with headers on (the
+batch command example `STP 33|ATAT 0|ATH 1|ATSH 7E0|0100 1`) prints
+`7E8 06 41 00 BE 1F A8 13`: seven data bytes and no eighth, for a frame that legislated
+OBD requires to be eight bytes long. Its text on automatic formatting (`ATCAF1`, which
+the driver selects) lists "Omit padding bytes from responses", and also says that headers
+on override much of that formatting. If the adapter prints the frame's data length code
+(8) and leaves the padding off the line, every single frame answer with fewer than seven
+bytes of payload is refused with `Error::Reassembly`, "the length digit says 8 data bytes but the
+line carries 7: characters were lost, or the adapter leaves bytes off the line". That is
+safe, since nothing is returned, but the driver would then read almost nothing from a
+vehicle, and the check would have to compare the digit with something else. The
+simulated adapter has a setting that prints lines this way, and a test shows the driver's
+result is that error. Which of the two a real adapter does is not known.
+
 Run only against the simulated adapter, and still to be confirmed on a vehicle:
 
 - For 29-bit identifiers, everything beyond the adapter accepting the commands: the
@@ -399,10 +450,11 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 - Everything about answers: the format of received frame lines, which frames the filters
   let through, the adapter's flow control frames, and multi-frame answers. These follow the
   adapter manual.
-- The length digit. That the adapter answers `OK` to `ATD1`, and that it then prints one
-  digit with the data length code between the identifier and the data bytes with spaces
-  off, for 11-bit and 29-bit identifiers, is from the manual and has not been seen on the
-  adapter or on a bus. If the format differs, every answer is an error, not wrong data.
+- The length digit on frame lines. That the adapter prints one digit with the data length
+  code between the identifier and the data bytes with spaces off, for 11-bit and 29-bit
+  identifiers, and that the digit equals the number of bytes printed, is from the manual
+  and has not been seen on a bus. See the paragraph above. If the format differs, every
+  answer is an error, not wrong data.
 - Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next
   to other lines, and flow control frames from a control unit are errors. Whether a real
   adapter ever prints any of these has not been seen.
