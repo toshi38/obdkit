@@ -31,3 +31,16 @@
   written from the vendor documentation and share no code with what they test.
 - Docs say which behaviour has run on real hardware or a vehicle and which has only run
   against a simulator. Keep those status sections true.
+
+## Tracking work
+
+- Work that could or will be done lives in GitHub issues on `toshi38/obdkit`, not in files
+  in the repo. Check the open issues before starting something.
+- Create an issue whenever something is left out of a change, a review finding is deferred,
+  an assumption still needs checking on hardware or a vehicle, or an idea comes up that is
+  worth keeping. Say what is known and what is open, and use the labels (`driver`, `stack`,
+  `bench`, `flasher`, `safety`).
+- Issues are public. The rules of the repo split apply to them: nothing personal, no
+  vehicle identification numbers or serial numbers, no factory-derived data.
+- Reference the issue in the pull request that addresses it (`Closes #N`) and close issues
+  when their scope has shipped. New findings get new issues.
