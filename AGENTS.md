@@ -13,3 +13,8 @@
   (`.gitleaks.toml`). The hook also refuses any staged file under `local/`.
 - Enable the hook once per clone: `git config core.hooksPath .githooks` (needs `gitleaks`
   installed).
+
+## Changes
+
+- Every change lands through a pull request, so CI (tests and gitleaks) runs before it
+  reaches `main`. Open pull requests ready for review, not as drafts.
