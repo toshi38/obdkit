@@ -174,14 +174,26 @@ fn identifiers_are_range_checked_and_print_as_three_or_eight_upper_case_hex_digi
 #[test]
 fn an_11_bit_physical_target_is_never_built_outside_the_documented_rules() {
     let id = |raw| CanId::new(raw).unwrap();
+    // The rules as `docs/driver.md` puts them, written out. The OBD control units: each of
+    // 7E0 to 7E7 is a request identifier answered on the identifier 8 above it.
+    let obd_pairs = [
+        (0x7E0u32, 0x7E8u32),
+        (0x7E1, 0x7E9),
+        (0x7E2, 0x7EA),
+        (0x7E3, 0x7EB),
+        (0x7E4, 0x7EC),
+        (0x7E5, 0x7ED),
+        (0x7E6, 0x7EE),
+        (0x7E7, 0x7EF),
+    ];
+    // The manufacturer specific identifiers: 700 to 7FF without the functional address 7DF
+    // and without the OBD identifiers 7E0 to 7EF.
+    let manufacturer = |raw: u32| (0x700..=0x7DE).contains(&raw) || (0x7F0..=0x7FF).contains(&raw);
     let mut accepted = 0u32;
     for request in 0..=0x7FFu32 {
         for response in 0..=0x7FFu32 {
-            let within = (0x700..=0x7FF).contains(&request)
-                && (0x700..=0x7FF).contains(&response)
-                && request != 0x7DF
-                && response != 0x7DF
-                && request != response;
+            let within = obd_pairs.contains(&(request, response))
+                || (manufacturer(request) && manufacturer(response) && request != response);
             match CanTarget::physical(id(request), id(response)) {
                 Ok(target) => {
                     assert!(within, "{request:03X} -> {response:03X} was accepted");
@@ -190,14 +202,53 @@ fn an_11_bit_physical_target_is_never_built_outside_the_documented_rules() {
                     assert_eq!(target.id_bits(), IdBits::Eleven);
                     accepted += 1;
                 }
-                Err(Error::RequestRefused(_)) => {}
+                Err(Error::RequestRefused(_)) => {
+                    assert!(!within, "{request:03X} -> {response:03X} was refused")
+                }
                 Err(other) => panic!("{request:03X} -> {response:03X}: {other:?}"),
             }
         }
     }
-    assert!(accepted > 0);
+    // 239 manufacturer specific identifiers, each with the 238 others, and the 8 OBD pairs.
+    assert_eq!(accepted, 239 * 238 + 8);
     for (request, response) in [(0x7E0, 0x7E8), (0x7E1, 0x7E9), (0x744, 0x7AE)] {
         assert!(CanTarget::physical(id(request), id(response)).is_ok());
+    }
+}
+
+#[test]
+fn the_adapter_is_never_pointed_at_an_obd_response_identifier_to_transmit_on() {
+    let id = |raw| CanId::new(raw).unwrap();
+    // No physical target transmits on 7E8 to 7EF, whatever it is paired with, 11-bit or
+    // 29-bit, and no functional target does.
+    for request in 0x7E8..=0x7EFu32 {
+        for response in 0..=0x7FFu32 {
+            assert!(
+                matches!(
+                    CanTarget::physical(id(request), id(response)),
+                    Err(Error::RequestRefused(_))
+                ),
+                "{request:03X} -> {response:03X}"
+            );
+        }
+        let long = CanId::extended(request).unwrap();
+        assert!(CanTarget::physical(long, CanId::extended(request - 8).unwrap()).is_err());
+        assert!(CanTarget::physical(id(request), long).is_err());
+        assert_ne!(CanTarget::obd_functional().request_id(), id(request));
+    }
+    // The engine pair with the two arguments the wrong way round.
+    match CanTarget::physical(id(0x7E8), id(0x7E0)) {
+        Err(Error::RequestRefused(why)) => assert!(why.contains("7E8"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // Nor is anything expected to answer on a request identifier of the OBD block.
+    for response in 0x7E0..=0x7E7u32 {
+        for request in 0..=0x7FFu32 {
+            assert!(
+                CanTarget::physical(id(request), id(response)).is_err(),
+                "{request:03X} -> {response:03X}"
+            );
+        }
     }
 }
 
@@ -663,7 +714,9 @@ fn frame_lines_of_any_content_parse_to_a_valid_frame_or_an_error() {
                     .filter(|c| !c.is_ascii_whitespace())
                     .collect::<String>()
                     .to_uppercase();
-                let printed: String = std::iter::once(bits.format_id(frame.id))
+                // The identifier, the length digit, then exactly that many data bytes.
+                let printed: String = [bits.format_id(frame.id), frame.data.len().to_string()]
+                    .into_iter()
                     .chain(frame.data.iter().map(|byte| format!("{byte:02X}")))
                     .collect();
                 assert_eq!(printed, compact, "{line:?}");
@@ -687,9 +740,37 @@ fn frame_lines_of_any_content_parse_to_a_valid_frame_or_an_error() {
         );
     }
     // A line of one identifier length is never read as the other.
-    assert!(CanFrame::parse_line("18DAF110064100BE3FA813", IdBits::Eleven).is_err());
-    assert!(CanFrame::parse_line("7E8064100BE3FA813", IdBits::TwentyNine).is_err());
-    assert!(CanFrame::parse_line("98DAF1100641", IdBits::TwentyNine).is_err());
+    assert!(CanFrame::parse_line("18DAF1107064100BE3FA813", IdBits::TwentyNine).is_ok());
+    assert!(CanFrame::parse_line("18DAF1107064100BE3FA813", IdBits::Eleven).is_err());
+    assert!(CanFrame::parse_line("7E87064100BE3FA813", IdBits::Eleven).is_ok());
+    assert!(CanFrame::parse_line("7E87064100BE3FA813", IdBits::TwentyNine).is_err());
+    assert!(CanFrame::parse_line("98DAF11020641", IdBits::TwentyNine).is_err());
+}
+
+#[test]
+fn a_frame_line_is_read_only_when_its_length_digit_matches_its_data_bytes() {
+    for (id, bits) in [("7E8", IdBits::Eleven), ("18DAF110", IdBits::TwentyNine)] {
+        for count in 0..=9usize {
+            let data = "5A".repeat(count);
+            // Without the digit, as the adapter prints the line with the digit off.
+            assert!(
+                CanFrame::parse_line(&format!("{id}{data}"), bits).is_err(),
+                "{id} {data}"
+            );
+            for digit in 0..=15usize {
+                let line = format!("{id}{digit:X}{data}");
+                let read = CanFrame::parse_line(&line, bits);
+                if digit == count && (1..=8).contains(&count) {
+                    assert_eq!(read.unwrap().data, vec![0x5A; count], "{line}");
+                } else {
+                    assert!(matches!(read, Err(Error::Reassembly(_))), "{line}");
+                }
+            }
+        }
+    }
+    // The line of a three byte answer that lost two characters is not a two byte answer.
+    assert!(CanFrame::parse_line("7E8803410C1A55555555", IdBits::Eleven).is_ok());
+    assert!(CanFrame::parse_line("7E8803411A55555555", IdBits::Eleven).is_err());
 }
 
 // ---- reassembly
@@ -828,7 +909,8 @@ fn a_damaged_multi_frame_answer_is_an_error_never_a_shorter_message() {
 fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
     let mut random = Random(0x0BD0_3003);
     let mut complete = 0;
-    for _ in 0..100_000 {
+    let mut long_complete = 0;
+    for round in 0..100_000 {
         let frames: Vec<CanFrame> = (0..random.below(12))
             .map(|_| {
                 let length = random.below(11);
@@ -848,8 +930,38 @@ fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
                 }
             })
             .collect();
+        // In every fourth round a whole long answer from a sender of its own runs through
+        // the arbitrary frames, so that long messages complete among them.
+        let long = (round % 4 == 0).then(|| {
+            let length = 8 + random.below(120);
+            random.bytes(length)
+        });
+        let frames = match &long {
+            Some(payload) => {
+                let padding = [None, Some(0x55)][random.below(2)];
+                let whole = segment(0x7EB, payload, padding);
+                interleave(&mut random, vec![whole, frames])
+            }
+            None => frames,
+        };
         let carried: usize = frames.iter().map(|frame| frame.data.len()).sum();
         if let Ok(messages) = reassemble(&frames) {
+            // The long answer comes back once, whole and unchanged, and nothing else is
+            // attributed to its sender.
+            let from_long: Vec<&Vec<u8>> = messages
+                .iter()
+                .filter(|message| message.id == 0x7EB)
+                .map(|message| &message.data)
+                .collect();
+            assert_eq!(from_long, long.iter().collect::<Vec<_>>(), "{frames:02X?}");
+            long_complete += from_long.len();
+            // Frames are never passed over: only no frames at all make no messages, and
+            // no flow control frame is among frames that were accepted.
+            assert_eq!(messages.is_empty(), frames.is_empty(), "{frames:02X?}");
+            assert!(
+                frames.iter().all(|frame| frame.data[0] >> 4 != 3),
+                "{frames:02X?}"
+            );
             complete += messages.len();
             let returned: usize = messages.iter().map(|message| message.data.len()).sum();
             assert!(returned < carried || messages.is_empty(), "{frames:02X?}");
@@ -859,7 +971,11 @@ fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
             }
         }
     }
-    assert!(complete > 500, "only {complete} messages completed");
+    assert!(complete > 400, "only {complete} messages completed");
+    assert!(
+        long_complete > 1000,
+        "only {long_complete} long messages completed"
+    );
 }
 
 #[test]
@@ -897,4 +1013,13 @@ fn the_frame_type_and_length_limits_hold_at_their_edges() {
     assert!(reassemble(&frames).is_err());
     // Nothing in, nothing out.
     assert!(reassemble(&[]).unwrap().is_empty());
+    // A flow control frame is not passed over, alone or next to an answer.
+    for status in [0x30, 0x31, 0x32] {
+        assert!(matches!(
+            reassemble(&[frame(&[status, 0, 0, 0, 0, 0, 0, 0])]),
+            Err(Error::Reassembly(_))
+        ));
+        assert!(reassemble(&[frame(&[0x01, 0x7E]), frame(&[status, 0, 0])]).is_err());
+        assert!(reassemble(&[frame(&[status, 0, 0]), frame(&[0x01, 0x7E])]).is_err());
+    }
 }

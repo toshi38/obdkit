@@ -250,6 +250,12 @@ pub struct Sim {
     pub drop_consecutive: Option<usize>,
     /// Print frames whatever the filters say, as a misconfigured adapter would.
     pub ignore_filters: bool,
+    /// Leave the padding bytes of a single frame off the line while the length digit still
+    /// gives the frame's data length code. The manual's one example of a received line
+    /// with headers on, `7E8 06 41 00 BE 1F A8 13`, has no eighth byte, and its text on
+    /// automatic formatting says padding bytes are omitted from responses. Whether a real
+    /// adapter does this with headers on is not known.
+    pub omit_padding: bool,
     /// Emit NUL bytes before each reply.
     pub nul_noise: bool,
 }
@@ -315,6 +321,7 @@ impl Sim {
             fault_suffix: None,
             drop_consecutive: None,
             ignore_filters: false,
+            omit_padding: false,
             nul_noise: false,
         }
     }
@@ -967,10 +974,18 @@ impl Sim {
                 } else if self.headers {
                     fields.push(format!("{id:03X}"));
                 }
-                if self.length_digit {
-                    fields.push(format!("{}", data.len()));
+                if self.headers && self.length_digit {
+                    // The data length code, between the identifier and the data bytes. It
+                    // is printed only with headers on.
+                    fields.push(format!("{:X}", data.len()));
                 }
-                fields.extend(data.iter().map(|byte| format!("{byte:02X}")));
+                let single = data[0] >> 4 == 0 && usize::from(data[0]) < data.len();
+                let printed = if self.omit_padding && single {
+                    &data[..=usize::from(data[0])]
+                } else {
+                    &data[..]
+                };
+                fields.extend(printed.iter().map(|byte| format!("{byte:02X}")));
                 fields.join(separator)
             })
             .collect();
@@ -1334,6 +1349,32 @@ mod tests {
         assert_eq!(read_to_prompt(&mut link), [PENDING, "STOPPED"]);
         run(&mut link, "STPTO 1100");
         assert_eq!(run(&mut link, "22F1FF").0, [ANSWER]);
+    }
+
+    #[test]
+    fn the_length_digit_is_printed_after_the_identifier_and_only_with_headers_on() {
+        let mut link = adapter(&[], 0);
+        assert_eq!(run(&mut link, "ATD1").0, ["OK"]);
+        assert_eq!(
+            run(&mut link, "22F100").0,
+            ["7E8 8 03 62 F1 00 55 55 55 55"]
+        );
+        assert_eq!(run(&mut link, "ATS0").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["7E880362F10055555555"]);
+        assert_eq!(run(&mut link, "ATH0").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["0362F10055555555"]);
+        assert_eq!(run(&mut link, "ATH1").0, ["OK"]);
+        assert_eq!(run(&mut link, "ATD0").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["7E80362F10055555555"]);
+    }
+
+    #[test]
+    fn padding_can_be_left_off_a_single_frame_line_while_the_digit_stays() {
+        let mut link = adapter(&[], 0);
+        link.0.borrow_mut().omit_padding = true;
+        assert_eq!(run(&mut link, "22F100").0, ["7E8 03 62 F1 00"]);
+        assert_eq!(run(&mut link, "ATD1").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["7E8 8 03 62 F1 00"]);
     }
 
     #[test]

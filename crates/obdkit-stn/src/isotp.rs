@@ -1,9 +1,10 @@
 //! ISO 15765-2 reassembly.
 //!
-//! With headers on, the adapter prints each received CAN frame on its own line: the
-//! identifier (three hex digits for an 11-bit one, eight for a 29-bit one), then the data
-//! bytes including the protocol control information. The adapter itself answers a first
-//! frame with a flow control frame, so the host only has to put the frames back together.
+//! With headers and the length digit on, the adapter prints each received CAN frame on its
+//! own line: the identifier (three hex digits for an 11-bit one, eight for a 29-bit one),
+//! one digit giving the frame's data length code, then the data bytes including the
+//! protocol control information. The adapter itself answers a first frame with a flow
+//! control frame, so the host only has to put the frames back together.
 
 use crate::error::{Error, Result};
 use std::fmt;
@@ -50,12 +51,17 @@ pub struct CanFrame {
 
 impl CanFrame {
     /// Parses a reply line received on a protocol with identifiers of length `bits`, such
-    /// as `7E8 06 41 00 BE 3F A8 13` or `7E8064100BE3FA813` for 11 bits and
-    /// `18DAF110064100BE3FA813` for 29 bits.
+    /// as `7E8 8 06 41 00 BE 3F A8 13 55` or `7E88064100BE3FA81355` for 11 bits and
+    /// `18DAF1108064100BE3FA81355` for 29 bits.
     ///
     /// Spaces are optional. Anything that is not an identifier of exactly that length
-    /// (three digits, or eight) followed by one to eight whole data bytes is an error. The
-    /// length of the line is never used to guess the length of the identifier.
+    /// (three digits, or eight), one length digit from 1 to 8, and exactly that many whole
+    /// data bytes is an error. So a line that lost some of its data digits on its way, with
+    /// the identifier and the length digit left as they were, is not read as a shorter
+    /// frame. A loss that takes the length digit, or that joins two lines, can still leave
+    /// a line that reads as a frame. A whole line printed without the length digit is
+    /// always refused, because half a byte is then left over. The length of the line is
+    /// never used to guess the length of the identifier.
     pub fn parse_line(line: &str, bits: IdBits) -> Result<CanFrame> {
         let digits: Vec<u8> = line
             .bytes()
@@ -69,14 +75,37 @@ impl CanFrame {
             IdBits::Eleven => (3, 0x7FF),
             IdBits::TwentyNine => (8, 0x1FFF_FFFF),
         };
-        let data_digits = digits.len().saturating_sub(id_digits);
-        if !(2..=16).contains(&data_digits) || data_digits % 2 != 0 {
+        let data_at = id_digits + 1;
+        if digits.len() < data_at {
             return Err(bad(match bits {
-                IdBits::Eleven => "not an 11-bit identifier followed by 1 to 8 data bytes",
-                IdBits::TwentyNine => "not a 29-bit identifier followed by 1 to 8 data bytes",
+                IdBits::Eleven => "not an 11-bit identifier and a length digit",
+                IdBits::TwentyNine => "not a 29-bit identifier and a length digit",
             }));
         }
         let text = std::str::from_utf8(&digits).expect("hex digits are ASCII");
+        let length_digit = &text[id_digits..data_at];
+        let length = usize::from_str_radix(length_digit, 16).expect("checked hex digit");
+        if !(1..=8).contains(&length) {
+            return Err(bad(&format!(
+                "length digit {} where 1 to 8 data bytes are possible",
+                length_digit.to_ascii_uppercase()
+            )));
+        }
+        let data_digits = digits.len() - data_at;
+        if data_digits % 2 != 0 {
+            return Err(bad("the length digit is not followed by whole data bytes"));
+        }
+        let carried = data_digits / 2;
+        if carried != length {
+            return Err(bad(&format!(
+                "the length digit says {length} data bytes but the line carries {carried}{}",
+                if carried < length {
+                    ": characters were lost, or the adapter leaves bytes off the line"
+                } else {
+                    ""
+                }
+            )));
+        }
         let id = u32::from_str_radix(&text[..id_digits], 16).expect("checked hex digits");
         if id > highest {
             return Err(bad(match bits {
@@ -84,7 +113,7 @@ impl CanFrame {
                 IdBits::TwentyNine => "identifier above 1FFFFFFF",
             }));
         }
-        let data = (id_digits..digits.len())
+        let data = (data_at..digits.len())
             .step_by(2)
             .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("checked hex digits"))
             .collect();
@@ -114,6 +143,9 @@ struct Partial {
 ///
 /// Frames from different senders may be interleaved. Any frame that breaks the protocol, and
 /// any message still incomplete at the end, is an error: a partial message is never returned.
+/// So is a flow control frame: it answers the first frame of a long request, and requests
+/// here are single frames. No frame is passed over, so frames never reassemble to an empty
+/// list.
 pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     let mut partials: Vec<Partial> = Vec::new();
@@ -198,8 +230,14 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
                     });
                 }
             }
-            // Flow control frames belong to a transmission, not to a received message.
-            0x3 => {}
+            // A flow control frame answers a first frame, and none is ever sent from here.
+            0x3 => {
+                let bytes: Vec<String> = frame.data.iter().map(|b| format!("{b:02X}")).collect();
+                return Err(bad(format!(
+                    "flow control frame `{}` where no long request was sent",
+                    bytes.join(" ")
+                )));
+            }
             other => return Err(bad(format!("unknown frame type {other:X}"))),
         }
     }
@@ -257,24 +295,178 @@ mod tests {
     fn parses_lines_with_and_without_spaces() {
         let expected = frame(0x7E8, &[0x06, 0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13, 0x00]);
         assert_eq!(
-            CanFrame::parse_line("7E8 06 41 00 BE 3F A8 13 00", IdBits::Eleven).unwrap(),
+            CanFrame::parse_line("7E8 8 06 41 00 BE 3F A8 13 00", IdBits::Eleven).unwrap(),
             expected
         );
         assert_eq!(
-            CanFrame::parse_line("7E8064100BE3FA81300", IdBits::Eleven).unwrap(),
+            CanFrame::parse_line("7E88064100BE3FA81300", IdBits::Eleven).unwrap(),
             expected
         );
         assert_eq!(
-            CanFrame::parse_line(" 7e8 03 7f 22 31 ", IdBits::Eleven).unwrap(),
+            CanFrame::parse_line(" 7e8 4 03 7f 22 31 ", IdBits::Eleven).unwrap(),
             frame(0x7E8, &[0x03, 0x7F, 0x22, 0x31])
         );
         assert_eq!(
-            CanFrame::parse_line("7FF01", IdBits::Eleven).unwrap(),
+            CanFrame::parse_line("7FF101", IdBits::Eleven).unwrap(),
             frame(0x7FF, &[0x01])
         );
         assert_eq!(
-            CanFrame::parse_line("00001", IdBits::Eleven).unwrap(),
+            CanFrame::parse_line("000101", IdBits::Eleven).unwrap(),
             frame(0x000, &[0x01])
+        );
+    }
+
+    #[test]
+    fn the_length_digit_must_match_the_data_bytes_on_the_line() {
+        for count in 1..=8usize {
+            let data = "A5".repeat(count);
+            for digit in 0..=15usize {
+                for (id, bits) in [("7E8", IdBits::Eleven), ("18DAF110", IdBits::TwentyNine)] {
+                    let line = format!("{id}{digit:X}{data}");
+                    match CanFrame::parse_line(&line, bits) {
+                        Ok(parsed) => {
+                            assert_eq!(digit, count, "{line}");
+                            assert_eq!(parsed.data, vec![0xA5; count], "{line}");
+                        }
+                        Err(Error::Reassembly(_)) => assert_ne!(digit, count, "{line}"),
+                        Err(other) => panic!("{line}: {other:?}"),
+                    }
+                }
+            }
+        }
+        let text = |line: &str| match CanFrame::parse_line(line, IdBits::Eleven) {
+            Err(Error::Reassembly(text)) => text,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert!(text("7E8703410C1A55555555")
+            .ends_with("the length digit says 7 data bytes but the line carries 8"));
+        // Fewer bytes than the digit says: the two things that can have happened.
+        assert_eq!(
+            text("7E88064100BE1FA813"),
+            "`7E88064100BE1FA813`: the length digit says 8 data bytes but the line carries 7: \
+             characters were lost, or the adapter leaves bytes off the line"
+        );
+        assert!(text("7E8903410C1A55555555").contains("length digit 9"));
+        assert!(text("7E8F03410C1A55555555").contains("length digit F"));
+        // A frame without data is not one this driver reads.
+        assert!(text("7E80").contains("length digit 0"));
+        // Half a byte.
+        assert!(text("7E8803410C1A5555555").contains("whole data bytes"));
+        // The line as it is printed with the length digit off.
+        assert!(text("7E803410C1A55555555").contains("length digit 0"));
+        assert!(text("7E8064100BE3FA813").contains("length digit 0"));
+        assert!(text("7E8100A62F190010203").contains("whole data bytes"));
+    }
+
+    /// The messages a reply of these lines makes, as the driver reads them.
+    fn read(lines: &[String], bits: IdBits) -> Result<Vec<Message>> {
+        let frames: Result<Vec<CanFrame>> = lines
+            .iter()
+            .map(|line| CanFrame::parse_line(line, bits))
+            .collect();
+        reassemble(&frames?)
+    }
+
+    #[test]
+    fn a_loss_within_the_data_digits_of_one_line_is_always_an_error() {
+        // `7E8803410C1A55555555`, which carries `41 0C 1A`, having lost `0C`.
+        assert!(read(&["7E8803411A55555555".into()], IdBits::Eleven).is_err());
+        // Every run of characters that can go missing after the length digit, from lines
+        // of every length. The identifier and the digit stay, so the digit no longer
+        // counts the bytes that follow it, whatever those bytes are.
+        let mut damaged = 0;
+        for (id, bits) in [("7E8", IdBits::Eleven), ("18DAF110", IdBits::TwentyNine)] {
+            for count in 1..=8usize {
+                for fill in ["03", "55", "88", "21", "10"] {
+                    let line = format!("{id}{count}{}", fill.repeat(count));
+                    assert!(CanFrame::parse_line(&line, bits).is_ok(), "{line}");
+                    for from in id.len() + 1..line.len() {
+                        for to in from + 1..=line.len() {
+                            let cut = format!("{}{}", &line[..from], &line[to..]);
+                            assert!(
+                                matches!(
+                                    CanFrame::parse_line(&cut, bits),
+                                    Err(Error::Reassembly(_))
+                                ),
+                                "`{line}` cut to `{cut}`"
+                            );
+                            damaged += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(damaged > 1000);
+    }
+
+    // The three tests that follow pin down what the length digit does not catch. Each is
+    // one run of lost characters that leaves lines which read as whole frames, so the
+    // driver returns data that no control unit sent. They are here so that the limitation
+    // is known and a change that removes it shows up, not because the result is wanted.
+
+    #[test]
+    fn known_limitation_a_loss_that_takes_the_length_digit_can_read_as_another_answer() {
+        let whole = "7E88064603010A0B0C55";
+        assert_eq!(
+            read(&[whole.into()], IdBits::Eleven).unwrap()[0].data,
+            [0x46, 0x03, 0x01, 0x0A, 0x0B, 0x0C]
+        );
+        // `8064` lost: the `6` that was half a data byte now stands where the length digit
+        // was, and six bytes follow it.
+        let cut = whole.replacen("8064", "", 1);
+        assert_eq!(cut, "7E8603010A0B0C55");
+        assert_eq!(
+            read(&[cut], IdBits::Eleven).unwrap()[0].data,
+            [0x01, 0x0A, 0x0B]
+        );
+    }
+
+    #[test]
+    fn known_limitation_a_loss_that_takes_the_length_digit_can_change_the_end_of_a_long_answer() {
+        // Fifty bytes: a first frame, six full consecutive frames and a seventh that
+        // carries the last two, `27 E2`.
+        let mut payload: Vec<u8> = (0..48u8).collect();
+        payload.extend([0x27, 0xE2]);
+        let mut lines: Vec<String> = multi(0x7E8, &payload)
+            .iter()
+            .map(|frame| {
+                let bytes: String = frame.data.iter().map(|b| format!("{b:02X}")).collect();
+                format!("7E88{bytes}")
+            })
+            .collect();
+        assert_eq!(lines[7], "7E882727E25555555555");
+        assert_eq!(read(&lines, IdBits::Eleven).unwrap()[0].data, payload);
+        // The length digit and the first digit of the sequence byte lost: the second `7`
+        // is read as the length and the payload byte `27` as the sequence byte.
+        lines[7] = "7E8727E25555555555".into();
+        let read_back = read(&lines, IdBits::Eleven).unwrap();
+        assert_eq!(read_back[0].data[..48], payload[..48]);
+        assert_eq!(read_back[0].data[48..], [0xE2, 0x55]);
+    }
+
+    #[test]
+    fn known_limitation_a_loss_that_joins_two_lines_can_give_one_unit_anothers_answer() {
+        let lines = ["7E88064100BE3FA81355", "7E98064100981880115A"];
+        let whole: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        let messages = read(&whole, IdBits::Eleven).unwrap();
+        assert_eq!(
+            (messages[0].id, &messages[0].data[..]),
+            (0x7E8, &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13][..])
+        );
+        assert_eq!(
+            (messages[1].id, &messages[1].data[..]),
+            (0x7E9, &[0x41, 0x00, 0x98, 0x18, 0x80, 0x11][..])
+        );
+        // Twenty-one characters lost: the end of the first line, the carriage return and
+        // the start of the second.
+        let stream = lines.join("\r");
+        let joined = format!("{}{}", &stream[..10], &stream[31..]);
+        assert_eq!(joined, "7E88064100981880115A");
+        let messages = read(&[joined], IdBits::Eleven).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            (messages[0].id, &messages[0].data[..]),
+            (0x7E8, &[0x41, 0x00, 0x98, 0x18, 0x80, 0x11][..])
         );
     }
 
@@ -288,11 +480,15 @@ mod tests {
             "7E8 0",
             "800 01",
             "FFF 01 02",
-            "7E8 01 02 03 04 05 06 07 08 09",
-            "7E8 0G",
-            "7E8 8 06 41 00 BE 3F A8 13 00",
-            "18DAF110 06 41 00",
-            "7E8 06 41 00 <RX ERROR",
+            "7E8 9 01 02 03 04 05 06 07 08 09",
+            "7E8 1 0G",
+            "7E8 G 01",
+            "7E8 06 41 00 BE 3F A8 13 00",
+            "7E8 7 06 41 00 BE 3F A8 13 00",
+            "7E8 8 06 41 00 BE 3F A8 13",
+            "7E8 0",
+            "18DAF110 3 06 41 00",
+            "7E8 3 06 41 00 <RX ERROR",
         ] {
             assert!(
                 matches!(
@@ -311,10 +507,10 @@ mod tests {
             &[0x06, 0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13, 0x00],
         );
         for line in [
-            "18DAF110064100BE3FA81300",
-            "18 DA F1 10 06 41 00 BE 3F A8 13 00",
-            "18DAF110 06 41 00 BE 3F A8 13 00",
-            " 18daf110064100be3fa81300 ",
+            "18DAF1108064100BE3FA81300",
+            "18 DA F1 10 8 06 41 00 BE 3F A8 13 00",
+            "18DAF110 8 06 41 00 BE 3F A8 13 00",
+            " 18daf1108064100be3fa81300 ",
         ] {
             assert_eq!(
                 CanFrame::parse_line(line, IdBits::TwentyNine).unwrap(),
@@ -323,11 +519,11 @@ mod tests {
             );
         }
         assert_eq!(
-            CanFrame::parse_line("1FFFFFFF01", IdBits::TwentyNine).unwrap(),
+            CanFrame::parse_line("1FFFFFFF101", IdBits::TwentyNine).unwrap(),
             frame(0x1FFF_FFFF, &[0x01])
         );
         assert_eq!(
-            CanFrame::parse_line("0000000001", IdBits::TwentyNine).unwrap(),
+            CanFrame::parse_line("00000000101", IdBits::TwentyNine).unwrap(),
             CanFrame {
                 bits: IdBits::TwentyNine,
                 id: 0,
@@ -343,16 +539,17 @@ mod tests {
             "NO DATA",
             "18DAF110",
             "18DAF1100",
-            "18DAF110 06 4",
-            "2000000001",
-            "FFFFFFFF 01",
-            "18DAF110 01 02 03 04 05 06 07 08 09",
-            "18DAF110 0G",
-            "18DAF110 8 06 41 00 BE 3F A8 13 00",
-            "7E8 06 41 00 BE 3F A8 13 00",
-            "7E8064100BE3FA813",
-            "7E801",
-            "18DAF110 06 41 00 <RX ERROR",
+            "18DAF110 3 06 4",
+            "20000000101",
+            "FFFFFFFF 1 01",
+            "18DAF110 9 01 02 03 04 05 06 07 08 09",
+            "18DAF110 1 0G",
+            "18DAF110 06 41 00 BE 3F A8 13 00",
+            "18DAF110 7 06 41 00 BE 3F A8 13 00",
+            "7E8 8 06 41 00 BE 3F A8 13 00",
+            "7E87064100BE3FA813",
+            "7E8101",
+            "18DAF110 3 06 41 00 <RX ERROR",
         ] {
             assert!(
                 matches!(
@@ -370,34 +567,44 @@ mod tests {
         // round, whatever the number of data bytes.
         for count in 1..=8usize {
             let data = "A5".repeat(count);
-            let short = format!("7E8{data}");
-            let long = format!("18DAF110{data}");
+            let short = format!("7E8{count}{data}");
+            let long = format!("18DAF110{count}{data}");
             assert!(CanFrame::parse_line(&short, IdBits::Eleven).is_ok());
             assert!(CanFrame::parse_line(&long, IdBits::TwentyNine).is_ok());
             assert!(CanFrame::parse_line(&short, IdBits::TwentyNine).is_err());
             assert!(CanFrame::parse_line(&long, IdBits::Eleven).is_err());
         }
-        // An 11-bit line with the length digit left on has as many digits as a 29-bit
-        // line. It is read as the selected protocol says: refused as 11-bit, and as 29-bit
-        // its first eight digits are the identifier, in range or not.
+        // A line of digits is read as the selected protocol says: its first three digits
+        // are the identifier on an 11-bit protocol and its first eight on a 29-bit one, in
+        // range or not.
         let line = "7E88064100BE3FA81300";
-        assert!(CanFrame::parse_line(line, IdBits::Eleven).is_err());
+        assert!(CanFrame::parse_line(line, IdBits::Eleven).is_ok());
         assert!(CanFrame::parse_line(line, IdBits::TwentyNine).is_err());
-        let line = "12388064100BE3FA8130";
+        let line = "123880645AABBCCDDEE";
         assert!(CanFrame::parse_line(line, IdBits::Eleven).is_err());
         assert_eq!(
-            CanFrame::parse_line(line, IdBits::TwentyNine).unwrap().id,
-            0x1238_8064
+            CanFrame::parse_line(line, IdBits::TwentyNine).unwrap(),
+            CanFrame {
+                bits: IdBits::TwentyNine,
+                id: 0x1238_8064,
+                data: vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE]
+            }
         );
-        // A line of digits that could be cut either way is never cut the other way.
-        let line = "0000070001020304050607";
+        // A line that is whole when cut either way is never cut the other way.
+        let line = "000403010203";
+        assert_eq!(
+            CanFrame::parse_line(line, IdBits::Eleven).unwrap(),
+            frame(0x000, &[0x03, 1, 2, 3])
+        );
+        assert!(CanFrame::parse_line(line, IdBits::TwentyNine).is_err());
+        let line = "0000070080001020304050607";
         assert!(CanFrame::parse_line(line, IdBits::Eleven).is_err());
         assert_eq!(
             CanFrame::parse_line(line, IdBits::TwentyNine).unwrap(),
             CanFrame {
                 bits: IdBits::TwentyNine,
                 id: 0x700,
-                data: vec![1, 2, 3, 4, 5, 6, 7]
+                data: vec![0x00, 1, 2, 3, 4, 5, 6, 7]
             }
         );
         assert_eq!(IdBits::Eleven.to_string(), "11-bit");
@@ -514,16 +721,43 @@ mod tests {
     }
 
     #[test]
-    fn flow_control_frames_are_ignored() {
-        let messages =
-            reassemble(&[frame(0x7E8, &[0x30, 0, 0]), frame(0x7E8, &[0x01, 0x7E])]).unwrap();
-        assert_eq!(
-            messages,
-            [Message {
-                id: 0x7E8,
-                data: vec![0x7E]
-            }]
-        );
+    fn a_flow_control_frame_is_an_error_wherever_it_stands() {
+        let flow_control = frame(0x7E8, &[0x30, 0, 0]);
+        let answer = frame(0x7E8, &[0x01, 0x7E]);
+        let long = multi(0x7E8, &[7u8; 20]);
+        for frames in [
+            vec![flow_control.clone()],
+            vec![flow_control.clone(), answer.clone()],
+            vec![answer.clone(), flow_control.clone()],
+            vec![
+                long[0].clone(),
+                flow_control.clone(),
+                long[1].clone(),
+                long[2].clone(),
+            ],
+            vec![frame(0x7E8, &[0x31, 0, 0, 0, 0, 0, 0, 0])],
+            vec![frame(0x7E9, &[0x32]), answer.clone()],
+        ] {
+            let text = error_text(&frames);
+            assert!(text.contains("flow control frame"), "{text}");
+        }
+        // The error carries the frame.
+        assert!(error_text(&[flow_control]).contains("from 7E8: flow control frame `30 00 00`"));
+    }
+
+    #[test]
+    fn frames_always_make_a_message_or_an_error() {
+        // No frame is skipped: a list of frames never reassembles to nothing.
+        for data in 0..=0xFFu8 {
+            for length in 1..=8usize {
+                let mut bytes = vec![data];
+                bytes.resize(length, 0x01);
+                if let Ok(messages) = reassemble(&[frame(0x7E8, &bytes)]) {
+                    assert_eq!(messages.len(), 1, "{bytes:02X?}");
+                }
+            }
+        }
+        assert!(reassemble(&[]).unwrap().is_empty());
     }
 
     #[test]

@@ -56,10 +56,14 @@ match voltage.decode(&answer)? {
   retrieval date.
 - **Addresses the driver accepts.** A control unit's identifiers are 11-bit, in 700 to 7FF,
   different from each other, and never 7DF, which is the functional address and not one
-  control unit. This is the rule the driver applies to a single control unit with 11-bit
-  identifiers (`CanTarget::physical`), and a test compares the two over every pair of
-  identifiers. The driver also takes 29-bit identifiers. Definitions do not: a definitions
-  file is 11-bit only.
+  control unit. The identifiers of the legislated OBD control units keep their role and
+  their pair: 7E0 to 7E7 are request identifiers, each answered on the identifier 8 above
+  it and no other, and 7E8 to 7EF are the response identifiers of those pairs and never a
+  request identifier. A control unit without a response identifier cannot have a request
+  identifier from 7E8 to 7EF either. This is the rule the driver applies to a single
+  control unit with 11-bit identifiers (`CanTarget::physical`), and a test compares the
+  two over every pair of identifiers. The driver also takes 29-bit identifiers.
+  Definitions do not: a definitions file is 11-bit only.
 - **No guessing when decoding.** An answer that is too short, an answer to a different
   request, a negative response, a bit field that cannot exist, a zero divisor, a result
   outside the stated range, and an enumeration number without a label are each a distinct
@@ -126,8 +130,8 @@ is per entry, because values are confirmed one at a time.
 | `name` | A name for people. |
 | `protocol` | `"iso15765-can-11bit"`: ISO 15765-4 on CAN with 11-bit identifiers and normal addressing. The only one so far. |
 | `bit_rate` | Bits per second, or `null` or absent when the source does not say. |
-| `request_id` | The identifier requests are sent to, three hexadecimal digits, 700 to 7FF and not 7DF. |
-| `response_id` | The identifier the unit answers from, under the same limits and different from `request_id`, or `null` when the source does not say. It must be present. A unit with `null` cannot be queried until the identifier is known. |
+| `request_id` | The identifier requests are sent to, three hexadecimal digits, 700 to 7FF and not 7DF or 7E8 to 7EF. |
+| `response_id` | The identifier the unit answers from: 700 to 7FF, not 7DF or 7E0 to 7E7, and different from `request_id`. If either identifier is in 7E0 to 7EF the two are a pair 8 apart, such as 7E0 and 7E8. `null` when the source does not say. It must be present. A unit with `null` cannot be queried until the identifier is known. |
 | `provenance` | As above. |
 
 ### Values
@@ -225,7 +229,8 @@ Left out, and listed in the import report with the reason:
 - Commands for anything other than 11-bit CAN with normal addressing: four-digit `hdr`,
   `eax`, `pri`, `tst`, `baud`, `init`, or a `proto` other than `15765-4-11bit`.
 - Commands whose `hdr` or `rax` is not an identifier a control unit can have here: outside
-  700 to 7FF, the functional address 7DF, or the same for both.
+  700 to 7FF, the functional address 7DF, the same for both, or an OBD identifier (7E0 to
+  7EF) outside its role and pair, such as `hdr` 7E8 or `hdr` 7E0 with `rax` 7E9.
 - Read-only services that the schema defines no layout for.
 - Signals whose unit is `ascii` or `hex` (not numbers), or is not in the schema's list.
 - Enumerations that also carry scaling, a sign, a byte order or null bounds. The reference

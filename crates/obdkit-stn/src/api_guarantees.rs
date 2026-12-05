@@ -223,7 +223,7 @@ mod tests {
                     0 => self.print("?\r\r>"),
                     1 => self.print("FINE\r\r>"),
                     2 => self.print("OK\r\r>STRAY\r\r>"),
-                    3 => self.print("7E8037F0011\r7B0037F0011\r\r>"),
+                    3 => self.print("7E84037F0011\r7B04037F0011\r\r>"),
                     _ => {
                         self.restart();
                         self.print("\r\rLV RESET\r\rELM327 v1.4b\r\r>");
@@ -249,8 +249,8 @@ mod tests {
                 "STPRS" => "AUTO".to_string(),
                 _ if typed.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
                     match (&self.answering, self.random.below(3)) {
-                        (Some(id), 0) => format!("{id}037F{}11", &typed[..2]),
-                        (Some(id), 1) => format!("{id}100A62F1900102\r{id}2103040506075555"),
+                        (Some(id), 0) => format!("{id}4037F{}11", &typed[..2]),
+                        (Some(id), 1) => format!("{id}8100A62F19001AB0C\r{id}82104050607AAAAAA"),
                         _ => "NO DATA".to_string(),
                     }
                 }
@@ -360,7 +360,7 @@ mod tests {
     /// Classifies a command line, panicking on anything the driver has no business sending.
     fn classify(line: &str) -> Sent {
         const FIXED: [&str; 21] = [
-            "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1",
+            "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
             "ATAT0", "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0", "STFAC",
             "STCFCPC",
         ];
@@ -550,6 +550,13 @@ mod tests {
     /// Drives an adapter through `steps` random public operations and checks every line it
     /// wrote. Returns how many requests reached the device.
     fn session(seed: u64, oddity: u64, steps: usize) -> usize {
+        session_with_long_answers(seed, oddity, steps).0
+    }
+
+    /// The same, also returning how many of the device's two-frame answers came back as
+    /// whole messages.
+    fn session_with_long_answers(seed: u64, oddity: u64, steps: usize) -> (usize, usize) {
+        let mut long_answers = 0;
         let device = Rc::new(RefCell::new(Device::new(seed, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
         device.borrow_mut().oddity = oddity;
@@ -632,6 +639,10 @@ mod tests {
                         );
                         failed_since_request = false;
                     }
+                    if let Ok(messages) = &result {
+                        let long = [0x62, 0xF1, 0x90, 0x01, 0xAB, 0x0C, 4, 5, 6, 7];
+                        long_answers += messages.iter().filter(|m| m.data == long).count();
+                    }
                     result.map(|_| ())
                 }
             };
@@ -658,16 +669,22 @@ mod tests {
         }
 
         let written = device.borrow().written.clone();
-        lines(&written)
+        let requests = lines(&written)
             .iter()
             .filter(|line| matches!(classify(line), Sent::Request(_)))
-            .count()
+            .count();
+        (requests, long_answers)
     }
 
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
-        let requests = session(0x0BD0_0001, 0, 250);
+        let (requests, long_answers) = session_with_long_answers(0x0BD0_0001, 0, 250);
         assert!(requests > 60, "only {requests} requests were sent");
+        // The device's answers are read: its two-frame answer comes back whole.
+        assert!(
+            long_answers > 10,
+            "only {long_answers} long answers were reassembled"
+        );
     }
 
     #[test]

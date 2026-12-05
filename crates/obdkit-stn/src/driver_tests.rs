@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// Seventeen bytes standing in for a vehicle identification number.
 const NUMBER: &[u8] = b"SIMULATED-VIN-001";
 const INIT: [&str; 11] = [
-    " ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1", "STI",
+    " ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1", "STI",
 ];
 
 fn number_answer() -> Vec<u8> {
@@ -130,7 +130,7 @@ fn init_refuses_anything_that_is_not_a_well_behaved_stn_adapter() {
             sim.overrides.push(("ATH1".into(), vec!["?".into()]))
         }),
         ("setting answered oddly", |sim| {
-            sim.overrides.push(("ATD0".into(), vec!["FINE".into()]))
+            sim.overrides.push(("ATD1".into(), vec!["FINE".into()]))
         }),
         ("two lines for a setting", |sim| {
             sim.overrides
@@ -408,7 +408,7 @@ fn settings_restored_by_a_reset_do_not_break_answers() {
             .len(),
         20
     );
-    // Length digit on by default: without ATD0 every frame line has an extra digit.
+    // Length digit on by default: the frame lines are the ones the driver asks for.
     let (_, mut adapter) = vehicle_with(|sim| sim.default_length_digit = true);
     assert_eq!(
         adapter
@@ -417,6 +417,249 @@ fn settings_restored_by_a_reset_do_not_break_answers() {
             .id,
         0x7E8
     );
+}
+
+#[test]
+fn a_frame_line_must_carry_as_many_data_bytes_as_its_length_digit_says() {
+    let (link, mut adapter) = vehicle();
+    let answer_to = |link: &SimLink, lines: &[&str]| {
+        let mut sim = link.0.borrow_mut();
+        sim.overrides.clear();
+        sim.overrides.push((
+            "010C".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+    };
+    answer_to(&link, &["7E8803410C1A55555555"]);
+    let messages = adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x0C]))
+        .unwrap();
+    assert_eq!(messages[0].data, [0x41, 0x0C, 0x1A]);
+    for damaged in [
+        // `0C` lost: without the length digit this would read as `41 1A 55`.
+        "7E8803411A55555555",
+        // The end of the line lost, into the padding and into the data.
+        "7E8803410C1A555555",
+        "7E8803410C",
+        // The length digit lost, and the line as printed with the digit off.
+        "7E803410C1A55555555",
+        // A length no CAN frame of this kind has.
+        "7E8903410C1A5555555555",
+    ] {
+        answer_to(&link, &[damaged]);
+        match adapter.can_request(&engine_target(), &read(&[0x01, 0x0C])) {
+            Err(Error::Reassembly(text)) => assert!(text.contains(damaged), "{text}"),
+            other => panic!("{damaged}: {other:?}"),
+        }
+    }
+    // The last consecutive frame of a long answer, cut inside its padding.
+    answer_to(&link, &["7E88100A62F190010203", "7E8821040506075555"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x0C])),
+        Err(Error::Reassembly(_))
+    ));
+    answer_to(&link, &["7E88100A62F190010203", "7E882104050607555555"]);
+    let messages = adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x0C]))
+        .unwrap();
+    assert_eq!(messages[0].data, [0x62, 0xF1, 0x90, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn an_adapter_that_does_not_print_the_length_digit_gives_errors_not_data() {
+    // The adapter says OK to the setting and goes on printing lines without the digit.
+    let (_, mut adapter) =
+        vehicle_with(|sim| sim.overrides.push(("ATD1".into(), vec!["OK".into()])));
+    for request in [&[0x01, 0x00][..], &[0x22, 0xF1, 0x90]] {
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &read(request)),
+            Err(Error::Reassembly(_))
+        ));
+    }
+    let (_, mut adapter) =
+        vehicle_29bit_with(|sim| sim.overrides.push(("ATD1".into(), vec!["OK".into()])));
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+}
+
+#[test]
+fn an_adapter_that_leaves_padding_off_the_line_gives_errors_that_name_the_mismatch() {
+    // The frame has 8 data bytes and the line carries the 7 that are not padding.
+    let (_, mut adapter) = vehicle_with(|sim| sim.omit_padding = true);
+    match adapter.can_request(&engine_target(), &read(&[0x01, 0x00])) {
+        Err(Error::Reassembly(text)) => assert_eq!(
+            text,
+            "`7E88064100BE3FA813`: the length digit says 8 data bytes but the line carries 7: \
+             characters were lost, or the adapter leaves bytes off the line"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // A shorter answer, and the functional target.
+    match adapter.can_request(&engine_target(), &read(&[0x3E, 0x00])) {
+        Err(Error::Reassembly(text)) => assert!(
+            text.contains(
+                "`7E88027E00`: the length digit says 8 data bytes but the line carries 3"
+            ),
+            "{text}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+    let (_, mut adapter) = vehicle_29bit_with(|sim| sim.omit_padding = true);
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x01, 0x00])),
+        Err(Error::Reassembly(_))
+    ));
+}
+
+#[test]
+fn a_fault_the_adapter_reports_comes_before_anything_else_in_the_reply() {
+    let (link, mut adapter) = vehicle();
+    let request = read(&[0x01, 0x00]);
+    let frame = "7E88064100BE3FA81355";
+    for (lines, expected) in [
+        // A line that cannot be read, then the adapter's own account of why.
+        (&["7E88064100BE", "BUFFER FULL"][..], Fault::BufferFull),
+        (&["GARBAGE", "CAN ERROR"], Fault::CanError),
+        (&["7E883000000000000000", "<RX ERROR"], Fault::RxError),
+        // A frame from outside the target, then a fault.
+        (&["7B08064100BE3FA81355", "BUFFER FULL"], Fault::BufferFull),
+        (&["NO DATA", frame, "BUS BUSY"], Fault::BusBusy),
+        (
+            &[frame, "7E88064100BE <DATA ERROR"],
+            Fault::ResponseChecksum,
+        ),
+    ] {
+        let mut sim = link.0.borrow_mut();
+        sim.overrides.clear();
+        sim.overrides.push((
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+        drop(sim);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Fault { fault, command }) => {
+                assert_eq!((fault, command.as_str()), (expected, "0100"), "{lines:?}")
+            }
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // A restart reported after an unreadable line stops everything, as it does alone.
+    for lines in [&["GARBAGE", "LV RESET"][..], &["GARBAGE", "SEARCHING..."]] {
+        let (link, mut adapter) = vehicle();
+        link.0.borrow_mut().overrides.push((
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &request),
+            Err(Error::AdapterReset)
+        ));
+        assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
+    }
+}
+
+#[test]
+fn only_the_adapters_no_data_message_alone_means_no_answer() {
+    let (link, mut adapter) = vehicle();
+    let answer_with = |link: &SimLink, lines: &[&str]| {
+        let mut sim = link.0.borrow_mut();
+        sim.overrides.clear();
+        sim.overrides.push((
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+    };
+    let request = read(&[0x01, 0x00]);
+    answer_with(&link, &["NO DATA"]);
+    assert!(adapter
+        .can_request(&engine_target(), &request)
+        .unwrap()
+        .is_empty());
+
+    // A reply with nothing in it, as a stray prompt would look.
+    answer_with(&link, &[]);
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::UnexpectedReply { command, reply }) => {
+            assert_eq!(command, "0100");
+            assert_eq!(reply, "nothing before the prompt");
+        }
+        other => panic!("an empty reply: {other:?}"),
+    }
+
+    // `NO DATA` next to anything else, in either order.
+    let frame = "7E88064100BE3FA81355";
+    for lines in [
+        &[frame, "NO DATA"][..],
+        &["NO DATA", frame],
+        &["NO DATA", "NO DATA"],
+        &[frame, "NO DATA", frame],
+    ] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::UnexpectedReply { command, reply }) => {
+                assert_eq!(command, "0100");
+                assert_eq!(reply, lines.join(" | "));
+            }
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // A fault or an unreadable line next to `NO DATA` is still reported as itself.
+    answer_with(&link, &["NO DATA", "OK"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Reassembly(text)) if text.contains("`OK`")
+    ));
+    answer_with(&link, &["NO DATA", "CAN ERROR"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Fault {
+            fault: Fault::CanError,
+            ..
+        })
+    ));
+
+    // Flow control frames, which nothing this driver sends can draw: alone and with data.
+    for lines in [
+        &["7E883000000000000000"][..],
+        &["7E883000000000000000", "7E883000000000000000"],
+        &["7E883000000000000000", frame],
+        &[frame, "7E883000000000000000"],
+    ] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Reassembly(text)) => {
+                assert!(
+                    text.contains("from 7E8: flow control frame `30 00 00 00 00 00 00 00`"),
+                    "{text}"
+                );
+            }
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+
+    // Lines that are neither a frame nor a message of the adapter's.
+    for line in ["OK", "HELLO", "7E8", "41 00 BE 3F A8 13", "NO DATA 7E8"] {
+        answer_with(&link, &[line]);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Reassembly(text)) => assert!(text.contains(line), "{text}"),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    // Every one of these is followed by a fresh target setup.
+    answer_with(&link, &[]);
+    assert!(adapter.can_request(&engine_target(), &request).is_err());
+    link.0.borrow_mut().overrides.clear();
+    let from = mark(&link);
+    let messages = adapter.can_request(&engine_target(), &request).unwrap();
+    assert_eq!(messages[0].id, 0x7E8);
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
 }
 
 #[test]
@@ -1607,7 +1850,7 @@ fn a_reply_line_is_read_with_the_identifier_length_of_the_protocol() {
     link.0
         .borrow_mut()
         .overrides
-        .push(("0100".into(), vec!["7E8064100BE3FA813".into()]));
+        .push(("0100".into(), vec!["7E87064100BE3FA813".into()]));
     assert!(matches!(
         adapter.can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00])),
         Err(Error::Reassembly(_))
@@ -1616,7 +1859,7 @@ fn a_reply_line_is_read_with_the_identifier_length_of_the_protocol() {
     link.0
         .borrow_mut()
         .overrides
-        .push(("0100".into(), vec!["18DAF110064100BE3FA813".into()]));
+        .push(("0100".into(), vec!["18DAF1107064100BE3FA813".into()]));
     assert!(matches!(
         adapter.can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00])),
         Err(Error::Reassembly(_))
@@ -1627,7 +1870,7 @@ fn a_reply_line_is_read_with_the_identifier_length_of_the_protocol() {
     link.0
         .borrow_mut()
         .overrides
-        .push(("0100".into(), vec!["000007E8064100BE3FA813".into()]));
+        .push(("0100".into(), vec!["000007E87064100BE3FA813".into()]));
     assert!(matches!(
         adapter.can_request(&CanTarget::obd_functional_29bit(), &read(&[0x01, 0x00])),
         Err(Error::UnexpectedReply { .. })
@@ -1635,7 +1878,7 @@ fn a_reply_line_is_read_with_the_identifier_length_of_the_protocol() {
 }
 
 #[test]
-fn the_length_digit_left_on_does_not_break_29_bit_answers() {
+fn the_length_digit_on_by_default_does_not_break_29_bit_answers() {
     let (_, mut adapter) = vehicle_29bit_with(|sim| sim.default_length_digit = true);
     assert_eq!(
         adapter
@@ -1793,7 +2036,11 @@ fn slow_long_answer() -> Vec<u8> {
 /// starts its answer at `answer`, in milliseconds from the request. One of its requests
 /// is never answered beyond the pending answers.
 fn slow_unit(pending: &[u64], answer: u64) -> Ecu {
-    let mut unit = Ecu::new(0x7E2, 0x7EA)
+    slow_unit_at(0x7E2, 0x7EA, pending, answer)
+}
+
+fn slow_unit_at(request_id: u32, response_id: u32, pending: &[u64], answer: u64) -> Ecu {
+    let mut unit = Ecu::new(request_id, response_id)
         .answer(&SLOW_SHORT, &SLOW_ANSWER)
         .answer(&SLOW_LONG, &slow_long_answer())
         .answer(&SLOW_NEVER, &[])
@@ -1942,24 +2189,37 @@ fn an_outstanding_answer_is_returned_with_a_functional_request_that_accepts_its_
 
 #[test]
 fn an_outstanding_answer_is_returned_with_a_request_to_another_unit_on_the_same_response_id() {
-    let (link, mut adapter) = vehicle_with_an_answer_outstanding();
-    // The gearbox hears this request and answers on 7E9, which this target does not accept.
-    let target = CanTarget::physical(id(0x7E1), id(0x7EA)).unwrap();
+    // Two request identifiers can share a response identifier only outside the OBD block,
+    // so the slow unit sits in the manufacturer range here: 712 answered on 77A.
+    let (link, mut adapter) = vehicle_with(|sim| {
+        let unit = slow_unit_at(0x712, 0x77A, &[5], 1000);
+        sim.bus.as_mut().unwrap().push(unit)
+    });
+    adapter.set_response_timeout(20).unwrap();
+    let slow = CanTarget::physical(id(0x712), id(0x77A)).unwrap();
+    let messages = adapter.can_request(&slow, &read(&SLOW_SHORT)).unwrap();
+    assert_eq!(ids_and_payloads(&messages), [(0x77A, PENDING.to_vec())]);
+    adapter.set_adaptive_timing(false).unwrap();
+    adapter.set_response_timeout(1100).unwrap();
+    // The charger hears this request and answers on 7AE, which this target does not accept.
+    let target = CanTarget::physical(id(0x744), id(0x77A)).unwrap();
     let from = mark(&link);
-    let messages = adapter.can_request(&target, &read(&[0x01, 0x00])).unwrap();
+    let messages = adapter
+        .can_request(&target, &read(&[0x22, 0x1D, 0xD0]))
+        .unwrap();
     assert_eq!(
         sent(&link, from),
         [
-            "ATSH 7E1",
+            "ATSH 744",
             "STCAF 0",
             "STFAC",
             "STCFCPC",
-            "STFFCA 7EA, 7FF",
-            "STCFCPA 7E1, 7EA",
-            "0100"
+            "STFFCA 77A, 7FF",
+            "STCFCPA 744, 77A",
+            "221DD0"
         ]
     );
-    assert_eq!(ids_and_payloads(&messages), [(0x7EA, SLOW_ANSWER.to_vec())]);
+    assert_eq!(ids_and_payloads(&messages), [(0x77A, SLOW_ANSWER.to_vec())]);
 }
 
 #[test]

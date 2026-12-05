@@ -50,7 +50,26 @@ let everyone = CanTarget::obd_functional_29bit();
 - **Size.** Requests are limited to 7 bytes, an ISO 15765-2 single frame.
 - **Identifiers.** Targets are diagnostic identifiers only.
   - 11-bit: 700 to 7FF. One control unit by request and response identifier, or the
-    legislated OBD functional address (7DF, with answers from 7E8 to 7EF).
+    legislated OBD functional address (7DF, with answers from 7E8 to 7EF). For one
+    control unit the two identifiers must differ, neither may be 7DF, and the sixteen
+    identifiers that ISO 15765-4 reserves for the legislated OBD control units are
+    accepted only in the role and the pair the standard gives them:
+    - 7E0 to 7E7 are request identifiers. Each is answered on the identifier 8 above it
+      (7E0 on 7E8, up to 7E7 on 7EF) and on no other, and none of them is accepted as a
+      response identifier.
+    - 7E8 to 7EF are response identifiers, each for the request identifier 8 below it
+      and for no other. None of them is accepted as a request identifier, so the
+      adapter is never set to transmit on an identifier a control unit answers on. A
+      call with the two identifiers swapped is refused for this reason.
+    - The rest, 700 to 7DE and 7F0 to 7FF, is manufacturer specific. Any two different
+      identifiers from it make a target, because the distance between request and
+      response is not fixed there (often 8, but not always). Nothing stops a pair from
+      this range being the wrong way round: which of two such identifiers a control unit
+      listens on is known only from data about the vehicle.
+
+    That is 8 OBD pairs and 239 x 238 manufacturer specific ones. A control unit that
+    used an identifier from 7E0 to 7EF in any other way could not be addressed. None is
+    known, and the standard does not allow one on a vehicle with legislated OBD.
   - 29-bit: ISO 15765-4 normal fixed addressing with the tester at address F1, and nothing
     else. One control unit at address `tt` is the request identifier `18DA tt F1` paired
     with the response identifier `18DA F1 tt`. `tt` can be anything but F1 (the tester),
@@ -114,9 +133,47 @@ protocol control byte.
 
 **Initialisation.** A warm reset (`ATWS`), then every setting the driver depends on is set
 explicitly, because the adapter's power-on defaults are programmable: echo off (`ATE0`),
-no line feeds (`ATL0`), no spaces (`ATS0`), headers on (`ATH1`), no length digit (`ATD0`),
-CAN formatting on (`ATCAF1`), flow control on (`ATCFC1`), adaptive timing on (`ATAT1`).
-The device must then answer `STI` with a firmware name starting `STN`.
+no line feeds (`ATL0`), no spaces (`ATS0`), headers on (`ATH1`), the length digit on
+(`ATD1`), CAN formatting on (`ATCAF1`), flow control on (`ATCFC1`), adaptive timing on
+(`ATAT1`). The device must then answer `STI` with a firmware name starting `STN`.
+
+**Frame lines carry their own length.** A frame line is hex digits with nothing to say
+where it should end, so the driver has the adapter print the data length code of each
+frame (`ATD1`). The manual: "Turn printing of CAN DLC on or off. The DLC will be printed
+between the CAN ID and data bytes, but only if the headers are on (ATH1)." A line is
+read as the identifier, one length digit, and data bytes, and it is a frame only if the
+digit is 1 to 8 and exactly that many whole bytes follow. The manual does not say how
+many characters the length takes or show such a line: one digit is this driver's reading,
+and the same as the ELM327 the command comes from.
+
+What the digit catches: a line that lost characters from its data bytes between the
+adapter and the host, with the identifier and the digit left as they were and the loss
+inside the one line. That is always an error. Without the digit such a line could pass
+as a shorter frame, and where the lost bytes were covered by padding, as a complete
+answer with other data. A whole line printed without the digit is always an error too
+(half a byte is left over), so an adapter that did not apply the setting gives errors,
+not data.
+
+What it does not catch. Each of these still reads as whole frames and returns data that
+no control unit sent:
+
+- One run of lost characters that takes the length digit, when the digit that moves into
+  its place counts the bytes left. `7E88064603010A0B0C55` (the answer
+  `46 03 01 0A 0B 0C`) without `8064` is `7E8603010A0B0C55`, which reads as the answer
+  `01 0A 0B`.
+- The same in the last line of a long answer: `7E882727E25555555555`, the eighth frame
+  of a 50 byte answer, without `82` is `7E8727E25555555555`, and the answer comes back
+  whole with its last two bytes wrong.
+- One run that spans two lines: the end of one, the carriage return and the start of the
+  next. `7E88064100BE3FA81355` followed by `7E98064100981880115A`, without the 21
+  characters in the middle, is `7E88064100981880115A`: the answer of 7E9 under the
+  identifier 7E8, and one answer fewer.
+- A line damaged in more than one place so that the data shrinks by as many bytes as the
+  digit drops.
+- Characters that were changed and not lost, which nothing on a serial line without a
+  checksum can show.
+
+The first three are pinned by tests named `known_limitation_...` in `src/isotp.rs`.
 
 **Per-target setup.** For each new target the driver sends, in this order: the transmit
 identifier (`ATSH`), normal addressing (`STCAF 0`), clear all filters (`STFAC`), clear the
@@ -157,15 +214,15 @@ simulated adapter and is not confirmed on a real bus.
   first frame is always answered on the swapped identifier. The pair the driver adds is
   the swapped identifier, so both readings put the flow control frame on the request
   identifier.
-- *Received frames.* With headers on, spaces off and the length digit off, the driver
-  expects each frame as the identifier in eight hex digits followed by the data bytes,
-  for example `18DAF110064100BE3FA813`. The manual shows 29-bit identifiers as four bytes
-  wherever it writes one, but has no example of a received 29-bit ISO 15765 line, so this
-  format is the least certain point.
+- *Received frames.* With headers on, spaces off and the length digit on, the driver
+  expects each frame as the identifier in eight hex digits, the length digit and the data
+  bytes, for example `18DAF1108064100BE3FA81355`. The manual shows 29-bit identifiers as
+  four bytes wherever it writes one, but has no example of a received 29-bit ISO 15765
+  line, so this format is the least certain point.
 - *Line parsing.* The selected protocol decides how a line is cut: three identifier digits
   on an 11-bit protocol, eight on a 29-bit one. The length of the line is never used to
-  guess. With whole data bytes an 11-bit line has an odd number of digits and a 29-bit line
-  an even number, so a line of the other kind is an error.
+  guess. With the length digit and whole data bytes an 11-bit line has an even number of
+  digits and a 29-bit line an odd number, so a line of the other kind is an error.
 - *Frames of the other length.* The manual says every CAN preset receives both 11-bit and
   29-bit frames, and that a filter is a pattern of bytes compared with the start of the
   frame (four identifier bytes for 29-bit, two for 11-bit). Read that way, the two byte
@@ -229,9 +286,35 @@ been sent, which is the case described under "What it will and will not send". A
 identity reply can also be mistaken for a banner; the cost is an unnecessary
 reinitialisation.
 
-**No partial data.** A fault message after data (`BUFFER FULL`, `<RX ERROR`,
-`<DATA ERROR`), a frame out of sequence, or a message still incomplete at the end is an
-error. `NO DATA` is not an error: it returns an empty list.
+**No partial data, and no answer only when the adapter says so.** A fault message after
+data (`BUFFER FULL`, `<RX ERROR`, `<DATA ERROR`), a frame out of sequence, or a message
+still incomplete at the end is an error. So is every line that is neither a message of
+the adapter's nor a whole frame with a matching length digit.
+
+An empty list means that nothing answered, and it is returned for one reply only: the
+single line `NO DATA`, which is what the manual has the adapter print when "there was no
+response from the vehicle before a timeout occurred". Everything else that carries no
+message is an error that says what was received:
+
+- A reply with nothing before the prompt (`Error::UnexpectedReply`). The adapter is not
+  documented to answer a request that way. It is what a prompt belonging to something
+  else looks like, with the real reply still to come.
+- `NO DATA` together with frames or with another `NO DATA` (`Error::UnexpectedReply`,
+  with all the lines). The data is not returned. `NO DATA` together with a fault message
+  is that fault (`Error::Fault`), and together with a line that is not a frame it is the
+  error for that line (`Error::Reassembly`).
+- A flow control frame, alone or among other frames (`Error::Reassembly`, with the
+  frame). A control unit sends one in answer to the first frame of a long request, and
+  every request this driver sends is a single frame.
+
+So a list of messages is empty only after `NO DATA`, and never because frames were
+passed over.
+
+**The adapter's own fault message comes first.** A reply is searched for fault messages,
+on lines of their own or appended to a frame line, before any line is read as a frame.
+A reply of a line that cannot be read followed by `BUFFER FULL` is reported as the
+fault, which says why the line is damaged, not as the damaged line. The same holds for a
+restart reported anywhere in the reply.
 
 **Messages are returned, not interpreted.** `can_request` returns every complete message
 the adapter received before it stopped listening, in the order they were completed, each
@@ -255,8 +338,9 @@ identifier it comes from, the adapter prints it and the driver returns it with t
 request's messages. The later request need not be to the same control unit:
 
 - another request to the same target;
-- a different target with the same response identifier (a request sent to 7E1 with answers
-  expected on 7EA receives a late answer from 7EA);
+- a different target with the same response identifier, which only manufacturer specific
+  identifiers allow (a request sent to 744 with answers expected on 77A receives a late
+  answer that 77A owed to a request sent to 712);
 - a functional target, 11-bit or 29-bit, when the identifier lies in its response range (a
   late answer from 7EA is returned with a request to 7DF, after the answers from the other
   units).
@@ -317,7 +401,12 @@ seconds in silence, would produce a timeout, not a short answer.
 
 Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
 
-- Initialisation, identity, voltage and protocol description (`obdkit-adapter info`).
+- Initialisation, identity, voltage and protocol description (`obdkit-adapter info`),
+  with every setting but the length digit.
+- The length digit setting, typed by hand after `ATWS`, `ATE0`, `ATL0`, `ATS0` and
+  `ATH1`: `ATD1`, `ATD0` and `ATD1` again are each answered `OK`. The driver's own
+  initialisation with `ATD1` in it has not been run against the adapter, and no frame
+  line has been seen with the digit on.
 - Protocol selection, the setup for the OBD functional target, and a request ending in the
   adapter's CAN error (`obdkit-adapter probe`).
 - The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
@@ -335,6 +424,22 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
 
+**The first thing to check on a bus: what a frame line looks like with the length digit
+on.** The driver reads no answer at all unless the digit equals the number of data bytes
+printed on the line. The manual's one example of a received line with headers on (the
+batch command example `STP 33|ATAT 0|ATH 1|ATSH 7E0|0100 1`) prints
+`7E8 06 41 00 BE 1F A8 13`: seven data bytes and no eighth, for a frame that legislated
+OBD requires to be eight bytes long. Its text on automatic formatting (`ATCAF1`, which
+the driver selects) lists "Omit padding bytes from responses", and also says that headers
+on override much of that formatting. If the adapter prints the frame's data length code
+(8) and leaves the padding off the line, every single frame answer with fewer than seven
+bytes of payload is refused with `Error::Reassembly`, "the length digit says 8 data bytes but the
+line carries 7: characters were lost, or the adapter leaves bytes off the line". That is
+safe, since nothing is returned, but the driver would then read almost nothing from a
+vehicle, and the check would have to compare the digit with something else. The
+simulated adapter has a setting that prints lines this way, and a test shows the driver's
+result is that error. Which of the two a real adapter does is not known.
+
 Run only against the simulated adapter, and still to be confirmed on a vehicle:
 
 - For 29-bit identifiers, everything beyond the adapter accepting the commands: the
@@ -345,6 +450,14 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 - Everything about answers: the format of received frame lines, which frames the filters
   let through, the adapter's flow control frames, and multi-frame answers. These follow the
   adapter manual.
+- The length digit on frame lines. That the adapter prints one digit with the data length
+  code between the identifier and the data bytes with spaces off, for 11-bit and 29-bit
+  identifiers, and that the digit equals the number of bytes printed, is from the manual
+  and has not been seen on a bus. See the paragraph above. If the format differs, every
+  answer is an error, not wrong data.
+- Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next
+  to other lines, and flow control frames from a control unit are errors. Whether a real
+  adapter ever prints any of these has not been seen.
 - The setup for a single control unit, response timeout changes, switching adaptive timing
   and closing the protocol.
 - Everything about time on the bus beyond the adapter accepting the commands. The
