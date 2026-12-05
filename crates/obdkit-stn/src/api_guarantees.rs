@@ -223,7 +223,7 @@ mod tests {
                     0 => self.print("?\r\r>"),
                     1 => self.print("FINE\r\r>"),
                     2 => self.print("OK\r\r>STRAY\r\r>"),
-                    3 => self.print("7E8037F0011\r7B0037F0011\r\r>"),
+                    3 => self.print("7E84037F0011\r7B04037F0011\r\r>"),
                     _ => {
                         self.restart();
                         self.print("\r\rLV RESET\r\rELM327 v1.4b\r\r>");
@@ -249,8 +249,8 @@ mod tests {
                 "STPRS" => "AUTO".to_string(),
                 _ if typed.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
                     match (&self.answering, self.random.below(3)) {
-                        (Some(id), 0) => format!("{id}037F{}11", &typed[..2]),
-                        (Some(id), 1) => format!("{id}100A62F1900102\r{id}2103040506075555"),
+                        (Some(id), 0) => format!("{id}4037F{}11", &typed[..2]),
+                        (Some(id), 1) => format!("{id}8100A62F1900102\r{id}8210304050607AAAA"),
                         _ => "NO DATA".to_string(),
                     }
                 }
@@ -360,7 +360,7 @@ mod tests {
     /// Classifies a command line, panicking on anything the driver has no business sending.
     fn classify(line: &str) -> Sent {
         const FIXED: [&str; 21] = [
-            "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1",
+            "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
             "ATAT0", "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0", "STFAC",
             "STCFCPC",
         ];

@@ -967,8 +967,10 @@ impl Sim {
                 } else if self.headers {
                     fields.push(format!("{id:03X}"));
                 }
-                if self.length_digit {
-                    fields.push(format!("{}", data.len()));
+                if self.headers && self.length_digit {
+                    // The data length code, between the identifier and the data bytes. It
+                    // is printed only with headers on.
+                    fields.push(format!("{:X}", data.len()));
                 }
                 fields.extend(data.iter().map(|byte| format!("{byte:02X}")));
                 fields.join(separator)
@@ -1334,6 +1336,23 @@ mod tests {
         assert_eq!(read_to_prompt(&mut link), [PENDING, "STOPPED"]);
         run(&mut link, "STPTO 1100");
         assert_eq!(run(&mut link, "22F1FF").0, [ANSWER]);
+    }
+
+    #[test]
+    fn the_length_digit_is_printed_after_the_identifier_and_only_with_headers_on() {
+        let mut link = adapter(&[], 0);
+        assert_eq!(run(&mut link, "ATD1").0, ["OK"]);
+        assert_eq!(
+            run(&mut link, "22F100").0,
+            ["7E8 8 03 62 F1 00 55 55 55 55"]
+        );
+        assert_eq!(run(&mut link, "ATS0").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["7E880362F10055555555"]);
+        assert_eq!(run(&mut link, "ATH0").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["0362F10055555555"]);
+        assert_eq!(run(&mut link, "ATH1").0, ["OK"]);
+        assert_eq!(run(&mut link, "ATD0").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["7E80362F10055555555"]);
     }
 
     #[test]

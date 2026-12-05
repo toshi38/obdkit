@@ -29,7 +29,11 @@ const SETUP_ATTEMPTS: usize = 3;
 /// 11-bit diagnostic identifiers lie in this range.
 const DIAGNOSTIC_IDS: std::ops::RangeInclusive<u32> = 0x700..=0x7FF;
 const OBD_FUNCTIONAL_REQUEST: u32 = 0x7DF;
+/// The identifiers ISO 15765-4 gives to physical requests to the eight legislated OBD
+/// control units. Each one is answered on the identifier `OBD_PAIR_OFFSET` above it.
+const OBD_REQUESTS: std::ops::RangeInclusive<u32> = 0x7E0..=0x7E7;
 const OBD_RESPONSES: std::ops::RangeInclusive<u32> = 0x7E8..=0x7EF;
+const OBD_PAIR_OFFSET: u32 = 8;
 /// The tester's address in ISO 15765-4 normal fixed addressing. Every 29-bit request is
 /// sent from it and every 29-bit answer is addressed to it.
 const TESTER_ADDRESS: u32 = 0xF1;
@@ -136,7 +140,13 @@ impl CanTarget {
     ///
     /// With 11-bit identifiers, both must be diagnostic identifiers (700 to 7FF) and
     /// differ. The functional address 7DF is refused here; use
-    /// [`CanTarget::obd_functional`].
+    /// [`CanTarget::obd_functional`]. The sixteen identifiers ISO 15765-4 reserves for the
+    /// legislated OBD control units are only accepted in the role and the pair the standard
+    /// gives them: 7E0 to 7E7 as a request identifier, each answered on the identifier 8
+    /// above it and no other, and 7E8 to 7EF as the response identifier of that pair. So
+    /// 7E8 to 7EF, which control units transmit on, are never a request identifier, and a
+    /// call with the two arguments swapped is refused. The rest of the range is
+    /// manufacturer specific and any two different identifiers in it are accepted.
     ///
     /// With 29-bit identifiers, the pair must follow ISO 15765-4 normal fixed addressing
     /// with the tester at address F1: the request is `18DA tt F1` and the response is
@@ -174,6 +184,32 @@ impl CanTarget {
             return Err(Error::RequestRefused(
                 "request and response identifiers are the same".into(),
             ));
+        }
+        if OBD_RESPONSES.contains(&request.raw()) {
+            return Err(Error::RequestRefused(format!(
+                "{request} is an OBD response identifier (7E8 to 7EF): control units                  transmit on it, a tester does not"
+            )));
+        }
+        if OBD_REQUESTS.contains(&response.raw()) {
+            return Err(Error::RequestRefused(format!(
+                "{response} is an OBD request identifier (7E0 to 7E7), which no control                  unit answers on"
+            )));
+        }
+        if OBD_REQUESTS.contains(&request.raw())
+            && response.raw() != request.raw() + OBD_PAIR_OFFSET
+        {
+            return Err(Error::RequestRefused(format!(
+                "answers to {request} come from {:03X}, not {response}",
+                request.raw() + OBD_PAIR_OFFSET
+            )));
+        }
+        if OBD_RESPONSES.contains(&response.raw())
+            && request.raw() != response.raw() - OBD_PAIR_OFFSET
+        {
+            return Err(Error::RequestRefused(format!(
+                "{response} answers requests on {:03X}, not {request}",
+                response.raw() - OBD_PAIR_OFFSET
+            )));
         }
         Ok(CanTarget {
             request,
@@ -378,8 +414,8 @@ impl Adapter {
     }
 
     /// Resets the adapter's settings and sets every one this driver depends on: echo off, no
-    /// line feeds, no spaces, headers on, no length digit, CAN formatting, flow control and
-    /// adaptive timing on. Fails if the device is not an STN adapter.
+    /// line feeds, no spaces, headers on, the length digit on, CAN formatting, flow control
+    /// and adaptive timing on. Fails if the device is not an STN adapter.
     ///
     /// The selected protocol is forgotten: call [`Adapter::set_protocol`] again.
     pub fn reinitialise(&mut self) -> Result<()> {
@@ -393,7 +429,7 @@ impl Adapter {
             return Err(unexpected("ATWS", &banner));
         }
         for command in [
-            "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1",
+            "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
         ] {
             let reply = self.send(command)?;
             if reply != ["OK"] {
@@ -504,10 +540,14 @@ impl Adapter {
     /// Sends a read-only diagnostic request and returns every complete message the
     /// adapter received before it stopped listening, in the order they were completed.
     ///
-    /// No answer at all is `Ok` with an empty list. Anything else that is not a set of
+    /// No answer at all is `Ok` with an empty list, and only a reply that is exactly the
+    /// adapter's `NO DATA` message counts as that. Anything else that is not a set of
     /// complete messages from the target is an error: a fault reported by the adapter, a
-    /// frame from an identifier outside the target, or frames that do not form complete
-    /// messages. After any error the target is set up afresh on the next request.
+    /// reply with nothing in it, `NO DATA` next to anything else, a line that is not a
+    /// frame, a frame whose length digit does not match its data bytes, a frame from an
+    /// identifier outside the target, a flow control frame, or frames that do not form
+    /// complete messages. A list of messages is never empty unless the adapter said
+    /// `NO DATA`. After any error the target is set up afresh on the next request.
     ///
     /// A target whose identifiers are not as long as the selected protocol's is refused
     /// before anything is sent.
@@ -593,10 +633,19 @@ impl Adapter {
             .command_if_idle(&command, self.request_patience());
         let lines = self.note_restart(sent)?;
 
+        // The adapter prints `NO DATA` when nothing answered. A reply with nothing in it
+        // says nothing of the kind: it is what a prompt that belongs elsewhere looks like.
+        if lines.is_empty() {
+            return Err(Error::UnexpectedReply {
+                command,
+                reply: "nothing before the prompt".into(),
+            });
+        }
+        let mut no_data = false;
         let mut frames = Vec::new();
         for line in &lines {
             match Fault::from_line(line).or_else(|| Fault::from_line_suffix(line)) {
-                Some(Fault::NoData) => {}
+                Some(Fault::NoData) => no_data = true,
                 Some(fault) => return Err(self.fault(&command, fault)),
                 None if line.starts_with("SEARCHING") => {
                     // The adapter is hunting for a protocol, so it is not set up as this
@@ -622,6 +671,14 @@ impl Adapter {
                     frames.push(frame);
                 }
             }
+        }
+        if no_data {
+            // Nothing answered only if `NO DATA` is all the adapter printed.
+            return if lines.len() == 1 {
+                Ok(Vec::new())
+            } else {
+                Err(unexpected(&command, &lines))
+            };
         }
         reassemble(&frames)
     }
@@ -790,6 +847,24 @@ mod tests {
             (0x7E0, 0x7E0),
             (0x7DF, 0x7E8),
             (0x7E0, 0x7DF),
+            // The two arguments swapped: the adapter would transmit on 7E8.
+            (0x7E8, 0x7E0),
+            (0x7EF, 0x7E7),
+            // An OBD response identifier as the request identifier, whatever answers.
+            (0x7E8, 0x7E9),
+            (0x7E8, 0x700),
+            (0x7EF, 0x7FF),
+            // An OBD request identifier as the response identifier.
+            (0x7E1, 0x7E0),
+            (0x744, 0x7E0),
+            (0x7F0, 0x7E7),
+            // OBD identifiers that are not a pair.
+            (0x7E0, 0x7E9),
+            (0x7E1, 0x7EA),
+            (0x7E0, 0x7AE),
+            (0x7E7, 0x7F0),
+            (0x744, 0x7E8),
+            (0x7D7, 0x7EF),
         ] {
             assert!(
                 matches!(
@@ -799,6 +874,58 @@ mod tests {
                 "{request:03X} -> {response:03X}"
             );
         }
+    }
+
+    #[test]
+    fn the_11_bit_physical_targets_are_the_eight_obd_pairs_and_the_manufacturer_range() {
+        // Written out here, not taken from the constants.
+        let obd_pairs = [
+            (0x7E0u32, 0x7E8u32),
+            (0x7E1, 0x7E9),
+            (0x7E2, 0x7EA),
+            (0x7E3, 0x7EB),
+            (0x7E4, 0x7EC),
+            (0x7E5, 0x7ED),
+            (0x7E6, 0x7EE),
+            (0x7E7, 0x7EF),
+        ];
+        // 700 to 7FF without the functional address 7DF and the OBD block 7E0 to 7EF.
+        let manufacturer = |id: u32| (0x700..=0x7DE).contains(&id) || (0x7F0..=0x7FF).contains(&id);
+        let id = |raw| CanId::new(raw).unwrap();
+        let mut accepted = 0u32;
+        for request in 0..=0x7FFu32 {
+            for response in 0..=0x7FFu32 {
+                let expected = obd_pairs.contains(&(request, response))
+                    || (manufacturer(request) && manufacturer(response) && request != response);
+                match CanTarget::physical(id(request), id(response)) {
+                    Ok(target) => {
+                        assert!(expected, "{request:03X} -> {response:03X} was accepted");
+                        assert_eq!(target.request_id(), id(request));
+                        assert_eq!(target.responders(), Responders::One(id(response)));
+                        accepted += 1;
+                    }
+                    Err(Error::RequestRefused(_)) => {
+                        assert!(!expected, "{request:03X} -> {response:03X} was refused")
+                    }
+                    Err(other) => panic!("{request:03X} -> {response:03X}: {other:?}"),
+                }
+            }
+        }
+        // 239 manufacturer identifiers paired with each of the 238 others, and 8 OBD pairs.
+        assert_eq!(accepted, 239 * 238 + 8);
+    }
+
+    #[test]
+    fn a_refused_obd_identifier_is_named_with_the_reason() {
+        let id = |raw| CanId::new(raw).unwrap();
+        let why = |request, response| match CanTarget::physical(id(request), id(response)) {
+            Err(Error::RequestRefused(why)) => why,
+            other => panic!("{request:03X} -> {response:03X}: {other:?}"),
+        };
+        assert!(why(0x7E8, 0x7E0).contains("7E8 is an OBD response identifier"));
+        assert!(why(0x744, 0x7E3).contains("7E3 is an OBD request identifier"));
+        assert!(why(0x7E0, 0x7E9).contains("answers to 7E0 come from 7E8, not 7E9"));
+        assert!(why(0x744, 0x7E9).contains("7E9 answers requests on 7E1, not 744"));
     }
 
     #[test]
