@@ -191,8 +191,11 @@ What the tool does:
   been written (tested).
 - It treats SIGTERM and SIGQUIT like Ctrl-C: the adapter is brought to rest, the port is
   closed, and the state of the adapter and the command to recover are printed. Only the
-  first signal stops the tool. Later ones are ignored, so the advice cannot be lost to a
-  second Ctrl-C (tested).
+  first signal stops the tool. Later ones are ignored, so a second Ctrl-C does not cut the
+  clean-up or the advice short (tested). Not covered: a first signal that arrives in the
+  instant after another failure, before that failure is handled, can still leave only
+  "interrupted". After a stop the tool cannot be interrupted again, and with an adapter
+  that no longer answers the clean-up can take about 18 seconds.
 - SIGHUP (the terminal or the SSH session went away) stops the tool like Ctrl-C until the
   upload starts. From StartUpload until the adapter has been reset it is ignored, and the
   update finishes without the terminal (tested). By the specification an upload that stops
