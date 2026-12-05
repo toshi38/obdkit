@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "obdkit-cli"
+version = "0.1.0"
+dependencies = [
+ "obdkit-defs",
+ "obdkit-diag",
+ "obdkit-stn",
+ "serde_json",
+]
+
+[[package]]
 name = "obdkit-defs"
 version = "0.1.0"
 dependencies = [

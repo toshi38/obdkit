@@ -1,0 +1,22 @@
+[package]
+name = "obdkit-cli"
+version = "0.1.0"
+description = "Read-only command-line tool for vehicle diagnostics with an OBDLink adapter"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+obdkit-defs = { path = "../obdkit-defs" }
+obdkit-diag = { path = "../obdkit-diag" }
+obdkit-stn = { path = "../obdkit-stn" }
+# For `--json` output. Already in the workspace through obdkit-defs.
+serde_json = "1"
+
+[[bin]]
+name = "obdkit"
+path = "src/main.rs"
+
+[lints]
+workspace = true
