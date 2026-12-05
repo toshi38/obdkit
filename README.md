@@ -8,17 +8,21 @@ OBDLink ST command set at 115200 baud by default.
 
 ## Contents
 
+- `crates/obdkit-stn`: Rust driver for the adapter. It sends read-only diagnostic requests
+  over CAN and reassembles the answers. See `docs/driver.md`.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
 - `local/`: everything personal or not ours to share (which vehicles and adapter are in use,
   VINs, captures, downloaded firmware, factory-derived data). Ignored by git.
-- `tests/`: protocol tests, including a simulated bootloader.
+- `tests/`: tests for the firmware updater, including a simulated bootloader.
 
 ## Requirements
 
 [`uv`](https://docs.astral.sh/uv/). The tool declares its one dependency (pyserial) inline,
 so `uv run tools/stnflash.py ...` needs no setup.
+
+The driver needs a Rust toolchain (`cargo`), 1.85 or later.
 
 ## Reference
 

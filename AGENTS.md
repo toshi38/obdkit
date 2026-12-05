@@ -18,3 +18,16 @@
 
 - Every change lands through a pull request, so CI (tests and gitleaks) runs before it
   reaches `main`. Open pull requests ready for review, not as drafts.
+
+## Layout and checks
+
+- `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
+  diagnostic services to 11-bit diagnostic identifiers; keep it that way (`src/request.rs`,
+  `CanTarget`, and the private `link` and `channel` modules).
+- `tools/stnflash.py` with `tests/`: the Python firmware updater.
+- Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`, and `uv run --with pytest python -m pytest -q tests`.
+- Test doubles for hardware (`tests/test_stnflash.py`, `crates/obdkit-stn/src/sim.rs`) are
+  written from the vendor documentation and share no code with what they test.
+- Docs say which behaviour has run on real hardware or a vehicle and which has only run
+  against a simulator. Keep those status sections true.
