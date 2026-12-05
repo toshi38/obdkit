@@ -183,10 +183,12 @@ What the tool does:
   the firmware file, with or without `--force` (tested).
 - After the upload it asks the bootloader whether the firmware is valid. It reports success
   only on a well-formed "valid" answer (tested).
-- If an upload fails before any chunk was accepted and the bootloader still reports valid
-  firmware, the old firmware is untouched: the tool restarts the adapter and says so. Once
-  any chunk has been accepted it leaves the adapter in its bootloader and prints the
-  recovery steps below (tested).
+- If an upload fails before any chunk was sent and the bootloader still reports valid
+  firmware, the tool restarts the adapter and says that this is what the bootloader
+  reported. From the moment the first chunk is sent it leaves the adapter in its bootloader
+  and prints the recovery steps below, whether or not the chunk was acknowledged and
+  whatever the bootloader says about its firmware: a chunk whose reply was lost may have
+  been written (tested).
 - It treats SIGTERM and SIGQUIT like Ctrl-C: the adapter is brought to rest, the port is
   closed, and the state of the adapter and the command to recover are printed. Only the
   first signal stops the tool. Later ones are ignored, so the advice cannot be lost to a
@@ -198,7 +200,13 @@ What the tool does:
   seconds and leaves a working adapter, and with the terminal gone there is nobody to read
   recovery advice.
 - Output that cannot be printed, because the terminal went away or a pipe was closed, does
-  not stop an upload and is never taken for a failure of the port (tested).
+  not stop a pinned update at any point and does not change its exit status (tested, the
+  exit status in a child process). Only an error while the port is in use is reported as a
+  serial port failure. A confirmation that cannot be shown is a refusal.
+- When the terminal went away during an update (SIGHUP), what the tool would have said
+  about the outcome is also written to a file next to the firmware file, named after it
+  with `.stnflash.txt` added: the recovery advice with its command, or the confirmation
+  that the new firmware is valid (tested).
 - It runs `caffeinate` to stop the Mac from idle-sleeping during the upload (not covered by
   tests). Closing the lid can still put the Mac to sleep, so leave it open.
 
@@ -233,15 +241,17 @@ What the tool says when it stops, by where it was:
 | ------- | ------- | --------------- |
 | Before the upload, and the adapter left its bootloader or never entered it | As it was | "Nothing was written to the adapter." |
 | Before the upload, and the reset was not confirmed | In its bootloader, firmware as it was | "Nothing was written ... may still be in its bootloader: replug it" |
-| During the upload, no chunk accepted, firmware still valid | Restarted on its old firmware | "Nothing was written ... the adapter was restarted" |
-| During the upload, before the last chunk was acknowledged | In its bootloader without valid firmware | The recovery advice and command |
+| After StartUpload, before any chunk was sent, and the bootloader says the firmware is still valid | Restarted on the firmware the bootloader called valid | "No chunk was sent, and the bootloader reports that the existing firmware is still valid, so the adapter was restarted" |
+| After StartUpload, before any chunk was sent, otherwise | In its bootloader | The recovery advice and command |
+| From the first chunk sent until the last chunk is acknowledged | In its bootloader, with part of the new image or, if only a reply was lost, all of it | The recovery advice and command |
 | After the last chunk, before the bootloader was asked | The tool asks the bootloader. Valid: reset, as in the last row. Not valid, or no answer: as in the row above | One of the two |
 | After the bootloader confirmed the new firmware | New firmware in place. The tool sends the reset if it had not yet | "The new firmware is written and verified" and either "The adapter was restarted" or "may still be in its bootloader: replug it, then run `info`" |
 
 A stop before the upload, or once the new firmware is confirmed, exits with status 130
 (Ctrl-C), 129 (SIGHUP), 131 (SIGQUIT) or 143 (SIGTERM). If the terminal went away during an
-upload, the update finished without it and nothing could be shown: run `info` to see the
-version, and if nothing answers, `info --port PORT --recover`.
+upload, the update went on without it: read the `.stnflash.txt` file next to the firmware
+file, or run `info` to see the version, and if nothing answers,
+`info --port PORT --recover`.
 
 Flashing an older release uses the same command and has not been tried. The bootloader has
 a firmware version error code, so it may refuse a release that is too old. `info` prints

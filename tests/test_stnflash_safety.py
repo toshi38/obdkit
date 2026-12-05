@@ -154,12 +154,14 @@ def test_interrupt_before_the_first_chunk_restarts_only_an_adapter_with_valid_fi
 
 def test_a_second_interrupt_while_checking_the_device_still_gives_recovery_advice(cli, capsys):
     device, run = cli
-    device.interrupt_at_chunk = 0
 
     def interrupt():
         raise KeyboardInterrupt
 
-    on_command(device, 0x0F, lambda: interrupt() if 0x31 in sent(device) else None)
+    # The first interrupt arrives with StartUpload, before any chunk is sent, so the tool asks
+    # the bootloader whether the old firmware is still valid. The second arrives with that question.
+    on_command(device, 0x30, interrupt)
+    on_command(device, 0x0F, lambda: interrupt() if device.commands.count(0x0F) else None)
     assert run("update", "FILE", "--execute") == 1
     assert RERUN in capsys.readouterr().err
     assert 0x02 not in device.commands

@@ -350,6 +350,10 @@ class Bootloader:
         self._scanner = FrameScanner()
         self._pending = bytearray()
         self.chunks_acknowledged = 0
+        # True from just before the first SendChunk is written: from then on the device may hold
+        # part of a new image, whatever was or was not acknowledged.
+        self.chunk_sent = False
+        # True once the last chunk of the last image is acknowledged.
         self.upload_complete = False
         # True from the first Connect sent until the device is known to be out of its bootloader.
         self.maybe_in_bootloader = False
@@ -581,7 +585,6 @@ class Bootloader:
                     index = image.error_index
                 else:
                     raise
-        self.upload_complete = True
 
     def _upload_image(self, image: FirmwareImage, chunk_size: int, progress) -> None:
         size = len(image.data)
@@ -599,9 +602,12 @@ class Bootloader:
         for number in range(total):
             echo = number.to_bytes(2, "big")
             piece = image.data[number * chunk:(number + 1) * chunk]
+            self.chunk_sent = True
             self.request(CMD_SEND_CHUNK, echo + piece, timeout=5.0, reply_len=2,
                          accept=lambda reply, echo=echo: reply == echo)
             self.chunks_acknowledged += 1
+            if number == total - 1 and image.next_index is None:
+                self.upload_complete = True
             if progress is not None:
                 progress(image.index, number + 1, total)
 
@@ -746,11 +752,15 @@ class StopSignals:
 
     def __init__(self) -> None:
         self.stopped = False
+        self.hangup_seen = False
         self._finishing = False
         self._saved: dict = {}
 
     def _handle(self, signum, frame) -> None:
-        if self.stopped or (self._finishing and signum == getattr(signal, "SIGHUP", None)):
+        hangup = signum == getattr(signal, "SIGHUP", None)
+        if hangup:
+            self.hangup_seen = True
+        if self.stopped or (self._finishing and hangup):
             return
         self.stopped = True
         raise Interrupted(signum)
@@ -796,10 +806,27 @@ def stop_name(stop: KeyboardInterrupt) -> str:
     return f"interrupted by {signal.Signals(signum).name}"
 
 
+def _write(stream, text: str) -> None:
+    """Write to a stream without failing when the terminal is gone or a pipe was closed.
+
+    After the first failure the stream's file descriptor is pointed at the null device, so
+    that what is left in its buffer, and the interpreter's flush at exit, do not fail.
+    """
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(null, stream.fileno())
+            finally:
+                os.close(null)
+
+
 def _tell(message: str = "", file=None) -> None:
     """Print to stderr without failing when the terminal is gone."""
-    with contextlib.suppress(OSError, ValueError):
-        print(message, file=file or sys.stderr, flush=True)
+    _write(file or sys.stderr, message + "\n")
 
 
 def _say(message: str = "") -> None:
@@ -839,17 +866,32 @@ class Run:
         self.bootloader: Bootloader | None = None
         self.stage = BEFORE
         self.recovery = ""
+        self.note_path: str | None = None
+
+    def outcome(self, text: str) -> str:
+        """Pass on what is said about the outcome of an update.
+
+        When the terminal went away during the run, nobody can read it there, so it is also
+        written to a file next to the firmware file.
+        """
+        if self.stops.hangup_seen and self.note_path:
+            with contextlib.suppress(OSError):
+                with open(self.note_path, "w", encoding="utf-8") as handle:
+                    handle.write(text + "\n")
+        return text
 
 
 def command_line(args, path: str, *, recover: bool) -> str:
     """The command that repeats this run on the same port, for the user to copy."""
     script = os.path.abspath(__file__)
     with contextlib.suppress(ValueError):
-        script = os.path.relpath(script)
+        relative = os.path.relpath(script)
+        if not relative.startswith(os.pardir):
+            script = relative
     words = ["uv", "run", script, args.command]
     update = args.command == "update"
     if update:
-        words.append(args.file)
+        words.append(os.path.abspath(args.file))
     words += ["--port", path]
     if args.baud != FIRMWARE_BAUD:
         words += ["--baud", str(args.baud)]
@@ -968,16 +1010,19 @@ def confirm_unpinned(firmware: FirmwareFile, digest: str) -> None:
             f"{gap} Flashing a file that is not pinned needs a confirmation, and there is no terminal to "
             "ask on, so nothing was sent to the adapter. Compare the SHA-256 printed above with a value you "
             "trust and pass it with --sha256 to flash unattended.")
-    print(f"\n{gap} The bootloader checks the image and rejects a bad one, but that can be after the "
-          "existing firmware is gone, which leaves the adapter waiting in its bootloader until a good file "
-          "is flashed.\n"
-          f"SHA-256 of this file: {digest}\n"
-          "Compare it with a value you trust (docs/firmware-update.md), or pass it with --sha256 to pin "
-          "the file, which also skips this question.")
     try:
+        print(f"\n{gap} The bootloader checks the image and rejects a bad one, but that can be after the "
+              "existing firmware is gone, which leaves the adapter waiting in its bootloader until a good "
+              "file is flashed.\n"
+              f"SHA-256 of this file: {digest}\n"
+              "Compare it with a value you trust (docs/firmware-update.md), or pass it with --sha256 to pin "
+              "the file, which also skips this question.", flush=True)
         answer = input("Type flash to continue: ")
     except EOFError:
         answer = ""
+    except OSError as error:
+        raise StnError("the confirmation could not be shown or read, so nothing was sent to the "
+                       f"adapter ({error})") from error
     if answer.strip() != "flash":
         raise StnError("not confirmed, so nothing was sent to the adapter")
 
@@ -1036,11 +1081,12 @@ def enter_bootloader(bootloader: Bootloader, path: str, args) -> None:
 def failed_upload_advice(bootloader: Bootloader, recovery: str) -> str:
     """What to tell the user after an upload failed.
 
-    The adapter is restarted only when no chunk was accepted and the bootloader still reports
-    valid firmware, which means the old firmware is untouched. Once any chunk has been
-    accepted the adapter is left in its bootloader for the update to be run again.
+    Once a SendChunk has been sent the device may hold part of a new image, or all of a
+    short one, whether or not the chunk was acknowledged. The adapter is then left in its
+    bootloader for the update to be run again, whatever it reports about its firmware. It is
+    restarted only when no chunk was sent and the bootloader still reports valid firmware.
     """
-    if bootloader.chunks_acknowledged:
+    if bootloader.chunk_sent:
         return recovery_advice(recovery)
     try:
         if not bootloader.firmware_valid():
@@ -1048,12 +1094,11 @@ def failed_upload_advice(bootloader: Bootloader, recovery: str) -> str:
         restarted = leave_bootloader(bootloader)
     except (StnError, KeyboardInterrupt, *PORT_ERRORS):
         return recovery_advice(recovery)
+    known = "No chunk was sent, and the bootloader reports that the existing firmware is still valid"
     if not restarted:
-        return ("Nothing was written: the bootloader reports that the existing firmware is still valid. The "
-                "adapter did not acknowledge the reset and may still be in its bootloader: replug it to start "
-                "its firmware.")
-    return ("Nothing was written: the bootloader reports that the existing firmware is still valid, "
-            "so the adapter was restarted. Run `info` to confirm the version it is running.")
+        return (f"{known}. The adapter did not acknowledge the reset and may still be in its bootloader: "
+                "replug it to start its firmware, then run `info` to confirm the version it is running.")
+    return f"{known}, so the adapter was restarted. Run `info` to confirm the version it is running."
 
 
 def leave_untouched(bootloader: Bootloader) -> str:
@@ -1083,17 +1128,22 @@ def state_after_stop(run: Run) -> str:
         except (StnError, KeyboardInterrupt, *PORT_ERRORS):
             pass
     if run.stage == UPLOAD:
-        return failed_upload_advice(bootloader, run.recovery)
+        return run.outcome(failed_upload_advice(bootloader, run.recovery))
     try:
         if bootloader.maybe_in_bootloader:
             leave_bootloader(bootloader)
     except KeyboardInterrupt:
         pass
-    return VERIFIED_NOTE + " " + (VERIFIED_REPLUG if bootloader.maybe_in_bootloader else VERIFIED_RESTARTED)
+    return run.outcome(
+        VERIFIED_NOTE + " " + (VERIFIED_REPLUG if bootloader.maybe_in_bootloader else VERIFIED_RESTARTED))
 
 
 def run_on_port(args, path: str, body) -> int:
-    """Open the port, run `body`, and whatever ends it, leave the adapter in a known state and say which."""
+    """Open the port, run `body`, and whatever ends it, leave the adapter in a known state and say which.
+
+    This is the only place where a port error is expected, so it is the only place where an
+    OSError is reported as a failure of the serial port.
+    """
     run = args.run
     port = open_port(path, args.baud)
     run.bootloader = Bootloader(port, _logger(args.verbose))
@@ -1106,11 +1156,16 @@ def run_on_port(args, path: str, body) -> int:
             raise StnError(f"{stop_name(stop)}.\n{note}") from stop
         _tell(note)
         raise
-    except (StnError, *PORT_ERRORS):
+    except (StnError, *PORT_ERRORS) as error:
         run.stops.done()
-        if run.stage == BEFORE and leave_untouched(run.bootloader) is STILL_IN_BOOTLOADER:
-            _tell(STILL_IN_BOOTLOADER)
-        raise
+        if run.stage == BEFORE:
+            state = leave_untouched(run.bootloader)
+            # The tool's own refusals say what was sent. Other failures do not.
+            if state is STILL_IN_BOOTLOADER or type(error) is not StnError:
+                _tell(state)
+        if isinstance(error, StnError):
+            raise
+        raise StnError(f"serial port failure: {error}") from error
     finally:
         run.stops.done()
         _close(port)
@@ -1123,7 +1178,7 @@ def _close(port) -> None:
 
 def cmd_inspect(args) -> int:
     firmware, size, digest = load_firmware(args.file)
-    print(describe_firmware(firmware, size, digest))
+    print(describe_firmware(firmware, size, digest), flush=True)
     return 0
 
 
@@ -1143,7 +1198,7 @@ def cmd_info(args) -> int:
 
 def cmd_update(args) -> int:
     firmware, size, digest = load_firmware(args.file)
-    print(describe_firmware(firmware, size, digest))
+    _say(describe_firmware(firmware, size, digest))
     if args.sha256 and digest != args.sha256:
         raise StnError(f"the SHA-256 of {args.file} is not the one given with --sha256, so nothing was sent "
                        "to the adapter. The file is damaged or is not the file that was pinned.")
@@ -1157,6 +1212,7 @@ def cmd_update(args) -> int:
     def update(run: Run) -> int:
         bootloader = run.bootloader
         run.recovery = command_line(args, path, recover=True)
+        run.note_path = os.path.abspath(args.file) + ".stnflash.txt"
 
         # Nothing is written up to the upload, so any failure puts the device back into its firmware.
         enter_bootloader(bootloader, path, args)
@@ -1182,16 +1238,16 @@ def cmd_update(args) -> int:
                     raise StnError("the upload finished but the bootloader says the firmware is not valid.")
             except (StnError, *PORT_ERRORS) as error:
                 run.stops.done()
-                raise StnError(f"{error}\n{failed_upload_advice(bootloader, run.recovery)}") from error
+                advice = run.outcome(failed_upload_advice(bootloader, run.recovery))
+                raise StnError(f"{error}\n{advice}") from error
             run.stage = VERIFIED
             elapsed = _clock() - started
             restarted = leave_bootloader(bootloader)
 
         # The firmware is written and verified. Trouble from here on is reported, not treated as failure.
-        _say(f"Bootloader confirms the firmware is valid ({elapsed:.1f} s).")
+        _say(run.outcome(f"Bootloader confirms the firmware is valid ({elapsed:.1f} s). "
+                         + (VERIFIED_RESTARTED if restarted else VERIFIED_REPLUG)))
         _say(f"SHA-256 of the file that was flashed: {digest}")
-        if not restarted:
-            _tell("warning: " + VERIFIED_REPLUG)
         identity = None
         try:
             _sleep(1.5)
@@ -1213,9 +1269,7 @@ def _progress_printer():
         width = 30
         filled = width * done // total
         # A terminal that has gone away must not stop an upload.
-        with contextlib.suppress(OSError, ValueError):
-            print(f"\r  image {image} [{'#' * filled}{'.' * (width - filled)}] {done}/{total} chunks",
-                  end="", flush=True)
+        _write(sys.stdout, f"\r  image {image} [{'#' * filled}{'.' * (width - filled)}] {done}/{total} chunks")
     return show
 
 
@@ -1278,9 +1332,9 @@ def main(argv: list[str] | None = None) -> int:
                 stops.done()
                 _tell(f"error: {error}")
                 return 1
-            except PORT_ERRORS as error:
+            except OSError as error:
                 stops.done()
-                _tell(f"error: serial port failure: {error}")
+                _tell(f"error: {error}")
                 return 1
             except KeyboardInterrupt as stop:
                 stops.done()
