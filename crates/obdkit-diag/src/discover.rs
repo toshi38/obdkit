@@ -1,0 +1,1123 @@
+//! Discovery: which control units answer on the selected protocol, and what identifies them.
+//!
+//! A [`Plan`] is the complete, ordered list of what discovery may send. It is built before
+//! anything is transmitted and prints itself, so a caller can read exactly what would go
+//! out. [`discover`] then works through the plan with a pause between requests and returns
+//! a [`Report`]: every probe with what came back, every control unit heard from, and every
+//! request that was sent.
+//!
+//! Three kinds of request are sent, all of them reads:
+//!
+//! - OBD service 01 PID 00 to the legislated functional address, once;
+//! - UDS service 22 for an identification identifier (F180 to F1FF) to one control unit;
+//! - OBD service 09 (information types 00, 02, 04 and 0A) to the functional address.
+//!
+//! Discovery runs on the protocol the caller selected and never selects one itself. A
+//! control unit is listed because a message came from its identifier, never because of
+//! where a message stood in a list. What it sent is kept behind [`Private`], which does
+//! not print its content: serial numbers and vehicle identification numbers are personal
+//! data.
+
+use crate::error::{AnswerFault, Error, Result};
+use crate::nrc::NegativeResponseCode;
+use crate::obd::Obd;
+use crate::transport::{exchange, Answer, Stray, Transport};
+use crate::uds::Uds;
+use obdkit_stn::{CanId, CanTarget, IdBits, Message, Protocol, ReadRequest, Responders};
+use std::fmt;
+use std::ops::RangeInclusive;
+use std::time::Duration;
+
+/// The identifier every physical probe reads: the active diagnostic session.
+///
+/// Its record is one byte, so a control unit answers with a single frame and the adapter
+/// has no flow control frame to send. It is not personal data.
+pub const PROBE_IDENTIFIER: u16 = 0xF186;
+
+/// Vehicle manufacturer spare part number.
+pub const SPARE_PART_NUMBER: u16 = 0xF187;
+/// Vehicle manufacturer ECU software version number.
+pub const SOFTWARE_VERSION: u16 = 0xF189;
+/// ECU serial number. Personal data.
+pub const SERIAL_NUMBER: u16 = 0xF18C;
+/// Vehicle identification number. Personal data.
+pub const VIN: u16 = 0xF190;
+/// Vehicle manufacturer ECU hardware number.
+pub const HARDWARE_NUMBER: u16 = 0xF191;
+/// ODX file identifier.
+pub const ODX_FILE: u16 = 0xF19E;
+
+/// The identifiers read from each control unit unless the caller chooses others.
+pub const DEFAULT_IDENTIFIERS: [u16; 5] = [
+    SPARE_PART_NUMBER,
+    SOFTWARE_VERSION,
+    HARDWARE_NUMBER,
+    SERIAL_NUMBER,
+    VIN,
+];
+
+/// The pause between two requests unless the caller chooses another.
+pub const DEFAULT_PAUSE: Duration = Duration::from_millis(50);
+
+/// The most identifiers a plan reads from each control unit.
+pub const MAX_IDENTIFIERS: usize = 16;
+
+/// The 11-bit request identifiers swept by default, before the rules of [`Plan::new`]
+/// take out the ones that are never transmitted on.
+pub const DEFAULT_REQUESTS: RangeInclusive<u32> = 0x700..=0x7F7;
+
+/// The 29-bit control unit addresses swept by default, before the driver refuses the ones
+/// that are not a control unit.
+pub const DEFAULT_ADDRESSES: RangeInclusive<u8> = 0x00..=0xFF;
+
+/// The identifiers ISO 14229-1 sets aside for identification.
+const IDENTIFICATION_IDENTIFIERS: RangeInclusive<u16> = 0xF180..=0xF1FF;
+const DIAGNOSTIC_IDS: RangeInclusive<u32> = 0x700..=0x7FF;
+/// A control unit that takes requests on an 11-bit identifier is taken to answer on that
+/// identifier plus this.
+const RESPONSE_OFFSET: u32 = 8;
+const PHYSICAL_REQUEST_29BIT: u32 = 0x18DA_00F1;
+const PHYSICAL_RESPONSE_29BIT: u32 = 0x18DA_F100;
+
+const SUPPORTED_PIDS: [u8; 2] = [0x01, 0x00];
+const SUPPORTED_INFO_TYPES: [u8; 2] = [0x09, 0x00];
+const READ_DATA_BY_IDENTIFIER: u8 = 0x22;
+const INFO_VIN: u8 = 0x02;
+const INFO_CALIBRATION_IDS: u8 = 0x04;
+const INFO_ECU_NAME: u8 = 0x0A;
+/// The most requests the vehicle information of the plan takes: the list of supported
+/// information types and the three types read.
+const OBD_INFORMATION_REQUESTS: usize = 4;
+
+/// The name ISO 14229-1 gives an identification identifier, for F180 to F19E.
+///
+/// F1A0 to F1EF are left to the vehicle manufacturer and F1F0 to F1FF to the system
+/// supplier, so they have no name here.
+pub fn identifier_name(identifier: u16) -> Option<&'static str> {
+    Some(match identifier {
+        0xF180 => "boot software identification",
+        0xF181 => "application software identification",
+        0xF182 => "application data identification",
+        0xF183 => "boot software fingerprint",
+        0xF184 => "application software fingerprint",
+        0xF185 => "application data fingerprint",
+        0xF186 => "active diagnostic session",
+        0xF187 => "vehicle manufacturer spare part number",
+        0xF188 => "vehicle manufacturer ECU software number",
+        0xF189 => "vehicle manufacturer ECU software version number",
+        0xF18A => "system supplier identifier",
+        0xF18B => "ECU manufacturing date",
+        0xF18C => "ECU serial number",
+        0xF18D => "supported functional units",
+        0xF18E => "vehicle manufacturer kit assembly part number",
+        0xF190 => "vehicle identification number",
+        0xF191 => "vehicle manufacturer ECU hardware number",
+        0xF192 => "system supplier ECU hardware number",
+        0xF193 => "system supplier ECU hardware version number",
+        0xF194 => "system supplier ECU software number",
+        0xF195 => "system supplier ECU software version number",
+        0xF196 => "exhaust regulation or type approval number",
+        0xF197 => "system name or engine type",
+        0xF198 => "repair shop code or tester serial number",
+        0xF199 => "programming date",
+        0xF19A => "calibration repair shop code or calibration equipment serial number",
+        0xF19B => "calibration date",
+        0xF19C => "calibration equipment software number",
+        0xF19D => "ECU installation date",
+        0xF19E => "ODX file",
+        _ => return None,
+    })
+}
+
+/// Something a control unit sent, kept out of `Debug` output.
+///
+/// What comes back during discovery can hold a serial number or a vehicle identification
+/// number, in an answer or in a message that arrived late. Formatting a `Private` prints
+/// that something is there and nothing of it. [`Private::expose`] is the way to the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Private<T>(T);
+
+impl<T> Private<T> {
+    /// The value. Whoever calls this decides where it goes: reports and captures that
+    /// contain it belong under the git-ignored `local/`.
+    pub fn expose(&self) -> &T {
+        &self.0
+    }
+
+    /// The value, owned.
+    pub fn into_exposed(self) -> T {
+        self.0
+    }
+}
+
+impl<T> fmt::Debug for Private<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<withheld>")
+    }
+}
+
+/// One request to one target: an entry of a plan, or of the list of what was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    target: CanTarget,
+    request: ReadRequest,
+}
+
+impl Probe {
+    fn new(target: CanTarget, request: &[u8]) -> std::result::Result<Probe, PlanError> {
+        Ok(Probe {
+            target,
+            request: ReadRequest::new(request).map_err(PlanError::Refused)?,
+        })
+    }
+
+    /// Where the request goes and where answers are accepted from.
+    pub fn target(&self) -> &CanTarget {
+        &self.target
+    }
+
+    /// The request.
+    pub fn request(&self) -> &ReadRequest {
+        &self.request
+    }
+}
+
+/// The request identifier, the identifiers answers are accepted from, and the request
+/// bytes: `700 -> 708  22 F1 86`.
+impl fmt::Display for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} -> ", self.target.request_id())?;
+        match self.target.responders() {
+            Responders::One(response) => write!(f, "{response}")?,
+            Responders::ObdFunctional => f.write_str("7E8 to 7EF")?,
+            Responders::ObdFunctional29Bit => f.write_str("18DAF100 to 18DAF1FF")?,
+        }
+        write!(f, "  {}", hex(self.request.bytes()))
+    }
+}
+
+/// Which control units are probed one by one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sweep {
+    /// [`DEFAULT_REQUESTS`] on a protocol with 11-bit identifiers, [`DEFAULT_ADDRESSES`]
+    /// on one with 29-bit identifiers.
+    Default,
+    /// None: only the functional probe is sent.
+    None,
+    /// These 11-bit request identifiers, in ascending order. They must lie in 700 to 7FF.
+    Requests(RangeInclusive<u32>),
+    /// The 29-bit identifiers `18DA tt F1` for these control unit addresses `tt`, in
+    /// ascending order.
+    Addresses(RangeInclusive<u8>),
+}
+
+/// What a plan is made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// Whether OBD service 01 PID 00 is sent to the legislated functional address.
+    pub functional_probe: bool,
+    /// Which control units are probed one by one.
+    pub sweep: Sweep,
+    /// The identification identifiers (F180 to F1FF) read with UDS service 22 from each
+    /// control unit that answered its probe, in this order. Empty reads none.
+    pub identifiers: Vec<u16>,
+    /// Whether OBD service 09 is read from the control units that answered the functional
+    /// probe.
+    pub obd_information: bool,
+    /// The pause between two requests.
+    pub pause: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            functional_probe: true,
+            sweep: Sweep::Default,
+            identifiers: DEFAULT_IDENTIFIERS.to_vec(),
+            obd_information: true,
+            pause: DEFAULT_PAUSE,
+        }
+    }
+}
+
+/// Why a plan cannot be made from the options given.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PlanError {
+    /// The range of 11-bit request identifiers reaches outside 700 to 7FF.
+    OutsideDiagnosticIdentifiers { first: u32, last: u32 },
+    /// The range to sweep has nothing in it.
+    EmptySweep,
+    /// The sweep names identifiers of another length than the protocol's.
+    SweepForOtherProtocol,
+    /// An identifier to read lies outside F180 to F1FF.
+    NotAnIdentificationIdentifier(u16),
+    /// An identifier to read is listed twice, or is [`PROBE_IDENTIFIER`], which the probe
+    /// reads already.
+    RepeatedIdentifier(u16),
+    /// More than [`MAX_IDENTIFIERS`] identifiers to read.
+    TooManyIdentifiers { given: usize },
+    /// Vehicle information is read from the units that answer the functional probe, which
+    /// the options leave out.
+    ObdInformationWithoutFunctionalProbe,
+    /// Neither the functional probe nor a sweep.
+    NothingToProbe,
+    /// The driver refuses a request of the plan.
+    Refused(obdkit_stn::Error),
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanError::OutsideDiagnosticIdentifiers { first, last } => write!(
+                f,
+                "{first:03X} to {last:03X} reaches outside the diagnostic identifiers 700 to 7FF"
+            ),
+            PlanError::EmptySweep => f.write_str("the range to sweep is empty"),
+            PlanError::SweepForOtherProtocol => {
+                f.write_str("the sweep names identifiers of another length than the protocol's")
+            }
+            PlanError::NotAnIdentificationIdentifier(identifier) => write!(
+                f,
+                "{identifier:04X} is not an identification identifier (F180 to F1FF)"
+            ),
+            PlanError::RepeatedIdentifier(identifier) => {
+                write!(f, "{identifier:04X} would be read twice")
+            }
+            PlanError::TooManyIdentifiers { given } => write!(
+                f,
+                "{given} identifiers to read, more than the limit of {MAX_IDENTIFIERS}"
+            ),
+            PlanError::ObdInformationWithoutFunctionalProbe => f.write_str(
+                "vehicle information is read from the units that answer the functional \
+                 probe, which is switched off",
+            ),
+            PlanError::NothingToProbe => f.write_str("no functional probe and no sweep"),
+            PlanError::Refused(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PlanError::Refused(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Why an identifier in the range to sweep gets no probe.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum NotProbedReason {
+    /// The identifier plus 8 is above 7FF, so the pairing rule gives it no response
+    /// identifier.
+    NoResponseIdentifier,
+    /// The driver refuses the target: the request identifier is one a control unit
+    /// answers on (7E8 to 7EF), the answers would come on a request identifier (7E0 to
+    /// 7E7) or on the functional address, or the address is not a control unit.
+    Refused(obdkit_stn::Error),
+}
+
+impl fmt::Display for NotProbedReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotProbedReason::NoResponseIdentifier => {
+                f.write_str("the identifier plus 8 is above 7FF")
+            }
+            NotProbedReason::Refused(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// An identifier in the range to sweep that gets no probe.
+#[derive(Debug)]
+pub struct NotProbed {
+    /// The request identifier.
+    pub request: CanId,
+    /// The identifier its answers would come from, if the pairing rule gives one.
+    pub response: Option<CanId>,
+    pub reason: NotProbedReason,
+}
+
+/// Everything discovery may send, in order.
+///
+/// A plan can only be made by [`Plan::new`], so every probe in it has passed the rules
+/// there and the driver's own. Printing a plan (`{}`) lists it line by line.
+#[derive(Debug)]
+pub struct Plan {
+    protocol: Protocol,
+    functional: Option<Probe>,
+    sweep: Vec<Probe>,
+    not_probed: Vec<NotProbed>,
+    identifiers: Vec<u16>,
+    obd_information: bool,
+    pause: Duration,
+}
+
+impl Plan {
+    /// The plan for `protocol`, the protocol the caller has selected on the adapter.
+    ///
+    /// Nothing is sent. The sweep pairs each request identifier with one response
+    /// identifier: the request identifier plus 8 with 11-bit identifiers, and
+    /// `18DA F1 tt` for the request `18DA tt F1` with 29-bit ones. Every pair is built
+    /// with [`CanTarget::physical`], and a pair the driver refuses is listed under
+    /// [`Plan::not_probed`] instead of being probed: the driver refuses to transmit on
+    /// 7E8 to 7EF, where control units answer, and to expect answers on 7E0 to 7E7 or on
+    /// 7DF. So is an 11-bit request identifier above 7F7, which has no identifier 8 above
+    /// it.
+    pub fn new(protocol: Protocol, options: &Options) -> std::result::Result<Plan, PlanError> {
+        if options.identifiers.len() > MAX_IDENTIFIERS {
+            return Err(PlanError::TooManyIdentifiers {
+                given: options.identifiers.len(),
+            });
+        }
+        for (at, identifier) in options.identifiers.iter().enumerate() {
+            if !IDENTIFICATION_IDENTIFIERS.contains(identifier) {
+                return Err(PlanError::NotAnIdentificationIdentifier(*identifier));
+            }
+            if *identifier == PROBE_IDENTIFIER || options.identifiers[..at].contains(identifier) {
+                return Err(PlanError::RepeatedIdentifier(*identifier));
+            }
+        }
+        if options.obd_information && !options.functional_probe {
+            return Err(PlanError::ObdInformationWithoutFunctionalProbe);
+        }
+        if !options.functional_probe && options.sweep == Sweep::None {
+            return Err(PlanError::NothingToProbe);
+        }
+
+        let functional = if options.functional_probe {
+            let target = match protocol.id_bits() {
+                IdBits::Eleven => CanTarget::obd_functional(),
+                IdBits::TwentyNine => CanTarget::obd_functional_29bit(),
+            };
+            Some(Probe::new(target, &SUPPORTED_PIDS)?)
+        } else {
+            None
+        };
+
+        let candidates = match (&options.sweep, protocol.id_bits()) {
+            (Sweep::None, _) => Vec::new(),
+            (Sweep::Default, IdBits::Eleven) => requests_11bit(DEFAULT_REQUESTS)?,
+            (Sweep::Default, IdBits::TwentyNine) => addresses_29bit(DEFAULT_ADDRESSES)?,
+            (Sweep::Requests(range), IdBits::Eleven) => requests_11bit(range.clone())?,
+            (Sweep::Addresses(range), IdBits::TwentyNine) => addresses_29bit(range.clone())?,
+            (Sweep::Requests(_), IdBits::TwentyNine) | (Sweep::Addresses(_), IdBits::Eleven) => {
+                return Err(PlanError::SweepForOtherProtocol)
+            }
+        };
+        let [high, low] = PROBE_IDENTIFIER.to_be_bytes();
+        let mut sweep = Vec::new();
+        let mut not_probed = Vec::new();
+        for candidate in candidates {
+            match candidate {
+                Ok(target) => {
+                    sweep.push(Probe::new(target, &[READ_DATA_BY_IDENTIFIER, high, low])?)
+                }
+                Err(left_out) => not_probed.push(left_out),
+            }
+        }
+
+        Ok(Plan {
+            protocol,
+            functional,
+            sweep,
+            not_probed,
+            identifiers: options.identifiers.clone(),
+            obd_information: options.obd_information,
+            pause: options.pause,
+        })
+    }
+
+    /// The protocol the plan is for.
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// Every probe, in the order it is sent: the functional probe, then the sweep in
+    /// ascending order of request identifier.
+    pub fn probes(&self) -> impl Iterator<Item = &Probe> {
+        self.functional.iter().chain(&self.sweep)
+    }
+
+    /// The identifiers in the range to sweep that get no probe, each with the reason.
+    pub fn not_probed(&self) -> &[NotProbed] {
+        &self.not_probed
+    }
+
+    /// The identifiers read from each control unit that answered its probe, in order.
+    pub fn identifiers(&self) -> &[u16] {
+        &self.identifiers
+    }
+
+    /// Whether vehicle information (OBD service 09) is read.
+    pub fn obd_information(&self) -> bool {
+        self.obd_information
+    }
+
+    /// The pause between two requests.
+    pub fn pause(&self) -> Duration {
+        self.pause
+    }
+
+    /// The most requests a run of this plan sends: every probe, the vehicle information
+    /// requests, and every identifier from every control unit of the sweep.
+    pub fn max_requests(&self) -> usize {
+        let information = if self.obd_information {
+            OBD_INFORMATION_REQUESTS
+        } else {
+            0
+        };
+        self.probes().count() + information + self.sweep.len() * self.identifiers.len()
+    }
+}
+
+/// The dry-run listing: every probe on its own line, what is left out and why, and what
+/// is read from a control unit that answers.
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "Discovery on {:?}, {} ms between requests, at most {} requests.",
+            self.protocol,
+            self.pause.as_millis(),
+            self.max_requests()
+        )?;
+        writeln!(f, "Probes, in this order ({}):", self.probes().count())?;
+        for (at, probe) in self.probes().enumerate() {
+            writeln!(f, "{:>5}  {probe}", at + 1)?;
+        }
+        writeln!(
+            f,
+            "A probe is left out when a control unit has been heard on its request identifier."
+        )?;
+        writeln!(f, "Not probed ({}):", self.not_probed.len())?;
+        for left_out in &self.not_probed {
+            write!(f, "       {} -> ", left_out.request)?;
+            match left_out.response {
+                Some(response) => write!(f, "{response}")?,
+                None => f.write_str("none")?,
+            }
+            writeln!(f, "  {}", left_out.reason)?;
+        }
+        if let (true, Some(functional)) = (self.obd_information, &self.functional) {
+            writeln!(
+                f,
+                "Then, if a control unit answered 01 00 positively, to {}:",
+                functional.target.request_id()
+            )?;
+            writeln!(f, "       09 00")?;
+            for info_type in [INFO_VIN, INFO_CALIBRATION_IDS, INFO_ECU_NAME] {
+                writeln!(
+                    f,
+                    "       09 {info_type:02X}  if a control unit lists it in its answer to 09 00"
+                )?;
+            }
+        }
+        if !self.identifiers.is_empty() && !self.sweep.is_empty() {
+            writeln!(
+                f,
+                "Then, to each control unit that answered 22 F1 86 positively or with code \
+                 31 or 33, for as long as it goes on answering that way:"
+            )?;
+            for identifier in &self.identifiers {
+                let [high, low] = identifier.to_be_bytes();
+                write!(f, "       22 {high:02X} {low:02X}")?;
+                match identifier_name(*identifier) {
+                    Some(name) => writeln!(f, "  {name}")?,
+                    None => writeln!(f)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+type Candidates = Vec<std::result::Result<CanTarget, NotProbed>>;
+
+fn requests_11bit(range: RangeInclusive<u32>) -> std::result::Result<Candidates, PlanError> {
+    if range.is_empty() {
+        return Err(PlanError::EmptySweep);
+    }
+    if !DIAGNOSTIC_IDS.contains(range.start()) || !DIAGNOSTIC_IDS.contains(range.end()) {
+        return Err(PlanError::OutsideDiagnosticIdentifiers {
+            first: *range.start(),
+            last: *range.end(),
+        });
+    }
+    Ok(range
+        .filter_map(|raw| {
+            // Every value of the range is at most 7FF, so it is an 11-bit identifier.
+            let request = CanId::new(raw)?;
+            let response = CanId::new(raw + RESPONSE_OFFSET);
+            let left_out = |reason| NotProbed {
+                request,
+                response,
+                reason,
+            };
+            Some(match response {
+                None => Err(left_out(NotProbedReason::NoResponseIdentifier)),
+                Some(response) => CanTarget::physical(request, response)
+                    .map_err(|error| left_out(NotProbedReason::Refused(error))),
+            })
+        })
+        .collect())
+}
+
+fn addresses_29bit(range: RangeInclusive<u8>) -> std::result::Result<Candidates, PlanError> {
+    if range.is_empty() {
+        return Err(PlanError::EmptySweep);
+    }
+    Ok(range
+        .filter_map(|address| {
+            // Both values are below 1FFFFFFF, so they are 29-bit identifiers.
+            let request = CanId::extended(PHYSICAL_REQUEST_29BIT | u32::from(address) << 8)?;
+            let response = CanId::extended(PHYSICAL_RESPONSE_29BIT | u32::from(address))?;
+            Some(
+                CanTarget::physical(request, response).map_err(|error| NotProbed {
+                    request,
+                    response: Some(response),
+                    reason: NotProbedReason::Refused(error),
+                }),
+            )
+        })
+        .collect())
+}
+
+/// What one control unit did in answer to one request.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// A positive response that repeats what was asked. It holds what follows the
+    /// repeated identifier.
+    Positive(Private<Vec<u8>>),
+    /// A negative response, with its code. The control unit is there and refused.
+    Negative(NegativeResponseCode),
+    /// "Response pending" and nothing after it: the control unit is there and its answer
+    /// had not come when the adapter stopped listening.
+    PendingOnly,
+    /// Messages came from the control unit and none of them answers the request: an
+    /// answer to something else that arrived late, a second answer, or a message that is
+    /// not what the standard describes. Something transmits on the identifier. The error
+    /// says what was received.
+    Unusable(Private<Error>),
+    /// Nothing came from the control unit.
+    NoAnswer,
+}
+
+impl Outcome {
+    /// Whether the control unit answered and showed that it takes service 22: a positive
+    /// response, or a refusal that is about the identifier (request out of range,
+    /// security access denied). Only then is another identifier read from it.
+    fn takes_identifier_reads(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Positive(_)
+                | Outcome::Negative(
+                    NegativeResponseCode::RequestOutOfRange
+                        | NegativeResponseCode::SecurityAccessDenied
+                )
+        )
+    }
+}
+
+/// One identifier read from a control unit with UDS service 22.
+#[derive(Debug)]
+pub struct IdentifierRead {
+    pub identifier: u16,
+    /// A positive outcome holds the record, without the identifier.
+    pub outcome: Outcome,
+}
+
+/// What a control unit sent in answer to OBD service 09.
+///
+/// A `None` means nothing came from this control unit for that information type, either
+/// because it was not requested (no control unit listed it) or because this unit stayed
+/// silent. [`Report::sent`] says which requests went out.
+#[derive(Debug)]
+pub struct ObdInformation {
+    /// The answer to information type 00. A positive outcome holds the four bytes that
+    /// list the supported information types 01 to 20.
+    pub supported: Outcome,
+    /// The vehicle identification number (information type 02). Personal data.
+    pub vin: Option<Private<Result<String>>>,
+    /// The calibration identifications (information type 04).
+    pub calibration_ids: Option<Private<Result<Vec<String>>>>,
+    /// The name the control unit gives itself (information type 0A).
+    pub ecu_name: Option<Private<Result<String>>>,
+}
+
+/// A control unit that sent at least one message during discovery.
+#[derive(Debug)]
+pub struct Unit {
+    /// The protocol it was heard on.
+    pub protocol: Protocol,
+    /// The identifier its messages came from. This is what was observed.
+    pub response: CanId,
+    /// The request identifier the pairing rule gives for `response`. A unit heard only on
+    /// the functional address has never been sent anything on it.
+    pub request: CanId,
+    /// What it did in answer to the functional probe. `None` if that probe was not sent
+    /// or `response` is not an identifier the functional address is answered on.
+    pub functional: Option<Outcome>,
+    /// What it did in answer to the probe sent to `request`. `None` if no such probe was
+    /// sent.
+    pub physical: Option<Outcome>,
+    /// Its answers to OBD service 09. `None` if it sent nothing in answer to that service.
+    pub obd_information: Option<ObdInformation>,
+    /// The identifiers read from it with UDS service 22, in the order they were read.
+    /// Reading stops at the first one that is not answered positively or with a refusal
+    /// of that identifier.
+    pub identifiers: Vec<IdentifierRead>,
+}
+
+/// What became of one probe of the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeResult {
+    /// It was sent. `answered` lists the identifiers messages came from, and is empty
+    /// when nothing answered.
+    Sent { answered: Vec<CanId> },
+    /// It was not sent: a control unit had been heard on the identifier the probe would
+    /// have been transmitted on.
+    Withheld { answering: CanId },
+}
+
+/// One probe of the plan and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRecord {
+    pub probe: Probe,
+    pub result: ProbeResult,
+}
+
+/// A message that came back and was not taken as the answer to the request it came back
+/// with. See [`Stray`].
+#[derive(Debug)]
+pub struct StrayRecord {
+    /// The request it came back with, as an index into [`Report::sent`].
+    pub sent: usize,
+    /// The identifier it came from.
+    pub unit: CanId,
+    /// The message as received.
+    pub message: Private<Vec<u8>>,
+}
+
+/// What discovery found.
+#[derive(Debug)]
+pub struct Report {
+    /// The protocol the plan was made for.
+    pub protocol: Protocol,
+    /// The probes of the plan that were reached, in order, each with what became of it.
+    pub probes: Vec<ProbeRecord>,
+    /// Every control unit a message came from, in the order they were first heard.
+    pub units: Vec<Unit>,
+    /// Every message set aside.
+    pub strays: Vec<StrayRecord>,
+    /// Every request handed to the transport, in order. After a failure the last entry is
+    /// the request that failed, which may or may not have reached the bus.
+    pub sent: Vec<Probe>,
+}
+
+/// Discovery ended early because a request could not be exchanged.
+#[derive(Debug)]
+pub struct Stopped {
+    /// What went wrong: an error of the driver (the adapter restarted, a CAN error, a
+    /// timeout, a refused request), or a message from an identifier outside the target.
+    pub error: Error,
+    /// Everything that was complete before the failure. The last entry of its `sent` is
+    /// the request that failed.
+    pub completed: Box<Report>,
+}
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "discovery stopped at request ")?;
+        match self.completed.sent.last() {
+            Some(last) => write!(f, "{} ({last})", self.completed.sent.len())?,
+            None => f.write_str("0")?,
+        }
+        write!(f, ": {}", self.error)
+    }
+}
+
+impl std::error::Error for Stopped {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Works through `plan` on the protocol the caller has selected and reports what answered.
+///
+/// `pause` is called with the plan's pause between every two requests, and nowhere else;
+/// `std::thread::sleep` is the usual choice. Requests go out in this order:
+///
+/// 1. the functional probe;
+/// 2. the sweep, one control unit at a time. A probe is withheld when a control unit has
+///    been heard on the identifier it would be transmitted on;
+/// 3. OBD service 09 to the functional address, if a control unit answered the functional
+///    probe positively: information type 00, then 02, 04 and 0A, each only if a control
+///    unit lists it;
+/// 4. the plan's identifiers, from each control unit that answered its probe positively
+///    or by refusing the identifier, for as long as it goes on answering that way.
+///
+/// Any failure to exchange a request ends discovery at once with [`Stopped`], which holds
+/// the error and everything found until then. It is never counted as "no answer".
+///
+/// Nothing is printed or logged.
+pub fn discover<T, P>(
+    transport: &mut T,
+    plan: &Plan,
+    pause: P,
+) -> std::result::Result<Report, Stopped>
+where
+    T: Transport + ?Sized,
+    P: FnMut(Duration),
+{
+    let mut run = Run {
+        paced: Paced {
+            transport,
+            pause,
+            interval: plan.pause,
+            sent: Vec::new(),
+        },
+        plan,
+        probes: Vec::new(),
+        units: Vec::new(),
+        strays: Vec::new(),
+    };
+    let outcome = run.all();
+    let report = Report {
+        protocol: plan.protocol,
+        probes: run.probes,
+        units: run.units,
+        strays: run.strays,
+        sent: run.paced.sent,
+    };
+    match outcome {
+        Ok(()) => Ok(report),
+        Err(error) => Err(Stopped {
+            error,
+            completed: Box::new(report),
+        }),
+    }
+}
+
+/// A transport that pauses between requests and remembers each one. Every request of a
+/// run goes through it, whichever part of the crate builds it.
+struct Paced<'a, T: Transport + ?Sized, P: FnMut(Duration)> {
+    transport: &'a mut T,
+    pause: P,
+    interval: Duration,
+    sent: Vec<Probe>,
+}
+
+impl<T: Transport + ?Sized, P: FnMut(Duration)> Transport for Paced<'_, T, P> {
+    fn request(
+        &mut self,
+        target: &CanTarget,
+        request: &ReadRequest,
+    ) -> obdkit_stn::error::Result<Vec<Message>> {
+        if !self.sent.is_empty() {
+            (self.pause)(self.interval);
+        }
+        self.sent.push(Probe {
+            target: *target,
+            request: request.clone(),
+        });
+        self.transport.request(target, request)
+    }
+}
+
+struct Run<'a, T: Transport + ?Sized, P: FnMut(Duration)> {
+    paced: Paced<'a, T, P>,
+    plan: &'a Plan,
+    probes: Vec<ProbeRecord>,
+    units: Vec<Unit>,
+    strays: Vec<StrayRecord>,
+}
+
+impl<T: Transport + ?Sized, P: FnMut(Duration)> Run<'_, T, P> {
+    fn all(&mut self) -> Result<()> {
+        self.functional_probe()?;
+        self.sweep()?;
+        self.obd_information()?;
+        self.identifiers()
+    }
+
+    fn functional_probe(&mut self) -> Result<()> {
+        let Some(probe) = &self.plan.functional else {
+            return Ok(());
+        };
+        let replies = self.ask_everyone(&probe.target, &SUPPORTED_PIDS, |answer| {
+            Ok(answer.body().to_vec())
+        })?;
+        let mut answered = Vec::new();
+        for (response, outcome) in replies {
+            answered.push(response);
+            self.functional_unit(response)?.functional = Some(outcome);
+        }
+        self.probes.push(ProbeRecord {
+            probe: probe.clone(),
+            result: ProbeResult::Sent { answered },
+        });
+        Ok(())
+    }
+
+    fn sweep(&mut self) -> Result<()> {
+        let plan = self.plan;
+        for probe in &plan.sweep {
+            let transmitted_on = probe.target.request_id();
+            let Responders::One(response) = probe.target.responders() else {
+                // The sweep of a plan holds single control units only.
+                continue;
+            };
+            let result = if self
+                .units
+                .iter()
+                .any(|unit| unit.response == transmitted_on)
+            {
+                ProbeResult::Withheld {
+                    answering: transmitted_on,
+                }
+            } else {
+                let outcome = self.read(&probe.target, PROBE_IDENTIFIER)?;
+                let heard = !matches!(outcome, Outcome::NoAnswer);
+                // A silent identifier is a control unit only if it was heard elsewhere.
+                if heard || self.units.iter().any(|unit| unit.response == response) {
+                    self.unit(response, transmitted_on).physical = Some(outcome);
+                }
+                ProbeResult::Sent {
+                    answered: if heard { vec![response] } else { Vec::new() },
+                }
+            };
+            self.probes.push(ProbeRecord {
+                probe: probe.clone(),
+                result,
+            });
+        }
+        Ok(())
+    }
+
+    fn obd_information(&mut self) -> Result<()> {
+        let plan = self.plan;
+        let Some(probe) = plan.functional.as_ref().filter(|_| plan.obd_information) else {
+            return Ok(());
+        };
+        let speaks_obd = |unit: &Unit| matches!(unit.functional, Some(Outcome::Positive(_)));
+        if !self.units.iter().any(speaks_obd) {
+            return Ok(());
+        }
+        let target = probe.target;
+        let replies = self.ask_everyone(&target, &SUPPORTED_INFO_TYPES, |answer| {
+            match answer.body().len() {
+                4 => Ok(answer.body().to_vec()),
+                other => Err(answer.wrong_length(4, true, other)),
+            }
+        })?;
+        let mut listed = [0u8; 4];
+        for (response, supported) in replies {
+            if let Outcome::Positive(bitmap) = &supported {
+                for (all, own) in listed.iter_mut().zip(bitmap.expose()) {
+                    *all |= own;
+                }
+            }
+            self.information(response)?.supported = supported;
+        }
+        // Information type n, from 01 to 20, is bit 32 - n of the four bytes.
+        let listed = u32::from_be_bytes(listed);
+        let lists = |info_type: u8| listed & (1 << (32 - u32::from(info_type))) != 0;
+
+        if lists(INFO_VIN) {
+            let mut obd = Obd::with_target(&mut self.paced, target);
+            let results = obd.vin()?;
+            let strays = obd.strays().to_vec();
+            self.set_aside(strays);
+            for unit in results {
+                self.information(unit.unit)?.vin = Some(Private(unit.result));
+            }
+        }
+        if lists(INFO_CALIBRATION_IDS) {
+            let mut obd = Obd::with_target(&mut self.paced, target);
+            let results = obd.calibration_ids()?;
+            let strays = obd.strays().to_vec();
+            self.set_aside(strays);
+            for unit in results {
+                self.information(unit.unit)?.calibration_ids = Some(Private(unit.result));
+            }
+        }
+        if lists(INFO_ECU_NAME) {
+            let mut obd = Obd::with_target(&mut self.paced, target);
+            let results = obd.ecu_name()?;
+            let strays = obd.strays().to_vec();
+            self.set_aside(strays);
+            for unit in results {
+                self.information(unit.unit)?.ecu_name = Some(Private(unit.result));
+            }
+        }
+        Ok(())
+    }
+
+    fn identifiers(&mut self) -> Result<()> {
+        let plan = self.plan;
+        for probe in &plan.sweep {
+            let Responders::One(response) = probe.target.responders() else {
+                continue;
+            };
+            let answered_its_probe = |unit: &Unit| {
+                unit.response == response
+                    && unit
+                        .physical
+                        .as_ref()
+                        .is_some_and(Outcome::takes_identifier_reads)
+            };
+            if !self.units.iter().any(answered_its_probe) {
+                continue;
+            }
+            for identifier in &plan.identifiers {
+                let outcome = self.read(&probe.target, *identifier)?;
+                let go_on = outcome.takes_identifier_reads();
+                self.unit(response, probe.target.request_id())
+                    .identifiers
+                    .push(IdentifierRead {
+                        identifier: *identifier,
+                        outcome,
+                    });
+                if !go_on {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends `request` to a functional address and gives each control unit's outcome.
+    /// `record` takes what is kept from a positive response.
+    fn ask_everyone(
+        &mut self,
+        target: &CanTarget,
+        request: &[u8; 2],
+        record: impl Fn(&Answer) -> Result<Vec<u8>>,
+    ) -> Result<Vec<(CanId, Outcome)>> {
+        let exchange = exchange(&mut self.paced, target, request, &request[1..])?;
+        self.set_aside(exchange.strays);
+        exchange
+            .replies
+            .into_iter()
+            .map(|(response, reply)| {
+                let outcome = outcome(reply.and_then(|answer| record(&answer)))?;
+                Ok((response, outcome))
+            })
+            .collect()
+    }
+
+    /// Reads `identifier` from the one control unit of `target`.
+    fn read(&mut self, target: &CanTarget, identifier: u16) -> Result<Outcome> {
+        let mut uds = Uds::new(&mut self.paced, *target)?;
+        let record = uds.read_data_by_identifier(identifier);
+        let strays = uds.strays().to_vec();
+        self.set_aside(strays);
+        outcome(record)
+    }
+
+    /// Lists `strays` as having come back with the latest request.
+    fn set_aside(&mut self, strays: Vec<Stray>) {
+        let sent = self.paced.sent.len().saturating_sub(1);
+        self.strays
+            .extend(strays.into_iter().map(|stray| StrayRecord {
+                sent,
+                unit: stray.unit,
+                message: Private(stray.message),
+            }));
+    }
+
+    /// The control unit that answers on `response` and takes requests on `request`,
+    /// listed if it is not yet.
+    fn unit(&mut self, response: CanId, request: CanId) -> &mut Unit {
+        let at = match self.units.iter().position(|unit| unit.response == response) {
+            Some(at) => at,
+            None => {
+                let on_functional_address = self
+                    .plan
+                    .functional
+                    .as_ref()
+                    .is_some_and(|probe| probe.target.responders().accepts(response));
+                self.units.push(Unit {
+                    protocol: self.plan.protocol,
+                    response,
+                    request,
+                    functional: on_functional_address.then_some(Outcome::NoAnswer),
+                    physical: None,
+                    obd_information: None,
+                    identifiers: Vec::new(),
+                });
+                self.units.len() - 1
+            }
+        };
+        &mut self.units[at]
+    }
+
+    /// The control unit that answered a functional request on `response`.
+    fn functional_unit(&mut self, response: CanId) -> Result<&mut Unit> {
+        let request = match response.bits() {
+            IdBits::Eleven => response
+                .raw()
+                .checked_sub(RESPONSE_OFFSET)
+                .and_then(CanId::new),
+            IdBits::TwentyNine => {
+                CanId::extended(PHYSICAL_REQUEST_29BIT | (response.raw() & 0xFF) << 8)
+            }
+        };
+        // An identifier a functional address is answered on always has a request
+        // identifier, so this error means the message came from somewhere else.
+        let request = request.ok_or(Error::BadAnswer {
+            service: SUPPORTED_PIDS[0],
+            fault: AnswerFault::OutsideTarget,
+            response: Vec::new(),
+        })?;
+        Ok(self.unit(response, request))
+    }
+
+    /// The vehicle information of the control unit that answers on `response`.
+    fn information(&mut self, response: CanId) -> Result<&mut ObdInformation> {
+        let unit = self.functional_unit(response)?;
+        Ok(unit.obd_information.get_or_insert(ObdInformation {
+            supported: Outcome::NoAnswer,
+            vin: None,
+            calibration_ids: None,
+            ecu_name: None,
+        }))
+    }
+}
+
+/// Sorts the result of a read from one control unit into what that unit did, which is an
+/// outcome, and a failure of the exchange itself, which ends discovery.
+fn outcome(result: Result<Vec<u8>>) -> Result<Outcome> {
+    match result {
+        Ok(record) => Ok(Outcome::Positive(Private(record))),
+        Err(Error::NoAnswer { .. }) => Ok(Outcome::NoAnswer),
+        Err(Error::Negative { code, .. }) => Ok(Outcome::Negative(code)),
+        Err(Error::PendingWithoutAnswer { .. }) => Ok(Outcome::PendingOnly),
+        Err(
+            error @ (Error::Driver(_)
+            | Error::Refused(_)
+            | Error::BadAnswer {
+                fault: AnswerFault::OutsideTarget,
+                ..
+            }),
+        ) => Err(error),
+        Err(error @ Error::BadAnswer { .. }) => Ok(Outcome::Unusable(Private(error))),
+    }
+}
+
+/// Bytes as hex digits separated by spaces.
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests;

@@ -7,6 +7,8 @@
 //!   control unit.
 //! - [`kwp`]: KWP2000 (ISO 14230-3) on CAN. Read ECU identification and read data by local
 //!   identifier, from one control unit.
+//! - [`discover`]: which control units answer on the selected protocol and what identifies
+//!   them, from a plan that can be read before anything is sent.
 //!
 //! Everything is sent through a [`Transport`], which takes a [`obdkit_stn::ReadRequest`] and
 //! nothing else, so this crate cannot send a service the driver refuses. [`Transport`] is
@@ -15,6 +17,7 @@
 //! An answer that is malformed, truncated or does not match its request is an [`Error`],
 //! never a value. The error carries the message as received.
 
+pub mod discover;
 mod dtc;
 mod error;
 pub mod kwp;

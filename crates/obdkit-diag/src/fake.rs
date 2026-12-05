@@ -140,3 +140,62 @@ impl Transport for Always {
         Ok(self.messages.clone())
     }
 }
+
+/// What a [`Bus`] saw, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// A request handed to the transport.
+    Request(CanTarget, Vec<u8>),
+    /// A pause, recorded by whoever shares the bus's list of events.
+    Pause(std::time::Duration),
+}
+
+/// What a [`Bus`] gives back for one request: pairs of source identifier and message.
+pub(crate) type Answers = obdkit_stn::error::Result<Vec<(u32, Vec<u8>)>>;
+
+/// A transport that answers every request from a function written by the test and
+/// remembers each request. The function is given the number of the request, counted from
+/// zero, its target and its bytes.
+pub(crate) struct Bus<F: FnMut(usize, &CanTarget, &[u8]) -> Answers> {
+    answer: F,
+    pub(crate) events: std::rc::Rc<std::cell::RefCell<Vec<Event>>>,
+}
+
+impl<F: FnMut(usize, &CanTarget, &[u8]) -> Answers> Bus<F> {
+    pub(crate) fn new(answer: F) -> Bus<F> {
+        Bus {
+            answer,
+            events: Default::default(),
+        }
+    }
+
+    /// The requests made so far, in order.
+    pub(crate) fn requests(&self) -> Vec<(CanTarget, Vec<u8>)> {
+        self.events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Request(target, request) => Some((*target, request.clone())),
+                Event::Pause(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl<F: FnMut(usize, &CanTarget, &[u8]) -> Answers> Transport for Bus<F> {
+    fn request(
+        &mut self,
+        target: &CanTarget,
+        request: &ReadRequest,
+    ) -> obdkit_stn::error::Result<Vec<Message>> {
+        let number = self.requests().len();
+        self.events
+            .borrow_mut()
+            .push(Event::Request(*target, request.bytes().to_vec()));
+        let answers = (self.answer)(number, target, request.bytes())?;
+        Ok(answers
+            .into_iter()
+            .map(|(id, data)| Message { id, data })
+            .collect())
+    }
+}
