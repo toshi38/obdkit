@@ -24,6 +24,13 @@
 //! timeout, and when a wait runs out the adapter prints the prompt and does not see a
 //! frame that arrives later. Which frames fall inside the wait is worked out when the
 //! request is received; the lines are then delivered at the times the frames arrive.
+//!
+//! Those times are on a clock of the simulator's own, which the driver reads through
+//! `Link::now`. No real time passes: a read that finds nothing to read moves the clock to
+//! the moment the next output becomes readable, or on by its whole timeout if nothing
+//! will be, and returns at once. Writing to the adapter and reading what is there take no
+//! time, except that each byte of an endless stream takes as long as a byte at 115200
+//! baud. So what a test sees does not depend on how fast it runs.
 #![allow(dead_code)]
 
 use crate::link::Link;
@@ -150,6 +157,10 @@ pub struct Sim {
     busy: bool,
     /// The protocol preset kept in the adapter's non-volatile memory.
     stored_protocol: Option<u8>,
+    /// The adapter's clock. It starts at the time the simulator was made and from then on
+    /// moves only when a read finds nothing to read, a stream is read, or a test lets time
+    /// pass. The driver sees it through `Link::now`.
+    clock: Instant,
     /// How long the adapter waits for the first frame (`STPTO`, `ATST`).
     response_timeout: Duration,
     /// The adaptive timing mode (`ATAT`): 0 off, 1 normal, 2 aggressive.
@@ -162,6 +173,8 @@ pub struct Sim {
     /// received then.
     unheard: Vec<Stray>,
 
+    /// The next write to the adapter fails, as when the cable is pulled.
+    pub fail_next_write: bool,
     /// What the adapter does on receiving `7F xx 78`. The manual lists "Processing 7F xx
     /// 78's" as a programmable option (parameter 2A, bit 2) that is on by default, and does
     /// not say what the processing is. `None`: the frame is treated like any other.
@@ -260,11 +273,13 @@ impl Sim {
             in_flight: VecDeque::new(),
             busy: false,
             stored_protocol: None,
+            clock: Instant::now(),
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             adaptive_timing: 1,
             measured: VecDeque::new(),
             listening: None,
             unheard: Vec::new(),
+            fail_next_write: false,
             pending_wait: None,
             transmitted: Vec::new(),
             reply_delay: Duration::ZERO,
@@ -335,22 +350,48 @@ impl Sim {
         self.in_flight.clear();
     }
 
+    /// The time on the simulated adapter's clock.
+    pub fn now(&self) -> Instant {
+        self.clock
+    }
+
+    /// Lets time go by with nothing written to the adapter and nothing read from it.
+    pub fn pass(&mut self, time: Duration) {
+        self.clock += time;
+    }
+
     fn emit(&mut self, bytes: &[u8]) {
+        self.emit_at(self.clock, bytes);
+    }
+
+    /// Output produced at `produced`, which is now or earlier.
+    fn emit_at(&mut self, produced: Instant, bytes: &[u8]) {
         if self.reply_delay.is_zero() && self.in_flight.is_empty() {
             self.out.extend(bytes);
         } else {
             // Each piece of output takes the delay from when it was produced, and pieces
             // arrive in the order they were produced.
             self.in_flight
-                .push_back((Instant::now() + self.reply_delay, bytes.to_vec()));
+                .push_back((produced + self.reply_delay, bytes.to_vec()));
         }
+    }
+
+    /// When the next output becomes readable, if any is on its way.
+    fn next_output(&self) -> Option<Instant> {
+        let printed = self.listening.as_ref().and_then(|l| l.output.front());
+        let landing = self.in_flight.front();
+        [printed, landing]
+            .into_iter()
+            .flatten()
+            .map(|(at, _)| *at)
+            .min()
     }
 
     fn land(&mut self) {
         while self
             .in_flight
             .front()
-            .is_some_and(|(at, _)| Instant::now() >= *at)
+            .is_some_and(|(at, _)| self.clock >= *at)
         {
             let (_, bytes) = self.in_flight.pop_front().unwrap();
             self.out.extend(bytes);
@@ -381,14 +422,14 @@ impl Sim {
         let Some(listening) = self.listening.as_mut() else {
             return;
         };
-        let now = Instant::now();
+        let now = self.clock;
         let mut due = Vec::new();
         while listening.output.front().is_some_and(|(at, _)| now >= *at) {
-            due.push(listening.output.pop_front().unwrap().1);
+            due.push(listening.output.pop_front().unwrap());
         }
         let finished = listening.output.is_empty() && !listening.endless;
-        for bytes in due {
-            self.emit(&bytes);
+        for (at, bytes) in due {
+            self.emit_at(at, &bytes);
         }
         if finished {
             let command = self.listening.take().unwrap().command;
@@ -454,7 +495,7 @@ impl Sim {
             if let Some(listening) = self.listening.take() {
                 // The control units know nothing of the interruption: what they have yet
                 // to send still reaches the bus.
-                let now = Instant::now();
+                let now = self.clock;
                 self.unheard
                     .extend(listening.singles.into_iter().filter(|stray| stray.0 > now));
             }
@@ -767,7 +808,7 @@ impl Sim {
 
         // Each control unit's frames with the time each one arrives. Frames arriving at the
         // same time are interleaved round-robin, as on a real bus.
-        let sent = Instant::now();
+        let sent = self.clock;
         let mut per_sender: Vec<Vec<Arrival>> = Vec::new();
         for ecu in self.bus.as_ref().unwrap() {
             // With extended addressing on, the frame carries an address byte no unit expects.
@@ -1018,9 +1059,15 @@ impl SimLink {
     }
 }
 
+/// How long one byte of an endless stream takes to arrive: ten bits at 115200 baud.
+const STREAM_BYTE_TIME: Duration = Duration::from_micros(87);
+
 impl Link for SimLink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut sim = self.0.borrow_mut();
+        if std::mem::take(&mut sim.fail_next_write) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+        }
         sim.written.extend_from_slice(bytes);
         for &byte in bytes {
             sim.receive(byte);
@@ -1033,21 +1080,36 @@ impl Link for SimLink {
         if let Some(text) = sim.babble_text.clone() {
             buf[0] = text[sim.babble_at % text.len()];
             sim.babble_at += 1;
+            sim.clock += STREAM_BYTE_TIME;
             return Ok(1);
         }
         if sim.babble || sim.monitoring {
             buf[0] = b'!';
+            sim.clock += STREAM_BYTE_TIME;
             return Ok(1);
         }
         sim.advance();
         sim.land();
-        let stalled = sim.stall_after == Some(0);
-        if stalled {
+        if sim.stall_after == Some(0) {
             sim.stall_after = None;
-        }
-        if sim.out.is_empty() || stalled {
-            std::thread::sleep(timeout.min(Duration::from_millis(1)));
+            sim.clock += timeout.min(Duration::from_millis(1));
             return Ok(0);
+        }
+        // Nothing to read yet: the clock moves on to the next output that becomes readable
+        // within the timeout, or by the whole timeout if there is none.
+        let give_up = sim.clock + timeout;
+        while sim.out.is_empty() {
+            match sim.next_output() {
+                Some(at) if at <= give_up => {
+                    sim.clock = sim.clock.max(at);
+                    sim.advance();
+                    sim.land();
+                }
+                _ => {
+                    sim.clock = give_up;
+                    return Ok(0);
+                }
+            }
         }
         let mut count = buf.len().min(sim.read_chunk).min(sim.out.len());
         if let Some(remaining) = sim.stall_after {
@@ -1058,6 +1120,10 @@ impl Link for SimLink {
             *slot = sim.out.pop_front().unwrap();
         }
         Ok(count)
+    }
+
+    fn now(&self) -> Instant {
+        self.0.borrow().clock
     }
 }
 
@@ -1083,18 +1149,18 @@ mod tests {
 
     /// Sends a command and returns the reply lines and how long the prompt took.
     fn run(link: &mut SimLink, command: &str) -> (Vec<String>, Duration) {
-        let started = Instant::now();
+        let started = link.now();
         link.write_all(format!("{command}\r").as_bytes()).unwrap();
-        (read_to_prompt(link), started.elapsed())
+        (read_to_prompt(link), link.now() - started)
     }
 
     fn read_to_prompt(link: &mut SimLink) -> Vec<String> {
-        let started = Instant::now();
+        let started = link.now();
         let mut reply = Vec::new();
         let mut chunk = [0u8; 64];
         while !reply.contains(&b'>') {
-            assert!(started.elapsed() < Duration::from_secs(5));
-            let count = link.read(&mut chunk, Duration::from_millis(1)).unwrap();
+            assert!(link.now() - started < Duration::from_secs(100));
+            let count = link.read(&mut chunk, Duration::from_secs(1)).unwrap();
             reply.extend_from_slice(&chunk[..count]);
         }
         let text = String::from_utf8(reply).unwrap();
@@ -1115,9 +1181,10 @@ mod tests {
         link.0.borrow_mut().bus.as_mut().unwrap()[0].answers_after = ms(milliseconds);
     }
 
-    // The simulated adapter never prints early, so "took at least" holds however slowly
-    // the test runs. What a timeout is set to is shown by whether an answer sent 50 ms
-    // after the request is heard, which is worked out without the clock.
+    /// Lets time go by on the adapter's clock.
+    fn pass(link: &SimLink, milliseconds: u64) {
+        link.0.borrow_mut().pass(ms(milliseconds));
+    }
 
     #[test]
     fn the_response_timeout_is_102_ms_until_it_is_set() {
@@ -1125,21 +1192,21 @@ mod tests {
         assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
         let (lines, took) = run(&mut link, "22F1FF");
         assert_eq!(lines, ["NO DATA"]);
-        assert!(took >= ms(102), "{took:?}");
+        assert_eq!(took, ms(102));
 
         assert_eq!(run(&mut link, "STPTO 30").0, ["OK"]);
         let (lines, took) = run(&mut link, "22F100");
         assert_eq!(lines, ["NO DATA"]);
-        assert!(took >= ms(30), "{took:?}");
+        assert_eq!(took, ms(30));
         // The answer goes by before the next request.
-        std::thread::sleep(ms(50));
+        pass(&link, 50);
 
         // In units of 4 ms: 60 ms, then 40 ms.
         assert_eq!(run(&mut link, "ATST 0F").0, ["OK"]);
         assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
         assert_eq!(run(&mut link, "ATST 0A").0, ["OK"]);
         assert_eq!(run(&mut link, "22F100").0, ["NO DATA"]);
-        std::thread::sleep(ms(50));
+        pass(&link, 50);
 
         assert_eq!(run(&mut link, "ATST 00").0, ["OK"]);
         assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
@@ -1162,10 +1229,10 @@ mod tests {
         let mut link = adapter(&[], 10);
         assert_eq!(run(&mut link, "STPTO 0").0, ["OK"]);
         link.write_all(b"22F100\r").unwrap();
-        let started = Instant::now();
+        let started = link.now();
         let mut reply = Vec::new();
         let mut chunk = [0u8; 64];
-        while started.elapsed() < ms(300) {
+        while link.now() - started < ms(300) {
             let count = link.read(&mut chunk, ms(1)).unwrap();
             reply.extend_from_slice(&chunk[..count]);
         }
@@ -1183,13 +1250,13 @@ mod tests {
         for _ in 0..3 {
             let (lines, took) = run(&mut link, "22F100");
             assert_eq!(lines, [PENDING, ANSWER]);
-            assert!(took >= ms(110), "{took:?}");
+            assert_eq!(took, ms(110));
         }
         // Too short for the gap between the two frames.
         run(&mut link, "STPTO 30");
         let (lines, took) = run(&mut link, "22F100");
         assert_eq!(lines, [PENDING]);
-        assert!(took >= ms(35), "{took:?}");
+        assert_eq!(took, ms(35));
     }
 
     #[test]
@@ -1207,7 +1274,7 @@ mod tests {
             run(&mut link, mode);
             let (lines, took) = run(&mut link, "22F100");
             assert_eq!(lines, [PENDING, ANSWER], "{mode}");
-            assert!(took >= ms(132), "{mode}: nothing measured yet, {took:?}");
+            assert_eq!(took, ms(132), "{mode}: nothing measured yet");
             set_answer_time(&link, 10 + gap);
             let lines = run(&mut link, "22F100").0;
             if heard {
@@ -1233,11 +1300,13 @@ mod tests {
         run(&mut link, "STPTO 20");
         assert_eq!(run(&mut link, "22F100").0, [PENDING]);
         // Let the answer to that request go by.
-        std::thread::sleep(ms(80));
+        pass(&link, 80);
         link.0.borrow_mut().pending_wait = Some(ms(100));
         let (lines, took) = run(&mut link, "22F100");
         assert_eq!(lines, [PENDING, ANSWER]);
-        assert!(took >= ms(80), "{took:?}");
+        // The answer after 80 ms, then the adaptive wait learnt from the first request:
+        // half as long again as the 5 ms the pending answer took.
+        assert_eq!(took, Duration::from_micros(87_500));
     }
 
     #[test]
@@ -1260,7 +1329,7 @@ mod tests {
         let mut link = adapter(&[5], 1000);
         run(&mut link, "STPTO 5000");
         link.write_all(b"22F100\r").unwrap();
-        std::thread::sleep(ms(10));
+        pass(&link, 10);
         link.write_all(b" ").unwrap();
         assert_eq!(read_to_prompt(&mut link), [PENDING, "STOPPED"]);
         run(&mut link, "STPTO 1100");
@@ -1273,7 +1342,7 @@ mod tests {
         let mut link = adapter(&[], 0);
         run(&mut link, "STPTO 5000");
         link.write_all(b"22F100\r").unwrap();
-        std::thread::sleep(ms(30));
+        pass(&link, 30);
         link.write_all(b" ").unwrap();
         assert_eq!(read_to_prompt(&mut link), [ANSWER, "STOPPED"]);
         assert_eq!(run(&mut link, "ATI").0, ["ELM327 v1.4b"]);

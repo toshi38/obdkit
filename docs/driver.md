@@ -368,6 +368,13 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   any other frame or wait a set time after it, and the driver is tested against both.
   Which of these a real adapter does, for how long, and whether it prints each frame as it
   arrives, are not known.
+- Which response timeout the adapter is using after a reset or a protocol change. The
+  driver takes it that `ATWS` brings back the default of 102 ms (`reinitialise` forgets
+  any other value) and that `STP` and `STPC` leave the timeout alone. Firmware 5.13.1 has
+  no command that reads the response timeout back (`STPTOR` is answered `?`), so this can
+  only be checked by timing answers on a bus. If the adapter were waiting longer than the
+  driver believes, the host could give up first: the result is a timeout and a
+  resynchronisation, never a short answer.
 - Restart detection and recovery. The banner text after a voltage dip is taken from the
   manual, not observed. The protocol preset was seen to survive a warm reset; whether it
   survives a loss of power has not been checked. If it does not, a restarted adapter would
@@ -398,3 +405,11 @@ cargo test
 nothing from the driver except the `Link` trait. It does share its author's reading of the
 manual, which is why the status section separates what a real adapter has confirmed from
 what it has not.
+
+The tests that use it do not run on real time. The driver measures every wait on the clock
+of its link (`Link::now`). For a serial port that is the system clock. The simulated
+adapter keeps a clock of its own: a read that finds nothing to read moves it to the moment
+the next output becomes readable, or on by the read's timeout, and returns at once. A test
+that needs time to go by says so to the simulator. So a five second wait takes no time to
+test, and no result depends on how busy the machine is. Only the tests of the serial link
+itself, over a pseudo-terminal, use real time.
