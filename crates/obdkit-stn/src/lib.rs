@@ -21,6 +21,7 @@
 //! the adapter bytes or commands of its own.
 
 pub mod adapter;
+mod api_guarantees;
 mod channel;
 pub mod error;
 pub mod isotp;
