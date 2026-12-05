@@ -1,0 +1,28 @@
+{
+  "notice": "A hand-written signalset in the OBDb schema, for the importer's tests.",
+  "ecu": [
+    { "hdr": "7E5", "type": "battery" },
+    { "hdr": "744", "rax": "7AE", "type": "charger" },
+    { "hdr": "744", "type": "gateway" },
+    { "hdr": "750", "eax": "2A", "type": "tpms" }
+  ],
+  "commands": [
+    { "hdr": "7E5", "rax": "7ED", "fcm1": true, "cmd": {"22": "1E3B"}, "freq": 5, "dbgfilter": { "from": 2020 },
+      "signals": [
+        {"id": "EX_PACK_V", "path": "Battery", "fmt": { "len": 16, "max": 500, "div": 4, "unit": "volts" }, "name": "Pack voltage", "suggestedMetric": "tractionBatteryVoltage"},
+        {"id": "EX_PACK_I", "path": "Battery", "fmt": { "bix": 16, "len": 16, "max": 1500, "min": -1500, "mul": 5, "div": 100, "add": -2, "sign": true, "nullmax": 1500, "unit": "amps" }, "name": "Pack current", "description": "Positive while charging."},
+        {"id": "EX_CELL_T", "path": "Battery", "fmt": { "bix": 32, "len": 8, "max": 215, "min": -40, "add": -40, "nullmin": -40, "unit": "celsius", "omin": 15, "omax": 35, "oval": 25 }, "name": "Cell temperature", "hidden": true},
+        {"id": "EX_ODO", "path": "Trips", "fmt": { "bix": 40, "len": 24, "blsb": true, "max": 16777215, "unit": "kilometers" }, "name": "Odometer"},
+        {"id": "EX_FLAG", "path": "Battery", "fmt": { "bix": 71, "len": 1, "blsb": true, "max": 1, "unit": "offon" }, "name": "Contactor closed"},
+        {"id": "EX_RAW", "path": "Battery", "fmt": { "bix": 72, "len": 8, "max": 0, "sign": true, "unit": "scalar" }, "name": "Unbounded counter"}
+      ]},
+    { "hdr": "744", "rax": "7AE", "cmd": {"21": "04"}, "freq": 1, "filter": { "from": 2017 }, "proto": "15765-4-11bit", "tmo": "20", "dbg": true,
+      "signals": [
+        {"id": "EX_CHG_STATE", "path": "Battery", "name": "Charging state", "fmt": { "bix": 12, "len": 4, "map": { "0": "IDLE", "1": { "value": "CHARGING", "description": "Current is flowing into the pack" }, "2": { "value": "FAULT", "description": "FAULT" } } }}
+      ]},
+    { "hdr": "7E6", "cmd": {"01": "0C"}, "freq": 1, "filter": { "to": 2014, "years": [2016, 2018], "from": 2020 },
+      "signals": [
+        {"id": "EX_RPM", "path": "Engine", "fmt": { "len": 16, "max": 16383.75, "div": 4, "unit": "rpm" }, "name": "Motor speed"}
+      ]}
+  ]
+}

@@ -10,6 +10,9 @@ OBDLink ST command set at 115200 baud by default.
 
 - `crates/obdkit-stn`: Rust driver for the adapter. It sends read-only diagnostic requests
   over CAN and reassembles the answers. See `docs/driver.md`.
+- `crates/obdkit-defs`: vehicle definitions as data (control units, readable values with
+  scaling, trouble code text), each entry with its provenance, and an importer for OBDb
+  signalsets. See `docs/definitions.md`.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
