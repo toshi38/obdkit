@@ -191,6 +191,11 @@ pub struct Sim {
     pub restart_on: Option<String>,
     /// The adapter restarts right after answering this command.
     pub restart_after: Option<String>,
+    /// The adapter restarts right after answering this command and prints nothing.
+    pub silent_restart_after: Option<String>,
+    /// The adapter restarts, printing nothing, right after answering this many more
+    /// commands.
+    pub silent_restart_in: Option<usize>,
     /// The adapter sends without pause and without being asked.
     pub babble: bool,
     /// The same, repeating this text.
@@ -223,6 +228,8 @@ pub struct Sim {
     pub chatter_extended: Vec<(u32, Vec<u8>)>,
     /// Every command line received, in order, exactly as typed.
     pub log: Vec<String>,
+    /// When each command line ever received was complete, on the adapter's clock.
+    pub received_at: Vec<Instant>,
     /// How many times a running command was interrupted.
     pub interrupted: usize,
     /// Whether the device answers ST commands.
@@ -242,6 +249,8 @@ pub struct Sim {
     pub flood_on: Option<String>,
     /// Commands (compared without spaces) that get these reply lines instead of the real ones.
     pub overrides: Vec<(String, Vec<String>)>,
+    /// The same, for the next time the command arrives only.
+    pub overrides_once: Vec<(String, Vec<String>)>,
     /// A fault message printed on its own line after the frames.
     pub fault_line: Option<&'static str>,
     /// A fault message appended to the last frame line.
@@ -292,6 +301,8 @@ impl Sim {
             stall_after: None,
             restart_on: None,
             restart_after: None,
+            silent_restart_after: None,
+            silent_restart_in: None,
             babble: false,
             babble_text: None,
             babble_at: 0,
@@ -307,6 +318,7 @@ impl Sim {
             chatter: Vec::new(),
             chatter_extended: Vec::new(),
             log: Vec::new(),
+            received_at: Vec::new(),
             interrupted: 0,
             is_stn: true,
             firmware_id: "STN2232 v5.13.1".into(),
@@ -317,6 +329,7 @@ impl Sim {
             hang_on: None,
             flood_on: None,
             overrides: Vec::new(),
+            overrides_once: Vec::new(),
             fault_line: None,
             fault_suffix: None,
             drop_consecutive: None,
@@ -531,6 +544,7 @@ impl Sim {
             typed.clone()
         };
         self.log.push(command.clone());
+        self.received_at.push(self.clock);
         let compact = compact(&command);
         if self.hang_on.as_deref() == Some(compact.as_str()) {
             self.busy = true;
@@ -550,7 +564,12 @@ impl Sim {
         } else {
             None
         };
-        let overridden = scripted.or_else(|| {
+        let once = self
+            .overrides_once
+            .iter()
+            .position(|(name, _)| *name == compact)
+            .map(|at| self.overrides_once.remove(at).1);
+        let overridden = scripted.or(once).or_else(|| {
             self.overrides
                 .iter()
                 .find(|(name, _)| *name == compact)
@@ -589,6 +608,26 @@ impl Sim {
             self.restore_defaults();
             self.last_command = None;
             self.emit(b"\r\rELM327 v1.4b\r\r>");
+        }
+        // The reply that has just been printed is on its way and still arrives.
+        let counted_down = match self.silent_restart_in {
+            Some(left) if left <= 1 => true,
+            Some(left) => {
+                self.silent_restart_in = Some(left - 1);
+                false
+            }
+            None => false,
+        };
+        let named = self.silent_restart_after.as_deref() == Some(compact);
+        if counted_down {
+            self.silent_restart_in = None;
+        }
+        if named {
+            self.silent_restart_after = None;
+        }
+        if counted_down || named {
+            self.restore_defaults();
+            self.last_command = None;
         }
     }
 

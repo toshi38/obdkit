@@ -98,15 +98,23 @@ first frame from any source address in that range makes the adapter send a flow 
 frame on the identifier with the last two bytes swapped.
 
 One case sends a request somewhere other than its target. If the adapter restarts and the
-driver has not seen it by the time the next request is written, that request reaches an
+driver has not seen it by the time the request is written, that request reaches an
 adapter that is back on its defaults. It broadcasts the request on the functional address
 7DF and, if a control unit starts a long answer, sends a flow control frame on that unit's
 answering identifier minus 8. (On a 29-bit protocol the manual gives the defaults as the
 functional address `18DB33F1`, and flow control on `18DA tt F1` for a long answer from
 `18DA F1 tt`.) The reply then reveals the restart and everything stops. The
-request is still one of the read-only services. This needs either a restart of which no
-byte reached the driver, or a banner arriving in the instant between the driver's last
-look at the line and its write. See "Adapter restarts" below.
+request is still one of the read-only services. When this can happen depends on the
+restart check, which is on unless the caller turns it off:
+
+- With the check (`RestartCheck::BeforeEachRequest`, the default), the adapter has to
+  restart after it has answered the check and before it acts on the request, a few
+  milliseconds later, and no byte of its banner may reach the driver in that time.
+- Without it (`RestartCheck::Off`), a restart at any time since the last command is
+  enough, as long as no byte of its banner reached the driver: a banner that was lost, or
+  one arriving in the instant between the driver's last look at the line and its write.
+
+See "The restart check" below.
 
 Selecting a protocol does not transmit; the first request opens the bus. Choose the
 protocol that matches the bus: an adapter transmitting at the wrong bit rate disturbs the
@@ -180,7 +188,8 @@ identifier (`ATSH`), normal addressing (`STCAF 0`), clear all filters (`STFAC`),
 flow control address pairs (`STCFCPC`), a flow control filter for the expected answers
 (`STFFCA`) and, for a single control unit, the pair that says which identifier flow control
 frames go out on (`STCFCPA`). The pair matters when request and response identifiers are
-not eight apart. The setup is cached. It is sent again when the target or protocol changes,
+not eight apart. Unless the restart check is off, the transmit identifier is then sent
+once more directly before every request (see "The restart check"). The setup is cached. It is sent again when the target or protocol changes,
 after `close_protocol`, after any request that failed for any reason, and after a query
 or setting (the response timeout, adaptive timing) that was answered with anything but what
 was expected. When a response timeout is not confirmed with `OK`, the adapter may be using
@@ -263,8 +272,10 @@ written, the request is refused. So the first command after any resynchronisatio
 setup command, never a request, and a restarted adapter gives itself away by echoing it.
 
 **Adapter restarts.** If the adapter loses power briefly, or wakes from sleep, it restarts
-with its default settings and prints a banner unprompted. The stored protocol preset
-survives, so a restarted adapter would happily transmit. Three mechanisms catch this:
+with its default settings and prints a banner unprompted. (The manual says a wake from
+sleep performs the same reset as `ATWS`.) The stored protocol preset survives, so a
+restarted adapter would happily transmit. Three mechanisms catch this, and the restart
+check described below puts the third of them directly in front of every request:
 
 - Once initialisation has turned echo off, every byte the driver receives passes through
   one scanner that looks for the banner (`LV RESET` or `ELM327`), wherever it falls:
@@ -282,9 +293,93 @@ Once a restart is detected, no further command is sent and every operation retur
 `Error::AdapterReset` until `Adapter::reinitialise` succeeds. The protocol then has to be
 selected again. When the banner is seen before the next command is written, which is the
 usual case, that command is never sent. The echo check can only fire after a command has
-been sent, which is the case described under "What it will and will not send". A late
-identity reply can also be mistaken for a banner; the cost is an unnecessary
-reinitialisation.
+been sent. If that command is a request, it has gone out on the adapter's defaults by
+then, which is the case described under "What it will and will not send" and what the
+restart check is for. A late identity reply can also be mistaken for a banner; the cost
+is an unnecessary reinitialisation.
+
+**The restart check.** Unless it is turned off, the last command before every request is
+the target's transmit identifier, sent again: `ATSH 7E0` before a request to 7E0,
+`ATSH 18DA10F1` on a 29-bit protocol. The request is sent only if the reply is the single
+line `OK` and is not echoed.
+
+| Adapter | Reply to `ATSH 7E0` | The driver |
+| ------- | ------------------- | ---------- |
+| Set up by this driver | `OK` | sends the request |
+| Restarted, on its defaults | `ATSH 7E0`, then `OK` | reports `Error::AdapterReset`, sends nothing more |
+
+What a passed check shows, at the moment the adapter read the command:
+
+- The adapter had not restarted since initialisation turned its echo off. A restart turns
+  echo back on, and initialisation refuses an adapter on which it would not. This is an
+  inference from one setting to all the others: the filters, the flow control pairs, the
+  response timeout and the protocol are not looked at. They are as the driver left them
+  because nothing but a restart or the driver changes them, and the driver sets the
+  target up afresh after every reply it did not expect.
+- The adapter transmits on the target's identifier. This does not rest on the inference:
+  the command that was answered `OK` is the one that sets it.
+
+What it does not show: anything about a program other than this driver writing to the
+adapter, and anything that happens after the reply.
+
+Why this command. The manual was searched for one whose reply differs between an adapter
+set up for a target and one back on its defaults:
+
+| Candidate | What its reply would show | Why not |
+| --------- | ------------------------- | ------- |
+| A command that prints the transmit identifier, the filters, the flow control pairs or the response timeout | The setup itself | The manual has none. Firmware 5.13.1 answers `?` to `STPTOR`. |
+| Any query (`ATRV`, `STPR`) | No restart, by the missing echo | Shows nothing about the target. `STPR` prints the protocol number, which a restart keeps. |
+| `ATRD`, a byte stored with `ATSD` | Nothing | The byte is kept in non-volatile memory, so a restart does not clear it. |
+| `STDICPO`, the power-on reset count | No power cycle since a value read earlier | The manual says it counts power cycles and firmware updates. It does not say that a low voltage reset or a wake from sleep counts. |
+| `STDITPO`, seconds since the last power cycle | The same, to the second | The same. |
+| `STBC 1`, batched commands, as a marker | A setting the manual says "will not survive a reset or power cycle" | No command prints it. The one documented effect on a single command is that five commands which store text in the adapter are answered `?` while it is on. Sent to a restarted adapter, any of them would store that text. |
+
+So the echo is the only thing a reply shows of a restart, any command carries it, and
+`ATSH` is the one that also puts the transmit identifier beyond doubt. According to the
+manual it changes nothing else here: `ATSH` updates the flow control filter only "while
+in the automatic filtering mode", which ends "when the user clears the flow control
+filters, adds a flow control filter", and the setup has done both.
+
+What the check cannot do. The check and the request are two commands, and the adapter can
+restart between them. A request written then is broadcast exactly as described under
+"What it will and will not send", unless a byte of the banner reaches the driver first:
+the driver looks at the line once more before writing, and anything there stops the
+request. The time in which a restart is not seen runs from the adapter answering the
+check to the adapter acting on the request:
+
+- `OK` and the prompt on their way to the host: 5 characters, 0.4 ms at 115200 baud.
+- The driver's look at the line for unprompted input: 1 ms.
+- The request line on its way to the adapter: 3 to 15 characters, 0.3 to 1.3 ms.
+
+That is about 2 to 3 ms at 115200 baud, computed, plus what the USB serial converter and
+the operating system add in each direction, which has not been measured. A converter that
+holds received bytes back for a latency timer (16 ms is a common default) adds that much
+to the first item. On the simulated adapter's clock the time is the 1 ms of the second
+item. Whether a real adapter can restart and be ready for a command within such a time is
+not known. If it is still starting when the request arrives, it may lose the line or
+read only the end of it, and what it does with half a line has not been looked at.
+
+When the check does not pass, no request is sent:
+
+- An echoed reply, a banner or `LV RESET` anywhere in it: `Error::AdapterReset`, and
+  everything stops until `Adapter::reinitialise`, as for any detected restart.
+- Any other reply (a fault message, another word, more or fewer lines than one): the
+  error for that reply. No reply: `Error::Timeout`. The next request sets the target up
+  from the start and checks again.
+- Input after the check's prompt, or a resynchronisation on the way to the check: the
+  rule above applies. The check then stands on a setup that is no longer trusted, so the
+  setup and the check are sent again (within the same three attempts), or, if the input
+  came after the check, the request is refused.
+
+Whether to check is a setting of the `Adapter`, not of a request:
+`Adapter::set_restart_check` and `Adapter::restart_check`. It starts as
+`RestartCheck::BeforeEachRequest` and `reinitialise` leaves the caller's choice alone.
+The check costs one more exchange with the adapter per request (a few milliseconds of
+line time plus the same converter delays, not measured). `RestartCheck::Off` saves that
+for a caller that polls quickly, and accepts the broadcast described above for it. That
+is a fair trade only because every request this crate can send is a read. The setting is
+read in one place, where a request is about to be written, and nothing that changed a
+vehicle could be allowed to depend on it.
 
 **No partial data, and no answer only when the adapter says so.** A fault message after
 data (`BUFFER FULL`, `<RX ERROR`, `<DATA ERROR`), a frame out of sequence, or a message
@@ -488,6 +583,11 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   only be checked by timing answers on a bus. If the adapter were waiting longer than the
   driver believes, the host could give up first: the result is a timeout and a
   resynchronisation, never a short answer.
+- The restart check. No part of it has run against a real adapter: that `ATSH` sent
+  again after the filters and pairs are set is answered `OK`, that it leaves the filters
+  and flow control pairs alone (the manual's wording on automatic filtering, quoted under
+  "The restart check"), and that the reply to it is echoed after every kind of restart.
+  The time in which a restart is not seen is computed, not measured.
 - Restart detection and recovery. The banner text after a voltage dip is taken from the
   manual, not observed. The protocol preset was seen to survive a warm reset; whether it
   survives a loss of power has not been checked. If it does not, a restarted adapter would
@@ -497,8 +597,9 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 Not modelled by the simulated adapter, so untested: the receive timeouts for flow control
 and consecutive frames (`STCTOR`), the transmission timeout (`STPTOT`), a long answer
 whose first frame arrives after the adapter has stopped listening for one request and
-while it is listening for the next, and frames that reach the bus while the adapter is
-restarting.
+while it is listening for the next, frames that reach the bus while the adapter is
+restarting, and an adapter that is still starting when a command line arrives and reads
+only the end of it. The simulated adapter restarts in no time at all.
 
 Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing with the
 tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on

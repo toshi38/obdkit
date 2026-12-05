@@ -28,7 +28,7 @@ pub mod isotp;
 mod link;
 pub mod request;
 
-pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
+pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders, RestartCheck};
 pub use error::{Error, Fault};
 pub use isotp::{CanFrame, IdBits, Message};
 pub use request::ReadRequest;

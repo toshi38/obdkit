@@ -330,6 +330,31 @@ impl Protocol {
     }
 }
 
+/// Whether the adapter has to show, directly before each request, that it has not
+/// restarted since it was set up.
+///
+/// A restarted adapter is back on its defaults: it would broadcast a request on the
+/// functional address instead of sending it to its target. The check is the target's
+/// transmit identifier sent once more (`ATSH`), as the last command before the request.
+/// Initialisation turned echo off and a restart turns it back on, so a reply that is `OK`
+/// and not echoed shows that the adapter had not restarted when it read the command, and
+/// leaves it transmitting on the target's identifier whatever went before. Any other reply
+/// and the request is not sent.
+///
+/// The check cannot see a restart that happens after its reply and before the adapter
+/// acts on the request. See "The restart check" in `docs/driver.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestartCheck {
+    /// The check is made before every request. This is what an [`Adapter`] starts with.
+    #[default]
+    BeforeEachRequest,
+    /// No check. A request written to an adapter that restarted without the driver seeing
+    /// it is broadcast on the functional address before the echo in its reply gives the
+    /// restart away. Every request this crate can send is a read-only one, which is what
+    /// makes this a choice at all.
+    Off,
+}
+
 /// What the adapter says it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -353,6 +378,7 @@ pub struct Adapter {
     configured: Option<(CanTarget, u64)>,
     response_timeout_ms: u16,
     host_timing: HostTiming,
+    restart_check: RestartCheck,
 }
 
 /// How long the host waits on the adapter during a request.
@@ -410,6 +436,7 @@ impl Adapter {
             configured: None,
             response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
             host_timing: HostTiming::default(),
+            restart_check: RestartCheck::default(),
         };
         adapter.reinitialise()?;
         Ok(adapter)
@@ -419,7 +446,9 @@ impl Adapter {
     /// line feeds, no spaces, headers on, the length digit on, CAN formatting, flow control
     /// and adaptive timing on. Fails if the device is not an STN adapter.
     ///
-    /// The selected protocol is forgotten: call [`Adapter::set_protocol`] again.
+    /// The selected protocol is forgotten: call [`Adapter::set_protocol`] again. The choice
+    /// made with [`Adapter::set_restart_check`] is kept: it is a setting of the driver, not
+    /// of the adapter.
     pub fn reinitialise(&mut self) -> Result<()> {
         self.ready = false;
         self.protocol = None;
@@ -539,6 +568,22 @@ impl Adapter {
         self.expect_ok("STPC")
     }
 
+    /// Chooses whether every request is preceded by the check for an adapter restart
+    /// described at [`RestartCheck`]. Nothing is sent to the adapter by this call.
+    ///
+    /// The check costs one more exchange with the adapter per request. Turning it off
+    /// accepts that a request can be broadcast on the functional address after a restart
+    /// the driver did not see. That is tolerable only because every request is read-only:
+    /// this setting must not be what decides for anything that changes a vehicle.
+    pub fn set_restart_check(&mut self, check: RestartCheck) {
+        self.restart_check = check;
+    }
+
+    /// Whether requests are preceded by the check for an adapter restart.
+    pub fn restart_check(&self) -> RestartCheck {
+        self.restart_check
+    }
+
     /// Sends a read-only diagnostic request and returns every complete message the
     /// adapter received before it stopped listening, in the order they were completed.
     ///
@@ -553,6 +598,12 @@ impl Adapter {
     ///
     /// A target whose identifiers are not as long as the selected protocol's is refused
     /// before anything is sent.
+    ///
+    /// Unless it has been turned off with [`Adapter::set_restart_check`], the last command
+    /// before the request is a check that the adapter has not restarted (see
+    /// [`RestartCheck`]). If the adapter fails it, the request is not sent: the error is
+    /// [`Error::AdapterReset`] when the reply shows a restart, and otherwise the error for
+    /// the reply that came.
     ///
     /// The messages are not interpreted. A control unit that needs more time answers
     /// "response pending" (`7F`, the service, `78`), possibly several times, and sends its
@@ -607,9 +658,10 @@ impl Adapter {
     ) -> Result<Vec<Message>> {
         self.prepare()?;
         // A resynchronisation, here or during any earlier command, means the adapter may not
-        // be set up as it was left. The setup must also complete without one.
+        // be set up as it was left. The setup must also complete without one, and so must
+        // the restart check that follows it.
         let mut attempts = 0;
-        while self.configured != Some((*target, self.channel.resynchronisations())) {
+        while !self.is_set_up_for(target) || !self.passes_restart_check(target)? {
             self.configured = None;
             if attempts == SETUP_ATTEMPTS {
                 return Err(Error::UnexpectedReply {
@@ -692,6 +744,26 @@ impl Adapter {
             };
         }
         reassemble(&frames)
+    }
+
+    /// Whether the adapter was set up for `target` and has not had to be resynchronised
+    /// since.
+    fn is_set_up_for(&self, target: &CanTarget) -> bool {
+        self.configured == Some((*target, self.channel.resynchronisations()))
+    }
+
+    /// Makes the restart check, if it is on: sends the target's transmit identifier again
+    /// and requires `OK`. An echoed reply is a restart, which the channel reports. Returns
+    /// whether the setup can still be relied on, which it cannot if the adapter had to be
+    /// resynchronised on the way.
+    ///
+    /// This is the last command before the request. Nothing may be sent between the two.
+    fn passes_restart_check(&mut self, target: &CanTarget) -> Result<bool> {
+        if self.restart_check == RestartCheck::Off {
+            return Ok(true);
+        }
+        self.expect_ok(&format!("ATSH {}", target.request))?;
+        Ok(self.is_set_up_for(target))
     }
 
     fn request_patience(&self) -> Patience {

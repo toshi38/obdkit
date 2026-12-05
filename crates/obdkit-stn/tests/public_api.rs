@@ -6,7 +6,7 @@
 use obdkit_stn::isotp::reassemble;
 use obdkit_stn::{
     Adapter, CanFrame, CanId, CanTarget, Error, Fault, IdBits, Message, Protocol, ReadRequest,
-    Responders,
+    Responders, RestartCheck,
 };
 use std::collections::HashSet;
 
@@ -468,6 +468,8 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "set_response_timeout",
             "set_adaptive_timing",
             "close_protocol",
+            "set_restart_check",
+            "restart_check",
             "can_request",
         ]
     );
@@ -553,6 +555,22 @@ fn the_signatures_that_carry_requests_take_the_checked_types() {
     let _: fn(&mut Adapter, bool) -> Result<(), Error> = Adapter::set_adaptive_timing;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::close_protocol;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::reinitialise;
+    // The restart check is chosen for the adapter, not handed over with a request, and
+    // choosing it sends nothing and cannot fail.
+    let _: fn(&mut Adapter, RestartCheck) = Adapter::set_restart_check;
+    let _: fn(&Adapter) -> RestartCheck = Adapter::restart_check;
+}
+
+#[test]
+fn the_restart_check_is_on_unless_a_caller_turns_it_off() {
+    assert_eq!(RestartCheck::default(), RestartCheck::BeforeEachRequest);
+    assert_ne!(RestartCheck::default(), RestartCheck::Off);
+    // These two and no others: a third choice has to be added here on purpose.
+    for check in [RestartCheck::BeforeEachRequest, RestartCheck::Off] {
+        match check {
+            RestartCheck::BeforeEachRequest | RestartCheck::Off => {}
+        }
+    }
 }
 
 #[test]

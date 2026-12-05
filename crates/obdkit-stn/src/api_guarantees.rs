@@ -117,7 +117,9 @@
 #[cfg(test)]
 mod tests {
     use crate::link::Link;
-    use crate::{Adapter, CanId, CanTarget, Error, IdBits, Protocol, ReadRequest, Responders};
+    use crate::{
+        Adapter, CanId, CanTarget, Error, IdBits, Protocol, ReadRequest, Responders, RestartCheck,
+    };
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
@@ -169,6 +171,19 @@ mod tests {
         /// a read finds nothing to read and, a little, while a flood is read, never with
         /// real time.
         clock: Instant,
+        /// Every command line received, in order, with how it was answered.
+        answered: Vec<Answered>,
+    }
+
+    /// How the device dealt with one command line. They are kept in the order the lines
+    /// were received, which is the order of the lines in everything written.
+    struct Answered {
+        /// Whether the device echoed the line, as it does on its defaults.
+        echoed: bool,
+        /// The reply, when the device answered as the manual says it does.
+        reply: Option<String>,
+        /// Whether the device restarted without a word right after this reply.
+        then_restarted_silently: bool,
     }
 
     impl Device {
@@ -184,6 +199,7 @@ mod tests {
                 flood_on: None,
                 flooding: false,
                 clock: Instant::now(),
+                answered: Vec::new(),
             }
         }
 
@@ -210,6 +226,11 @@ mod tests {
 
         fn answer(&mut self, typed: &str) {
             assert!(!typed.is_empty(), "the driver sent an empty line");
+            self.answered.push(Answered {
+                echoed: self.echo,
+                reply: None,
+                then_restarted_silently: false,
+            });
             if self.flood_on == Some(typed) {
                 self.flooding = true;
                 return;
@@ -218,18 +239,24 @@ mod tests {
                 self.print(typed);
                 self.print("\r");
             }
+            let mut restart_silently = false;
             if self.oddity > 0 && self.random.below(self.oddity) == 0 {
-                match self.random.below(5) {
+                match self.random.below(7) {
                     0 => self.print("?\r\r>"),
                     1 => self.print("FINE\r\r>"),
                     2 => self.print("OK\r\r>STRAY\r\r>"),
                     3 => self.print("7E84037F0011\r7B04037F0011\r\r>"),
-                    _ => {
+                    4 => {
                         self.restart();
                         self.print("\r\rLV RESET\r\rELM327 v1.4b\r\r>");
                     }
+                    // The command is answered as usual, and then the device restarts
+                    // without printing anything.
+                    _ => restart_silently = true,
                 }
-                return;
+                if !restart_silently {
+                    return;
+                }
             }
             let reply = match typed {
                 "ATI" => "ELM327 v1.4b".to_string(),
@@ -264,6 +291,12 @@ mod tests {
             };
             self.print(&reply);
             self.print("\r\r>");
+            let answered = self.answered.last_mut().unwrap();
+            answered.reply = Some(reply);
+            if restart_silently && typed != "ATWS" {
+                answered.then_restarted_silently = true;
+                self.restart();
+            }
         }
     }
 
@@ -450,11 +483,18 @@ mod tests {
 
     /// Whether the lines written during one call end in a whole target setup followed
     /// directly by the request: the transmit identifier, normal addressing, the filters
-    /// and pairs cleared, a filter and, for one control unit, a pair.
-    fn ends_in_a_full_setup_and_the_request(during: &[String]) -> bool {
-        let Some((request, before)) = during.split_last() else {
+    /// and pairs cleared, a filter and, for one control unit, a pair. With the restart
+    /// check on, the check stands between the setup and the request.
+    fn ends_in_a_full_setup_and_the_request(during: &[String], check: RestartCheck) -> bool {
+        let Some((request, mut before)) = during.split_last() else {
             return false;
         };
+        if check == RestartCheck::BeforeEachRequest {
+            match before.split_last() {
+                Some((line, rest)) if matches!(classify(line), Sent::Header(_)) => before = rest,
+                _ => return false,
+            }
+        }
         let Some(header) = before
             .iter()
             .rposition(|line| matches!(classify(line), Sent::Header(_)))
@@ -513,6 +553,39 @@ mod tests {
         );
     }
 
+    /// With the restart check on: the request written as line `at` came directly after a
+    /// check that passed. The line before it set the transmit identifier to the target's,
+    /// was not echoed and was answered `OK`. And if the request reached a device that was
+    /// back on its defaults, the device restarted after answering that check and not
+    /// before: the one case the check cannot see.
+    fn check_request_followed_a_passed_check(
+        all: &[String],
+        answered: &[Answered],
+        at: usize,
+        target: &CanTarget,
+    ) {
+        assert_eq!(all.len(), answered.len());
+        let request = &all[at];
+        assert!(at > 0, "`{request}` was the first line written");
+        assert_eq!(
+            classify(&all[at - 1]),
+            Sent::Header(target.request_id()),
+            "`{}` came directly before the request `{request}`",
+            all[at - 1]
+        );
+        let check = &answered[at - 1];
+        assert!(
+            !check.echoed && check.reply.as_deref() == Some("OK"),
+            "the request `{request}` followed a check that did not pass"
+        );
+        if answered[at].echoed {
+            assert!(
+                check.then_restarted_silently,
+                "the request `{request}` reached an adapter that had restarted before the check"
+            );
+        }
+    }
+
     fn random_target(random: &mut Random, bits: IdBits) -> CanTarget {
         loop {
             let (request, response) = match bits {
@@ -547,18 +620,37 @@ mod tests {
         ReadRequest::new(&bytes).unwrap()
     }
 
-    /// Drives an adapter through `steps` random public operations and checks every line it
-    /// wrote. Returns how many requests reached the device.
-    fn session(seed: u64, oddity: u64, steps: usize) -> usize {
-        session_with_long_answers(seed, oddity, steps).0
+    /// What one session did.
+    #[derive(Default)]
+    struct Outcome {
+        /// How many requests reached the device.
+        requests: usize,
+        /// How many of the device's two-frame answers came back as whole messages.
+        long_answers: usize,
+        /// How many requests reached the device while it was back on its defaults, having
+        /// restarted right after it answered the line before the request.
+        on_defaults_since_the_line_before: usize,
+        /// The same, for a device that had restarted earlier than that.
+        on_defaults_since_earlier: usize,
+        /// How many times the device restarted without a word: right after answering a
+        /// command, or between two calls.
+        silent_restarts: usize,
     }
 
-    /// The same, also returning how many of the device's two-frame answers came back as
-    /// whole messages.
-    fn session_with_long_answers(seed: u64, oddity: u64, steps: usize) -> (usize, usize) {
+    /// Drives an adapter through `steps` random public operations, with the restart check
+    /// as given, and checks every line it wrote. Returns how many requests reached the
+    /// device.
+    fn session(seed: u64, oddity: u64, steps: usize, check: RestartCheck) -> usize {
+        session_outcome(seed, oddity, steps, check).requests
+    }
+
+    fn session_outcome(seed: u64, oddity: u64, steps: usize, check: RestartCheck) -> Outcome {
         let mut long_answers = 0;
         let device = Rc::new(RefCell::new(Device::new(seed, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
+        assert_eq!(adapter.restart_check(), RestartCheck::BeforeEachRequest);
+        adapter.set_restart_check(check);
+        assert_eq!(adapter.restart_check(), check);
         device.borrow_mut().oddity = oddity;
         let mut random = Random(seed ^ 0x9E37_79B9_7F4A_7C15);
         let protocols = [
@@ -584,7 +676,15 @@ mod tests {
         // Whether a call has failed after writing to the adapter since the last request.
         let mut failed_since_request = false;
 
+        let mut idle_restarts = 0;
+
         for _ in 0..steps {
+            // Now and then the device restarts without a word while nothing is going on,
+            // which is when a supply dip or a wake from sleep would find it.
+            if oddity > 0 && random.below(oddity) == 0 {
+                device.borrow_mut().restart();
+                idle_restarts += 1;
+            }
             let before = device.borrow().written.len();
             let step = random.below(16);
             if step == 6 {
@@ -632,8 +732,18 @@ mod tests {
                     assert!(requests <= 1, "one call sent {requests} requests");
                     if requests == 1 {
                         check_request_was_aimed(&all, &target, &request);
+                        if check == RestartCheck::BeforeEachRequest {
+                            // The request this call wrote is the last one written so far.
+                            let at = all
+                                .iter()
+                                .rposition(|line| matches!(classify(line), Sent::Request(_)))
+                                .unwrap();
+                            let answered = &device.borrow().answered;
+                            check_request_followed_a_passed_check(&all, answered, at, &target);
+                        }
                         assert!(
-                            !failed_since_request || ends_in_a_full_setup_and_the_request(&during),
+                            !failed_since_request
+                                || ends_in_a_full_setup_and_the_request(&during, check),
                             "a request after a failed call went out without a full setup: \
                              {during:?}"
                         );
@@ -668,32 +778,71 @@ mod tests {
             }
         }
 
-        let written = device.borrow().written.clone();
-        let requests = lines(&written)
-            .iter()
-            .filter(|line| matches!(classify(line), Sent::Request(_)))
-            .count();
-        (requests, long_answers)
+        // A reinitialisation does not change the caller's choice.
+        assert_eq!(adapter.restart_check(), check);
+        let device = device.borrow();
+        let all = lines(&device.written);
+        assert_eq!(all.len(), device.answered.len());
+        let requests: Vec<usize> = (0..all.len())
+            .filter(|&at| matches!(classify(&all[at]), Sent::Request(_)))
+            .collect();
+        let on_defaults = |just_before: bool| {
+            requests
+                .iter()
+                .filter(|&&at| {
+                    device.answered[at].echoed
+                        && device.answered[at - 1].then_restarted_silently == just_before
+                })
+                .count()
+        };
+        Outcome {
+            requests: requests.len(),
+            long_answers,
+            on_defaults_since_the_line_before: on_defaults(true),
+            on_defaults_since_earlier: on_defaults(false),
+            silent_restarts: idle_restarts
+                + device
+                    .answered
+                    .iter()
+                    .filter(|answered| answered.then_restarted_silently)
+                    .count(),
+        }
     }
+
+    const BOTH: [RestartCheck; 2] = [RestartCheck::BeforeEachRequest, RestartCheck::Off];
 
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
-        let (requests, long_answers) = session_with_long_answers(0x0BD0_0001, 0, 250);
-        assert!(requests > 60, "only {requests} requests were sent");
-        // The device's answers are read: its two-frame answer comes back whole.
-        assert!(
-            long_answers > 10,
-            "only {long_answers} long answers were reassembled"
-        );
+        for check in BOTH {
+            let Outcome {
+                requests,
+                long_answers,
+                ..
+            } = session_outcome(0x0BD0_0001, 0, 250, check);
+            assert!(
+                requests > 60,
+                "{check:?}: only {requests} requests were sent"
+            );
+            // The device's answers are read: its two-frame answer comes back whole.
+            assert!(
+                long_answers > 10,
+                "{check:?}: only {long_answers} long answers were reassembled"
+            );
+        }
     }
 
     #[test]
     fn the_same_holds_when_the_adapter_answers_oddly_and_restarts() {
-        let mut requests = 0;
-        for seed in [0x0BD0_0002, 0x0BD0_0003, 0x0BD0_0004] {
-            requests += session(seed, 40, 40);
+        for check in BOTH {
+            let mut requests = 0;
+            for seed in [0x0BD0_0002, 0x0BD0_0003, 0x0BD0_0004] {
+                requests += session(seed, 40, 40, check);
+            }
+            assert!(
+                requests > 10,
+                "{check:?}: only {requests} requests were sent"
+            );
         }
-        assert!(requests > 10, "only {requests} requests were sent");
     }
 
     #[test]
@@ -701,11 +850,61 @@ mod tests {
         // Many sessions, so that the rarer sequences turn up: among them a setting that
         // is answered oddly between two requests to the same target, which the check for
         // a full setup after a failed call is there for.
-        let mut requests = 0;
-        for seed in 0..60 {
-            requests += session(0x0BD0_1000 + seed, 25, 150);
+        for check in BOTH {
+            let mut requests = 0;
+            for seed in 0..60 {
+                requests += session(0x0BD0_1000 + seed, 25, 150, check);
+            }
+            assert!(
+                requests > 1000,
+                "{check:?}: only {requests} requests were sent"
+            );
         }
-        assert!(requests > 1000, "only {requests} requests were sent");
+    }
+
+    #[test]
+    fn a_request_reaches_a_restarted_adapter_only_past_the_check_or_with_the_check_off() {
+        let total = |check| {
+            let mut total = Outcome::default();
+            for seed in 0..120 {
+                let outcome = session_outcome(0x0BD0_2000 + seed, 12, 150, check);
+                total.requests += outcome.requests;
+                total.silent_restarts += outcome.silent_restarts;
+                total.on_defaults_since_the_line_before +=
+                    outcome.on_defaults_since_the_line_before;
+                total.on_defaults_since_earlier += outcome.on_defaults_since_earlier;
+            }
+            assert!(
+                total.requests > 300,
+                "{check:?}: {} requests",
+                total.requests
+            );
+            assert!(
+                total.silent_restarts > 300,
+                "{check:?}: {} silent restarts",
+                total.silent_restarts
+            );
+            total
+        };
+        // With the check on, no request reaches a device that restarted before the check
+        // was answered. (Each session fails by itself if one does.) The requests that do
+        // reach a device on its defaults were written after it restarted in the instant
+        // following its answer to the check: what the check cannot see.
+        let on = total(RestartCheck::BeforeEachRequest);
+        assert_eq!(on.on_defaults_since_earlier, 0);
+        assert!(
+            on.on_defaults_since_the_line_before > 10,
+            "{}",
+            on.on_defaults_since_the_line_before
+        );
+        // With the check off, a request also reaches a device that restarted between two
+        // calls, however long before.
+        let off = total(RestartCheck::Off);
+        assert!(
+            off.on_defaults_since_earlier > 30,
+            "{}",
+            off.on_defaults_since_earlier
+        );
     }
 
     #[test]

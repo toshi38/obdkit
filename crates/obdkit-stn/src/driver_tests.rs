@@ -2,7 +2,9 @@
 
 use crate::link::Link;
 use crate::sim::{Ecu, Sim, SimLink};
-use crate::{Adapter, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest};
+use crate::{
+    Adapter, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest, RestartCheck,
+};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -286,6 +288,7 @@ fn a_physical_request_sets_up_the_target_then_sends_the_bytes() {
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
+            "ATSH 7E0",
             "0100"
         ]
     );
@@ -309,6 +312,7 @@ fn a_functional_request_sets_up_the_obd_response_range() {
             "STFAC",
             "STCFCPC",
             "STFFCA 7E8, 7F8",
+            "ATSH 7DF",
             "0100"
         ]
     );
@@ -689,22 +693,22 @@ fn target_setup_is_sent_once_per_target_and_again_after_a_protocol_change() {
     adapter
         .can_request(&engine_target(), &read(&[0x3E, 0x00]))
         .unwrap();
-    assert_eq!(sent(&link, from), ["0902", "3E00"]);
+    assert_eq!(sent(&link, from), ["ATSH 7E0", "0902", "ATSH 7E0", "3E00"]);
 
     adapter
         .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
         .unwrap();
-    assert_eq!(link.0.borrow().count("ATSH"), 2);
+    assert_eq!(link.0.borrow().count("STFAC"), 2);
     adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
     adapter
         .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
         .unwrap();
-    assert_eq!(link.0.borrow().count("ATSH"), 3);
+    assert_eq!(link.0.borrow().count("STFAC"), 3);
     adapter.close_protocol().unwrap();
     adapter
         .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
         .unwrap();
-    assert_eq!(link.0.borrow().count("ATSH"), 4);
+    assert_eq!(link.0.borrow().count("STFAC"), 4);
 }
 
 #[test]
@@ -954,6 +958,7 @@ fn reinitialising_restores_the_default_response_timeout() {
 #[test]
 fn a_request_is_not_sent_when_something_arrives_after_the_last_setup_command() {
     let (link, mut adapter) = vehicle();
+    adapter.set_restart_check(RestartCheck::Off);
     link.0.borrow_mut().noise_after =
         Some(("STCFCPA7E0,7E8".into(), b"7E8 03 41 0C 00\r\r>".to_vec()));
     assert!(matches!(
@@ -1003,17 +1008,14 @@ fn a_resynchronisation_in_the_middle_of_the_setup_starts_the_setup_again() {
     );
     let commands = sent(&link, from);
     // The identifier set before the resynchronisation is not relied on: it is set again,
-    // and the whole setup follows it without interruption before the request goes out.
-    let last_setup = commands
-        .iter()
-        .rposition(|line| line == "ATSH 7E0")
-        .unwrap();
+    // and the whole setup and the restart check follow it without interruption before the
+    // request goes out.
     assert_eq!(
         commands.iter().filter(|line| *line == "ATSH 7E0").count(),
-        2
+        3
     );
     assert_eq!(
-        commands[last_setup..],
+        commands[commands.len() - 8..],
         [
             "ATSH 7E0",
             "STCAF 0",
@@ -1021,6 +1023,7 @@ fn a_resynchronisation_in_the_middle_of_the_setup_starts_the_setup_again() {
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
+            "ATSH 7E0",
             "0100"
         ]
     );
@@ -1153,14 +1156,15 @@ fn only_the_request_and_flow_control_frames_are_transmitted() {
 #[test]
 fn a_restart_with_no_banner_is_caught_by_the_first_reply_and_nothing_follows() {
     let (link, mut adapter) = vehicle();
+    adapter.set_restart_check(RestartCheck::Off);
     adapter
         .can_request(&engine_target(), &read(&[0x01, 0x00]))
         .unwrap();
     link.0.borrow_mut().silent_restart();
     link.0.borrow_mut().transmitted.clear();
 
-    // The target setup is cached, so the request itself is the first thing sent. The
-    // restarted adapter, back on its defaults, broadcasts it on the functional identifier
+    // The target setup is cached and the restart check is off, so the request itself is
+    // the first thing sent. The restarted adapter, back on its defaults, broadcasts it on the functional identifier
     // and answers the engine's first frame with a flow control frame. Then the echo in
     // its reply gives the restart away.
     assert!(matches!(
@@ -1265,6 +1269,523 @@ fn unprompted_input_before_a_request_makes_the_target_be_set_up_again() {
     assert!(setup < request, "{commands:?}");
 }
 
+// ---- the restart check
+
+/// Everything the adapter still refuses, without writing a byte, after a restart was
+/// detected.
+fn assert_stopped_until_reinitialised(link: &SimLink, adapter: &mut Adapter, case: &str) {
+    let written = link.0.borrow().written.len();
+    let transmitted = link.0.borrow().transmitted.len();
+    assert!(
+        matches!(
+            adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+            Err(Error::AdapterReset)
+        ),
+        "{case}"
+    );
+    assert!(
+        matches!(adapter.voltage(), Err(Error::AdapterReset)),
+        "{case}"
+    );
+    assert!(
+        matches!(
+            adapter.set_protocol(Protocol::HsCan500Kbps),
+            Err(Error::AdapterReset)
+        ),
+        "{case}"
+    );
+    assert_eq!(link.0.borrow().written.len(), written, "{case}");
+    assert_eq!(link.0.borrow().transmitted.len(), transmitted, "{case}");
+}
+
+/// Makes the simulated adapter restart without a word once it has answered `commands`
+/// more commands.
+fn restart_silently_after(link: &SimLink, commands: usize) {
+    let mut sim = link.0.borrow_mut();
+    match commands {
+        0 => sim.silent_restart(),
+        _ => sim.silent_restart_in = Some(commands),
+    }
+}
+
+#[test]
+fn the_restart_check_is_on_from_the_start_and_is_the_callers_to_change() {
+    let (link, mut adapter) = vehicle();
+    assert_eq!(RestartCheck::default(), RestartCheck::BeforeEachRequest);
+    assert_eq!(adapter.restart_check(), RestartCheck::BeforeEachRequest);
+    let from = mark(&link);
+    adapter.set_restart_check(RestartCheck::Off);
+    assert_eq!(adapter.restart_check(), RestartCheck::Off);
+    adapter.set_restart_check(RestartCheck::BeforeEachRequest);
+    assert_eq!(adapter.restart_check(), RestartCheck::BeforeEachRequest);
+    assert_eq!(mark(&link), from, "the setting is not sent to the adapter");
+
+    // It is a setting of the driver: reinitialising the adapter leaves it alone.
+    adapter.set_restart_check(RestartCheck::Off);
+    adapter.reinitialise().unwrap();
+    assert_eq!(adapter.restart_check(), RestartCheck::Off);
+    adapter.set_restart_check(RestartCheck::BeforeEachRequest);
+    adapter.reinitialise().unwrap();
+    assert_eq!(adapter.restart_check(), RestartCheck::BeforeEachRequest);
+}
+
+#[test]
+fn the_check_is_the_target_identifier_sent_again_directly_before_every_request() {
+    let (link, mut adapter) = vehicle();
+    let charger = CanTarget::physical(id(0x744), id(0x7AE)).unwrap();
+    for (target, request, line, check) in [
+        (engine_target(), [0x01, 0x00], "0100", "ATSH 7E0"),
+        (engine_target(), [0x3E, 0x00], "3E00", "ATSH 7E0"),
+        (
+            CanTarget::obd_functional(),
+            [0x01, 0x00],
+            "0100",
+            "ATSH 7DF",
+        ),
+        (
+            CanTarget::obd_functional(),
+            [0x09, 0x02],
+            "0902",
+            "ATSH 7DF",
+        ),
+        (charger, [0x22, 0x1D], "221D", "ATSH 744"),
+    ] {
+        let from = mark(&link);
+        adapter.can_request(&target, &read(&request)).unwrap();
+        let commands = sent(&link, from);
+        assert_eq!(
+            commands[commands.len() - 2..],
+            [check, line],
+            "{commands:?}"
+        );
+        // The request is with the adapter one millisecond after the check, on the
+        // simulated clock: the time the driver spends looking for unprompted input.
+        // Writing and the reply's way back take no time there.
+        let received = &link.0.borrow().received_at;
+        assert_eq!(
+            received[received.len() - 1] - received[received.len() - 2],
+            ms(1)
+        );
+    }
+    // The check does not disturb what the setup arranged: a long answer still draws its
+    // flow control frame on the paired identifier, and other units are still not heard.
+    link.0.borrow_mut().transmitted.clear();
+    let answers = adapter
+        .can_request(&charger, &read(&[0x22, 0x1D, 0xD0]))
+        .unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x744, single_frame(&[0x22, 0x1D, 0xD0])),
+            (0x744, FLOW_CONTROL.to_vec())
+        ]
+    );
+}
+
+#[test]
+fn with_the_check_off_nothing_stands_between_the_setup_and_the_request() {
+    let (link, mut adapter) = vehicle();
+    adapter.set_restart_check(RestartCheck::Off);
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    adapter
+        .can_request(&engine_target(), &read(&[0x09, 0x02]))
+        .unwrap();
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 7E0",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7E8, 7FF",
+            "STCFCPA 7E0, 7E8",
+            "0100",
+            "0902"
+        ]
+    );
+    // Turned back on, it applies to the very next request, on the setup already there.
+    adapter.set_restart_check(RestartCheck::BeforeEachRequest);
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from), ["ATSH 7E0", "0100"]);
+}
+
+#[test]
+fn with_the_check_on_a_silent_restart_at_any_point_up_to_the_check_keeps_the_request_off_the_bus() {
+    let charger = CanTarget::physical(id(0x744), id(0x7AE)).unwrap();
+    // The target, how many commands its setup takes, and whether it is set up already.
+    for (target, setup, cached) in [
+        (engine_target(), 6, false),
+        (engine_target(), 6, true),
+        (charger, 6, false),
+        (charger, 6, true),
+        (CanTarget::obd_functional(), 5, false),
+        (CanTarget::obd_functional(), 5, true),
+    ] {
+        // Before the check is answered there are the setup commands, if the setup is
+        // still to be sent, and the check itself.
+        let before_the_check_is_answered = if cached { 0 } else { setup };
+        for point in 0..=before_the_check_is_answered {
+            let case = format!("{target:?}, cached {cached}, after {point} commands");
+            let (link, mut adapter) = vehicle();
+            if cached {
+                adapter.can_request(&target, &read(&[0x01, 0x00])).unwrap();
+            }
+            link.0.borrow_mut().transmitted.clear();
+            restart_silently_after(&link, point);
+            let from = mark(&link);
+            assert!(
+                matches!(
+                    adapter.can_request(&target, &read(&[0x22, 0xF1, 0x90])),
+                    Err(Error::AdapterReset)
+                ),
+                "{case}"
+            );
+            assert!(link.0.borrow().transmitted.is_empty(), "{case}");
+            assert_eq!(link.0.borrow().count("22F190"), 0, "{case}");
+            // The command after the restart came back echoed, and nothing followed it.
+            assert_eq!(sent(&link, from).len(), point + 1, "{case}");
+            assert_stopped_until_reinitialised(&link, &mut adapter, &case);
+        }
+    }
+}
+
+#[test]
+fn with_the_check_on_a_silent_restart_on_a_29_bit_protocol_keeps_the_request_off_the_bus() {
+    for (cached, points) in [(false, 6), (true, 0)] {
+        for point in 0..=points {
+            let (link, mut adapter) = vehicle_29bit();
+            if cached {
+                adapter
+                    .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+                    .unwrap();
+            }
+            link.0.borrow_mut().transmitted.clear();
+            restart_silently_after(&link, point);
+            assert!(matches!(
+                adapter.can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90])),
+                Err(Error::AdapterReset)
+            ));
+            assert!(
+                link.0.borrow().transmitted.is_empty(),
+                "cached {cached}, after {point} commands"
+            );
+        }
+    }
+}
+
+#[test]
+fn with_the_check_off_a_silent_restart_after_the_setup_broadcasts_the_request() {
+    // Unchanged by the check being there to turn on: a restart during the setup shows in
+    // the echo of the next setup command, and one after the last setup command does not
+    // show until the request has gone out on the functional address.
+    for point in 0..=6 {
+        let (link, mut adapter) = vehicle();
+        adapter.set_restart_check(RestartCheck::Off);
+        restart_silently_after(&link, point);
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+            Err(Error::AdapterReset)
+        ));
+        let transmitted = link.0.borrow().transmitted.clone();
+        if point < 6 {
+            assert!(transmitted.is_empty(), "after {point} commands");
+            assert_eq!(link.0.borrow().count("0100"), 0);
+        } else {
+            assert_eq!(transmitted, [(0x7DF, single_frame(&[0x01, 0x00]))]);
+        }
+        assert_stopped_until_reinitialised(&link, &mut adapter, "check off");
+    }
+}
+
+#[test]
+fn a_silent_restart_between_the_check_and_the_request_is_not_seen_until_the_request_is_out() {
+    // What the check cannot do. The adapter answers the check and then restarts without
+    // a word, so the request reaches it on its defaults.
+    let (link, mut adapter) = vehicle();
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    link.0.borrow_mut().silent_restart_after = Some("ATSH7E0".into());
+    let from = mark(&link);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x22, 0xF1, 0x90])),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(sent(&link, from), ["ATSH 7E0", "22F190"]);
+    // The request is broadcast on the functional address, and the engine's first frame is
+    // answered with a flow control frame on its answering identifier minus 8. Nothing
+    // else goes out, then or later.
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x7DF, single_frame(&[0x22, 0xF1, 0x90])),
+            (0x7E0, FLOW_CONTROL.to_vec())
+        ]
+    );
+    assert_stopped_until_reinitialised(&link, &mut adapter, "after the check");
+
+    // The same during a first request to a target, after the setup and the check.
+    let (link, mut adapter) = vehicle();
+    restart_silently_after(&link, 7);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [(0x7DF, single_frame(&[0x01, 0x00]))]
+    );
+
+    // And with 29-bit identifiers, on the 29-bit functional address.
+    let (link, mut adapter) = vehicle_29bit();
+    adapter
+        .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    link.0.borrow_mut().silent_restart_after = Some("ATSH18DA10F1".into());
+    assert!(matches!(
+        adapter.can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90])),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x18DB33F1, single_frame(&[0x22, 0xF1, 0x90])),
+            (0x18DA10F1, FLOW_CONTROL.to_vec())
+        ]
+    );
+}
+
+#[test]
+fn a_restart_between_the_check_and_the_request_is_caught_when_its_banner_arrives_in_time() {
+    for read_chunk in [1, 7, 512] {
+        let (link, mut adapter) = vehicle();
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        {
+            let mut sim = link.0.borrow_mut();
+            sim.transmitted.clear();
+            sim.read_chunk = read_chunk;
+            sim.restart_after = Some("ATSH7E0".into());
+        }
+        let from = mark(&link);
+        assert!(
+            matches!(
+                adapter.can_request(&engine_target(), &read(&[0x22, 0xF1, 0x90])),
+                Err(Error::AdapterReset)
+            ),
+            "{read_chunk}"
+        );
+        assert_eq!(sent(&link, from), ["ATSH 7E0"], "{read_chunk}");
+        assert!(link.0.borrow().transmitted.is_empty(), "{read_chunk}");
+        assert_stopped_until_reinitialised(&link, &mut adapter, "banner after the check");
+    }
+}
+
+/// What a check that did not pass has to lead to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CheckFailure {
+    /// A restart: everything stops until the adapter is initialised again.
+    Restart,
+    /// The adapter's own fault message.
+    Fault(Fault),
+    /// A reply that is not the one expected.
+    Unexpected,
+    Timeout,
+}
+
+#[test]
+fn a_check_answered_with_anything_but_an_unechoed_ok_keeps_the_request_off_the_bus() {
+    type Arrange = fn(&mut SimLink);
+    fn answer(link: &mut SimLink, lines: &[&str]) {
+        let lines = lines.iter().map(|line| line.to_string()).collect();
+        // Only the check is answered this way: the setup that follows a check that did
+        // not pass gets the adapter's usual answer.
+        link.0
+            .borrow_mut()
+            .overrides_once
+            .push(("ATSH7E0".into(), lines));
+    }
+    let cases: [(&str, Arrange, CheckFailure); 15] = [
+        // The echo: the adapter repeats the command before an otherwise good answer.
+        (
+            "echoed",
+            |link| {
+                typed(link, "ATE1");
+            },
+            CheckFailure::Restart,
+        ),
+        // The answer itself.
+        (
+            "refused",
+            |link| answer(link, &["?"]),
+            CheckFailure::Fault(Fault::UnknownCommand),
+        ),
+        (
+            "another word",
+            |link| answer(link, &["FINE"]),
+            CheckFailure::Unexpected,
+        ),
+        (
+            "lower case",
+            |link| answer(link, &["ok"]),
+            CheckFailure::Unexpected,
+        ),
+        (
+            "more after OK on the line",
+            |link| answer(link, &["OK 7E0"]),
+            CheckFailure::Unexpected,
+        ),
+        (
+            "a frame line",
+            |link| answer(link, &["7E88064100BE3FA81355"]),
+            CheckFailure::Unexpected,
+        ),
+        (
+            "interrupted",
+            |link| answer(link, &["STOPPED"]),
+            CheckFailure::Fault(Fault::Stopped),
+        ),
+        // The number of lines.
+        (
+            "nothing before the prompt",
+            |link| answer(link, &[]),
+            CheckFailure::Unexpected,
+        ),
+        (
+            "a line after OK",
+            |link| answer(link, &["OK", "OK"]),
+            CheckFailure::Unexpected,
+        ),
+        (
+            "a line before OK",
+            |link| answer(link, &["7E88064100BE3FA81355", "OK"]),
+            CheckFailure::Unexpected,
+        ),
+        // A restart in or around the answer.
+        (
+            "a low voltage reset reported",
+            |link| answer(link, &["LV RESET"]),
+            CheckFailure::Restart,
+        ),
+        (
+            "a banner in place of the answer",
+            |link| link.0.borrow_mut().restart_on = Some("ATSH7E0".into()),
+            CheckFailure::Restart,
+        ),
+        (
+            "a banner after OK and before the prompt",
+            |link| answer(link, &["OK", "", "ELM327 v1.4b"]),
+            CheckFailure::Restart,
+        ),
+        // What follows the prompt, and an answer that does not come.
+        (
+            "input after the prompt",
+            |link| {
+                let mut sim = link.0.borrow_mut();
+                sim.read_chunk = 512;
+                sim.noise_after = Some(("ATSH7E0".into(), b"7E8 03 41 0C 00\r\r>".to_vec()));
+            },
+            CheckFailure::Unexpected,
+        ),
+        (
+            "no answer",
+            |link| link.0.borrow_mut().hang_on = Some("ATSH7E0".into()),
+            CheckFailure::Timeout,
+        ),
+    ];
+    for (name, arrange, expected) in cases {
+        let (mut link, mut adapter) = vehicle();
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        link.0.borrow_mut().transmitted.clear();
+        arrange(&mut link);
+        let from = mark(&link);
+        let failure = match adapter.can_request(&engine_target(), &read(&[0x22, 0xF1, 0x90])) {
+            Err(Error::AdapterReset) => CheckFailure::Restart,
+            Err(Error::Fault { command, fault }) => {
+                assert_eq!(command, "ATSH 7E0", "{name}");
+                CheckFailure::Fault(fault)
+            }
+            Err(Error::UnexpectedReply { .. }) => CheckFailure::Unexpected,
+            Err(Error::Timeout { command }) => {
+                assert_eq!(command, "ATSH 7E0", "{name}");
+                CheckFailure::Timeout
+            }
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(failure, expected, "{name}");
+        assert_eq!(link.0.borrow().count("22F190"), 0, "{name}");
+        assert!(link.0.borrow().transmitted.is_empty(), "{name}");
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0", "{name}");
+
+        link.0.borrow_mut().hang_on = None;
+        if expected == CheckFailure::Restart {
+            assert_stopped_until_reinitialised(&link, &mut adapter, name);
+        } else {
+            // Nothing is taken on trust after a check that did not pass: the next request
+            // sets the target up from the start and checks again.
+            assert_the_next_request_sets_its_target_up(&link, &mut adapter, name);
+        }
+    }
+}
+
+#[test]
+fn input_between_the_setup_and_the_check_makes_the_driver_set_up_and_check_again() {
+    let (link, mut adapter) = vehicle();
+    link.0.borrow_mut().noise_after =
+        Some(("STCFCPA7E0,7E8".into(), b"7E8 03 41 0C 00\r\r>".to_vec()));
+    let from = mark(&link);
+    assert_eq!(
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap()
+            .len(),
+        1
+    );
+    let commands = sent(&link, from);
+    // The check that followed the resynchronisation was answered well, but it stood on a
+    // setup from before it, so no request went out on it.
+    assert_eq!(commands.iter().filter(|line| *line == "0100").count(), 1);
+    assert_eq!(commands.iter().filter(|line| *line == "STFAC").count(), 2);
+    assert!(
+        commands.ends_with(&ENGINE_SETUP_AND_REQUEST.map(String::from)),
+        "{commands:?}"
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [(0x7E0, single_frame(&[0x01, 0x00]))]
+    );
+}
+
+#[test]
+fn an_adapter_that_is_never_idle_between_the_setup_and_the_check_is_given_up_on() {
+    let (link, mut adapter) = vehicle();
+    // Something arrives after every setup, so every check is preceded by a
+    // resynchronisation and none of them can be relied on.
+    link.0.borrow_mut().noise_after_every = Some(("STCFCPA7E0,7E8".into(), b"noise\r\r>".to_vec()));
+    match adapter.can_request(&engine_target(), &read(&[0x01, 0x00])) {
+        Err(Error::UnexpectedReply { command, reply }) => {
+            assert_eq!(command, "setup for 7E0");
+            assert!(reply.contains("would not stay idle"), "{reply}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(link.0.borrow().count("STFAC"), 3);
+    assert_eq!(link.0.borrow().count("0100"), 0);
+    assert!(link.0.borrow().transmitted.is_empty());
+}
+
 // ---- 29-bit identifiers
 
 fn engine_29bit() -> Ecu {
@@ -1349,6 +1870,7 @@ fn a_29_bit_physical_request_sets_up_the_target_then_sends_the_bytes() {
             "STCFCPC",
             "STFFCA 18DAF110, 1FFFFFFF",
             "STCFCPA 18DA10F1, 18DAF110",
+            "ATSH 18DA10F1",
             "0100"
         ]
     );
@@ -1376,6 +1898,7 @@ fn a_29_bit_functional_request_sets_up_the_obd_response_range() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
+            "ATSH 18DB33F1",
             "0100"
         ]
     );
@@ -1482,6 +2005,7 @@ fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
+            "ATSH 18DB33F1",
             "0100"
         ]
     );
@@ -1499,6 +2023,7 @@ fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
             "STCFCPC",
             "STFFCA 18DAF118, 1FFFFFFF",
             "STCFCPA 18DA18F1, 18DAF118",
+            "ATSH 18DA18F1",
             "0100"
         ]
     );
@@ -1518,6 +2043,7 @@ fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
             "STCFCPC",
             "STFFCA 18DAF177, 1FFFFFFF",
             "STCFCPA 18DA77F1, 18DAF177",
+            "ATSH 18DA77F1",
             "0100"
         ]
     );
@@ -1618,7 +2144,7 @@ fn a_refused_target_does_not_replace_the_one_the_adapter_is_set_up_for() {
         .unwrap();
     assert_eq!(answers[0].id, 0x18DAF110);
     // Nothing was sent for the refused target, so the setup in the adapter still stands.
-    assert_eq!(sent(&link, from), ["0100"]);
+    assert_eq!(sent(&link, from), ["ATSH 18DA10F1", "0100"]);
 }
 
 #[test]
@@ -1640,6 +2166,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
+            "ATSH 18DB33F1",
             "0902"
         ]
     );
@@ -1672,6 +2199,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STFAC",
             "STCFCPC",
             "STFFCA 7E8, 7F8",
+            "ATSH 7DF",
             "0902"
         ]
     );
@@ -1704,6 +2232,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STCFCPC",
             "STFFCA 18DAF110, 1FFFFFFF",
             "STCFCPA 18DA10F1, 18DAF110",
+            "ATSH 18DA10F1",
             "22F190"
         ]
     );
@@ -1733,6 +2262,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
+            "ATSH 7E0",
             "22F190"
         ]
     );
@@ -1930,14 +2460,15 @@ fn a_missing_consecutive_frame_from_a_29_bit_unit_is_an_error() {
 #[test]
 fn a_restart_with_no_banner_on_a_29_bit_protocol_is_caught_by_the_first_reply() {
     let (link, mut adapter) = vehicle_29bit();
+    adapter.set_restart_check(RestartCheck::Off);
     adapter
         .can_request(&engine_target_29bit(), &read(&[0x01, 0x00]))
         .unwrap();
     link.0.borrow_mut().silent_restart();
     link.0.borrow_mut().transmitted.clear();
 
-    // The restarted adapter, back on its defaults, broadcasts the request on the 29-bit
-    // functional identifier and answers the engine's first frame with a flow control
+    // With the restart check off, the restarted adapter, back on its defaults, broadcasts
+    // the request on the 29-bit functional identifier and answers the engine's first frame with a flow control
     // frame. Then the echo in its reply gives the restart away.
     assert!(matches!(
         adapter.can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90])),
@@ -2152,7 +2683,7 @@ fn an_answer_that_arrives_during_the_next_request_is_returned_with_that_request(
     let messages = adapter
         .can_request(&slow_target(), &read(&SLOW_NEVER))
         .unwrap();
-    assert_eq!(sent(&link, from), ["22F102"]);
+    assert_eq!(sent(&link, from), ["ATSH 7E2", "22F102"]);
     assert_eq!(
         slow_payloads(&messages),
         [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
@@ -2174,6 +2705,7 @@ fn an_outstanding_answer_is_returned_with_a_functional_request_that_accepts_its_
             "STFAC",
             "STCFCPC",
             "STFFCA 7E8, 7F8",
+            "ATSH 7DF",
             "0100"
         ]
     );
@@ -2216,6 +2748,7 @@ fn an_outstanding_answer_is_returned_with_a_request_to_another_unit_on_the_same_
             "STCFCPC",
             "STFFCA 77A, 7FF",
             "STCFCPA 744, 77A",
+            "ATSH 744",
             "221DD0"
         ]
     );
@@ -2238,6 +2771,7 @@ fn an_outstanding_answer_is_not_returned_with_a_request_whose_target_does_not_ac
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
+            "ATSH 7E0",
             "0100"
         ]
     );
@@ -2264,7 +2798,7 @@ fn an_outstanding_pending_answer_is_returned_with_the_next_request_too() {
     let messages = adapter
         .can_request(&slow_target(), &read(&[0x22, 0x12, 0x34]))
         .unwrap();
-    assert_eq!(sent(&link, from), ["221234"]);
+    assert_eq!(sent(&link, from), ["ATSH 7E2", "221234"]);
     assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
 }
 
@@ -2285,7 +2819,7 @@ fn an_outstanding_answer_landing_inside_a_long_answer_is_an_error() {
         adapter.can_request(&slow_target(), &read(&SLOW_LONG)),
         Err(Error::Reassembly(_))
     ));
-    assert_eq!(sent(&link, from), ["22F101"]);
+    assert_eq!(sent(&link, from), ["ATSH 7E2", "22F101"]);
     assert_eq!(
         link.0.borrow().transmitted.last().unwrap(),
         &(0x7E2, FLOW_CONTROL.to_vec())
@@ -2558,7 +3092,7 @@ fn an_outstanding_29_bit_answer_is_returned_with_a_later_request_to_the_same_tar
     let messages = adapter
         .can_request(&slow_target_29bit(), &read(&SLOW_NEVER))
         .unwrap();
-    assert_eq!(sent(&link, from), ["22F102"]);
+    assert_eq!(sent(&link, from), ["ATSH 18DA55F1", "22F102"]);
     assert_eq!(
         ids_and_payloads(&messages),
         [
@@ -2583,6 +3117,7 @@ fn an_outstanding_29_bit_answer_is_returned_with_a_29_bit_functional_request() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
+            "ATSH 18DB33F1",
             "0100"
         ]
     );
@@ -2610,13 +3145,14 @@ fn an_outstanding_29_bit_answer_is_not_returned_to_a_target_that_does_not_accept
 
 // ---- settings that are refused
 
-const ENGINE_SETUP_AND_REQUEST: [&str; 7] = [
+const ENGINE_SETUP_AND_REQUEST: [&str; 8] = [
     "ATSH 7E0",
     "STCAF 0",
     "STFAC",
     "STCFCPC",
     "STFFCA 7E8, 7FF",
     "STCFCPA 7E0, 7E8",
+    "ATSH 7E0",
     "0100",
 ];
 
