@@ -1,0 +1,23 @@
+[package]
+name = "obdkit-stn"
+version = "0.1.0"
+description = "Driver for OBDLink / STN OBD adapters"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["serial"]
+# Real serial ports. Without it the crate only needs a `Link` implementation.
+serial = ["dep:serialport"]
+
+[dependencies]
+serialport = { version = "4.10", default-features = false, optional = true }
+
+[[bin]]
+name = "obdkit-adapter"
+required-features = ["serial"]
+
+[lints]
+workspace = true

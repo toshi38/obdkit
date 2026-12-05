@@ -1,0 +1,189 @@
+# The adapter driver (`obdkit-stn`)
+
+A Rust library that drives an OBDLink / STN adapter over its serial port: initialise it,
+identify it, select a CAN protocol, send a read-only diagnostic request and get the complete
+answers back.
+
+## Quick start
+
+```sh
+cargo run --bin obdkit-adapter -- info     # identity, supply voltage, selected protocol
+cargo run --bin obdkit-adapter -- probe    # OBD service 01 PID 00 on 500 kbps CAN
+```
+
+Both take `--port /dev/cu.usbserial-XXXX` and `--baud N` (the rate the adapter is set to;
+115200 unless it has been changed). With no vehicle attached `probe` ends with a CAN error,
+which is the adapter saying it has no bus.
+
+```rust
+use obdkit_stn::{Adapter, CanId, CanTarget, Protocol, ReadRequest};
+
+let mut adapter = Adapter::open("/dev/cu.usbserial-XXXX", 115_200)?;
+adapter.set_protocol(Protocol::HsCan500Kbps)?;
+
+let engine = CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap())?;
+let answers = adapter.can_request(&engine, &ReadRequest::new(&[0x22, 0xF1, 0x90])?)?;
+```
+
+## What it will and will not send
+
+`Adapter` is the only way this crate talks to a vehicle, and it is limited on three sides:
+
+- **Services.** `Adapter::can_request` takes a `ReadRequest`, which can only be built from
+  a service on the read-only list in `src/request.rs`: OBD services 01, 02, 03, 05, 06, 07,
+  09 and 0A; KWP2000 12, 13, 17, 18, 1A and 21; UDS 19 and 22; and tester present (3E).
+  Clearing fault codes, session changes, security access, writes, I/O control, routines and
+  transfers are refused before anything is sent. Tester present does not change a control
+  unit, but it does keep alive a session that another tester has opened.
+- **Size.** Requests are limited to 7 bytes, an ISO 15765-2 single frame.
+- **Identifiers.** Targets are 11-bit diagnostic identifiers, 700 to 7FF: one control unit
+  by request and response identifier, or the legislated OBD functional address (7DF, with
+  answers from 7E8 to 7EF).
+
+The serial link and the command channel are private to the crate, so code using the crate
+cannot send the adapter bytes or commands of its own. The guarantee covers this crate's
+API. It does not cover a program that opens the serial device with something else.
+
+The adapter also transmits one kind of frame on its own: a flow control frame in answer to
+the first frame of a long answer. For a single control unit it goes out on the request
+identifier. For the OBD functional address it goes out on the answering identifier minus
+8, which is 7E0 to 7E7.
+
+One case sends a request somewhere other than its target. If the adapter restarts and the
+driver has not seen it by the time the next request is written, that request reaches an
+adapter that is back on its defaults. It broadcasts the request on the functional address
+7DF and, if a control unit starts a long answer, sends a flow control frame on that unit's
+answering identifier minus 8. The reply then reveals the restart and everything stops. The
+request is still one of the read-only services. This needs either a restart of which no
+byte reached the driver, or a banner arriving in the instant between the driver's last
+look at the line and its write. See "Adapter restarts" below.
+
+Selecting a protocol does not transmit; the first request opens the bus. Choose the
+protocol that matches the bus: an adapter transmitting at the wrong bit rate disturbs the
+other units on it.
+
+## Layers
+
+| Module | Job |
+| ------ | --- |
+| `link` (private) | A byte pipe: a serial port, or the simulated adapter in tests. |
+| `channel` (private) | One command in, one reply out, ending at the adapter's `>` prompt. |
+| `adapter` | Typed operations and the per-target adapter setup. |
+| `isotp` | Parses the frame lines the adapter prints and reassembles multi-frame messages. |
+| `request` | The read-only request type. |
+| `error` | Errors, including every fault message in the adapter manual. |
+
+## Design notes
+
+**Who does what in ISO 15765-2.** The adapter formats the outgoing single frame and sends
+the flow control frame that lets a control unit continue a long answer; both are timing
+sensitive. The host only puts the received frames back together, which has no timing in it.
+The adapter runs with headers on, so every received frame is printed with its identifier and
+protocol control byte.
+
+**Initialisation.** A warm reset (`ATWS`), then every setting the driver depends on is set
+explicitly, because the adapter's power-on defaults are programmable: echo off (`ATE0`),
+no line feeds (`ATL0`), no spaces (`ATS0`), headers on (`ATH1`), no length digit (`ATD0`),
+CAN formatting on (`ATCAF1`), flow control on (`ATCFC1`), adaptive timing on (`ATAT1`).
+The device must then answer `STI` with a firmware name starting `STN`.
+
+**Per-target setup.** For each new target the driver sends, in this order: the transmit
+identifier (`ATSH`), normal addressing (`STCAF 0`), clear all filters (`STFAC`), clear the
+flow control address pairs (`STCFCPC`), a flow control filter for the expected answers
+(`STFFCA`) and, for a single control unit, the pair that says which identifier flow control
+frames go out on (`STCFCPA`). The pair matters when request and response identifiers are
+not eight apart. The setup is cached. It is sent again when the target or protocol changes,
+after `close_protocol`, and after any request that failed for any reason.
+
+**Answers are checked against the target.** A frame from an identifier outside the target
+is an error, not an extra answer.
+
+**An empty line repeats the previous command.** The adapter does this by design, so the
+channel refuses any command without a letter or digit in it, and any command containing a
+control character.
+
+**Resynchronising.** A character arriving while a command runs interrupts it. Before the
+first command, and after a timeout, the channel sends a single space (which interrupts a
+running command and is ignored at the start of an idle line) and then `ATI`, and checks
+the answer. A late reply to the timed-out command can arrive first, so after a wrong answer
+the driver waits for the line to go quiet and asks again, three attempts in all. Once echo
+is off, a good answer is confirmed by asking a second time: the banner of an adapter that
+has just restarted reads the same as the answer, but a restarted adapter echoes the
+question. An adapter found streaming (left in a monitoring mode) is stopped by the space.
+
+A request is never sent straight after a resynchronisation. If the line turns out not to
+be idle when a request is about to go out, the request is refused and the target is set up
+afresh for the next one.
+
+**Adapter restarts.** If the adapter loses power briefly, or wakes from sleep, it restarts
+with its default settings and prints a banner unprompted. The stored protocol preset
+survives, so a restarted adapter would happily transmit. Three mechanisms catch this:
+
+- Once initialisation has turned echo off, every byte the driver receives passes through
+  one scanner that looks for the banner (`LV RESET` or `ELM327`), wherever it falls:
+  between commands, inside a reply, after a prompt in the same read, or split across
+  reads. The scanner is off only while the driver asks the adapter to identify itself.
+- Any input at all arriving between commands is unexpected. The driver waits for the line
+  to go quiet and resynchronises before sending the next command.
+- Initialisation turns echo off, and a restart turns it back on. A reply that starts with
+  an echo of the command therefore proves a restart, even if no banner was ever seen.
+  Initialisation checks that this works: after the reset, the command that turns echo off
+  must itself come back echoed. An adapter whose echo default has been programmed off is
+  refused.
+
+Once a restart is detected, no further command is sent and every operation returns
+`Error::AdapterReset` until `Adapter::reinitialise` succeeds. The protocol then has to be
+selected again. When the banner is seen before the next command is written, which is the
+usual case, that command is never sent. The echo check can only fire after a command has
+been sent, which is the case described under "What it will and will not send". A late
+identity reply can also be mistaken for a banner; the cost is an unnecessary
+reinitialisation.
+
+**No partial data.** A fault message after data (`BUFFER FULL`, `<RX ERROR`,
+`<DATA ERROR`), a frame out of sequence, or a message still incomplete at the end is an
+error. `NO DATA` is not an error: it returns an empty list.
+
+## Status
+
+Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
+
+- Initialisation, identity, voltage and protocol description (`obdkit-adapter info`).
+- Protocol selection, the setup for the OBD functional target, and a request ending in the
+  adapter's CAN error (`obdkit-adapter probe`).
+- The simulated adapter reproduces behaviour recorded from the same adapter: the reply
+  framing, the echo, the banner after a warm reset, the protocol preset surviving that
+  reset, the answer to an unknown command, and the empty-line repeat.
+
+Run only against the simulated adapter, and still to be confirmed on a vehicle:
+
+- Everything about answers: the format of received frame lines, which frames the filters
+  let through, the adapter's flow control frames, and multi-frame answers. These follow the
+  adapter manual.
+- The setup for a single control unit, response timeout changes and closing the protocol.
+- Restart detection and recovery. The banner text after a voltage dip is taken from the
+  manual, not observed. The protocol preset was seen to survive a warm reset; whether it
+  survives a loss of power has not been checked. If it does not, a restarted adapter would
+  search for a protocol when it receives a request, which transmits on more than one bus
+  speed.
+
+Not modelled by the simulated adapter, so untested: adaptive timing, a control unit that
+answers "response pending" and then takes longer than the timeout, and answers that
+arrive after the adapter has stopped listening. The adapter's own response timeout is not
+modelled either; tests only delay the adapter's replies as a whole.
+
+Not supported: 29-bit identifiers, extended addressing, requests longer than one frame, raw
+CAN, K-line and J1850 protocols, bus monitoring, and changing the adapter's baud rate.
+
+The serial link is tested over a pseudo-terminal, not a real serial port. The command-line
+tool has tests for its argument handling and port discovery, not for its actions.
+
+## Tests
+
+```sh
+cargo test
+```
+
+`src/sim.rs` is a simulated adapter on a simulated bus, compiled only for tests. It uses
+nothing from the driver except the `Link` trait. It does share its author's reading of the
+manual, which is why the status section separates what a real adapter has confirmed from
+what it has not.
