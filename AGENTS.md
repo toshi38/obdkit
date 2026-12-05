@@ -29,6 +29,9 @@
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
   diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
   (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules).
+- `crates/obdkit-diag`: read-only diagnostic services (OBD-II, UDS, KWP2000) on top of the
+  driver. It reaches the driver only through `ReadRequest` and its `Transport` trait, and is
+  tested against the scripted transports in `src/fake.rs`.
 - `crates/obdkit-defs`: vehicle definitions as data, and the OBDb importer. A definition can
   only name a read-only service, and every entry carries provenance; keep both checks.
   Third-party data (OBDb signalsets, converted files) stays in `local/data/`; test
