@@ -1,6 +1,6 @@
 //! Typed operations on an adapter.
 
-use crate::channel::Channel;
+use crate::channel::{Channel, Patience};
 use crate::error::{Error, Fault, Result};
 use crate::isotp::{reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
@@ -11,8 +11,16 @@ use std::fmt;
 use std::time::Duration;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-/// Slack added to the adapter's own response timeout when waiting for a request to finish.
+/// Slack added to the longest silence the adapter is expected to keep during a request.
 const REQUEST_SLACK: Duration = Duration::from_secs(2);
+/// How long the adapter is allowed to stay silent while it waits on a control unit that
+/// has answered "response pending" (`7F xx 78`). ISO 14229-2 gives a control unit 5000 ms
+/// (P2* server) for what follows such an answer.
+const PENDING_ALLOWANCE: Duration = Duration::from_secs(5);
+/// The longest a request is waited for in all, however much keeps arriving. The silence
+/// allowed is waited out even when it is longer than this, which it is for a response
+/// timeout above 58 seconds.
+const REQUEST_LIMIT: Duration = Duration::from_secs(60);
 /// The adapter's power-on response timeout in milliseconds.
 const DEFAULT_RESPONSE_TIMEOUT_MS: u16 = 102;
 /// How many times a target setup is started before giving up on an adapter that keeps
@@ -306,6 +314,44 @@ pub struct Adapter {
     /// is unchanged.
     configured: Option<(CanTarget, u64)>,
     response_timeout_ms: u16,
+    host_timing: HostTiming,
+}
+
+/// How long the host waits on the adapter during a request.
+#[derive(Debug, Clone, Copy)]
+struct HostTiming {
+    pending_allowance: Duration,
+    slack: Duration,
+    limit: Duration,
+}
+
+impl Default for HostTiming {
+    fn default() -> Self {
+        HostTiming {
+            pending_allowance: PENDING_ALLOWANCE,
+            slack: REQUEST_SLACK,
+            limit: REQUEST_LIMIT,
+        }
+    }
+}
+
+impl HostTiming {
+    /// How long the adapter is waited for while it runs a request, given its response
+    /// timeout.
+    ///
+    /// The adapter is silent for at most its response timeout before the first frame and
+    /// between frames. After a "response pending" answer it may wait longer for the next
+    /// frame (its handling of `7F xx 78` is a programmable option), so the silence allowed
+    /// also covers the time a control unit has for the answer that follows. Every byte the
+    /// adapter prints starts the silence again. The limit bounds the whole wait, but never
+    /// below the silence allowed.
+    fn patience(self, response_timeout: Duration) -> Patience {
+        let silence = response_timeout.max(self.pending_allowance) + self.slack;
+        Patience {
+            silence,
+            limit: self.limit.max(silence),
+        }
+    }
 }
 
 impl Adapter {
@@ -325,6 +371,7 @@ impl Adapter {
             protocol: None,
             configured: None,
             response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
+            host_timing: HostTiming::default(),
         };
         adapter.reinitialise()?;
         Ok(adapter)
@@ -411,15 +458,37 @@ impl Adapter {
 
     /// Sets how long the adapter waits for answers to a request, in milliseconds.
     /// Zero, which the adapter takes as "wait forever", is refused.
+    ///
+    /// The adapter always waits this long for the first frame. How long it waits for each
+    /// frame after that depends on [`Adapter::set_adaptive_timing`].
+    ///
+    /// If the adapter does not answer `OK`, which value it is using is not known. The
+    /// host then waits as for the longer of the two, and the target is set up afresh on
+    /// the next request.
     pub fn set_response_timeout(&mut self, milliseconds: u16) -> Result<()> {
         if milliseconds == 0 {
             return Err(Error::InvalidCommand(
                 "a response timeout of 0 means wait forever".into(),
             ));
         }
+        // Until the adapter has said OK it may be using either value: allow for the longer.
+        self.response_timeout_ms = self.response_timeout_ms.max(milliseconds);
         self.expect_ok(&format!("STPTO {milliseconds}"))?;
         self.response_timeout_ms = milliseconds;
         Ok(())
+    }
+
+    /// Turns the adapter's adaptive timing on (its normal mode, which initialisation
+    /// selects) or off.
+    ///
+    /// With it on, the adapter decides from the answers it has measured how long to wait
+    /// for another frame once one has arrived. With it off, the manual calls the timeout
+    /// fixed, which is read here as the full response timeout after every frame. If that
+    /// reading is right, off together with a response timeout longer than a control unit
+    /// takes keeps the adapter listening after a "response pending" answer. The manual
+    /// does not say so itself, and it has not been tried on a bus.
+    pub fn set_adaptive_timing(&mut self, on: bool) -> Result<()> {
+        self.expect_ok(if on { "ATAT1" } else { "ATAT0" })
     }
 
     /// Closes the protocol, releasing the bus. The next request opens it again.
@@ -428,15 +497,37 @@ impl Adapter {
         self.expect_ok("STPC")
     }
 
-    /// Sends a read-only diagnostic request and returns every complete answer.
+    /// Sends a read-only diagnostic request and returns every complete message the
+    /// adapter received before it stopped listening, in the order they were completed.
     ///
     /// No answer at all is `Ok` with an empty list. Anything else that is not a set of
-    /// complete answers from the target is an error: a fault reported by the adapter, a
+    /// complete messages from the target is an error: a fault reported by the adapter, a
     /// frame from an identifier outside the target, or frames that do not form complete
     /// messages. After any error the target is set up afresh on the next request.
     ///
     /// A target whose identifiers are not as long as the selected protocol's is refused
     /// before anything is sent.
+    ///
+    /// The messages are not interpreted. A control unit that needs more time answers
+    /// "response pending" (`7F`, the service, `78`), possibly several times, and sends its
+    /// answer later. Each of those is returned as a message of its own. If the adapter
+    /// stopped listening before the answer came, the pending messages are all there is: a
+    /// list whose last message from a control unit is a pending one means that unit's
+    /// answer is still outstanding.
+    ///
+    /// A returned message is not proven to answer this request. An answer that comes after
+    /// the adapter stopped listening is not kept, but if it arrives while any later request
+    /// is being listened to, and that request's target accepts the identifier it comes
+    /// from, it is returned with that request's messages. That includes a different target
+    /// with the same response identifier, and the functional targets, 11-bit and 29-bit,
+    /// when the identifier lies in their response range. A caller has to match each
+    /// message to what it asked by its content.
+    ///
+    /// The wait for the adapter ends with [`Error::Timeout`] when the adapter has printed
+    /// nothing for the response timeout or five seconds, whichever is longer, plus two
+    /// seconds. Every byte received starts that silence again. The whole wait ends after a
+    /// minute, or after that silence if it is longer than a minute, which it is for a
+    /// response timeout above 58 seconds.
     pub fn can_request(
         &mut self,
         target: &CanTarget,
@@ -493,8 +584,9 @@ impl Adapter {
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect();
-        let timeout = Duration::from_millis(u64::from(self.response_timeout_ms)) + REQUEST_SLACK;
-        let sent = self.channel.command_if_idle(&command, timeout);
+        let sent = self
+            .channel
+            .command_if_idle(&command, self.request_patience());
         let lines = self.note_restart(sent)?;
 
         let mut frames = Vec::new();
@@ -528,6 +620,26 @@ impl Adapter {
             }
         }
         reassemble(&frames)
+    }
+
+    fn request_patience(&self) -> Patience {
+        self.host_timing
+            .patience(Duration::from_millis(u64::from(self.response_timeout_ms)))
+    }
+
+    /// Shortens the host's waits so that tests of them do not take seconds.
+    #[cfg(test)]
+    pub(crate) fn set_host_timing(
+        &mut self,
+        pending_allowance: Duration,
+        slack: Duration,
+        limit: Duration,
+    ) {
+        self.host_timing = HostTiming {
+            pending_allowance,
+            slack,
+            limit,
+        };
     }
 
     /// Points the adapter at a target: transmit identifier, normal addressing, which frames
@@ -633,6 +745,9 @@ impl Adapter {
         if reply == "OK" {
             Ok(())
         } else {
+            // An answer that is not the one expected may belong to something else: do not
+            // trust the target setup to still be in place.
+            self.configured = None;
             Err(unexpected(command, &[reply]))
         }
     }
@@ -703,6 +818,31 @@ mod tests {
                     .responders()
                     .accepts(CanId::extended(id).unwrap()),
                 "{id:08X}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_waits_out_seven_seconds_of_silence_and_a_minute_in_all_by_default() {
+        assert_eq!(PENDING_ALLOWANCE, Duration::from_secs(5));
+        assert_eq!(REQUEST_SLACK, Duration::from_secs(2));
+        assert_eq!(REQUEST_LIMIT, Duration::from_secs(60));
+        assert_eq!(DEFAULT_RESPONSE_TIMEOUT_MS, 102);
+        // Response timeout in ms, then the silence allowed and the whole wait in ms.
+        for (response_timeout, silence, limit) in [
+            (1, 7_000, 60_000),
+            (102, 7_000, 60_000),
+            (5_000, 7_000, 60_000),
+            (5_001, 7_001, 60_000),
+            (58_000, 60_000, 60_000),
+            (58_001, 60_001, 60_001),
+            (65_535, 67_535, 67_535),
+        ] {
+            let patience = HostTiming::default().patience(Duration::from_millis(response_timeout));
+            assert_eq!(
+                (patience.silence, patience.limit),
+                (Duration::from_millis(silence), Duration::from_millis(limit)),
+                "{response_timeout}"
             );
         }
     }

@@ -14,6 +14,16 @@
 //! either kind of preset, as the real adapter was seen to. What the adapter transmits when
 //! the header does not fit the preset has not been observed: here the value goes out as
 //! given.
+//!
+//! Time on the bus follows the manual where it speaks, and is this simulator's choice
+//! where it does not. From the manual: the adapter waits its response timeout (`STPTO`,
+//! `ATST`, 102 ms by default) for the first frame, and after each frame it waits again,
+//! a fixed timeout with adaptive timing off (`ATAT0`) or a time derived from the answers
+//! it has measured with it on (`ATAT1`, `ATAT2`). The simulator's choices: the fixed
+//! timeout is the response timeout, the derived time is never longer than the response
+//! timeout, and when a wait runs out the adapter prints the prompt and does not see a
+//! frame that arrives later. Which frames fall inside the wait is worked out when the
+//! request is received; the lines are then delivered at the times the frames arrive.
 #![allow(dead_code)]
 
 use crate::link::Link;
@@ -32,8 +42,16 @@ pub struct Ecu {
     /// Whether it also answers the functional address: 7DF, or 18DB33F1 with 29-bit
     /// identifiers.
     pub functional: bool,
-    /// Request prefix and the payload sent in answer.
+    /// Request prefix and the payload sent in answer. An empty payload stands for an
+    /// answer that never comes.
     pub answers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// When, counted from the request, the unit answers "response pending" (`7F xx 78`),
+    /// once for each entry.
+    pub pending_at: Vec<Duration>,
+    /// When, counted from the request, the first frame of the answer itself is sent.
+    pub answers_after: Duration,
+    /// The time between one frame of a long answer and the next.
+    pub frame_gap: Duration,
 }
 
 impl Ecu {
@@ -44,6 +62,9 @@ impl Ecu {
             extended: false,
             functional: true,
             answers: Vec::new(),
+            pending_at: Vec::new(),
+            answers_after: Duration::ZERO,
+            frame_gap: Duration::ZERO,
         }
     }
 
@@ -58,11 +79,54 @@ impl Ecu {
         }
     }
 
+    /// Answers "response pending" at each of these times, then the answer itself at
+    /// `answer`, all in milliseconds from the request.
+    pub fn timed(mut self, pending: &[u64], answer: u64) -> Ecu {
+        self.pending_at = pending
+            .iter()
+            .map(|&ms| Duration::from_millis(ms))
+            .collect();
+        self.answers_after = Duration::from_millis(answer);
+        self
+    }
+
     pub fn answer(mut self, request: &[u8], response: &[u8]) -> Ecu {
         self.answers.push((request.to_vec(), response.to_vec()));
         self
     }
 }
+
+/// A frame on its way to the adapter.
+struct Arrival {
+    /// When it arrives, counted from the request.
+    at: Duration,
+    /// Whether its identifier is 29 bits long.
+    extended: bool,
+    id: u32,
+    data: Vec<u8>,
+    /// For a first frame: the identifier the adapter answers it on with flow control.
+    flow_control: Option<u32>,
+}
+
+/// A request in progress: what the adapter will print, and when.
+struct Listening {
+    command: String,
+    output: VecDeque<(Instant, Vec<u8>)>,
+    /// The single frames this request will hear, with the time each reaches the bus. If
+    /// the request is interrupted, the ones still to come stay on their way.
+    singles: Vec<Stray>,
+    /// Whether the response timeout is infinite, so that the prompt never comes.
+    endless: bool,
+}
+
+/// A single frame on the bus at a time of its own: when it arrives, whether its identifier
+/// is 29 bits long, the identifier and the data.
+type Stray = (Instant, bool, u32, Vec<u8>);
+
+/// The power-on response timeout (programmable parameter 03).
+const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_millis(102);
+/// How many measurements adaptive timing keeps. The manual says "several messages".
+const ADAPTIVE_MEMORY: usize = 4;
 
 pub struct Sim {
     echo: bool,
@@ -86,6 +150,23 @@ pub struct Sim {
     busy: bool,
     /// The protocol preset kept in the adapter's non-volatile memory.
     stored_protocol: Option<u8>,
+    /// How long the adapter waits for the first frame (`STPTO`, `ATST`).
+    response_timeout: Duration,
+    /// The adaptive timing mode (`ATAT`): 0 off, 1 normal, 2 aggressive.
+    adaptive_timing: u8,
+    /// The longest wait for a frame in each of the last few answered requests.
+    measured: VecDeque<Duration>,
+    listening: Option<Listening>,
+    /// Single frames that arrived after the adapter stopped listening, with the time each
+    /// reaches the bus. One that is still to come when a later request is listening is
+    /// received then.
+    unheard: Vec<Stray>,
+
+    /// What the adapter does on receiving `7F xx 78`. The manual lists "Processing 7F xx
+    /// 78's" as a programmable option (parameter 2A, bit 2) that is on by default, and does
+    /// not say what the processing is. `None`: the frame is treated like any other.
+    /// `Some(wait)`: the adapter waits this long for the next frame.
+    pub pending_wait: Option<Duration>,
 
     /// Every frame the adapter put on the bus: identifier and data.
     pub transmitted: Vec<(u32, Vec<u8>)>,
@@ -179,6 +260,12 @@ impl Sim {
             in_flight: VecDeque::new(),
             busy: false,
             stored_protocol: None,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
+            adaptive_timing: 1,
+            measured: VecDeque::new(),
+            listening: None,
+            unheard: Vec::new(),
+            pending_wait: None,
             transmitted: Vec::new(),
             reply_delay: Duration::ZERO,
             stall_after: None,
@@ -240,6 +327,8 @@ impl Sim {
     pub fn silent_restart(&mut self) {
         self.restore_defaults();
         self.busy = false;
+        self.listening = None;
+        self.unheard.clear();
         self.line.clear();
         self.last_command = None;
         self.out.clear();
@@ -281,6 +370,51 @@ impl Sim {
         self.automatic_filter = true;
         self.flow_control_filters.clear();
         self.flow_control_pairs.clear();
+        self.response_timeout = DEFAULT_RESPONSE_TIMEOUT;
+        self.adaptive_timing = 1;
+        self.measured.clear();
+    }
+
+    /// Prints what a request in progress has received by now, and the prompt once the
+    /// adapter has stopped listening.
+    fn advance(&mut self) {
+        let Some(listening) = self.listening.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut due = Vec::new();
+        while listening.output.front().is_some_and(|(at, _)| now >= *at) {
+            due.push(listening.output.pop_front().unwrap().1);
+        }
+        let finished = listening.output.is_empty() && !listening.endless;
+        for bytes in due {
+            self.emit(&bytes);
+        }
+        if finished {
+            let command = self.listening.take().unwrap().command;
+            self.after(&command);
+        }
+    }
+
+    /// How long the adapter waits for another frame after one has arrived.
+    ///
+    /// With adaptive timing on, the manual says the adapter takes the longest time it has
+    /// measured between responses over several messages and adds a safety buffer, a
+    /// percentage that is smaller in mode 2, and that the first frame always gets the whole
+    /// timeout. It gives no figures. The rest is this simulator's choice: the buffers are
+    /// half and a quarter, the wait is never longer than the timeout, and until something
+    /// has been measured the whole timeout is used.
+    fn frame_wait(&self) -> Duration {
+        let longest = match (self.adaptive_timing, self.measured.iter().max()) {
+            (0, _) | (_, None) => return self.response_timeout,
+            (_, Some(longest)) => *longest,
+        };
+        let buffered = if self.adaptive_timing == 1 {
+            longest * 3 / 2
+        } else {
+            longest * 5 / 4
+        };
+        buffered.min(self.response_timeout)
     }
 
     /// Whether the selected protocol uses 29-bit identifiers.
@@ -303,6 +437,7 @@ impl Sim {
     }
 
     fn receive(&mut self, byte: u8) {
+        self.advance();
         if self.monitoring {
             self.monitoring = false;
             self.interrupted += 1;
@@ -313,9 +448,16 @@ impl Sim {
             self.emit(&residue);
             return;
         }
-        if self.busy {
+        if self.busy || self.listening.is_some() {
             // Any character interrupts a running command and is itself discarded.
             self.busy = false;
+            if let Some(listening) = self.listening.take() {
+                // The control units know nothing of the interruption: what they have yet
+                // to send still reaches the bus.
+                let now = Instant::now();
+                self.unheard
+                    .extend(listening.singles.into_iter().filter(|stray| stray.0 > now));
+            }
             self.interrupted += 1;
             self.emit(b"STOPPED\r\r>");
             return;
@@ -368,7 +510,19 @@ impl Sim {
         });
         let echoed = self.echo;
         let lines = overridden.unwrap_or_else(|| self.execute(&compact));
+        if let Some(listening) = self.listening.as_mut() {
+            // A request is on the bus. The rest of the reply follows as frames arrive.
+            listening.command = compact;
+            let start = self.reply_start(echoed, &typed);
+            self.emit(&start);
+            return;
+        }
         self.reply(echoed, &typed, &lines);
+        self.after(&compact);
+    }
+
+    /// What happens once a command has been answered.
+    fn after(&mut self, compact: &str) {
         if self
             .noise_after
             .as_ref()
@@ -382,7 +536,7 @@ impl Sim {
                 self.emit(&noise);
             }
         }
-        if self.restart_after.as_deref() == Some(compact.as_str()) {
+        if self.restart_after.as_deref() == Some(compact) {
             self.restart_after = None;
             self.restore_defaults();
             self.last_command = None;
@@ -393,6 +547,13 @@ impl Sim {
     /// `echoed` is the echo setting when the line was typed: characters are echoed as they
     /// arrive, before the command takes effect.
     fn reply(&mut self, echoed: bool, typed: &str, lines: &[String]) {
+        let mut bytes = self.reply_start(echoed, typed);
+        bytes.extend(lines.join("\r").bytes());
+        bytes.extend(b"\r\r>");
+        self.emit(&bytes);
+    }
+
+    fn reply_start(&self, echoed: bool, typed: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
         if self.nul_noise {
             bytes.extend([0u8, 0u8]);
@@ -401,9 +562,7 @@ impl Sim {
             bytes.extend(typed.bytes());
             bytes.push(b'\r');
         }
-        bytes.extend(lines.join("\r").bytes());
-        bytes.extend(b"\r\r>");
-        self.emit(&bytes);
+        bytes
     }
 
     fn execute(&mut self, compact: &str) -> Vec<String> {
@@ -417,7 +576,10 @@ impl Sim {
             "ATI" => return vec!["ELM327 v1.4b".into()],
             "ATE0" => self.echo = false,
             "ATE1" => self.echo = true,
-            "ATL0" | "ATL1" | "ATCAF1" | "ATAT1" | "STPC" => {}
+            "ATL0" | "ATL1" | "ATCAF1" | "STPC" => {}
+            "ATAT0" => self.adaptive_timing = 0,
+            "ATAT1" => self.adaptive_timing = 1,
+            "ATAT2" => self.adaptive_timing = 2,
             "ATS0" => self.spaces = false,
             "ATS1" => self.spaces = true,
             "ATH0" => self.headers = false,
@@ -449,8 +611,30 @@ impl Sim {
             }
             _ => {
                 if let Some(number) = compact.strip_prefix("STPTO") {
-                    return match number.parse::<u32>() {
-                        Ok(value) if value <= 65_535 => ok(),
+                    return match number.parse::<u64>() {
+                        Ok(value) if value <= 65_535 => {
+                            // Zero is "infinite" in the manual.
+                            self.response_timeout = match value {
+                                0 => Duration::MAX,
+                                _ => Duration::from_millis(value),
+                            };
+                            ok()
+                        }
+                        _ => unknown(),
+                    };
+                }
+                if let Some(digits) = compact.strip_prefix("ATST") {
+                    // Units of 4 ms. The manual does not say what 00 does: bringing back
+                    // the default is this simulator's choice.
+                    return match (digits.len(), u64::from_str_radix(digits, 16)) {
+                        (2, Ok(0)) => {
+                            self.response_timeout = DEFAULT_RESPONSE_TIMEOUT;
+                            ok()
+                        }
+                        (2, Ok(value)) => {
+                            self.response_timeout = Duration::from_millis(value * 4);
+                            ok()
+                        }
                         _ => unknown(),
                     };
                 }
@@ -581,10 +765,10 @@ impl Sim {
         on_the_wire.resize(8, 0x00);
         self.transmitted.push((self.header(), on_the_wire));
 
-        // Each control unit's frames, then interleaved round-robin as on a real bus.
-        // Whether the identifier is 29 bits long, the identifier and the data.
-        let mut per_sender: Vec<Vec<(bool, u32, Vec<u8>)>> = Vec::new();
-        let mut flow_control_sent = Vec::new();
+        // Each control unit's frames with the time each one arrives. Frames arriving at the
+        // same time are interleaved round-robin, as on a real bus.
+        let sent = Instant::now();
+        let mut per_sender: Vec<Vec<Arrival>> = Vec::new();
         for ecu in self.bus.as_ref().unwrap() {
             // With extended addressing on, the frame carries an address byte no unit expects.
             let addressed = !self.extended_addressing
@@ -598,25 +782,38 @@ impl Sim {
             let (true, Some((_, response))) = (addressed, answer) else {
                 continue;
             };
+            let arrival = |at: Duration, data: Vec<u8>, flow_control: Option<u32>| Arrival {
+                at,
+                extended: ecu.extended,
+                id: ecu.response_id,
+                data,
+                flow_control,
+            };
             let mut frames = Vec::new();
-            if response.len() <= 7 {
+            for at in &ecu.pending_at {
+                let mut data = vec![0x03, 0x7F, payload[0], 0x78];
+                data.resize(8, 0x55);
+                frames.push(arrival(*at, data, None));
+            }
+            let at = ecu.answers_after;
+            if response.is_empty() {
+                // The answer never comes.
+            } else if response.len() <= 7 {
                 let mut data = vec![response.len() as u8];
                 data.extend_from_slice(response);
                 data.resize(8, 0x55);
-                if !self.accepts(ecu.extended, ecu.response_id, &data) {
-                    continue;
-                }
-                frames.push((ecu.extended, ecu.response_id, data));
+                frames.push(arrival(at, data, None));
             } else {
                 let mut data = vec![0x10 | (response.len() >> 8) as u8, response.len() as u8];
                 data.extend_from_slice(&response[..6]);
-                if !self.accepts(ecu.extended, ecu.response_id, &data) {
-                    continue;
-                }
-                frames.push((ecu.extended, ecu.response_id, data));
-                // The control unit goes on only if a flow control frame reaches it.
-                let flow_control_id = self.flow_control_id(ecu.extended, ecu.response_id);
-                flow_control_sent.extend(flow_control_id);
+                // The control unit goes on only if a flow control frame reaches it, and the
+                // adapter sends one only for a first frame its filters let through.
+                let flow_control_id = if self.accepts(ecu.extended, ecu.response_id, &data) {
+                    self.flow_control_id(ecu.extended, ecu.response_id)
+                } else {
+                    None
+                };
+                frames.push(arrival(at, data, flow_control_id));
                 if flow_control_id == Some(ecu.request_id) {
                     for (index, chunk) in response[6..].chunks(7).enumerate() {
                         if self.drop_consecutive == Some(index) {
@@ -625,16 +822,12 @@ impl Sim {
                         let mut data = vec![0x20 | ((index + 1) & 0x0F) as u8];
                         data.extend_from_slice(chunk);
                         data.resize(8, 0x55);
-                        if self.accepts(ecu.extended, ecu.response_id, &data) {
-                            frames.push((ecu.extended, ecu.response_id, data));
-                        }
+                        let at = at + ecu.frame_gap * (index as u32 + 1);
+                        frames.push(arrival(at, data, None));
                     }
                 }
             }
             per_sender.push(frames);
-        }
-        for id in flow_control_sent {
-            self.transmitted.push((id, vec![0x30, 0, 0, 0, 0, 0, 0, 0]));
         }
         // Traffic of both identifier lengths reaches the filters, whatever the preset.
         let short = self.chatter.iter().map(|(id, data)| (false, *id, data));
@@ -642,26 +835,90 @@ impl Sim {
             .chatter_extended
             .iter()
             .map(|(id, data)| (true, *id, data));
-        let overheard: Vec<(bool, u32, Vec<u8>)> = short
+        let overheard: Vec<Arrival> = short
             .chain(long)
-            .filter(|(extended, id, data)| self.accepts(*extended, *id, data))
-            .map(|(extended, id, data)| (extended, id, data.clone()))
+            .map(|(extended, id, data)| Arrival {
+                at: Duration::ZERO,
+                extended,
+                id,
+                data: data.clone(),
+                flow_control: None,
+            })
             .collect();
         if !overheard.is_empty() {
             per_sender.push(overheard);
         }
-        let mut frames = Vec::new();
-        let longest = per_sender.iter().map(Vec::len).max().unwrap_or(0);
-        for index in 0..longest {
-            for sender in &per_sender {
-                frames.extend(sender.get(index).cloned());
+        // Answers to earlier requests that are only now reaching the bus.
+        let late: Vec<Arrival> = std::mem::take(&mut self.unheard)
+            .into_iter()
+            .filter(|(at, _, _, _)| *at >= sent)
+            .map(|(at, extended, id, data)| Arrival {
+                at: at - sent,
+                extended,
+                id,
+                data,
+                flow_control: None,
+            })
+            .collect();
+        if !late.is_empty() {
+            per_sender.push(late);
+        }
+        let mut arrivals: Vec<(usize, Arrival)> = per_sender
+            .into_iter()
+            .flat_map(|frames| frames.into_iter().enumerate())
+            .collect();
+        arrivals.sort_by_key(|(index, arrival)| (arrival.at, *index));
+        // The filters decide which of them the adapter receives at all.
+        arrivals.retain(|(_, arrival)| self.accepts(arrival.extended, arrival.id, &arrival.data));
+
+        // The adapter listens until a wait runs out. What arrives after that is not seen.
+        let frame_wait = self.frame_wait();
+        let mut closes = self.response_timeout;
+        let mut frames: Vec<(Duration, bool, u32, Vec<u8>)> = Vec::new();
+        let mut longest_gap = Duration::ZERO;
+        for (_, arrival) in arrivals {
+            if arrival.at > closes {
+                // A long answer whose first frame is not heard gets no flow control frame
+                // and stops there, so only single frames are left on their way.
+                if arrival.data[0] >> 4 == 0 {
+                    self.unheard.push((
+                        sent + arrival.at,
+                        arrival.extended,
+                        arrival.id,
+                        arrival.data,
+                    ));
+                }
+                continue;
+            }
+            // The time from the request to the first frame counts as a gap too. The manual
+            // speaks only of "times between responses": this is the simulator's reading.
+            let previous = frames.last().map_or(Duration::ZERO, |(at, _, _, _)| *at);
+            longest_gap = longest_gap.max(arrival.at - previous);
+            if let Some(id) = arrival.flow_control {
+                self.transmitted.push((id, vec![0x30, 0, 0, 0, 0, 0, 0, 0]));
+            }
+            let pending = arrival.data[0] >> 4 == 0
+                && arrival.data[0] >= 3
+                && arrival.data[1] == 0x7F
+                && arrival.data[3] == 0x78;
+            let wait = match self.pending_wait {
+                Some(wait) if pending => wait,
+                _ => frame_wait,
+            };
+            closes = arrival.at.saturating_add(wait);
+            frames.push((arrival.at, arrival.extended, arrival.id, arrival.data));
+        }
+        if !frames.is_empty() {
+            self.measured.push_back(longest_gap);
+            if self.measured.len() > ADAPTIVE_MEMORY {
+                self.measured.pop_front();
             }
         }
 
         let separator = if self.spaces { " " } else { "" };
         let mut lines: Vec<String> = frames
             .iter()
-            .map(|(extended, id, data)| {
+            .map(|(_, extended, id, data)| {
                 let mut fields: Vec<String> = Vec::new();
                 if self.headers && *extended {
                     // A 29-bit identifier is printed as four bytes.
@@ -680,13 +937,33 @@ impl Sim {
             last.push_str(separator);
             last.push_str(suffix);
         }
+        let mut output: VecDeque<(Instant, Vec<u8>)> = frames
+            .iter()
+            .zip(&lines)
+            .map(|((at, _, _, _), line)| (sent + *at, format!("{line}\r").into_bytes()))
+            .collect();
+        let mut ending = String::new();
         if let Some(fault) = self.fault_line {
-            lines.push(fault.into());
+            ending = format!("{fault}\r");
+        } else if lines.is_empty() {
+            ending = "NO DATA\r".into();
         }
-        if lines.is_empty() {
-            lines.push("NO DATA".into());
-        }
-        lines
+        ending.push_str("\r>");
+        let singles = frames
+            .into_iter()
+            .filter(|(_, _, _, data)| data[0] >> 4 == 0)
+            .map(|(at, extended, id, data)| (sent + at, extended, id, data))
+            .collect();
+        // With an infinite timeout the prompt never comes.
+        let end = sent.checked_add(closes);
+        output.extend(end.map(|end| (end, ending.into_bytes())));
+        self.listening = Some(Listening {
+            command: String::new(),
+            output,
+            singles,
+            endless: end.is_none(),
+        });
+        Vec::new()
     }
 }
 
@@ -762,6 +1039,7 @@ impl Link for SimLink {
             buf[0] = b'!';
             return Ok(1);
         }
+        sim.advance();
         sim.land();
         let stalled = sim.stall_after == Some(0);
         if stalled {
@@ -780,5 +1058,225 @@ impl Link for SimLink {
             *slot = sim.out.pop_front().unwrap();
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHORT: [u8; 3] = [0x62, 0xF1, 0x00];
+
+    /// An adapter set to a protocol with echo off and headers on, on a bus with one
+    /// control unit that answers `22 F1 00` after `answer` ms and "pending" before that.
+    fn adapter(pending: &[u64], answer: u64) -> SimLink {
+        let mut sim = Sim::new();
+        sim.bus = Some(vec![Ecu::new(0x7E0, 0x7E8)
+            .answer(&[0x22, 0xF1, 0x00], &SHORT)
+            .timed(pending, answer)]);
+        let mut link = SimLink::new(sim);
+        for command in ["ATE0", "ATH1", "STP 33"] {
+            run(&mut link, command);
+        }
+        link
+    }
+
+    /// Sends a command and returns the reply lines and how long the prompt took.
+    fn run(link: &mut SimLink, command: &str) -> (Vec<String>, Duration) {
+        let started = Instant::now();
+        link.write_all(format!("{command}\r").as_bytes()).unwrap();
+        (read_to_prompt(link), started.elapsed())
+    }
+
+    fn read_to_prompt(link: &mut SimLink) -> Vec<String> {
+        let started = Instant::now();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 64];
+        while !reply.contains(&b'>') {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let count = link.read(&mut chunk, Duration::from_millis(1)).unwrap();
+            reply.extend_from_slice(&chunk[..count]);
+        }
+        let text = String::from_utf8(reply).unwrap();
+        text.split(['\r', '>'])
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    const ANSWER: &str = "7E8 03 62 F1 00 55 55 55 55";
+    const PENDING: &str = "7E8 03 7F 22 78 55 55 55 55";
+
+    fn set_answer_time(link: &SimLink, milliseconds: u64) {
+        link.0.borrow_mut().bus.as_mut().unwrap()[0].answers_after = ms(milliseconds);
+    }
+
+    // The simulated adapter never prints early, so "took at least" holds however slowly
+    // the test runs. What a timeout is set to is shown by whether an answer sent 50 ms
+    // after the request is heard, which is worked out without the clock.
+
+    #[test]
+    fn the_response_timeout_is_102_ms_until_it_is_set() {
+        let mut link = adapter(&[], 50);
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        let (lines, took) = run(&mut link, "22F1FF");
+        assert_eq!(lines, ["NO DATA"]);
+        assert!(took >= ms(102), "{took:?}");
+
+        assert_eq!(run(&mut link, "STPTO 30").0, ["OK"]);
+        let (lines, took) = run(&mut link, "22F100");
+        assert_eq!(lines, ["NO DATA"]);
+        assert!(took >= ms(30), "{took:?}");
+        // The answer goes by before the next request.
+        std::thread::sleep(ms(50));
+
+        // In units of 4 ms: 60 ms, then 40 ms.
+        assert_eq!(run(&mut link, "ATST 0F").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        assert_eq!(run(&mut link, "ATST 0A").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, ["NO DATA"]);
+        std::thread::sleep(ms(50));
+
+        assert_eq!(run(&mut link, "ATST 00").0, ["OK"]);
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+
+        assert_eq!(run(&mut link, "STPTO 30").0, ["OK"]);
+        assert_eq!(run(&mut link, "ATWS").0, ["ELM327 v1.4b"]);
+        for command in ["ATE0", "ATH1"] {
+            run(&mut link, command);
+        }
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+
+        assert_eq!(run(&mut link, "STPTO 65535").0, ["OK"]);
+        for bad in ["STPTO 65536", "STPTO x", "ATST 1", "ATST 100", "ATAT3"] {
+            assert_eq!(run(&mut link, bad).0, ["?"], "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_response_timeout_of_zero_waits_until_interrupted() {
+        let mut link = adapter(&[], 10);
+        assert_eq!(run(&mut link, "STPTO 0").0, ["OK"]);
+        link.write_all(b"22F100\r").unwrap();
+        let started = Instant::now();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 64];
+        while started.elapsed() < ms(300) {
+            let count = link.read(&mut chunk, ms(1)).unwrap();
+            reply.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(reply, format!("{ANSWER}\r").as_bytes());
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_to_prompt(&mut link), ["STOPPED"]);
+        assert_eq!(run(&mut link, "ATI").0, ["ELM327 v1.4b"]);
+    }
+
+    #[test]
+    fn with_adaptive_timing_off_every_frame_gets_the_whole_timeout() {
+        let mut link = adapter(&[5], 50);
+        run(&mut link, "ATAT0");
+        run(&mut link, "STPTO 60");
+        for _ in 0..3 {
+            let (lines, took) = run(&mut link, "22F100");
+            assert_eq!(lines, [PENDING, ANSWER]);
+            assert!(took >= ms(110), "{took:?}");
+        }
+        // Too short for the gap between the two frames.
+        run(&mut link, "STPTO 30");
+        let (lines, took) = run(&mut link, "22F100");
+        assert_eq!(lines, [PENDING]);
+        assert!(took >= ms(35), "{took:?}");
+    }
+
+    #[test]
+    fn adaptive_timing_waits_the_longest_measured_gap_plus_a_buffer() {
+        // The first request is answered pending after 10 ms and in full 20 ms later, which
+        // is the longest gap measured. Mode 1 then waits 30 ms after a frame and mode 2
+        // waits 25 ms, so a gap of 28 ms shows which buffer is in use.
+        for (mode, gap, heard) in [
+            ("ATAT1", 28, true),
+            ("ATAT1", 32, false),
+            ("ATAT2", 24, true),
+            ("ATAT2", 28, false),
+        ] {
+            let mut link = adapter(&[10], 30);
+            run(&mut link, mode);
+            let (lines, took) = run(&mut link, "22F100");
+            assert_eq!(lines, [PENDING, ANSWER], "{mode}");
+            assert!(took >= ms(132), "{mode}: nothing measured yet, {took:?}");
+            set_answer_time(&link, 10 + gap);
+            let lines = run(&mut link, "22F100").0;
+            if heard {
+                assert_eq!(lines, [PENDING, ANSWER], "{mode} {gap}");
+            } else {
+                assert_eq!(lines, [PENDING], "{mode} {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_adaptive_wait_is_capped_at_the_response_timeout() {
+        let mut link = adapter(&[10], 30);
+        assert_eq!(run(&mut link, "22F100").0, [PENDING, ANSWER]);
+        // The measured gap of 20 ms would give a wait of 30 ms.
+        run(&mut link, "STPTO 15");
+        assert_eq!(run(&mut link, "22F100").0, [PENDING]);
+    }
+
+    #[test]
+    fn the_wait_after_a_pending_answer_can_be_longer_than_the_timeout() {
+        let mut link = adapter(&[5], 80);
+        run(&mut link, "STPTO 20");
+        assert_eq!(run(&mut link, "22F100").0, [PENDING]);
+        // Let the answer to that request go by.
+        std::thread::sleep(ms(80));
+        link.0.borrow_mut().pending_wait = Some(ms(100));
+        let (lines, took) = run(&mut link, "22F100");
+        assert_eq!(lines, [PENDING, ANSWER]);
+        assert!(took >= ms(80), "{took:?}");
+    }
+
+    #[test]
+    fn a_single_frame_still_on_its_way_is_heard_by_the_next_request() {
+        // The answer comes 1000 ms after the first request, which is over in 25 ms: the
+        // second request has to be sent within the 975 ms that remain.
+        let mut link = adapter(&[5], 1000);
+        run(&mut link, "STPTO 20");
+        assert_eq!(run(&mut link, "22F100").0, [PENDING]);
+        run(&mut link, "STPTO 1100");
+        // A request nobody answers hears the answer to the one before.
+        assert_eq!(run(&mut link, "22F1FF").0, [ANSWER]);
+        run(&mut link, "STPTO 20");
+        assert_eq!(run(&mut link, "22F1FF").0, ["NO DATA"]);
+    }
+
+    #[test]
+    fn a_frame_still_on_its_way_when_a_request_is_interrupted_is_heard_by_the_next() {
+        // As above, with the first request cut short by a character instead of a timeout.
+        let mut link = adapter(&[5], 1000);
+        run(&mut link, "STPTO 5000");
+        link.write_all(b"22F100\r").unwrap();
+        std::thread::sleep(ms(10));
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_to_prompt(&mut link), [PENDING, "STOPPED"]);
+        run(&mut link, "STPTO 1100");
+        assert_eq!(run(&mut link, "22F1FF").0, [ANSWER]);
+    }
+
+    #[test]
+    fn a_character_during_the_wait_stops_the_request() {
+        // The adapter listens for five seconds after the answer, which comes at once.
+        let mut link = adapter(&[], 0);
+        run(&mut link, "STPTO 5000");
+        link.write_all(b"22F100\r").unwrap();
+        std::thread::sleep(ms(30));
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_to_prompt(&mut link), [ANSWER, "STOPPED"]);
+        assert_eq!(run(&mut link, "ATI").0, ["ELM327 v1.4b"]);
+        assert_eq!(link.0.borrow().interrupted, 1);
     }
 }

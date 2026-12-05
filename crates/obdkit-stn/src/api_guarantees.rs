@@ -346,9 +346,10 @@ mod tests {
 
     /// Classifies a command line, panicking on anything the driver has no business sending.
     fn classify(line: &str) -> Sent {
-        const FIXED: [&str; 20] = [
+        const FIXED: [&str; 21] = [
             "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1",
-            "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0", "STFAC", "STCFCPC",
+            "ATAT0", "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0", "STFAC",
+            "STCFCPC",
         ];
         if FIXED.contains(&line) {
             return Sent::Fixed;
@@ -570,6 +571,7 @@ mod tests {
                 }
                 4 => adapter.set_response_timeout(random.next() as u16),
                 5 => adapter.close_protocol(),
+                7 => adapter.set_adaptive_timing(random.below(2) == 0),
                 _ => {
                     let target = targets[random.below(2) as usize];
                     let request = random_request(&mut random);

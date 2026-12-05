@@ -2,7 +2,8 @@
 
 use crate::link::Link;
 use crate::sim::{Ecu, Sim, SimLink};
-use crate::{Adapter, CanId, CanTarget, Error, Fault, Protocol, ReadRequest};
+use crate::{Adapter, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest};
+use std::time::{Duration, Instant};
 
 /// Seventeen bytes standing in for a vehicle identification number.
 const NUMBER: &[u8] = b"SIMULATED-VIN-001";
@@ -685,14 +686,16 @@ fn reinitialising_forgets_the_protocol_and_the_target() {
 #[test]
 fn reinitialising_restores_the_default_response_timeout() {
     let (link, mut adapter) = vehicle();
-    adapter.set_response_timeout(1500).unwrap();
+    short_waits(&mut adapter);
+    adapter.set_response_timeout(2000).unwrap();
     adapter.reinitialise().unwrap();
     adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
     adapter
         .can_request(&engine_target(), &read(&[0x01, 0x00]))
         .unwrap();
-    // Within the allowance a 1500 ms response timeout gives, beyond the default one.
-    link.0.borrow_mut().reply_delay = std::time::Duration::from_millis(2500);
+    // The reply takes 1200 ms. The default response timeout allows 252 ms of silence, a
+    // 2000 ms one would allow 2150 ms.
+    link.0.borrow_mut().reply_delay = ms(1200);
     assert!(matches!(
         adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
         Err(Error::Timeout { .. })
@@ -1708,6 +1711,16 @@ fn a_restart_with_no_banner_on_a_29_bit_protocol_is_caught_by_the_first_reply() 
 
 // ---- time
 
+fn ms(milliseconds: u64) -> Duration {
+    Duration::from_millis(milliseconds)
+}
+
+/// Shortens the host's waits so a test of them takes milliseconds: nothing extra for
+/// "response pending", 150 ms of slack, and five seconds in all.
+fn short_waits(adapter: &mut Adapter) {
+    adapter.set_host_timing(Duration::ZERO, ms(150), Duration::from_secs(5));
+}
+
 #[test]
 fn a_slow_adapter_is_waited_for() {
     let (link, mut adapter) = vehicle();
@@ -1732,21 +1745,23 @@ fn initialisation_copes_with_a_slow_adapter() {
 #[test]
 fn a_longer_response_timeout_extends_how_long_a_request_is_waited_for() {
     let (link, mut adapter) = vehicle();
+    short_waits(&mut adapter);
     adapter
         .can_request(&engine_target(), &read(&[0x01, 0x00]))
         .unwrap();
-    // Slower than the default allowance of about two seconds.
-    link.0.borrow_mut().reply_delay = std::time::Duration::from_millis(2500);
+    // The reply takes 1200 ms. The default response timeout allows 252 ms of silence.
+    link.0.borrow_mut().reply_delay = ms(1200);
     assert!(matches!(
         adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
         Err(Error::Timeout { .. })
     ));
-    link.0.borrow_mut().reply_delay = std::time::Duration::ZERO;
-    adapter.set_response_timeout(1500).unwrap();
+    link.0.borrow_mut().reply_delay = Duration::ZERO;
+    // A 2000 ms response timeout allows 2150 ms.
+    adapter.set_response_timeout(2000).unwrap();
     adapter
         .can_request(&engine_target(), &read(&[0x01, 0x00]))
         .unwrap();
-    link.0.borrow_mut().reply_delay = std::time::Duration::from_millis(2500);
+    link.0.borrow_mut().reply_delay = ms(1200);
     assert_eq!(
         adapter
             .can_request(&engine_target(), &read(&[0x01, 0x00]))
@@ -1754,4 +1769,522 @@ fn a_longer_response_timeout_extends_how_long_a_request_is_waited_for() {
             .len(),
         1
     );
+}
+
+// ---- answers that take their time
+
+const PENDING: [u8; 3] = [0x7F, 0x22, 0x78];
+const SLOW_ANSWER: [u8; 4] = [0x62, 0xF1, 0x00, 0x2A];
+const SLOW_SHORT: [u8; 3] = [0x22, 0xF1, 0x00];
+const SLOW_LONG: [u8; 3] = [0x22, 0xF1, 0x01];
+const SLOW_NEVER: [u8; 3] = [0x22, 0xF1, 0x02];
+
+fn slow_long_answer() -> Vec<u8> {
+    [&[0x62, 0xF1, 0x01][..], NUMBER].concat()
+}
+
+/// A control unit that answers "response pending" at each of the `pending` times and
+/// starts its answer at `answer`, in milliseconds from the request. One of its requests
+/// is never answered beyond the pending answers.
+fn slow_unit(pending: &[u64], answer: u64) -> Ecu {
+    let mut unit = Ecu::new(0x7E2, 0x7EA)
+        .answer(&SLOW_SHORT, &SLOW_ANSWER)
+        .answer(&SLOW_LONG, &slow_long_answer())
+        .answer(&SLOW_NEVER, &[])
+        .timed(pending, answer);
+    unit.functional = false;
+    unit
+}
+
+fn slow_target() -> CanTarget {
+    CanTarget::physical(id(0x7E2), id(0x7EA)).unwrap()
+}
+
+fn vehicle_with_slow_unit(pending: &[u64], answer: u64) -> (SimLink, Adapter) {
+    vehicle_with(|sim| sim.bus.as_mut().unwrap().push(slow_unit(pending, answer)))
+}
+
+/// The payloads of messages that must all come from the slow unit.
+fn slow_payloads(messages: &[Message]) -> Vec<Vec<u8>> {
+    assert!(messages.iter().all(|message| message.id == 0x7EA));
+    messages
+        .iter()
+        .map(|message| message.data.clone())
+        .collect()
+}
+
+#[test]
+fn a_pending_answer_and_the_answer_that_follows_are_both_returned_in_order() {
+    let (_, mut adapter) = vehicle_with_slow_unit(&[5], 40);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert_eq!(
+        slow_payloads(&messages),
+        [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
+    );
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_LONG))
+        .unwrap();
+    assert_eq!(
+        slow_payloads(&messages),
+        [PENDING.to_vec(), slow_long_answer()]
+    );
+}
+
+#[test]
+fn repeated_pending_answers_are_all_returned() {
+    let (_, mut adapter) = vehicle_with_slow_unit(&[5, 45, 85], 125);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert_eq!(
+        slow_payloads(&messages),
+        [
+            PENDING.to_vec(),
+            PENDING.to_vec(),
+            PENDING.to_vec(),
+            SLOW_ANSWER.to_vec()
+        ]
+    );
+}
+
+#[test]
+fn an_answer_after_the_adapter_stopped_listening_leaves_the_pending_answer_alone() {
+    let (_, mut adapter) = vehicle_with_slow_unit(&[5], 80);
+    adapter.set_response_timeout(20).unwrap();
+    for request in [SLOW_SHORT, SLOW_LONG, SLOW_NEVER] {
+        let messages = adapter
+            .can_request(&slow_target(), &read(&request))
+            .unwrap();
+        assert_eq!(
+            slow_payloads(&messages),
+            [PENDING.to_vec()],
+            "{request:02X?}"
+        );
+        // The answer goes by with nobody listening. It is not kept for the next request.
+        std::thread::sleep(ms(80));
+    }
+}
+
+/// A vehicle whose slow unit has just been asked `SLOW_SHORT` and has answered pending
+/// only: its answer reaches the bus 1000 ms after that request, which was over in 25 ms.
+/// The adapter is then made to listen for 1100 ms after every frame, so a request sent
+/// within the 975 ms that remain hears the answer if its filters let it through.
+fn vehicle_with_an_answer_outstanding() -> (SimLink, Adapter) {
+    let (link, mut adapter) = vehicle_with_slow_unit(&[5], 1000);
+    adapter.set_response_timeout(20).unwrap();
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
+    adapter.set_adaptive_timing(false).unwrap();
+    adapter.set_response_timeout(1100).unwrap();
+    (link, adapter)
+}
+
+fn ids_and_payloads(messages: &[Message]) -> Vec<(u32, Vec<u8>)> {
+    messages
+        .iter()
+        .map(|message| (message.id, message.data.clone()))
+        .collect()
+}
+
+#[test]
+fn an_answer_that_arrives_during_the_next_request_is_returned_with_that_request() {
+    let (link, mut adapter) = vehicle_with_an_answer_outstanding();
+    // The next request is one the unit never answers: what comes back after its pending
+    // answer is the answer to the first.
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_NEVER))
+        .unwrap();
+    assert_eq!(sent(&link, from), ["22F102"]);
+    assert_eq!(
+        slow_payloads(&messages),
+        [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
+    );
+}
+
+#[test]
+fn an_outstanding_answer_is_returned_with_a_functional_request_that_accepts_its_identifier() {
+    let (link, mut adapter) = vehicle_with_an_answer_outstanding();
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 7DF",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7E8, 7F8",
+            "0100"
+        ]
+    );
+    assert_eq!(
+        ids_and_payloads(&messages),
+        [
+            (0x7E8, vec![0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13]),
+            (0x7E9, vec![0x41, 0x00, 0x80, 0x00, 0x00, 0x01]),
+            (0x7EA, SLOW_ANSWER.to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn an_outstanding_answer_is_returned_with_a_request_to_another_unit_on_the_same_response_id() {
+    let (link, mut adapter) = vehicle_with_an_answer_outstanding();
+    // The gearbox hears this request and answers on 7E9, which this target does not accept.
+    let target = CanTarget::physical(id(0x7E1), id(0x7EA)).unwrap();
+    let from = mark(&link);
+    let messages = adapter.can_request(&target, &read(&[0x01, 0x00])).unwrap();
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 7E1",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7EA, 7FF",
+            "STCFCPA 7E1, 7EA",
+            "0100"
+        ]
+    );
+    assert_eq!(ids_and_payloads(&messages), [(0x7EA, SLOW_ANSWER.to_vec())]);
+}
+
+#[test]
+fn an_outstanding_answer_is_not_returned_with_a_request_whose_target_does_not_accept_it() {
+    let (link, mut adapter) = vehicle_with_an_answer_outstanding();
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(
+        sent(&link, from),
+        [
+            "ATSH 7E0",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA 7E8, 7FF",
+            "STCFCPA 7E0, 7E8",
+            "0100"
+        ]
+    );
+    assert_eq!(
+        ids_and_payloads(&messages),
+        [(0x7E8, vec![0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13])]
+    );
+}
+
+#[test]
+fn an_outstanding_pending_answer_is_returned_with_the_next_request_too() {
+    // The unit answers pending twice, 5 ms and 1000 ms after the request. The adapter
+    // stops listening 25 ms after it, so the next request has 975 ms to be sent in.
+    let (link, mut adapter) = vehicle_with_slow_unit(&[5, 1000], 0);
+    adapter.set_response_timeout(20).unwrap();
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_NEVER))
+        .unwrap();
+    assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
+    adapter.set_adaptive_timing(false).unwrap();
+    adapter.set_response_timeout(1100).unwrap();
+    // A request the unit does not answer at all.
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&[0x22, 0x12, 0x34]))
+        .unwrap();
+    assert_eq!(sent(&link, from), ["221234"]);
+    assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
+}
+
+#[test]
+fn an_outstanding_answer_landing_inside_a_long_answer_is_an_error() {
+    let (link, mut adapter) = vehicle_with_an_answer_outstanding();
+    // The long answer now starts at once and takes 700 ms between its three frames, so
+    // the answer to the earlier request arrives after its first frame and before its last.
+    {
+        let mut sim = link.0.borrow_mut();
+        let unit = sim.bus.as_mut().unwrap().last_mut().unwrap();
+        unit.pending_at.clear();
+        unit.answers_after = Duration::ZERO;
+        unit.frame_gap = ms(700);
+    }
+    let from = mark(&link);
+    assert!(matches!(
+        adapter.can_request(&slow_target(), &read(&SLOW_LONG)),
+        Err(Error::Reassembly(_))
+    ));
+    assert_eq!(sent(&link, from), ["22F101"]);
+    assert_eq!(
+        link.0.borrow().transmitted.last().unwrap(),
+        &(0x7E2, FLOW_CONTROL.to_vec())
+    );
+}
+
+#[test]
+fn an_answer_outstanding_after_a_host_timeout_is_returned_with_the_next_request() {
+    // The adapter keeps listening for three seconds after the pending answer, and the
+    // host allows 120 ms of silence. The answer comes 1500 ms after the request.
+    let (link, mut adapter) = vehicle_with_slow_unit(&[5], 1500);
+    link.0.borrow_mut().pending_wait = Some(ms(3000));
+    adapter.set_response_timeout(20).unwrap();
+    adapter.set_host_timing(Duration::ZERO, ms(100), Duration::from_secs(5));
+    assert!(matches!(
+        adapter.can_request(&slow_target(), &read(&SLOW_SHORT)),
+        Err(Error::Timeout { .. })
+    ));
+
+    // The next request interrupts the adapter, sets the target up again, and is still
+    // being listened to when that answer arrives.
+    link.0.borrow_mut().pending_wait = Some(ms(1500));
+    adapter.set_host_timing(ms(2000), ms(500), Duration::from_secs(10));
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_NEVER))
+        .unwrap();
+    assert_eq!(link.0.borrow().interrupted, 1);
+    let commands = sent(&link, from);
+    let setup = commands.iter().rposition(|line| line == "ATSH 7E2");
+    assert!(setup.is_some(), "{commands:?}");
+    assert_eq!(commands.last().unwrap(), "22F102");
+    assert_eq!(
+        slow_payloads(&messages),
+        [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
+    );
+}
+
+#[test]
+fn adaptive_timing_can_end_the_wait_before_the_answer_and_a_fixed_timeout_does_not() {
+    let (link, mut adapter) = vehicle_with_slow_unit(&[5], 40);
+    // Quick answers teach the adapter to stop listening soon after a frame.
+    for _ in 0..2 {
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+    }
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
+    // Let the answer to that request go by.
+    std::thread::sleep(ms(40));
+
+    let from = mark(&link);
+    adapter.set_adaptive_timing(false).unwrap();
+    assert_eq!(sent(&link, from), ["ATAT0"]);
+    for (request, answer) in [
+        (SLOW_SHORT, SLOW_ANSWER.to_vec()),
+        (SLOW_LONG, slow_long_answer()),
+    ] {
+        let messages = adapter
+            .can_request(&slow_target(), &read(&request))
+            .unwrap();
+        assert_eq!(slow_payloads(&messages), [PENDING.to_vec(), answer]);
+    }
+}
+
+#[test]
+fn adaptive_timing_is_switched_with_the_documented_commands_and_a_refusal_is_an_error() {
+    let (link, mut adapter) = vehicle();
+    let from = mark(&link);
+    adapter.set_adaptive_timing(false).unwrap();
+    adapter.set_adaptive_timing(true).unwrap();
+    assert_eq!(sent(&link, from), ["ATAT0", "ATAT1"]);
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("ATAT0".into(), vec!["?".into()]));
+    assert!(matches!(
+        adapter.set_adaptive_timing(false),
+        Err(Error::Fault {
+            fault: Fault::UnknownCommand,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn an_adapter_that_waits_longer_after_a_pending_answer_is_waited_for() {
+    let (link, mut adapter) = vehicle_with_slow_unit(&[5], 150);
+    link.0.borrow_mut().pending_wait = Some(ms(200));
+    adapter.set_response_timeout(20).unwrap();
+    // 1600 ms of silence is allowed. Without the allowance for pending answers it would
+    // be 120 ms, and the adapter prints nothing for 145 ms.
+    adapter.set_host_timing(ms(1500), ms(100), Duration::from_secs(5));
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert_eq!(
+        slow_payloads(&messages),
+        [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
+    );
+    // When the answer never comes, the adapter gives up and the pending answer is returned.
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_NEVER))
+        .unwrap();
+    assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
+}
+
+#[test]
+fn an_adapter_silent_for_longer_than_allowed_is_a_timeout_not_a_short_answer() {
+    let (link, mut adapter) = vehicle_with_slow_unit(&[5], 2000);
+    link.0.borrow_mut().pending_wait = Some(ms(3000));
+    adapter.set_response_timeout(20).unwrap();
+    adapter.set_host_timing(ms(50), ms(100), Duration::from_secs(5));
+    assert!(matches!(
+        adapter.can_request(&slow_target(), &read(&SLOW_SHORT)),
+        Err(Error::Timeout { .. })
+    ));
+
+    // The adapter is interrupted and the target set up again before anything else is asked.
+    link.0.borrow_mut().pending_wait = None;
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_NEVER))
+        .unwrap();
+    assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
+    assert_eq!(link.0.borrow().interrupted, 1);
+    assert!(sent(&link, from).contains(&"ATSH 7E2".to_string()));
+}
+
+#[test]
+fn every_line_the_adapter_prints_starts_the_allowed_silence_again() {
+    let pending: Vec<u64> = (0..8).map(|index| 5 + index * 150).collect();
+    let (link, mut adapter) = vehicle_with_slow_unit(&pending, 1205);
+    link.0.borrow_mut().pending_wait = Some(ms(250));
+    adapter.set_response_timeout(20).unwrap();
+    // 1000 ms of silence is allowed. The lines come 150 ms apart and the whole exchange
+    // takes longer than 1000 ms.
+    adapter.set_host_timing(Duration::ZERO, ms(980), Duration::from_secs(10));
+    let started = Instant::now();
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert!(started.elapsed() >= ms(1205));
+    assert_eq!(messages.len(), 9);
+    assert_eq!(messages[8].data, SLOW_ANSWER);
+}
+
+#[test]
+fn a_control_unit_that_never_stops_answering_pending_is_given_up_on() {
+    // A pending answer every 20 ms for five seconds, and the adapter listens for 100 ms
+    // after each. The host allows 600 ms of silence and 700 ms in all.
+    let pending: Vec<u64> = (0..250).map(|index| 5 + index * 20).collect();
+    let (link, mut adapter) = vehicle_with_slow_unit(&pending, 0);
+    link.0.borrow_mut().pending_wait = Some(ms(100));
+    adapter.set_host_timing(ms(500), ms(100), ms(700));
+    let started = Instant::now();
+    assert!(matches!(
+        adapter.can_request(&slow_target(), &read(&SLOW_NEVER)),
+        Err(Error::Timeout { .. })
+    ));
+    assert!(started.elapsed() >= ms(700));
+
+    // The adapter is interrupted and the same target is set up again. This request is
+    // answered at once, and the adapter now stops listening 10 ms after a frame. Pending
+    // answers to the request that was given up on are still arriving and may follow.
+    adapter.set_response_timeout(10).unwrap();
+    {
+        let mut sim = link.0.borrow_mut();
+        sim.pending_wait = None;
+        sim.bus
+            .as_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .pending_at
+            .clear();
+    }
+    adapter.set_host_timing(ms(500), ms(100), Duration::from_secs(10));
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&slow_target(), &read(&SLOW_SHORT))
+        .unwrap();
+    assert_eq!(link.0.borrow().interrupted, 1);
+    let commands = sent(&link, from);
+    assert!(commands.contains(&"ATSH 7E2".to_string()), "{commands:?}");
+    let payloads = slow_payloads(&messages);
+    let (answer, stragglers) = payloads.split_first().unwrap();
+    assert_eq!(answer, &SLOW_ANSWER.to_vec());
+    assert!(stragglers
+        .iter()
+        .all(|payload| payload == &PENDING.to_vec()));
+}
+
+// ---- settings that are refused
+
+#[test]
+fn a_setting_answered_with_anything_but_ok_makes_the_next_request_set_its_target_up_again() {
+    type Set = fn(&mut Adapter) -> crate::error::Result<()>;
+    let cases: [(&str, Set); 3] = [
+        ("STPTO500", |adapter| adapter.set_response_timeout(500)),
+        ("ATAT0", |adapter| adapter.set_adaptive_timing(false)),
+        ("ATAT1", |adapter| adapter.set_adaptive_timing(true)),
+    ];
+    for (command, set) in cases {
+        for reply in ["FINE", "?"] {
+            let (link, mut adapter) = vehicle();
+            adapter
+                .can_request(&engine_target(), &read(&[0x01, 0x00]))
+                .unwrap();
+            link.0
+                .borrow_mut()
+                .overrides
+                .push((command.into(), vec![reply.into()]));
+            assert!(set(&mut adapter).is_err(), "{command} {reply}");
+            let from = mark(&link);
+            adapter
+                .can_request(&engine_target(), &read(&[0x01, 0x00]))
+                .unwrap();
+            assert_eq!(sent(&link, from)[0], "ATSH 7E0", "{command} {reply}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_response_timeout_is_allowed_for_as_if_it_had_been_set() {
+    let (link, mut adapter) = vehicle();
+    short_waits(&mut adapter);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("STPTO2000".into(), vec!["FINE".into()]));
+    assert!(matches!(
+        adapter.set_response_timeout(2000),
+        Err(Error::UnexpectedReply { .. })
+    ));
+    // The adapter may be using either value, so the reply is waited for as for the longer:
+    // 1200 ms is inside the 2150 ms that allows and outside the 252 ms of the default.
+    link.0.borrow_mut().reply_delay = ms(1200);
+    assert_eq!(
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn adaptive_timing_is_not_switched_on_an_adapter_that_has_restarted() {
+    let (link, mut adapter) = vehicle();
+    link.0
+        .borrow_mut()
+        .reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
+    let written = link.0.borrow().written.len();
+    for on in [false, true] {
+        assert!(matches!(
+            adapter.set_adaptive_timing(on),
+            Err(Error::AdapterReset)
+        ));
+    }
+    assert_eq!(link.0.borrow().written.len(), written);
 }

@@ -124,7 +124,10 @@ flow control address pairs (`STCFCPC`), a flow control filter for the expected a
 (`STFFCA`) and, for a single control unit, the pair that says which identifier flow control
 frames go out on (`STCFCPA`). The pair matters when request and response identifiers are
 not eight apart. The setup is cached. It is sent again when the target or protocol changes,
-after `close_protocol`, and after any request that failed for any reason.
+after `close_protocol`, after any request that failed for any reason, and after a query
+or setting (the response timeout, adaptive timing) that was answered with anything but what
+was expected. When a response timeout is not confirmed with `OK`, the adapter may be using
+the old value or the requested one, so the host waits as for the longer of the two.
 
 **29-bit identifiers.** Everything in this note follows the OBDLink Family Reference and
 Programming Manual. A real adapter with no bus attached has accepted each command named
@@ -230,6 +233,86 @@ reinitialisation.
 `<DATA ERROR`), a frame out of sequence, or a message still incomplete at the end is an
 error. `NO DATA` is not an error: it returns an empty list.
 
+**Messages are returned, not interpreted.** `can_request` returns every complete message
+the adapter received before it stopped listening, in the order they were completed, each
+with the identifier it came from (`Message::id`) and its payload (`Message::data`). A
+negative response is a message like any other. What it means is for the layer above.
+
+**Response pending.** A control unit that needs more time answers `7F`, the service, `78`,
+possibly several times, and sends its answer later. ISO 14229-2 gives it 5000 ms after each
+of these. What the driver returns depends on when the adapter stops listening:
+
+- The answer arrives while the adapter is listening: the pending messages, then the answer.
+- The adapter stops listening first: the pending messages only. This is not an error and
+  not an empty list. A list whose last message from a control unit is a pending one means
+  that unit's answer is still outstanding.
+- A long answer cut off part way is an error, as any incomplete message is.
+
+**A returned message is not proven to answer the request it is returned with.** An answer
+that comes after the adapter stopped listening is not kept by anyone. But if it arrives
+while any later request is being listened to, and that request's target accepts the
+identifier it comes from, the adapter prints it and the driver returns it with that
+request's messages. The later request need not be to the same control unit:
+
+- another request to the same target;
+- a different target with the same response identifier (a request sent to 7E1 with answers
+  expected on 7EA receives a late answer from 7EA);
+- a functional target, 11-bit or 29-bit, when the identifier lies in its response range (a
+  late answer from 7EA is returned with a request to 7DF, after the answers from the other
+  units).
+
+A target that does not accept the identifier does not receive it. The same goes for a
+late pending answer, which can therefore follow the answer to a later request, and for an
+answer still on its way when the host gave up on a request and interrupted the adapter. A
+late single frame that lands inside a long answer from the same identifier makes that
+answer an error. The layer above has to match every message to what it asked by its
+content (the service, and the identifier or parameter echoed in the answer), and must not
+take a message for an answer because of where it stands in the list.
+
+**When the adapter stops listening.** What the adapter manual (the OBDLink Family Reference
+and Programming Manual) says:
+
+- It waits the response timeout for the first frame: `STPTO` in milliseconds, 102 by
+  default (`ATST` is the older form, in units of 4 ms). `Adapter::set_response_timeout`
+  sends `STPTO`.
+- After a frame it waits "a preset amount of time" for the next one before printing the
+  prompt. With adaptive timing off (`ATAT0`) that is a "fixed timeout". With it on
+  (`ATAT1`, the default and what initialisation selects, or `ATAT2`) the adapter measures
+  the times between responses over several messages, takes the longest and adds a safety
+  buffer, which is smaller in mode 2. `Adapter::set_adaptive_timing` switches between
+  `ATAT1` and `ATAT0`.
+- Programmable parameter 2A, bit 2, is "Processing 7F xx 78's", on by default.
+
+What the manual does not say, and this driver and its simulated adapter assume:
+
+- That the fixed timeout of `ATAT0` is the response timeout, waited in full after every
+  frame.
+- That the adaptive wait is never longer than the response timeout. The manual gives no
+  figures for the buffer either.
+- What the processing of `7F xx 78` does. It may be that the adapter keeps listening
+  longer after such a frame. That is a guess.
+
+So with adaptive timing on, an adapter that has seen quick answers may stop listening
+shortly after a pending answer, unless its own handling of `7F xx 78` keeps it there. If
+the first assumption holds, adaptive timing off with a response timeout longer than the
+control unit takes makes the adapter wait that long after every frame, pending ones
+included, at the cost of every request taking that long to finish. The manual does not
+describe this use, and it has not been tried on a bus. The driver does not choose it. The
+layer above can, with the two calls named above.
+
+**How long the host waits.** The driver does not rely on any of the above to know when a
+request is over: it waits for the prompt. It gives up, with `Error::Timeout`, when the
+adapter has printed nothing for the response timeout or five seconds, whichever is longer,
+plus two seconds: 7 seconds at the default, up to 67.5 seconds at the longest response
+timeout. Every byte received starts that silence again, so a control unit that answers
+pending repeatedly is waited for. Five seconds covers an adapter that keeps listening for
+the time a control unit has after a pending answer. The whole wait ends after one minute,
+or after the silence allowed if that is longer, which it is for a response timeout above
+58 seconds. A timeout is followed by a resynchronisation, which interrupts the adapter,
+and the target is set up again. This assumes the adapter prints each frame as it receives
+it. An adapter that held its output back until the end, or that waited longer than five
+seconds in silence, would produce a timeout, not a short answer.
+
 ## Status
 
 Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
@@ -243,6 +326,11 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
   `STFFCA 18DAF100, 1FFFFF00`, `STCFCPC` and `STCFCPA 18DA10F1, 18DAF110`. Also that
   `ATSH 7E0` on preset 34 and `ATSH 18DA10F1` on preset 33 are answered `OK`. The driver
   itself has not been run against the adapter with a 29-bit target.
+- The timing commands, typed by hand: `ATAT0`, `ATAT1` and `ATAT2` are answered `OK`, as
+  are `STPTO 5100`, `STPTO 102`, `STPTO 0`, `STPTO 65535`, `ATST 19` and `ATST 00`.
+  `STPTO 65536` is answered `?`. `ATPPS` lists programmable parameter 2A with the value 04
+  and not switched on by the user, so the factory default applies, in which the
+  processing of `7F xx 78` is enabled. What these settings do on a bus has not been seen.
 - The simulated adapter reproduces behaviour recorded from the same adapter: the reply
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
@@ -257,17 +345,40 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 - Everything about answers: the format of received frame lines, which frames the filters
   let through, the adapter's flow control frames, and multi-frame answers. These follow the
   adapter manual.
-- The setup for a single control unit, response timeout changes and closing the protocol.
+- The setup for a single control unit, response timeout changes, switching adaptive timing
+  and closing the protocol.
+- Everything about time on the bus beyond the adapter accepting the commands. The
+  simulated adapter follows the manual for the response timeout before the first frame
+  (`STPTO`, `ATST`, the 102 ms default) and for the existence of a fixed wait with adaptive
+  timing off and a measured one with it on. Its own choices, which the manual does not
+  settle: the fixed wait is the response timeout; the measured wait is the longest gap
+  plus a half (mode 1) or a quarter (mode 2), capped at the response timeout; the time
+  from the request to the first frame counts as a gap; the whole timeout is used until
+  something has been measured; `ATST 00` brings back the default; and a frame that
+  arrives after the prompt is not seen until the next request listens.
+- Slow answers. Tests cover a control unit that answers pending and then answers inside
+  the wait, one that answers after the adapter has stopped listening, one that answers
+  pending repeatedly, and one that never answers. They cover an outstanding answer or
+  pending answer arriving during a later request to the same target, to another target
+  with the same response identifier, to the 11-bit functional target, and to a target
+  that does not accept it; one landing inside a long answer; and one still on its way
+  when the host gave up and interrupted the adapter. The 29-bit functional target is
+  covered by the same code but has no test of its own for this.
+- What the adapter does on receiving `7F xx 78`. The simulated adapter can treat it like
+  any other frame or wait a set time after it, and the driver is tested against both.
+  Which of these a real adapter does, for how long, and whether it prints each frame as it
+  arrives, are not known.
 - Restart detection and recovery. The banner text after a voltage dip is taken from the
   manual, not observed. The protocol preset was seen to survive a warm reset; whether it
   survives a loss of power has not been checked. If it does not, a restarted adapter would
   search for a protocol when it receives a request, which transmits on more than one bus
   speed.
 
-Not modelled by the simulated adapter, so untested: adaptive timing, a control unit that
-answers "response pending" and then takes longer than the timeout, and answers that
-arrive after the adapter has stopped listening. The adapter's own response timeout is not
-modelled either; tests only delay the adapter's replies as a whole.
+Not modelled by the simulated adapter, so untested: the receive timeouts for flow control
+and consecutive frames (`STCTOR`), the transmission timeout (`STPTOT`), a long answer
+whose first frame arrives after the adapter has stopped listening for one request and
+while it is listening for the next, and frames that reach the bus while the adapter is
+restarting.
 
 Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing with the
 tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on
