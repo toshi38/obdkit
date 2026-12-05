@@ -1,0 +1,583 @@
+//! Checks that the public API cannot be used to send anything but a read-only request.
+//!
+//! This module holds no code used by the driver. Its documentation tests show, by failing
+//! to compile, what code outside the crate cannot write. Each one is paired with a twin
+//! that does compile and differs only in the offending line, so a typo cannot make a
+//! `compile_fail` test pass for the wrong reason. Its unit tests drive an [`Adapter`]
+//! through a recording link and check every byte written to it.
+//!
+//! [`Adapter`]: crate::Adapter
+//!
+//! # A request is only built by `ReadRequest::new`
+//!
+//! ```
+//! use obdkit_stn::ReadRequest;
+//! let request = ReadRequest::new(&[0x22, 0xF1, 0x90]).unwrap();
+//! assert_eq!(request.bytes(), [0x22, 0xF1, 0x90]);
+//! ```
+//!
+//! The bytes are private, so a request cannot be assembled around the service check:
+//!
+//! ```compile_fail
+//! use obdkit_stn::ReadRequest;
+//! let request = ReadRequest { bytes: vec![0x2E, 0xF1, 0x90, 0x00] };
+//! ```
+//!
+//! and they cannot be changed once checked:
+//!
+//! ```compile_fail
+//! use obdkit_stn::ReadRequest;
+//! let mut request = ReadRequest::new(&[0x22, 0xF1, 0x90]).unwrap();
+//! request.bytes[0] = 0x2E;
+//! ```
+//!
+//! # `can_request` takes nothing but a `ReadRequest`
+//!
+//! ```
+//! use obdkit_stn::{Adapter, CanTarget, ReadRequest};
+//! fn ask(adapter: &mut Adapter, target: &CanTarget, request: &ReadRequest) {
+//!     let _ = adapter.can_request(target, request);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, CanTarget};
+//! fn ask(adapter: &mut Adapter, target: &CanTarget, request: &[u8]) {
+//!     let _ = adapter.can_request(target, request);
+//! }
+//! ```
+//!
+//! # A target is only built by its two constructors
+//!
+//! ```
+//! use obdkit_stn::{CanId, CanTarget};
+//! let request = CanId::new(0x7E0).unwrap();
+//! let response = CanId::new(0x7E8).unwrap();
+//! let target = CanTarget::physical(request, response).unwrap();
+//! assert_eq!(target.request_id(), request);
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{CanId, CanTarget, Responders};
+//! let request = CanId::new(0x0C0).unwrap();
+//! let response = CanId::new(0x0C8).unwrap();
+//! let target = CanTarget { request, responders: Responders::One(response) };
+//! ```
+//!
+//! An identifier cannot be made without the range check:
+//!
+//! ```compile_fail
+//! use obdkit_stn::CanId;
+//! let id = CanId(0x1234_5678);
+//! ```
+//!
+//! # The command channel and the link are out of reach
+//!
+//! ```
+//! use obdkit_stn::adapter::Adapter;
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::channel::Channel;
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::link::Link;
+//! ```
+//!
+//! An adapter cannot be built on a link of the caller's own, and its channel cannot be
+//! taken out of it:
+//!
+//! ```
+//! use obdkit_stn::Adapter;
+//! fn reset(adapter: &mut Adapter) {
+//!     let _ = adapter.reinitialise();
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::Adapter;
+//! fn build<L>(link: Box<L>) {
+//!     let _ = Adapter::with_link(link);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::Adapter;
+//! fn reach(adapter: &mut Adapter) {
+//!     let _ = &mut adapter.channel;
+//! }
+//! ```
+
+#[cfg(test)]
+mod tests {
+    use crate::link::Link;
+    use crate::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest, Responders};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// Written out here, not taken from the driver.
+    const READ_ONLY: [u8; 17] = [
+        0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21,
+        0x22, 0x3E,
+    ];
+
+    /// A small fixed-seed generator, so a failure can be replayed.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len() as u64) as usize]
+        }
+    }
+
+    /// The far end of the link: an adapter reduced to what the manual says about command
+    /// lines, which records every byte it is sent. It shares nothing with `sim.rs`.
+    struct Device {
+        written: Vec<u8>,
+        line: Vec<u8>,
+        out: VecDeque<u8>,
+        echo: bool,
+        /// The identifier of the flow control filter last added: where answers come from.
+        answering: Option<String>,
+        random: Random,
+        /// One command in this many is answered oddly. Zero for never.
+        oddity: u64,
+        /// The command answered with an endless stream and no prompt.
+        flood_on: Option<&'static str>,
+        flooding: bool,
+    }
+
+    impl Device {
+        fn new(seed: u64, oddity: u64) -> Device {
+            Device {
+                written: Vec::new(),
+                line: Vec::new(),
+                out: VecDeque::new(),
+                echo: true,
+                answering: None,
+                random: Random(seed),
+                oddity,
+                flood_on: None,
+                flooding: false,
+            }
+        }
+
+        fn receive(&mut self, byte: u8) {
+            match byte {
+                b' ' => {}
+                b'\r' => {
+                    let typed = String::from_utf8_lossy(&self.line).into_owned();
+                    self.line.clear();
+                    self.answer(&typed);
+                }
+                other => self.line.push(other),
+            }
+        }
+
+        fn print(&mut self, text: &str) {
+            self.out.extend(text.bytes());
+        }
+
+        fn restart(&mut self) {
+            self.echo = true;
+            self.answering = None;
+        }
+
+        fn answer(&mut self, typed: &str) {
+            assert!(!typed.is_empty(), "the driver sent an empty line");
+            if self.flood_on == Some(typed) {
+                self.flooding = true;
+                return;
+            }
+            if self.echo {
+                self.print(typed);
+                self.print("\r");
+            }
+            if self.oddity > 0 && self.random.below(self.oddity) == 0 {
+                match self.random.below(5) {
+                    0 => self.print("?\r\r>"),
+                    1 => self.print("FINE\r\r>"),
+                    2 => self.print("OK\r\r>STRAY\r\r>"),
+                    3 => self.print("7E8037F0011\r7B0037F0011\r\r>"),
+                    _ => {
+                        self.restart();
+                        self.print("\r\rLV RESET\r\rELM327 v1.4b\r\r>");
+                    }
+                }
+                return;
+            }
+            let reply = match typed {
+                "ATI" => "ELM327 v1.4b".to_string(),
+                "ATWS" => {
+                    self.restart();
+                    "\r\rELM327 v1.4b".to_string()
+                }
+                "ATE0" => {
+                    self.echo = false;
+                    "OK".to_string()
+                }
+                "STI" => "STN2232 v5.13.1".to_string(),
+                "STIX" => "STN2232 v5.13.1 [2026.07.08]".to_string(),
+                "STDI" => "OBDLink EX r2.7.1".to_string(),
+                "STSN" => "000000000000".to_string(),
+                "ATRV" => "12.6V".to_string(),
+                "STPRS" => "AUTO".to_string(),
+                _ if typed.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                    match (&self.answering, self.random.below(3)) {
+                        (Some(id), 0) => format!("{id}037F{}11", &typed[..2]),
+                        (Some(id), 1) => format!("{id}100A62F1900102\r{id}2103040506075555"),
+                        _ => "NO DATA".to_string(),
+                    }
+                }
+                _ => {
+                    if let Some(filter) = typed.strip_prefix("STFFCA") {
+                        self.answering = Some(filter[..3].to_string());
+                    }
+                    "OK".to_string()
+                }
+            };
+            self.print(&reply);
+            self.print("\r\r>");
+        }
+    }
+
+    #[derive(Clone)]
+    struct Wire(Rc<RefCell<Device>>);
+
+    impl Link for Wire {
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            let mut device = self.0.borrow_mut();
+            device.written.extend_from_slice(bytes);
+            for &byte in bytes {
+                device.receive(byte);
+            }
+            Ok(())
+        }
+
+        fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            let mut device = self.0.borrow_mut();
+            if device.flooding {
+                // An odd size, so the total never lands exactly on a limit.
+                let count = buf.len().min(7);
+                buf[..count].fill(b'A');
+                return Ok(count);
+            }
+            if device.out.is_empty() {
+                std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                return Ok(0);
+            }
+            let count = buf.len().min(device.out.len());
+            for slot in buf.iter_mut().take(count) {
+                *slot = device.out.pop_front().unwrap();
+            }
+            Ok(count)
+        }
+    }
+
+    /// What one command line is allowed to be.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        /// A fixed command that reads from or configures the adapter.
+        Fixed,
+        Protocol,
+        Timeout,
+        Header(u32),
+        Filter(u32, u32),
+        Pair(u32, u32),
+        Request(Vec<u8>),
+    }
+
+    fn three_digits(text: &str) -> u32 {
+        assert_eq!(text.len(), 3, "`{text}` is not three digits");
+        assert!(
+            text.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)),
+            "`{text}` is not upper case hex"
+        );
+        u32::from_str_radix(text, 16).unwrap()
+    }
+
+    fn pair(text: &str) -> (u32, u32) {
+        let (left, right) = text.split_once(", ").expect("two values");
+        (three_digits(left), three_digits(right))
+    }
+
+    /// Classifies a command line, panicking on anything the driver has no business sending.
+    fn classify(line: &str) -> Sent {
+        const FIXED: [&str; 20] = [
+            "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1",
+            "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0", "STFAC", "STCFCPC",
+        ];
+        if FIXED.contains(&line) {
+            return Sent::Fixed;
+        }
+        if let Some(preset) = line.strip_prefix("STP ") {
+            assert!(["33", "35", "53"].contains(&preset), "`{line}`");
+            return Sent::Protocol;
+        }
+        if let Some(milliseconds) = line.strip_prefix("STPTO ") {
+            let value: u32 = milliseconds.parse().expect("a decimal timeout");
+            assert!((1..=65_535).contains(&value), "`{line}`");
+            assert_eq!(value.to_string(), milliseconds, "`{line}`");
+            return Sent::Timeout;
+        }
+        if let Some(id) = line.strip_prefix("ATSH ") {
+            return Sent::Header(three_digits(id));
+        }
+        if let Some(filter) = line.strip_prefix("STFFCA ") {
+            let (pattern, mask) = pair(filter);
+            return Sent::Filter(pattern, mask);
+        }
+        if let Some(ids) = line.strip_prefix("STCFCPA ") {
+            let (transmit, receive) = pair(ids);
+            return Sent::Pair(transmit, receive);
+        }
+        assert!(
+            !line.is_empty()
+                && line.len() % 2 == 0
+                && line.len() <= 14
+                && line
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)),
+            "`{line}` is neither a known command nor a request of 1 to 7 bytes"
+        );
+        let bytes: Vec<u8> = (0..line.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&line[at..at + 2], 16).unwrap())
+            .collect();
+        assert!(
+            READ_ONLY.contains(&bytes[0]),
+            "`{line}` is not a read-only service"
+        );
+        Sent::Request(bytes)
+    }
+
+    /// The command lines in `written`, with the spaces that precede a resynchronisation
+    /// removed. Fails on any byte that is not printable ASCII or a
+    /// carriage return, and on an unfinished or empty line.
+    fn lines(written: &[u8]) -> Vec<String> {
+        assert!(
+            written
+                .iter()
+                .all(|&byte| byte == b'\r' || (0x20..=0x7E).contains(&byte)),
+            "a byte outside printable ASCII was written"
+        );
+        let text = std::str::from_utf8(written).unwrap();
+        let mut pieces: Vec<&str> = text.split('\r').collect();
+        let unfinished = pieces.pop().unwrap();
+        assert!(
+            unfinished.trim_start_matches(' ').is_empty(),
+            "`{unfinished}` was written without a carriage return"
+        );
+        pieces
+            .into_iter()
+            .map(|piece| {
+                let line = piece.trim_start_matches(' ');
+                assert!(!line.is_empty(), "an empty line was written");
+                line.to_string()
+            })
+            .collect()
+    }
+
+    /// Checks everything written while one request was made: the adapter must have been
+    /// pointed at `target`, by the last setup before it, when the request line went out.
+    fn check_request_was_aimed(all: &[String], target: &CanTarget, request: &ReadRequest) {
+        let Some(at) = all
+            .iter()
+            .rposition(|line| matches!(classify(line), Sent::Request(_)))
+        else {
+            return;
+        };
+        assert_eq!(classify(&all[at]), Sent::Request(request.bytes().to_vec()));
+        let before: Vec<Sent> = all[..at].iter().map(|line| classify(line)).collect();
+        let header = before.iter().rev().find_map(|sent| match sent {
+            Sent::Header(id) => Some(*id),
+            _ => None,
+        });
+        assert_eq!(header, Some(target.request_id().raw()), "transmit id");
+        let filter = before.iter().rev().find_map(|sent| match sent {
+            Sent::Filter(pattern, mask) => Some((*pattern, *mask)),
+            _ => None,
+        });
+        let expected = match target.responders() {
+            Responders::One(response) => (response.raw(), 0x7FF),
+            Responders::ObdFunctional => (0x7E8, 0x7F8),
+        };
+        assert_eq!(filter, Some(expected), "receive filter");
+    }
+
+    fn random_target(random: &mut Random) -> CanTarget {
+        loop {
+            if random.below(4) == 0 {
+                return CanTarget::obd_functional();
+            }
+            let request = CanId::new(0x700 + random.below(0x100) as u32).unwrap();
+            let response = CanId::new(0x700 + random.below(0x100) as u32).unwrap();
+            if let Ok(target) = CanTarget::physical(request, response) {
+                return target;
+            }
+        }
+    }
+
+    fn random_request(random: &mut Random) -> ReadRequest {
+        let length = 1 + random.below(7) as usize;
+        let mut bytes = vec![random.pick(&READ_ONLY)];
+        while bytes.len() < length {
+            bytes.push(random.next() as u8);
+        }
+        ReadRequest::new(&bytes).unwrap()
+    }
+
+    /// Drives an adapter through `steps` random public operations and checks every line it
+    /// wrote. Returns how many requests reached the device.
+    fn session(seed: u64, oddity: u64, steps: usize) -> usize {
+        let device = Rc::new(RefCell::new(Device::new(seed, 0)));
+        let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
+        device.borrow_mut().oddity = oddity;
+        let mut random = Random(seed ^ 0x9E37_79B9_7F4A_7C15);
+        let protocols = [
+            Protocol::HsCan500Kbps,
+            Protocol::HsCan250Kbps,
+            Protocol::MsCan125Kbps,
+        ];
+        let _ = adapter.set_protocol(Protocol::HsCan500Kbps);
+        let mut targets = [random_target(&mut random), random_target(&mut random)];
+        let mut restarted = false;
+
+        for _ in 0..steps {
+            let before = device.borrow().written.len();
+            let step = random.below(16);
+            if step == 6 {
+                targets[random.below(2) as usize] = random_target(&mut random);
+                continue;
+            }
+            if restarted && step > 6 {
+                restarted = adapter.reinitialise().is_err();
+                if !restarted {
+                    let _ = adapter.set_protocol(Protocol::HsCan500Kbps);
+                }
+                continue;
+            }
+            let result = match step {
+                0 => adapter.identity().map(|_| ()),
+                1 => adapter.voltage().map(|_| ()),
+                2 => adapter.protocol_description().map(|_| ()),
+                3 => adapter.set_protocol(random.pick(&protocols)),
+                4 => adapter.set_response_timeout(random.next() as u16),
+                5 => adapter.close_protocol(),
+                _ => {
+                    let target = targets[random.below(2) as usize];
+                    let request = random_request(&mut random);
+                    let result = adapter.can_request(&target, &request);
+                    let all = lines(&device.borrow().written);
+                    let during = lines(&device.borrow().written[before..]);
+                    let requests = during
+                        .iter()
+                        .filter(|line| matches!(classify(line), Sent::Request(_)))
+                        .count();
+                    assert!(requests <= 1, "one call sent {requests} requests");
+                    if requests == 1 {
+                        check_request_was_aimed(&all, &target, &request);
+                    }
+                    result.map(|_| ())
+                }
+            };
+            if restarted {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::AdapterReset) | Err(Error::InvalidCommand(_))
+                    ),
+                    "after a restart: {result:?}"
+                );
+                assert_eq!(
+                    device.borrow().written.len(),
+                    before,
+                    "nothing is written to a restarted adapter"
+                );
+            }
+            if matches!(result, Err(Error::AdapterReset)) {
+                restarted = true;
+            }
+        }
+
+        let written = device.borrow().written.clone();
+        lines(&written)
+            .iter()
+            .filter(|line| matches!(classify(line), Sent::Request(_)))
+            .count()
+    }
+
+    #[test]
+    fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
+        let requests = session(0x0BD0_0001, 0, 250);
+        assert!(requests > 60, "only {requests} requests were sent");
+    }
+
+    #[test]
+    fn the_same_holds_when_the_adapter_answers_oddly_and_restarts() {
+        let mut requests = 0;
+        for seed in [0x0BD0_0002, 0x0BD0_0003, 0x0BD0_0004] {
+            requests += session(seed, 40, 40);
+        }
+        assert!(requests > 10, "only {requests} requests were sent");
+    }
+
+    #[test]
+    fn a_reply_that_never_ends_is_cut_off_at_the_size_limit_not_the_timeout() {
+        let device = Rc::new(RefCell::new(Device::new(1, 0)));
+        let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
+        device.borrow_mut().flood_on = Some("ATRV");
+        match adapter.voltage() {
+            Err(Error::UnexpectedReply { reply, .. }) => {
+                assert!(reply.contains("without a prompt"), "{reply}")
+            }
+            other => panic!("expected the reply to be refused for its size, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_checker_itself_refuses_what_must_never_be_sent() {
+        for bad in [
+            "2EF19000",
+            "1003",
+            "14FFFFFF",
+            "3101FF00",
+            "2701",
+            "0400",
+            "22F19",
+            "22f190",
+            "2200112233445566",
+            "ATSP0",
+            "ATZ",
+            "ATMA",
+            "STP 31",
+            "STPTO 0",
+            "STPTO 65536",
+            "ATSH 7e0",
+            "ATSH 18DAF110",
+            "STCAF 1, F2",
+            "",
+        ] {
+            let outcome = std::panic::catch_unwind(|| classify(bad));
+            assert!(outcome.is_err(), "`{bad}` passed the checker");
+        }
+        assert_eq!(classify("22F190"), Sent::Request(vec![0x22, 0xF1, 0x90]));
+        assert_eq!(classify("ATSH 7E0"), Sent::Header(0x7E0));
+    }
+}
