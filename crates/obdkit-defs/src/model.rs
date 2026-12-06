@@ -1,7 +1,7 @@
 //! The definitions format: what is in a file and what makes it valid.
 
 use crate::error::DefinitionError;
-use crate::{address, hex, service, strict_json};
+use crate::{address, hex, service, strict_json, text};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -416,6 +416,8 @@ impl Definitions {
         strict_json::check_no_duplicate_keys(text).map_err(DefinitionError::Json)?;
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|error| DefinitionError::Json(error.to_string()))?;
+        check_text(&json)?;
+        check_shape(&json)?;
         check_before_typing(&json)?;
         let definitions: Definitions = serde_json::from_value(json)
             .map_err(|error| DefinitionError::Json(error.to_string()))?;
@@ -451,6 +453,10 @@ impl Definitions {
 
     /// Checks everything [`Definitions::from_json`] checks after parsing.
     pub fn validate(&self) -> Result<(), DefinitionError> {
+        // Before anything else, so that no later error repeats a character refused here.
+        let json =
+            serde_json::to_value(self).map_err(|error| DefinitionError::Json(error.to_string()))?;
+        check_text(&json)?;
         if self.format != FORMAT {
             return Err(DefinitionError::WrongFormat(self.format.clone()));
         }
@@ -463,6 +469,10 @@ impl Definitions {
         }
 
         let mut unit_ids = BTreeSet::new();
+        // The first control unit to state each address, by what it answers from when that
+        // is known and by what it is asked on when it is not.
+        let mut answering: BTreeMap<u16, &str> = BTreeMap::new();
+        let mut asked_without_answer: BTreeMap<u16, &str> = BTreeMap::new();
         for unit in &self.control_units {
             let entry = format!("control unit `{}`", unit.id);
             non_empty(&entry, "id", &unit.id)?;
@@ -475,6 +485,29 @@ impl Definitions {
             }
             if unit.bit_rate == Some(0) {
                 return Err(invalid(&entry, "the bit rate is zero".into()));
+            }
+            match unit.response_id {
+                Some(response_id) => {
+                    if let Some(other) = answering.insert(response_id, &unit.id) {
+                        return Err(DefinitionError::SharedResponseId {
+                            entry,
+                            other: format!("control unit `{other}`"),
+                            response_id,
+                        });
+                    }
+                }
+                None => {
+                    if let Some(other) = asked_without_answer.insert(unit.request_id, &unit.id) {
+                        return Err(invalid(
+                            &entry,
+                            format!(
+                                "it has the request identifier {:03X} and no response \
+                                 identifier, as control unit `{other}` does",
+                                unit.request_id
+                            ),
+                        ));
+                    }
+                }
             }
             self.validate_provenance(&entry, &unit.provenance)?;
         }
@@ -549,23 +582,162 @@ impl Definitions {
     }
 }
 
+/// The lists of entries in a file: the field, what one entry is called, and the field of
+/// an entry that identifies it.
+const ENTRY_LISTS: [(&str, &str, &str); 3] = [
+    ("control_units", "control unit", "id"),
+    ("values", "value", "id"),
+    ("trouble_codes", "trouble code", "code"),
+];
+
+/// What to call the entry `item`, the `index`th of its list: by its identifier when it has
+/// one that can be printed, and by its position when it does not.
+fn entry_name(kind: &str, key: &str, item: &serde_json::Value, index: usize) -> String {
+    match item.get(key).and_then(|id| id.as_str()) {
+        Some(id) if text::refused_in_identifier(id).is_none() => format!("{kind} `{id}`"),
+        _ => format!("{kind} number {}", index + 1),
+    }
+}
+
+/// Whether the string at `path` is text for people: a title, a name, a description, a
+/// unit, a label, a note, the text of a trouble code, and what a source says of itself.
+/// Every other string is an identifier, refers to one, or is read as something else.
+fn is_free_text(path: &[String]) -> bool {
+    matches!(
+        path.last().map(String::as_str),
+        Some(
+            "title"
+                | "name"
+                | "reference"
+                | "licence"
+                | "note"
+                | "description"
+                | "unit"
+                | "label"
+                | "text"
+        )
+    )
+}
+
+/// Refuses a character that a file may not hold ([`text`]) in any string and any field
+/// name, and names the entry and the field it is in.
+///
+/// It is made on the untyped JSON so that it covers every string there is, whatever the
+/// rest of the file turns out to be, and it runs before every other check so that no other
+/// error can repeat the character.
+fn check_text(json: &serde_json::Value) -> Result<(), DefinitionError> {
+    let refused = |entry: &str, field: String, character: char| {
+        Err(DefinitionError::UnsafeCharacter {
+            entry: entry.into(),
+            field,
+            character,
+        })
+    };
+    let in_entry = |entry: &str, value: &serde_json::Value| match text::find(value, &is_free_text) {
+        Some(found) => refused(entry, found.field, found.character),
+        None => Ok(()),
+    };
+    let Some(file) = json.as_object() else {
+        // Not a definitions file. Its strings are checked all the same, as identifiers.
+        return match text::find(json, &|_| false) {
+            Some(found) if found.field.is_empty() => {
+                refused("the file", "<top level>".into(), found.character)
+            }
+            Some(found) => refused("the file", found.field, found.character),
+            None => Ok(()),
+        };
+    };
+    for (key, value) in file {
+        if let Some(character) = text::refused_in_identifier(key) {
+            return refused("the file", "<key>".into(), character);
+        }
+        let list = ENTRY_LISTS.iter().find(|(list, _, _)| list == key);
+        match (list, value) {
+            (Some((_, kind, id)), serde_json::Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    in_entry(&entry_name(kind, id, item, index), item)?;
+                }
+            }
+            (None, serde_json::Value::Object(sources)) if key == "sources" => {
+                for (source, fields) in sources {
+                    if let Some(character) = text::refused_in_identifier(source) {
+                        return refused("a source", "<key>".into(), character);
+                    }
+                    in_entry(&format!("source `{source}`"), fields)?;
+                }
+            }
+            _ => {
+                let found = text::find_in_fields(file, |field| field == key, &is_free_text);
+                if let Some(found) = found {
+                    return refused("the file", found.field, found.character);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a file whose top level is not an object, and a list wherever the format has an
+/// object: a source, an entry, and the `provenance`, `request`, `model_years`, `bits`,
+/// `interpretation`, `labels` and each label inside one. A list of the fields in order
+/// would otherwise be read as the fields by name, past the checks that are made on the
+/// untyped JSON and past the refusal of unknown fields.
+fn check_shape(json: &serde_json::Value) -> Result<(), DefinitionError> {
+    let Some(file) = json.as_object() else {
+        return Err(DefinitionError::Json(
+            "the top level is not an object".into(),
+        ));
+    };
+    let not_a_list = |entry: &str, field: &str, value: Option<&serde_json::Value>| {
+        if value.is_some_and(serde_json::Value::is_array) {
+            return Err(invalid(
+                entry,
+                format!("`{field}` is a list, not an object with named fields"),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(sources) = file.get("sources").and_then(|sources| sources.as_object()) {
+        for (key, source) in sources {
+            not_a_list("the file", &format!("sources.{key}"), Some(source))?;
+        }
+    }
+    for (list, kind, id) in ENTRY_LISTS {
+        let Some(items) = file.get(list).and_then(|items| items.as_array()) else {
+            continue;
+        };
+        for (index, item) in items.iter().enumerate() {
+            not_a_list("the file", &format!("{list}.{}", index + 1), Some(item))?;
+            let entry = entry_name(kind, id, item, index);
+            for field in ["provenance", "request", "model_years", "bits"] {
+                not_a_list(&entry, field, item.get(field))?;
+            }
+            let interpretation = item.get("interpretation");
+            not_a_list(&entry, "interpretation", interpretation)?;
+            let labels = interpretation.and_then(|interpretation| interpretation.get("labels"));
+            not_a_list(&entry, "interpretation.labels", labels)?;
+            for (raw, label) in labels
+                .and_then(|labels| labels.as_object())
+                .into_iter()
+                .flatten()
+            {
+                not_a_list(&entry, &format!("interpretation.labels.{raw}"), Some(label))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks made on the untyped JSON, so that the two refusals that matter most are reported
 /// as themselves and name the entry: an entry without provenance, and a value whose
 /// service is not read-only.
 fn check_before_typing(json: &serde_json::Value) -> Result<(), DefinitionError> {
-    for (list, kind, key) in [
-        ("control_units", "control unit", "id"),
-        ("values", "value", "id"),
-        ("trouble_codes", "trouble code", "code"),
-    ] {
+    for (list, kind, key) in ENTRY_LISTS {
         let Some(entries) = json.get(list).and_then(|entries| entries.as_array()) else {
             continue;
         };
         for (index, item) in entries.iter().enumerate() {
-            let entry = match item.get(key).and_then(|id| id.as_str()) {
-                Some(id) => format!("{kind} `{id}`"),
-                None => format!("{kind} number {}", index + 1),
-            };
+            let entry = entry_name(kind, key, item, index);
             match item.get("provenance") {
                 None | Some(serde_json::Value::Null) => {
                     return Err(DefinitionError::MissingProvenance { entry })
@@ -599,7 +771,7 @@ fn invalid(entry: &str, problem: String) -> DefinitionError {
 }
 
 fn non_empty(entry: &str, field: &str, text: &str) -> Result<(), DefinitionError> {
-    if text.trim().is_empty() {
+    if text::is_blank(text) {
         return Err(invalid(entry, format!("`{field}` is empty")));
     }
     Ok(())

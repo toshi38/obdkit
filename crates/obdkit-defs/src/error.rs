@@ -23,6 +23,23 @@ pub enum DefinitionError {
     DivisionByZero { entry: String },
     /// Two entries of one kind share an identifier.
     Duplicate { entry: String },
+    /// A string holds a character it may not: a control character, a line or paragraph
+    /// separator or a character that changes the direction or the shaping of text, and in
+    /// an identifier or a field name any format character or noncharacter. `field` is the
+    /// path to the string inside the entry. A field name that itself holds the character
+    /// is written `<key>`.
+    UnsafeCharacter {
+        entry: String,
+        field: String,
+        character: char,
+    },
+    /// Two control units answer from the same identifier, so an answer from it could be
+    /// either unit's. `other` is the unit that comes first in the file.
+    SharedResponseId {
+        entry: String,
+        other: String,
+        response_id: u16,
+    },
     /// Anything else that is wrong with one entry.
     Invalid { entry: String, problem: String },
 }
@@ -56,6 +73,24 @@ impl fmt::Display for DefinitionError {
             ),
             DefinitionError::DivisionByZero { entry } => write!(f, "{entry} divides by zero"),
             DefinitionError::Duplicate { entry } => write!(f, "{entry} is defined twice"),
+            DefinitionError::UnsafeCharacter {
+                entry,
+                field,
+                character,
+            } => write!(
+                f,
+                "{entry}: `{field}` holds the character U+{:04X}, which is not allowed there",
+                u32::from(*character)
+            ),
+            DefinitionError::SharedResponseId {
+                entry,
+                other,
+                response_id,
+            } => write!(
+                f,
+                "{entry} answers from {response_id:03X}, as {other} does, so an answer \
+                 could be either unit's"
+            ),
             DefinitionError::Invalid { entry, problem } => write!(f, "{entry}: {problem}"),
         }
     }
