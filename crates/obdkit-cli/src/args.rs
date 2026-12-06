@@ -15,8 +15,9 @@ use std::hash::Hash;
 
 pub const USAGE: &str = "usage: obdkit COMMAND [ARGUMENTS] [OPTIONS]
 
-Every command only reads. Commands other than `adapter` send requests to a vehicle and
+Every command only reads. Commands other than `adapter` send requests on a CAN bus and
 need --protocol.
+Do not connect the adapter to a vehicle yet: see the Status section of docs/cli.md.
 
   adapter               the adapter's identity, supply voltage and selected protocol
   obd-pids              the parameters (PIDs) each control unit supports (OBD service 01)
@@ -63,7 +64,11 @@ pub enum Command {
     Adapter,
     ObdPids,
     ObdData(Vec<u8>),
-    ObdCodes(Vec<CodeKind>),
+    /// `named`: the kinds were given on the command line, not taken as all three.
+    ObdCodes {
+        kinds: Vec<CodeKind>,
+        named: bool,
+    },
     ObdInfo,
     UdsData {
         request: CanId,
@@ -241,7 +246,10 @@ impl Given {
                         },
                     )?
                 };
-                Command::ObdCodes(kinds)
+                Command::ObdCodes {
+                    kinds,
+                    named: !words.is_empty(),
+                }
             }
             "uds-data" => {
                 let identifiers = list(&words, "a data identifier", "four hex digits", |word| {
@@ -524,15 +532,17 @@ mod tests {
         );
         assert_eq!(
             command(&with_protocol(&["obd-codes"])),
-            Command::ObdCodes(vec![
-                CodeKind::Stored,
-                CodeKind::Pending,
-                CodeKind::Permanent
-            ])
+            Command::ObdCodes {
+                kinds: vec![CodeKind::Stored, CodeKind::Pending, CodeKind::Permanent],
+                named: false,
+            }
         );
         assert_eq!(
             command(&with_protocol(&["obd-codes", "permanent", "stored"])),
-            Command::ObdCodes(vec![CodeKind::Permanent, CodeKind::Stored])
+            Command::ObdCodes {
+                kinds: vec![CodeKind::Permanent, CodeKind::Stored],
+                named: true,
+            }
         );
     }
 

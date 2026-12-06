@@ -55,7 +55,12 @@ pub enum Body<'d> {
     },
     Pids(Vec<UnitResult<Supported>>),
     Data(Vec<(u8, Vec<UnitResult<obdkit_diag::obd::Reading>>)>),
-    Codes(Vec<(CodeKind, Vec<UnitResult<Vec<Dtc>>>)>),
+    Codes {
+        codes: Vec<(CodeKind, Vec<UnitResult<Vec<Dtc>>>)>,
+        /// The kinds were named on the command line. A named kind that no control unit
+        /// answers is a failed read.
+        named: bool,
+    },
     Info {
         /// The answers to the requests for supported information types.
         supported: Vec<UnitResult<Supported>>,
@@ -92,11 +97,15 @@ impl Report<'_> {
     /// How many reads failed, and how many there were. A request to the functional address
     /// counts one read per control unit that answered, or one failed read when none did.
     ///
-    /// What is not supported is not a failed read: a kind of trouble code no control unit
-    /// answered while another kind was answered, a control unit that answers a kind of
+    /// What is not supported is not a failed read: a control unit that answers a kind of
     /// trouble code with "service not supported", and an information type no control unit
     /// lists. A control unit that lists an information type and does not answer for it is
     /// a failed read.
+    ///
+    /// A kind of trouble code that no control unit answered is a failed read when the
+    /// kind was named, and when no kind was answered at all. Silence does not say that
+    /// the kind is not supported. When the three kinds were asked for because none was
+    /// named, and another kind was answered, the silence is reported and not counted.
     pub fn failures(&self) -> (usize, usize) {
         let sum = |counts: Vec<(usize, usize)>| {
             counts
@@ -107,13 +116,13 @@ impl Report<'_> {
             Body::Adapter { .. } | Body::UdsDtcs { .. } => (0, 1),
             Body::Pids(units) => failures(units),
             Body::Data(data) => sum(data.iter().map(|(_, units)| failures(units)).collect()),
-            Body::Codes(codes) => {
+            Body::Codes { codes, named } => {
                 let answered = any_answered(codes);
                 sum(codes
                     .iter()
                     .map(|(_, units)| {
                         if units.is_empty() {
-                            return if answered { (0, 0) } else { (1, 1) };
+                            return if answered && !named { (0, 0) } else { (1, 1) };
                         }
                         let counted: Vec<_> = units
                             .iter()
@@ -205,13 +214,12 @@ impl Report<'_> {
                     })?;
                 }
             }
-            Body::Codes(codes) => {
-                let answered = any_answered(codes);
+            Body::Codes { codes, .. } => {
                 for (kind, units) in codes {
                     let (name, service) = kind_name(*kind);
                     writeln!(out, "{name} trouble codes (service {service})")?;
-                    if units.is_empty() && answered {
-                        writeln!(out, "  not supported: no control unit answered")?;
+                    if units.is_empty() {
+                        writeln!(out, "  no control unit answered")?;
                         continue;
                     }
                     let codes = |codes: &Vec<Dtc>| {
@@ -384,8 +392,7 @@ impl Report<'_> {
                 object.insert("data".into(), json!(data));
                 "obd-data"
             }
-            Body::Codes(codes) => {
-                let answered = any_answered(codes);
+            Body::Codes { codes, .. } => {
                 let codes: Vec<Json> = codes
                     .iter()
                     .map(|(kind, units)| {
@@ -393,7 +400,7 @@ impl Report<'_> {
                         json!({
                             "kind": name.to_lowercase(),
                             "service": service,
-                            "not_supported": units.is_empty() && answered,
+                            "answered": !units.is_empty(),
                             "results": json_units_of(units, privacy, |codes| {
                                 json!(codes.iter().map(Dtc::to_string).collect::<Vec<_>>())
                             }, true),
@@ -682,19 +689,27 @@ fn supported_json(supported: &Supported) -> Json {
         .collect::<Vec<_>>())
 }
 
-/// Text from a definitions file, the adapter or a control unit, with the characters that
-/// [`hidden`] names written as escapes (`\u{a}`), so that it cannot start a line of its
-/// own or drive the terminal.
+/// Text from a definitions file, the adapter, the command line or a control unit, with
+/// the characters that [`hidden`] names written as escapes (`\u{a}`), so that it cannot
+/// start a line of its own or drive the terminal. A backslash is written twice, so that
+/// text which holds `\u{a}` as five characters does not print like a line break.
 pub(crate) fn escaped(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if hidden(character) {
-                character.escape_unicode().to_string()
-            } else {
-                character.to_string()
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character == '\\' {
+            out.push_str("\\\\");
+        } else if hidden(character) {
+            out.extend(character.escape_unicode());
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// Text of several lines, each of them [`escaped`]. The line breaks stay.
+pub(crate) fn escaped_lines(text: &str) -> String {
+    text.split('\n').map(escaped).collect::<Vec<_>>().join("\n")
 }
 
 /// `value` as indented JSON that ends with a line break, with the characters that
@@ -987,6 +1002,14 @@ mod tests {
         );
         assert_eq!(escaped("a\u{200b}b"), "a\\u{200b}b");
         assert_eq!(escaped("äöå °C µ\u{a0}"), "äöå °C µ\u{a0}");
+        // Text that already looks like an escape does not print like one.
+        assert_eq!(escaped("a\\u{a}b"), "a\\\\u{a}b");
+        assert_ne!(escaped("a\\u{a}b"), escaped("a\nb"));
+        assert_eq!(escaped("C:\\dir"), "C:\\\\dir");
+        assert_eq!(
+            escaped_lines("one\u{1b}[2J\ntwo\r\n\\three"),
+            "one\\u{1b}[2J\ntwo\\u{d}\n\\\\three"
+        );
     }
 
     #[test]

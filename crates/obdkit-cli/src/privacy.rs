@@ -18,8 +18,11 @@
 //!   characters, all of it. Such a run may be an identification or serial number stored
 //!   under an identifier of the manufacturer's own. It may as well be a part number: the
 //!   bytes do not say;
-//! - lines of the adapter quoted in a driver error, which are raw frames: they are left
-//!   out, except the reply to a command that only sets up the adapter.
+//! - what a driver error quotes of the adapter: the reply to any command, a frame, a
+//!   line. It is left out. A reply that was not understood can hold frames from the bus
+//!   whatever the command was, so no command is an exception;
+//! - an error of a kind this module does not know: its text is left out, because nothing
+//!   says what it quotes.
 //!
 //! Not masked: numbers decoded with a definition, calibration identifications, ECU names,
 //! and a device path without `usbserial-` in it. See "Privacy" in `docs/cli.md`.
@@ -234,54 +237,96 @@ impl Privacy {
     }
 
     /// An error of the diagnostic services layer in words. A message it quotes is masked
-    /// like any other bytes.
+    /// like any other bytes, and the text of an error this function does not know is
+    /// left out.
     pub fn diag_error(&self, error: &obdkit_diag::Error) -> String {
+        if self.show {
+            return error.to_string();
+        }
         match error {
             obdkit_diag::Error::BadAnswer {
                 service,
                 fault,
                 response,
-            } => {
-                let fault = match fault {
-                    AnswerFault::SecondAnswer { first } => {
-                        format!("a second answer, after {}", self.hex(first))
-                    }
-                    other => other.to_string(),
-                };
-                format!(
-                    "service {service:02X}: {fault} (received: {})",
-                    self.hex(response)
-                )
-            }
+            } => format!(
+                "service {service:02X}: {} (received: {})",
+                self.answer_fault(fault),
+                self.hex(response)
+            ),
             obdkit_diag::Error::Driver(error) => self.driver_error(error),
-            // The other errors quote no message.
-            other => other.to_string(),
+            // These quote nothing that was received.
+            obdkit_diag::Error::Refused(_)
+            | obdkit_diag::Error::NoAnswer { .. }
+            | obdkit_diag::Error::Negative { .. }
+            | obdkit_diag::Error::PendingWithoutAnswer { .. } => error.to_string(),
+            _ => self.withheld("an error of the diagnostic services", "its text"),
         }
     }
 
-    /// An error of the driver in words. Lines of the adapter that it quotes are raw
-    /// frames or replies and are left out, except the reply to a command that only
-    /// concerns the adapter's settings.
+    /// Why a message was not taken as an answer, in words.
+    fn answer_fault(&self, fault: &AnswerFault) -> String {
+        match fault {
+            AnswerFault::SecondAnswer { first } => {
+                format!("a second answer, after {}", self.hex(first))
+            }
+            // These quote nothing that was received.
+            AnswerFault::OtherService
+            | AnswerFault::OtherIdentifier
+            | AnswerFault::OtherRecord
+            | AnswerFault::UnannouncedRange { .. }
+            | AnswerFault::OutsideTarget
+            | AnswerFault::StatusOutsideMask
+            | AnswerFault::Empty
+            | AnswerFault::NegativeResponseLength
+            | AnswerFault::TooShort
+            | AnswerFault::DataLength { .. }
+            | AnswerFault::CountMismatch { .. }
+            | AnswerFault::ItemCount { .. }
+            | AnswerFault::PartialEntry { .. }
+            | AnswerFault::Characters => fault.to_string(),
+            _ => self.withheld("not usable as the answer", "the reason"),
+        }
+    }
+
+    /// An error of the driver in words. Whatever it quotes of the adapter is left out: the
+    /// reply to a command, a frame, a line. The command the driver wrote is printed. It
+    /// holds the request and nothing that was received.
     pub fn driver_error(&self, error: &obdkit_stn::Error) -> String {
-        const WITHHELD: &str = "withheld: it can hold identifiers, --show-identifiers prints it";
+        if self.show {
+            return error.to_string();
+        }
         match error {
-            obdkit_stn::Error::Reassembly(_) if !self.may_print_raw() => {
-                format!("bad response framing (the adapter's line is {WITHHELD})")
+            // These quote nothing the adapter printed.
+            obdkit_stn::Error::Io(_)
+            | obdkit_stn::Error::InvalidCommand(_)
+            | obdkit_stn::Error::Timeout { .. }
+            | obdkit_stn::Error::Fault { .. }
+            | obdkit_stn::Error::RequestRefused(_)
+            | obdkit_stn::Error::AdapterReset => error.to_string(),
+            obdkit_stn::Error::UnexpectedReply { command, .. } => {
+                self.withheld(&format!("`{command}`: unexpected reply"), "the reply")
             }
-            obdkit_stn::Error::UnexpectedReply { command, .. }
-                if !is_setting(command) && !self.may_print_raw() =>
-            {
-                format!("`{command}`: unexpected reply (the reply is {WITHHELD})")
+            obdkit_stn::Error::Reassembly(_) => {
+                self.withheld("bad response framing", "the adapter's line")
             }
-            other => other.to_string(),
+            obdkit_stn::Error::FlowControlOverflow(_) => {
+                self.withheld("the control unit has no room for the request", "its frame")
+            }
+            obdkit_stn::Error::LongRequestUnanswered(_) => self.withheld(
+                "no answer to a request longer than one frame, which may not have been \
+                 delivered",
+                "the adapter's reply",
+            ),
         }
     }
-}
 
-/// Whether `command` is an adapter command whose reply cannot hold an identifier: an AT
-/// or ST command other than the one that reads the serial number.
-fn is_setting(command: &str) -> bool {
-    (command.starts_with("AT") || command.starts_with("ST")) && command != "STSN"
+    /// `what`, with a note that `part` of it was left out, which is remembered.
+    fn withheld(&self, what: &str, part: &str) -> String {
+        self.masked.set(true);
+        format!(
+            "{what} ({part} is withheld: it can hold identifiers, --show-identifiers prints it)"
+        )
+    }
 }
 
 fn is_printable(byte: u8) -> bool {
@@ -459,56 +504,75 @@ mod tests {
     }
 
     #[test]
-    fn lines_of_the_adapter_quoted_in_a_driver_error_are_withheld() {
+    fn whatever_a_driver_error_quotes_of_the_adapter_is_withheld() {
         let frames = "7E8 21 51 51 51 49 49 49 4F";
-        let reassembly = obdkit_stn::Error::Reassembly(format!("`{frames}`: out of order"));
-        let reply = obdkit_stn::Error::UnexpectedReply {
-            command: "22F190".into(),
-            reply: format!("{frames} | NO DATA"),
-        };
-        for error in [&reassembly, &reply] {
-            let privacy = Privacy::new(false);
-            let text = privacy.driver_error(error);
-            assert!(!text.contains(frames) && !text.contains("51"), "{text}");
-            assert!(text.contains("withheld") && text.contains("--show-identifiers"));
-            assert!(privacy.masked_anything());
-            let wrapped = obdkit_diag::Error::Driver(match error {
-                obdkit_stn::Error::Reassembly(why) => obdkit_stn::Error::Reassembly(why.clone()),
-                _ => obdkit_stn::Error::UnexpectedReply {
-                    command: "22F190".into(),
+        let command = crate::fake::driver_command(&crate::fake::engine(), &[0x22, 0xF1, 0x90]);
+        assert_eq!(command, "STPX h:7E0, d:22F190");
+        let errors = || {
+            [
+                obdkit_stn::Error::Reassembly(format!("`{frames}`: out of order")),
+                obdkit_stn::Error::UnexpectedReply {
+                    command: command.clone(),
+                    reply: format!("{frames} | NO DATA"),
+                },
+                // A reply that was not understood can hold frames whatever the command.
+                obdkit_stn::Error::UnexpectedReply {
+                    command: "ATI".into(),
+                    reply: format!("{frames} | ELM327 v1.4b"),
+                },
+                obdkit_stn::Error::UnexpectedReply {
+                    command: "STP 33".into(),
                     reply: frames.into(),
                 },
-            });
-            assert!(!Privacy::new(false).diag_error(&wrapped).contains(frames));
+                obdkit_stn::Error::UnexpectedReply {
+                    command: "STSN".into(),
+                    reply: frames.into(),
+                },
+                obdkit_stn::Error::FlowControlOverflow(format!("from 7E8: `{frames}`")),
+                obdkit_stn::Error::LongRequestUnanswered(format!("`{frames}` then `NO DATA`")),
+            ]
+        };
+        for (error, wrapped) in errors().into_iter().zip(errors()) {
+            let privacy = Privacy::new(false);
+            let text = privacy.driver_error(&error);
+            assert!(!text.contains("51") && !text.contains("4F"), "{text}");
+            assert!(text.contains("withheld") && text.contains("--show-identifiers"));
+            assert!(privacy.masked_anything());
             let full = Privacy::new(true);
-            assert_eq!(full.driver_error(error), error.to_string());
+            assert_eq!(full.driver_error(&error), error.to_string());
+            assert!(full.driver_error(&error).contains(frames));
             assert!(!full.masked_anything());
+            let wrapped = obdkit_diag::Error::Driver(wrapped);
+            let privacy = Privacy::new(false);
+            assert_eq!(privacy.diag_error(&wrapped), text);
+            assert!(privacy.masked_anything());
         }
-        assert!(Privacy::new(false)
-            .driver_error(&reply)
-            .starts_with("`22F190`: unexpected reply"));
+        assert_eq!(
+            Privacy::new(false).driver_error(&errors()[1]),
+            "`STPX h:7E0, d:22F190`: unexpected reply (the reply is withheld: it can hold \
+             identifiers, --show-identifiers prints it)"
+        );
     }
 
     #[test]
-    fn the_reply_to_a_setting_is_quoted_and_the_serial_number_command_is_not() {
-        let setting = obdkit_stn::Error::UnexpectedReply {
-            command: "STP 33".into(),
-            reply: "?".into(),
-        };
-        let privacy = Privacy::new(false);
-        assert_eq!(privacy.driver_error(&setting), setting.to_string());
-        assert!(!privacy.masked_anything());
-        let serial = obdkit_stn::Error::UnexpectedReply {
-            command: "STSN".into(),
-            reply: "FAKE0001".into(),
-        };
-        assert!(!privacy.driver_error(&serial).contains("FAKE0001"));
-        // Errors that quote no line of the adapter are printed as they are.
-        let can = obdkit_stn::Error::Fault {
-            command: "22F190".into(),
-            fault: obdkit_stn::Fault::CanError,
-        };
-        assert_eq!(Privacy::new(false).driver_error(&can), can.to_string());
+    fn a_driver_error_that_quotes_nothing_of_the_adapter_is_printed_as_it_is() {
+        for error in [
+            obdkit_stn::Error::Fault {
+                command: "STPX h:7E0, d:22F190".into(),
+                fault: obdkit_stn::Fault::CanError,
+            },
+            obdkit_stn::Error::Timeout {
+                command: "STP 33".into(),
+            },
+            obdkit_stn::Error::RequestRefused("no protocol selected".into()),
+            obdkit_stn::Error::InvalidCommand("empty".into()),
+            obdkit_stn::Error::Io(std::io::Error::other("unplugged")),
+            obdkit_stn::Error::AdapterReset,
+        ] {
+            let privacy = Privacy::new(false);
+            assert_eq!(privacy.driver_error(&error), error.to_string());
+            assert!(!privacy.masked_anything());
+        }
     }
 
     #[test]

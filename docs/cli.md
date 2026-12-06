@@ -101,7 +101,7 @@ Pending trouble codes (service 07)
   7E8: none
   7E9: not supported (service 07: negative response, service not supported (0x11))
 Permanent trouble codes (service 0A)
-  not supported: no control unit answered
+  no control unit answered
 ```
 
 ```text
@@ -131,8 +131,8 @@ In brackets: the code read as an SAE J2012 code and failure type, which holds if
 {
   "codes": [
     {
+      "answered": true,
       "kind": "permanent",
-      "not_supported": false,
       "results": [{ "control_unit": "7E8", "result": ["U0100"] }],
       "service": "0A"
     }
@@ -147,8 +147,7 @@ In brackets: the code read as an SAE J2012 code and failure type, which holds if
 Every JSON object has `command`, `strays` and `identifiers_masked`. A result per control
 unit is an object with `control_unit` and either `result` or `error`, or for `obd-codes`
 `not_supported` when the control unit answers "service not supported". A kind of trouble
-code that no control unit answered while another kind was answered has
-`"not_supported": true`. `obd-info` has `supported_info_types`, a list per information
+code that no control unit answered has `"answered": false` and no results. `obd-info` has `supported_info_types`, a list per information
 type, empty for one no control unit lists, and `not_supported` with the names of those
 lists. `values` has `stopped` with the error when the adapter failed part way.
 
@@ -191,7 +190,8 @@ it reached the tool. Written as escapes: the control characters (U+0000 to U+001
 to U+009F), U+061C, U+200B to U+200F, U+2028 to U+202E and U+2066 to U+206F. That is
 every character a definitions file may not hold in free text, and the three characters of
 no width U+200B to U+200D, which a file may hold in free text and which are printed as
-escapes all the same.
+escapes all the same. A backslash is printed twice, so text that holds `\u{a}` as five
+characters does not look like an escaped line break.
 
 With `--json` the same characters are written as JSON escapes (`\u200e`) wherever they
 are in the output, so a program that reads the JSON gets the text as it is and a terminal
@@ -206,7 +206,7 @@ How a value is read (`obdkit_cli::reader`, usable as a library with any
   sent another way.
 - All requests are built before the adapter is opened. A value has an error, and no
   request, when its control unit has no response identifier, when the driver refuses its
-  identifiers or its request, when its request is longer than 7 bytes, when its control
+  identifiers or its request, when its control
   unit states a bit rate other than the protocol's, when `--model-year` is given and the
   definition is limited to other years, and for service 09 information types 00, 20, 40
   and so on, which list supported types and have no data items.
@@ -253,11 +253,18 @@ error when it has masked or withheld something, also when the command fails:
 | A message that starts `62 F1 90` (UDS identifier F190) | The first three bytes and the three after them, the world manufacturer identifier; every other byte as `**` |
 | A message that starts `62 F1 8C` (UDS identifier F18C) or `49 02` (OBD VIN) | The first three bytes; every other byte as `**` |
 | Any other bytes: records, messages set aside, messages quoted in errors | Every run of eight or more printable characters, all of it, as `**` |
-| Lines of the adapter quoted in a driver error (a damaged frame, an unexpected reply to a request) | Withheld: the error says so |
+| What a driver error quotes of the adapter: an unexpected reply to any command (a request, a setting, the serial number command), a damaged frame, a flow control frame, the reply to a long request | Withheld: the error names the command the driver wrote and says that the rest is withheld |
+| An error of a kind the tool does not know | Its text is withheld: the error says so |
 
 A message is masked by its first bytes wherever it is printed: as a record, among the
 messages set aside, or quoted in an error. The world manufacturer identifier of a VIN is
 the one exception to masking a whole identifier: it names the maker and no vehicle.
+
+The driver writes a request as `STPX h:7E0, d:22F190`, and that command is what an error
+names. No reply is quoted on the strength of its command: a reply that was not understood
+can hold frames from the bus whatever was asked, a reply to a setting included. A driver
+error that quotes nothing of the adapter (a CAN error, a timeout, a refused request) is
+printed as it is.
 
 ```text
 $ obdkit obd-info --protocol hs-can-500
@@ -291,15 +298,20 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 
 | Exit code | Meaning |
 | --------- | ------- |
-| 0 | Everything asked for was read, or is not supported (below). |
+| 0 | Everything asked for was read, or is not supported, or is a kind of trouble code that was not named and not answered (below). |
 | 1 | Something failed. Standard error says what. |
 | 2 | The arguments do not make a command. Nothing was opened. |
 
 - A failure of the adapter or the bus ends the command with nothing on standard output,
   also when some requests had already been answered, except for `values`, which prints
   what it read with the failure in place (see above). Three have their own wording: the
-  adapter restarted (run the command again), a CAN error (no bus, ignition off or the
-  wrong protocol), and a timeout of the adapter itself (port, baud rate).
+  adapter restarted (run the command again), a CAN error (no bus connected or powered,
+  or the wrong protocol), and a timeout of the adapter itself (port, baud rate).
+- Every line of an error is written with the characters listed under "Values from a
+  definitions file" as escapes and a backslash doubled, so nothing an error quotes (an
+  argument, a file name, a reply of the adapter) can drive the terminal.
+- `values FILE` reads a regular file of at most 16 MiB. Anything else (a device, a named
+  pipe, a directory) is refused without being opened.
 - When no control unit answers any request of an `obd-` command, or `uds-dtcs` cannot
   read its list, the command fails with nothing on standard output. For `uds-dtcs` the
   error lists the messages that were set aside, which may explain it.
@@ -309,16 +321,20 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 
 What is not supported is printed as such and is not a failed read:
 
-- `obd-codes`: a kind of trouble code that no control unit answers while another kind is
-  answered, and a control unit that answers a kind with the negative response "service
-  not supported" (0x11). When only one kind is asked and nobody answers, or nobody answers
-  any kind, the command fails as above. Any other negative response, silence from every
-  control unit for every kind, and an answer that cannot be used are failures.
+- `obd-codes`: a control unit that answers a kind with the negative response "service not
+  supported" (0x11). Any other negative response and an answer that cannot be used are
+  failures.
 - `obd-info`: an information type that no control unit lists in its answer to 09 00. It
   is not asked for. A control unit that lists a type and does not answer for it, or
   answers with an error, is a failed read; so is a control unit whose list of supported
   types cannot be read. When nobody answers 09 00 the command fails with nothing on
   standard output.
+
+Silence is not taken as "not supported". When no control unit answers a kind of trouble
+code, `obd-codes` prints `no control unit answered` for it. That is a failed read when
+the kind was named on the command line. When no kind was named and another kind was
+answered, it is reported and the exit code is not changed by it. When nobody answers any
+kind, the command fails with nothing on standard output.
 
 ## Status
 
@@ -331,32 +347,13 @@ codes. `docs/driver.md` ("Status") says what has to be shown on a bench bus firs
 The tool has no check of its own for this and cannot have one: the reply would look
 right.
 
-The tool has not run on a real adapter with the driver as it is. The following was seen
-on a real adapter (OBDLink EX, firmware 5.13.1) with no bus connected, with a driver that
-sent a request of one frame as plain data and not through `STPX`, and that did not end
-its lines with `|ATSS` (#76):
-
-- `adapter` and `adapter --json` print the identity with the serial number masked, and
-  exit with 0.
-- `obd-pids --protocol hs-can-500`, `obd-pids --protocol hs-can-500-29bit`,
-  `obd-data 0C --json` and `uds-data F190 --request 7E0 --response 7E8` each write the
-  two `obdkit:` lines to standard error, then
-  ``error: CAN error on `...`: the adapter could not use the bus. ...``, with nothing on
-  standard output, and exit with 1.
-- `uds-data` with `--request` and `--response` swapped, and `obd-pids` without
-  `--protocol`, are refused with exit code 2 before anything is sent.
-
-That run opened the serial port, found the device and used the implementation of the
-tool's `Device` trait for `obdkit_stn::Adapter`. It covers only what an adapter without a
-bus answers: no answer from a control unit was read.
-
-Everything else has only run against the scripted adapter inside the crate
-(`src/fake.rs`), which plays back answers written by hand. It shares no code with the
-driver's simulated adapter or with the scripted transports of `obdkit-diag`. That covers
-every answer, the sorting of messages, the masking, `obd-info` and `obd-codes` with
-types and kinds that are not supported, `values` and its failure part way, and every
-wording above. `obd-info`, which asks for the supported information types first, has
-not run on the real adapter.
+Nothing in this tool has run on a real adapter. Everything, the `adapter` command and
+the implementation of `Device` for `obdkit_stn::Adapter` included, has only run against
+the scripted adapter inside the crate (`src/fake.rs`), which plays back answers written
+by hand. It shares no code with the driver's simulated adapter or with the scripted
+transports of `obdkit-diag`. What the driver underneath has done on a real adapter is in
+`docs/driver.md`, "Status". Running the commands below on a real adapter with no bus is
+open (#76).
 
 - Everything the tool prints rests on `obdkit-diag` and `obdkit-defs`, whose own status
   sections say what in them is unconfirmed.

@@ -3,7 +3,7 @@
 
 use crate::device::Device;
 use crate::failure::Failure;
-use crate::fake::{engine, Fake, Log, DEFINITIONS};
+use crate::fake::{driver_command, engine, Fake, Log, DEFINITIONS};
 use crate::privacy::Privacy;
 use crate::reader::{Plan, Selection};
 use crate::report::{Body, Report};
@@ -493,9 +493,9 @@ fn obd_codes_reads_stored_pending_and_permanent_codes() {
          Pending trouble codes (service 07)\n  \
            7E8: none\n\
          Permanent trouble codes (service 0A)\n  \
-           not supported: no control unit answered\n"
+           no control unit answered\n"
     );
-    // A kind nobody answered while another was answered is not supported, not a failure.
+    // No kind was named: the silence is reported and is not a failed read.
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(!outcome.stderr.contains("error"));
     assert_eq!(
@@ -505,6 +505,36 @@ fn obd_codes_reads_stored_pending_and_permanent_codes() {
             (0x7DF, vec![0x07]),
             (0x7DF, vec![0x0A])
         ]
+    );
+}
+
+#[test]
+fn a_named_kind_of_trouble_code_that_nobody_answers_is_a_failed_read() {
+    let fake = || {
+        Fake::new()
+            .on(functional(), &[0x03], &[(0x7E8, &[0x43, 0x00])])
+            .on(functional(), &[0x0A], &[])
+    };
+    let args = with(&["obd-codes", "stored", "permanent"], &HS);
+    let outcome = obdkit(&args, fake());
+    assert_eq!(
+        outcome.stdout,
+        "Stored trouble codes (service 03)\n  \
+           7E8: none\n\
+         Permanent trouble codes (service 0A)\n  \
+           no control unit answered\n"
+    );
+    // Silence is not said to mean that the kind is not supported.
+    assert!(!outcome.stdout.contains("not supported"));
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.stderr.ends_with("error: 1 of 2 reads failed\n"));
+    let outcome = obdkit(&with(&args, &["--json"]), fake());
+    assert_eq!(outcome.code, 1);
+    let json = outcome.json();
+    assert_eq!(json["codes"][0]["answered"], true);
+    assert_eq!(
+        json["codes"][1],
+        json!({ "kind": "permanent", "service": "0A", "answered": false, "results": [] })
     );
 }
 
@@ -521,7 +551,7 @@ fn obd_codes_reads_only_the_kinds_asked_for_and_prints_json() {
             "codes": [{
                 "kind": "permanent",
                 "service": "0A",
-                "not_supported": false,
+                "answered": true,
                 "results": [{ "control_unit": "7E8", "result": ["U0100"] }],
             }],
             "strays": [],
@@ -1253,11 +1283,11 @@ fn values_that_cannot_be_planned_fail_before_the_adapter_is_opened() {
 fn a_restart_a_can_error_and_a_timeout_each_end_the_command_with_their_own_message() {
     let restart = || obdkit_stn::Error::AdapterReset;
     let can = || obdkit_stn::Error::Fault {
-        command: "0100".into(),
+        command: "STPX h:7DF, d:0100".into(),
         fault: Fault::CanError,
     };
     let timeout = || obdkit_stn::Error::Timeout {
-        command: "0100".into(),
+        command: "STPX h:7DF, d:0100".into(),
     };
     let file = TempFile::new("values-failures", DEFINITIONS);
     let cases: [(&dyn Fn() -> obdkit_stn::Error, &str); 3] = [
@@ -1267,11 +1297,11 @@ fn a_restart_a_can_error_and_a_timeout_each_end_the_command_with_their_own_messa
         ),
         (
             &can,
-            "error: CAN error on `0100`: the adapter could not use the bus",
+            "error: CAN error on `STPX h:7DF, d:0100`: the adapter could not use the bus",
         ),
         (
             &timeout,
-            "error: timeout: the adapter did not finish `0100` in time",
+            "error: timeout: the adapter did not finish `STPX h:7DF, d:0100` in time",
         ),
     ];
     for (error, message) in cases {
@@ -1350,7 +1380,7 @@ fn a_failure_in_the_middle_of_a_command_prints_no_partial_result() {
             engine(),
             &[0x22, 0x02, 0x01],
             obdkit_stn::Error::Fault {
-                command: "220201".into(),
+                command: driver_command(&engine(), &[0x22, 0x02, 0x01]),
                 fault: Fault::CanError,
             },
         );
@@ -1358,7 +1388,9 @@ fn a_failure_in_the_middle_of_a_command_prints_no_partial_result() {
     let outcome = obdkit(&args, fake);
     assert_eq!(outcome.code, 1);
     assert_eq!(outcome.stdout, "");
-    assert!(outcome.stderr.contains("CAN error on `220201`"));
+    assert!(outcome
+        .stderr
+        .contains("CAN error on `STPX h:7E0, d:220201`"));
 }
 
 #[test]
@@ -1380,7 +1412,7 @@ fn silence_from_every_control_unit_is_an_error() {
         assert_eq!(outcome.stdout, "");
         assert!(outcome
             .stderr
-            .contains("error: no control unit answered. Is the ignition on"));
+            .contains("error: no control unit answered. Either none is awake on the bus"));
     }
 }
 
@@ -1395,7 +1427,7 @@ fn a_failure_to_select_the_protocol_sends_nothing() {
     assert_eq!(outcome.code, 1);
     assert!(outcome
         .stderr
-        .contains("error: `STP 33`: unexpected reply `?`"));
+        .contains("error: `STP 33`: unexpected reply (the reply is withheld"));
     assert!(outcome.sent.is_empty());
 }
 
@@ -1954,7 +1986,7 @@ fn a_vin_in_frames_before_no_data_is_not_printed_by_uds_data() {
             engine(),
             &[0x22, 0xF1, 0x90],
             obdkit_stn::Error::UnexpectedReply {
-                command: "22F190".into(),
+                command: driver_command(&engine(), &[0x22, 0xF1, 0x90]),
                 reply: reply.clone(),
             },
         )
@@ -1968,7 +2000,9 @@ fn a_vin_in_frames_before_no_data_is_not_printed_by_uds_data() {
         assert_eq!(outcome.code, 1);
         assert_eq!(outcome.stdout, "");
         no_vin_in(&outcome);
-        assert!(outcome.stderr.contains("`22F190`: unexpected reply"));
+        assert!(outcome
+            .stderr
+            .contains("error: `STPX h:7E0, d:22F190`: unexpected reply (the reply is withheld"));
         assert!(outcome.stderr.contains("note: identifiers are masked"));
     }
     let args = with(
@@ -1976,6 +2010,206 @@ fn a_vin_in_frames_before_no_data_is_not_printed_by_uds_data() {
         &HS,
     );
     assert!(obdkit(&args, fake()).stderr.contains(&reply));
+}
+
+#[test]
+fn a_vin_in_an_unexpected_reply_is_not_printed_by_obd_info() {
+    let reply = format!(
+        "7E8 10 14 49 02 01 {} | 7E8 21 {} | NO DATA",
+        vin_hex(0, 3),
+        vin_hex(3, 10)
+    );
+    let fake = || {
+        Fake::new()
+            .on(functional(), &[0x09, 0x00], &[(0x7E8, &FOUR_TYPES)])
+            .fails(
+                functional(),
+                &[0x09, 0x02],
+                obdkit_stn::Error::UnexpectedReply {
+                    command: driver_command(&functional(), &[0x09, 0x02]),
+                    reply: reply.clone(),
+                },
+            )
+    };
+    for json in [false, true] {
+        let mut args = with(&["obd-info"], &HS);
+        if json {
+            args.push("--json");
+        }
+        let outcome = obdkit(&args, fake());
+        assert_eq!(outcome.code, 1);
+        assert_eq!(outcome.stdout, "");
+        no_vin_in(&outcome);
+        assert!(outcome
+            .stderr
+            .contains("error: `STPX h:7DF, d:0902`: unexpected reply (the reply is withheld"));
+        assert!(outcome.stderr.contains("note: identifiers are masked"));
+    }
+    let shown = obdkit(&with(&["obd-info", "--show-identifiers"], &HS), fake());
+    assert!(shown.stderr.contains(&reply), "{}", shown.stderr);
+}
+
+#[test]
+fn a_vin_in_an_unexpected_reply_is_not_printed_by_values() {
+    let file = TempFile::new("values-unexpected-reply", DEFINITIONS);
+    let battery = crate::fake::physical(0x7E5, 0x7ED);
+    let reply = format!(
+        "7ED 10 14 62 F1 90 {} | 7ED 21 {} | NO DATA",
+        vin_hex(0, 3),
+        vin_hex(3, 10)
+    );
+    let fake = || {
+        Fake::new().fails(
+            battery,
+            &[0x22, 0x1E, 0x3B],
+            obdkit_stn::Error::UnexpectedReply {
+                command: driver_command(&battery, &[0x22, 0x1E, 0x3B]),
+                reply: reply.clone(),
+            },
+        )
+    };
+    let args = with(
+        &["values", file.path(), "PACK_VOLTAGE", "ENGINE_SPEED"],
+        &HS,
+    );
+    let withheld = "`STPX h:7E5, d:221E3B`: unexpected reply (the reply is withheld";
+
+    let outcome = obdkit(&args, fake());
+    assert_eq!(outcome.code, 1);
+    no_vin_in(&outcome);
+    assert!(outcome.stdout.contains(&format!(
+        "PACK_VOLTAGE (Battery pack voltage): error: {withheld}"
+    )));
+    assert!(outcome.stderr.contains(&format!("error: {withheld}")));
+    assert!(outcome.stderr.contains("note: identifiers are masked"));
+
+    let outcome = obdkit(&with(&args, &["--json"]), fake());
+    assert_eq!(outcome.code, 1);
+    no_vin_in(&outcome);
+    let json = outcome.json();
+    assert_eq!(json["identifiers_masked"], true);
+    assert!(json["values"][0]["error"]
+        .as_str()
+        .unwrap()
+        .starts_with(withheld));
+    assert!(json["stopped"].as_str().unwrap().starts_with(withheld));
+    assert!(outcome.stderr.contains("note: identifiers are masked"));
+
+    let shown = obdkit(&with(&args, &["--show-identifiers"]), fake());
+    assert!(shown.stdout.contains(&reply), "{}", shown.stdout);
+    assert!(shown.stderr.contains(&reply), "{}", shown.stderr);
+}
+
+#[test]
+fn the_command_text_in_these_tests_is_what_the_driver_writes() {
+    // The driver's recordings of a real adapter hold each line the driver wrote. The
+    // line that sends a request is the command its errors quote, with the terminator.
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../obdkit-stn/tests/fixtures");
+    for (name, target) in [
+        ("probe.rec", functional()),
+        ("unit.rec", engine()),
+        ("probe-29bit.rec", CanTarget::obd_functional_29bit()),
+    ] {
+        let recording = std::fs::read_to_string(fixtures.join(name)).unwrap();
+        let written = format!(" tx \"{}|ATSS\\r\"", driver_command(&target, &[0x01, 0x00]));
+        assert!(recording.contains(&written), "{name}: {written}");
+    }
+    assert_eq!(
+        driver_command(&engine(), &[0x22, 0xF1, 0x90]),
+        "STPX h:7E0, d:22F190"
+    );
+}
+
+// ---- what reaches standard error
+
+#[test]
+fn an_adapter_reply_in_an_error_cannot_drive_the_terminal() {
+    for command in ["STDI", "STP 33"] {
+        let error = || obdkit_stn::Error::UnexpectedReply {
+            command: command.into(),
+            reply: "\u{1b}[2Jx\u{7}\u{8}\u{7f}".into(),
+        };
+        let mut fake = Fake::new();
+        let args = if command == "STDI" {
+            fake.identity = Err(error());
+            vec!["adapter", "--show-identifiers"]
+        } else {
+            fake.protocol_failure = Some(error());
+            with(&["obd-pids", "--show-identifiers"], &HS)
+        };
+        let outcome = obdkit(&args, fake);
+        assert_eq!(outcome.code, 1);
+        assert!(
+            outcome.stderr.contains(&format!(
+                "error: `{command}`: unexpected reply `\\u{{1b}}[2Jx\\u{{7}}\\u{{8}}\\u{{7f}}`\n"
+            )),
+            "{}",
+            outcome.stderr
+        );
+        only_line_breaks_in(&outcome.stderr);
+    }
+}
+
+#[test]
+fn an_argument_in_an_error_cannot_drive_the_terminal() {
+    let clear = "\u{1b}[2J";
+    for args in [
+        vec![format!("{clear}boo")],
+        with(&["values", &format!("/nonexistent/{clear}"), "X"], &HS)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        with(&["obd-data", "\u{1b}["], &HS)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        vec!["adapter".into(), format!("--{clear}")],
+        vec!["adapter".into(), "--port".into(), "a\u{9b}b\\".to_owned()],
+    ] {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut fake = Fake::new();
+        fake.identity = Err(obdkit_stn::Error::AdapterReset);
+        let outcome = obdkit(&words, fake);
+        assert_ne!(outcome.code, 0, "{words:?}");
+        assert!(outcome.stderr.contains("\\u{1b}[") || outcome.stderr.contains("restarted"));
+        only_line_breaks_in(&outcome.stderr);
+        assert_eq!(outcome.stdout, "");
+    }
+    // The lines of a message that has several stay lines.
+    let outcome = obdkit(&[&format!("{clear}boo")], Fake::new());
+    assert_eq!(outcome.code, 2);
+    assert!(outcome
+        .stderr
+        .starts_with("error: unknown command `\\u{1b}[2Jboo`\nusage: obdkit"));
+    assert!(outcome.stderr.lines().count() > 20);
+}
+
+/// Checks that `text` holds no control character but the line feeds that end its lines.
+fn only_line_breaks_in(text: &str) {
+    let found: Vec<char> = text
+        .chars()
+        .filter(|character| character.is_control() && *character != '\n')
+        .collect();
+    assert!(found.is_empty(), "{found:?} in {text:?}");
+}
+
+// ---- which files are read
+
+#[test]
+fn a_definitions_file_that_is_not_a_regular_file_is_refused_without_being_read() {
+    // Devices that are safe to name: they are not opened. A serial device is refused
+    // by the same check.
+    for path in ["/dev/zero", "/dev/null", "/dev"] {
+        let outcome = obdkit(&with(&["values", path, "X"], &HS), Fake::new());
+        assert_eq!(outcome.code, 1, "{path}");
+        assert_eq!(
+            outcome.stderr,
+            format!("error: {path}: not a regular file\n")
+        );
+        assert_eq!(outcome.opened, None);
+        assert_eq!(outcome.stdout, "");
+    }
 }
 
 // ---- messages that carry identifiers, wherever they are printed
@@ -2177,10 +2411,10 @@ fn obd_codes_still_fails_on_a_real_failure() {
     assert!(outcome
         .stdout
         .contains("7E8: error: service 03: negative response"));
-    assert!(outcome.stdout.contains(
-        "Permanent trouble codes (service 0A)\n  not supported: no control unit answered\n"
-    ));
-    assert!(outcome.stderr.ends_with("error: 1 of 1 reads failed\n"));
+    assert!(outcome
+        .stdout
+        .contains("Permanent trouble codes (service 0A)\n  no control unit answered\n"));
+    assert!(outcome.stderr.ends_with("error: 2 of 2 reads failed\n"));
 }
 
 // ---- what explains a failure
@@ -2226,7 +2460,7 @@ fn values_print_what_was_read_before_the_adapter_failed() {
                 engine(),
                 &[0x01, 0x0C],
                 obdkit_stn::Error::Fault {
-                    command: "010C".into(),
+                    command: driver_command(&engine(), &[0x01, 0x0C]),
                     fault: Fault::CanError,
                 },
             )
@@ -2248,20 +2482,21 @@ fn values_print_what_was_read_before_the_adapter_failed() {
         .starts_with("PACK_VOLTAGE (Battery pack voltage): 355.25 volts\n"));
     assert!(outcome
         .stdout
-        .contains("ENGINE_SPEED (Engine speed): error: CAN error on `010C`"));
+        .contains("ENGINE_SPEED (Engine speed): error: CAN error on `STPX h:7E0, d:010C`"));
     assert!(outcome.stdout.contains(
         "OIL_LEVEL (Oil level): error: not asked: the adapter failed on an earlier request\n"
     ));
     assert!(outcome
         .stderr
-        .ends_with("error: CAN error on `010C`: the adapter could not use the bus. Is it plugged into a vehicle with the ignition on, and does --protocol name the right bus and bit rate?\n"));
+        .contains("error: CAN error on `STPX h:7E0, d:010C`: the adapter could not use the bus."));
+    assert!(!outcome.stderr.contains("ignition"));
     let json = obdkit(&with(&args, &["--json"]), fake()).json();
     assert_eq!(json["values"][0]["value"], 355.25);
     assert_eq!(json["values"][1]["status"], "error");
     assert!(json["stopped"]
         .as_str()
         .unwrap()
-        .starts_with("CAN error on `010C`"));
+        .starts_with("CAN error on `STPX h:7E0, d:010C`"));
 }
 
 // ---- verification of the control unit

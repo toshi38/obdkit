@@ -17,6 +17,13 @@ pub(crate) fn engine() -> CanTarget {
     physical(0x7E0, 0x7E8)
 }
 
+/// The command the driver writes to send `request` to `target`, as its errors quote it. A
+/// test holds it against the driver's recordings.
+pub(crate) fn driver_command(target: &CanTarget, request: &[u8]) -> String {
+    let bytes: String = request.iter().map(|byte| format!("{byte:02X}")).collect();
+    format!("STPX h:{}, d:{bytes}", target.request_id())
+}
+
 /// One control unit with 11-bit identifiers.
 pub(crate) fn physical(request: u32, response: u32) -> CanTarget {
     CanTarget::physical(CanId::new(request).unwrap(), CanId::new(response).unwrap()).unwrap()

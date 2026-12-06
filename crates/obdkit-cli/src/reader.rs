@@ -21,8 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-/// Longest request the driver sends: one ISO 15765-2 single frame.
-const MAX_REQUEST: usize = 7;
 /// OBD service 01, current data.
 const CURRENT_DATA: u8 = 0x01;
 /// OBD service 09, vehicle information.
@@ -82,8 +80,6 @@ pub enum ValueError {
     NoResponseIdentifier,
     /// The driver does not send to these identifiers.
     TargetRefused(String),
-    /// The request is longer than the driver sends.
-    RequestTooLong { length: usize },
     /// The driver, or the reader, does not send this request.
     RequestRefused(String),
     /// Another chosen value has the same request to a control unit with another request
@@ -124,10 +120,6 @@ impl fmt::Display for ValueError {
                 "the control unit's response identifier is not known, so it cannot be asked",
             ),
             ValueError::TargetRefused(why) => write!(f, "the driver refuses the target: {why}"),
-            ValueError::RequestTooLong { length } => write!(
-                f,
-                "the request is {length} bytes long and at most {MAX_REQUEST} can be sent"
-            ),
             ValueError::RequestRefused(why) => write!(f, "the request is refused: {why}"),
             ValueError::SharedResponse { other } => write!(
                 f,
@@ -479,11 +471,6 @@ fn target(request: u16, response: u16) -> Result<CanTarget, ValueError> {
 
 /// The request with `bytes`, if the driver sends it and the reader can read its answer.
 fn read_request(bytes: &[u8]) -> Result<ReadRequest, ValueError> {
-    if bytes.len() > MAX_REQUEST {
-        return Err(ValueError::RequestTooLong {
-            length: bytes.len(),
-        });
-    }
     if let [VEHICLE_INFORMATION, info_type] = bytes {
         if info_type % 0x20 == 0 {
             return Err(ValueError::RequestRefused(format!(
@@ -822,12 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_is_too_long_or_not_read_only_is_a_typed_error() {
-        assert!(matches!(
-            read_request(&[0x22, 1, 2, 3, 4, 5, 6, 7]),
-            Err(ValueError::RequestTooLong { length: 8 })
-        ));
-        assert!(read_request(&[0x22, 1, 2, 3, 4, 5, 6]).is_ok());
+    fn a_request_that_is_not_read_only_is_a_typed_error() {
         for service in [0x04u8, 0x10, 0x11, 0x14, 0x27, 0x2E, 0x2F, 0x31, 0x34, 0x3D] {
             match read_request(&[service, 0x01]) {
                 Err(ValueError::RequestRefused(why)) => {
@@ -842,8 +824,6 @@ mod tests {
         ));
         // The definitions crate does not build a request for such a service either.
         assert!(Request::new(0x2E, &[0xF1, 0x90]).is_err());
-        let long = ValueError::RequestTooLong { length: 8 }.to_string();
-        assert!(long.contains("8 bytes") && long.contains("at most 7"));
     }
 
     #[test]

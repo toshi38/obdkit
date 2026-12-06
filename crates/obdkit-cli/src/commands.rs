@@ -21,7 +21,10 @@ pub enum Job<'d> {
     Adapter,
     ObdPids,
     ObdData(Vec<u8>),
-    ObdCodes(Vec<CodeKind>),
+    ObdCodes {
+        kinds: Vec<CodeKind>,
+        named: bool,
+    },
     ObdInfo,
     UdsData {
         target: CanTarget,
@@ -57,7 +60,10 @@ impl<'d> Job<'d> {
             Command::Help | Command::Adapter => Job::Adapter,
             Command::ObdPids => Job::ObdPids,
             Command::ObdData(pids) => Job::ObdData(pids.clone()),
-            Command::ObdCodes(kinds) => Job::ObdCodes(kinds.clone()),
+            Command::ObdCodes { kinds, named } => Job::ObdCodes {
+                kinds: kinds.clone(),
+                named: *named,
+            },
             Command::ObdInfo => Job::ObdInfo,
             Command::UdsData {
                 request,
@@ -111,7 +117,7 @@ impl<'d> Job<'d> {
         let mut lines = vec![format!("protocol {}", describe_protocol(protocol))];
         match self {
             Job::Adapter => return Vec::new(),
-            Job::ObdPids | Job::ObdData(_) | Job::ObdCodes(_) | Job::ObdInfo => {
+            Job::ObdPids | Job::ObdData(_) | Job::ObdCodes { .. } | Job::ObdInfo => {
                 let target = obd_target(protocol);
                 lines.push(format!(
                     "requests go to the OBD functional address {}; answers are taken from {}",
@@ -198,7 +204,7 @@ impl<'d> Job<'d> {
                 answered(data.iter().map(|(_, units)| units.len()))?;
                 Body::Data(data)
             }
-            Job::ObdCodes(kinds) => {
+            Job::ObdCodes { kinds, named } => {
                 let mut obd = Obd::with_target(&mut paced, obd_target(bus.protocol));
                 let mut codes = Vec::new();
                 for kind in kinds {
@@ -206,7 +212,7 @@ impl<'d> Job<'d> {
                     strays.extend_from_slice(obd.strays());
                 }
                 answered(codes.iter().map(|(_, units)| units.len()))?;
-                Body::Codes(codes)
+                Body::Codes { codes, named }
             }
             Job::ObdInfo => {
                 let mut obd = Obd::with_target(&mut paced, obd_target(bus.protocol));

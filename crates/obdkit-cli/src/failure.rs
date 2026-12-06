@@ -78,9 +78,10 @@ impl Failure {
             } => Failure::new(
                 Kind::CanError,
                 format!(
-                    "CAN error on `{command}`: the adapter could not use the bus. Is it \
-                     plugged into a vehicle with the ignition on, and does --protocol name \
-                     the right bus and bit rate?"
+                    "CAN error on `{command}`: the adapter could not use the bus. That is \
+                     what it says with no bus connected or powered, and when --protocol \
+                     names another bus or bit rate. Before connecting it to a vehicle, \
+                     read \"Status\" in docs/cli.md."
                 ),
             ),
             obdkit_stn::Error::Timeout { command } => Failure::new(
@@ -90,14 +91,7 @@ impl Failure {
                      and --baud, and unplug and replug the adapter if it stays silent."
                 ),
             ),
-            // The reply to the serial number command may hold part of the serial number.
-            obdkit_stn::Error::UnexpectedReply { command, reply } if command == "STSN" => {
-                Failure::new(
-                    Kind::Driver,
-                    format!("`{command}`: unexpected reply `{}`", privacy.serial(reply)),
-                )
-            }
-            // Lines of the adapter that the error quotes may be frames of an answer.
+            // What the error quotes of the adapter is left out.
             other => Failure::new(Kind::Driver, privacy.driver_error(other)),
         }
     }
@@ -114,8 +108,8 @@ impl Failure {
     pub fn no_answer() -> Failure {
         Failure::new(
             Kind::NoAnswer,
-            "no control unit answered. Is the ignition on, and does --protocol name the \
-             bus the control unit is on?",
+            "no control unit answered. Either none is awake on the bus, or --protocol \
+             names a bus the control unit is not on.",
         )
     }
 }
@@ -144,7 +138,7 @@ mod tests {
         assert_eq!(restart.kind, Kind::AdapterRestart);
         assert!(restart.message.contains("restarted") && restart.message.contains("again"));
         assert_eq!(can.kind, Kind::CanError);
-        assert!(can.message.contains("CAN error") && can.message.contains("ignition"));
+        assert!(can.message.contains("CAN error") && can.message.contains("no bus connected"));
         assert_eq!(timeout.kind, Kind::Timeout);
         assert!(timeout.message.contains("timeout") && timeout.message.contains("STP 33"));
         for failure in [&restart, &can, &timeout] {
@@ -152,6 +146,25 @@ mod tests {
         }
         assert_ne!(restart.message, can.message);
         assert_ne!(can.message, timeout.message);
+    }
+
+    #[test]
+    fn no_hint_tells_the_person_to_connect_a_vehicle() {
+        let privacy = Privacy::new(false);
+        let can = Failure::driver(
+            &obdkit_stn::Error::Fault {
+                command: "STPX h:7DF, d:0100".into(),
+                fault: Fault::CanError,
+            },
+            &privacy,
+        );
+        for message in [can.message, Failure::no_answer().message] {
+            assert!(!message.contains("ignition"), "{message}");
+            assert!(!message.contains("plugged into"), "{message}");
+        }
+        assert!(crate::args::USAGE.contains("Do not connect the adapter to a vehicle yet"));
+        assert!(crate::args::USAGE.contains("docs/cli.md"));
+        assert!(!crate::args::USAGE.contains("send requests to a vehicle"));
     }
 
     #[test]
@@ -171,13 +184,14 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_reply_to_the_serial_number_command_is_masked() {
+    fn a_bad_reply_to_the_serial_number_command_is_withheld() {
         let error = obdkit_stn::Error::UnexpectedReply {
             command: "STSN".into(),
             reply: "000000000000 extra".into(),
         };
         let masked = Failure::driver(&error, &Privacy::new(false));
         assert!(!masked.message.contains('0'), "{}", masked.message);
+        assert!(masked.message.contains("withheld"));
         let shown = Failure::driver(&error, &Privacy::new(true));
         assert!(shown.message.contains("000000000000 extra"));
     }

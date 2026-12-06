@@ -53,8 +53,9 @@ pub fn run<D: Device>(
     match attempt(args, open, stdout, stderr) {
         Ok(()) => 0,
         Err(failure) => {
-            // Nothing more can be done if standard error is gone too.
-            let _ = writeln!(stderr, "error: {}", failure.message);
+            // The message can quote the arguments, a file and the adapter. Nothing more
+            // can be done if standard error is gone too.
+            let _ = writeln!(stderr, "error: {}", report::escaped_lines(&failure.message));
             failure.exit_code()
         }
     }
@@ -178,14 +179,49 @@ fn execute<D: Device>(
     Ok(())
 }
 
+/// The largest definitions file that is read, in bytes.
+const MAX_DEFINITIONS_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Reads and checks a definitions file.
 fn load(file: &str) -> Result<Definitions, Failure> {
-    let text = std::fs::read_to_string(file)
-        .map_err(|error| Failure::input(format!("{file}: {error}")))?;
-    // The error may quote the file, whose text is printed with its control characters
-    // escaped.
-    Definitions::from_json(&text)
-        .map_err(|error| Failure::input(format!("{file}: {}", report::escaped(&error.to_string()))))
+    let text = read_file(Path::new(file), MAX_DEFINITIONS_BYTES)
+        .map_err(|why| Failure::input(format!("{file}: {why}")))?;
+    Definitions::from_json(&text).map_err(|error| Failure::input(format!("{file}: {error}")))
+}
+
+/// The text of the regular file at `path`, if it is at most `limit` bytes long.
+///
+/// Anything else is refused before it is opened: opening a serial device talks to what is
+/// plugged into it, opening a named pipe waits for a writer, and a device such as
+/// `/dev/zero` never ends.
+fn read_file(path: &Path, limit: u64) -> Result<String, String> {
+    use std::io::Read;
+    let regular = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err("not a regular file".to_owned());
+        }
+        if metadata.len() > limit {
+            return Err(format!(
+                "{} bytes long, and a definitions file of more than {limit} bytes is not read",
+                metadata.len()
+            ));
+        }
+        Ok(())
+    };
+    let io = |error: std::io::Error| error.to_string();
+    regular(std::fs::metadata(path).map_err(io)?)?;
+    let file = std::fs::File::open(path).map_err(io)?;
+    // The path may name something else by now.
+    regular(file.metadata().map_err(io)?)?;
+    let mut text = String::new();
+    // One byte more than the limit shows a file that grew after it was measured.
+    let read = file.take(limit + 1).read_to_string(&mut text).map_err(io)?;
+    if read as u64 > limit {
+        return Err(format!(
+            "a definitions file of more than {limit} bytes is not read"
+        ));
+    }
+    Ok(text)
 }
 
 /// Opens the adapter on `port`, or on the only `/dev/cu.usbserial-*` device.
@@ -226,4 +262,49 @@ fn no_port(error: PortError, privacy: &Privacy) -> Failure {
             ),
         },
     )
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::read_file;
+    use std::path::Path;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("obdkit-cli-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_regular_file_within_the_limit_is_read() {
+        let path = temp("read-file");
+        std::fs::write(&path, "0123456789").unwrap();
+        assert_eq!(read_file(&path, 10).as_deref(), Ok("0123456789"));
+        let too_long = read_file(&path, 9).unwrap_err();
+        assert!(too_long.contains("10 bytes long"), "{too_long}");
+        assert!(too_long.contains("more than 9 bytes"), "{too_long}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_file(&path, 10).is_err());
+    }
+
+    #[test]
+    fn what_is_not_a_regular_file_is_refused_without_being_opened() {
+        // A device that never ends, one that is always empty, and a directory. None of
+        // them is a serial device: the check is the same and is made before opening.
+        for path in ["/dev/zero", "/dev/null", "/dev"] {
+            assert_eq!(
+                read_file(Path::new(path), 1024).unwrap_err(),
+                "not a regular file",
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_device_is_refused_like_the_device() {
+        let link = temp("link-to-zero");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert_eq!(read_file(&link, 1024).unwrap_err(), "not a regular file");
+        std::fs::remove_file(&link).unwrap();
+    }
 }
