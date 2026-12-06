@@ -38,10 +38,12 @@
 //! every line has to end with the `OK` of `ATSS`, which only an adapter that has not
 //! restarted prints.
 //!
-//! Two things are outside this. The line that turns batched commands on, `STBC 1`, is
-//! written once per initialisation without the ending, and two ends of it (`BC 1`, `C 1`)
-//! are hex digits: a restart at exactly that point sends one frame of one byte. And
-//! nothing covers characters lost from the middle of a line. `docs/driver.md` ("What it
+//! Two things are outside this. Three lines are written without the ending in every
+//! initialisation, before batched commands are on: `ATI` (several times, if the adapter
+//! is slow to identify itself or the channel resynchronises), `ATWS` and `STBC 1` (once
+//! each). Two ends of `STBC 1` (`BC 1`, `C 1`) are hex digits: a restart at exactly that
+//! point sends one frame of one byte, or starts a protocol search if the adapter has no
+//! protocol stored. And nothing covers characters lost from the middle of a line. `docs/driver.md` ("What it
 //! will and will not send", "Line tails and the terminator") has the details and says
 //! what has run on a real adapter.
 

@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn a_prompt_inside_a_line_does_not_end_the_reply_and_one_at_the_start_of_a_line_does() {
-        // Bytes after the prompt are unprompted input, as before.
+        // Bytes after the prompt are unprompted input.
         let (result, _, mut channel) = replied(b"12.6V\r\r|OK\r\r>7E8 03 41 0C 00\r\r>");
         assert_eq!(result.unwrap(), ["12.6V"]);
         let before = channel.resynchronisations();
