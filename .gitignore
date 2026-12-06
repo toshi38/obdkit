@@ -1,6 +1,8 @@
 # Personal and non-redistributable material: vehicles owned, VINs, serial numbers,
 # captures, downloaded firmware, factory-derived data.
 /local/
+# Raw recordings of an adapter, wherever they are made. See docs/driver.md.
+*.raw.rec
 
 __pycache__/
 .pytest_cache/

@@ -33,7 +33,8 @@
 //!   other byte is `\x` and two upper case hex digits. There is one way to write each
 //!   byte, so two recordings of the same bytes are the same text.
 //! - The time is in seconds, with six decimals, since the link was opened, by the clock
-//!   of the link, and never goes backwards. For `tx` it is when the driver wrote. For `rx`
+//!   of the link, and never goes backwards. For `tx` it is when the driver wrote, taken
+//!   just before the bytes go to the adapter. For `rx`
 //!   it is when the read returned, moved if need be into the span of that read's timeout
 //!   counted from the entry before it and the empty reads since. That is the time at
 //!   which a replay hands the bytes over, so a replay of the same reads returns the same

@@ -9,9 +9,12 @@
 //! may be written while the recording has bytes that were read first. Anything else
 //! stops the test with a panic that shows both sides.
 //!
-//! Reads keep the recorded timing. The link has a clock of its own, which starts at zero
-//! and moves only when the driver reads or writes. A write moves it to the recorded time
-//! of that write. A read returns the next recorded bytes if their time lies within the
+//! Writes are timed as well. The link has a clock of its own, which starts at zero and
+//! moves only when the driver reads or writes. A write must come within
+//! [`WRITE_TOLERANCE`] of its recorded time on that clock, and moves the clock on to the
+//! recorded time if it is behind.
+//!
+//! Reads keep the recorded timing. A read returns the next recorded bytes if their time lies within the
 //! read's timeout, moving the clock to that time, and otherwise returns nothing and
 //! moves the clock on by the timeout. Bytes that were read in separate pieces are handed
 //! back in the same pieces.
@@ -26,6 +29,12 @@ use std::time::{Duration, Instant};
 
 /// How many reads in a row may return nothing before the driver is taken to be stuck.
 const IDLE_READS: usize = 100_000;
+/// How far the clock of the replay may be from the recorded time of a write when the
+/// driver makes it. The clock moves only when the driver reads, so it leaves out the time
+/// the driver itself took between a read and the next write; in the fixtures recorded
+/// from the real adapter that was at most about 9 ms. A driver that waits longer, or
+/// leaves out a wait, by more than this fails.
+pub(crate) const WRITE_TOLERANCE: Duration = Duration::from_millis(20);
 /// How many earlier entries a failure shows.
 const CONTEXT: usize = 4;
 
@@ -150,6 +159,23 @@ impl Link for ReplayLink {
         }
         let mut left = bytes.len();
         while left > 0 {
+            let entry = &self.entries[self.next];
+            if self.offset == 0 {
+                let early = entry.at.saturating_sub(self.clock);
+                let late = self.clock.saturating_sub(entry.at);
+                if early > WRITE_TOLERANCE || late > WRITE_TOLERANCE {
+                    let at = entry.at;
+                    self.fail(&format!(
+                        "the driver wrote {} {:.6} s {}, more than {} ms from its recorded \
+                         time of {:.6} s",
+                        quote(bytes),
+                        early.max(late).as_secs_f64(),
+                        if early > late { "early" } else { "late" },
+                        WRITE_TOLERANCE.as_millis(),
+                        at.as_secs_f64(),
+                    ));
+                }
+            }
             let entry = &self.entries[self.next];
             self.clock = self.clock.max(entry.at);
             let take = left.min(entry.bytes.len() - self.offset);

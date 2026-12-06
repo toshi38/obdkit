@@ -1458,10 +1458,15 @@ mod recording_tests {
         let recorded = std::fs::read_to_string(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert!(recorded.starts_with("obdkit-stn recording 1 raw\n# Raw: "));
+        // Every entry is recorded again. Reads keep their times; a write is stamped just
+        // before the replay takes it, so only its direction and bytes are compared.
         let entries = |text: &str| -> Vec<String> {
             text.lines()
                 .filter(|line| line.starts_with(|first: char| first.is_ascii_digit()))
-                .map(str::to_owned)
+                .map(|line| match line.split_once(" tx ") {
+                    Some((_, bytes)) => format!("tx {bytes}"),
+                    None => line.to_owned(),
+                })
                 .collect()
         };
         assert_eq!(entries(&recorded), entries(fixture));

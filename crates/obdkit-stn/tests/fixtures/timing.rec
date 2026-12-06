@@ -1,7 +1,6 @@
 obdkit-stn recording 1 scrubbed
-# Scrubbed by `obdkit-adapter scrub`: the serial number is replaced by X and what a
-# control unit said about itself by 58, both of the same length.
-# See docs/driver.md, "Recording and replay".
+# Scrubbed by `obdkit-adapter scrub`: the serial number is replaced by X of the same
+# length. See docs/driver.md, "Recording and replay".
 0.001270 tx " "
 0.209291 tx "ATI\r"
 0.212930 rx "ELM327 v1.4b\r\r>"

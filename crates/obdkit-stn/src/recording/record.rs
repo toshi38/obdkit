@@ -7,11 +7,18 @@ use std::time::{Duration, Instant};
 
 /// Wraps a link and writes every write and every read that returned bytes to `out`, one
 /// line each, as they happen. The bytes and results of the link pass through unchanged.
-/// If the recording cannot be written, the write or read fails: an incomplete recording
-/// is not made silently.
+///
+/// A write is noted before it is passed on, so a write that cannot be noted is never
+/// sent. If the link then fails to send it, the recording holds a write the adapter may
+/// not have had in full, and the driver sees the link's error. A read is noted after it returns, so bytes that cannot be noted are lost. Either
+/// way the first failure to write the recording is kept: that write or read fails, and
+/// so does every later one, without touching the link. A recording therefore never has a
+/// gap, and nothing is sent that it does not hold.
 pub(crate) struct RecordingLink {
     inner: Box<dyn Link>,
     out: Box<dyn Write>,
+    /// Why the recording stopped, once it has.
+    broken: Option<(io::ErrorKind, String)>,
     opened: Instant,
     /// The time of the last entry, plus the timeouts of the empty reads since: where the
     /// clock of a replay stands when it has been given the same writes and reads.
@@ -35,6 +42,7 @@ impl RecordingLink {
         Ok(Self {
             inner,
             out,
+            broken: None,
             opened,
             clock: Duration::ZERO,
         })
@@ -47,22 +55,39 @@ impl RecordingLink {
     fn note(&mut self, direction: Direction, bytes: &[u8]) -> io::Result<()> {
         // The file holds whole microseconds, so that is what the clock keeps too.
         self.clock = Duration::from_micros(self.clock.as_micros() as u64);
-        writeln!(self.out, "{}", entry_line(self.clock, direction, bytes))?;
-        self.out.flush()
+        let line = entry_line(self.clock, direction, bytes);
+        let written = writeln!(self.out, "{line}").and_then(|()| self.out.flush());
+        if let Err(error) = &written {
+            self.broken = Some((error.kind(), error.to_string()));
+        }
+        written
+    }
+
+    /// The error every write and read returns once the recording has stopped.
+    fn check(&self) -> io::Result<()> {
+        match &self.broken {
+            None => Ok(()),
+            Some((kind, why)) => Err(io::Error::new(
+                *kind,
+                format!("the recording stopped and nothing more is sent or read: {why}"),
+            )),
+        }
     }
 }
 
 impl Link for RecordingLink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.inner.write_all(bytes)?;
+        self.check()?;
         if bytes.is_empty() {
-            return Ok(());
+            return self.inner.write_all(bytes);
         }
         self.clock = self.clock.max(self.since_opened());
-        self.note(Direction::Written, bytes)
+        self.note(Direction::Written, bytes)?;
+        self.inner.write_all(bytes)
     }
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.check()?;
         let count = self.inner.read(buf, timeout)?;
         if count == 0 {
             self.clock += timeout;

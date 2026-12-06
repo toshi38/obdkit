@@ -2,14 +2,15 @@
 //!
 //! The fixtures in `tests/fixtures` were recorded from an OBDLink EX (firmware 5.13.1)
 //! with no bus attached, and scrubbed. Each test makes the calls that were made when its
-//! fixture was recorded. The replay link fails the test if the driver writes anything
+//! fixture was recorded, from the same definition as `obdkit-adapter` (`scenarios.rs`),
+//! and checks how each ended. The replay link fails the test if the driver writes anything
 //! else, or stops before the end.
 
 use super::format::{Direction, Recording};
-use super::replay::ReplayLink;
+use super::replay::{ReplayLink, WRITE_TOLERANCE};
 use super::RecordingLink;
 use crate::link::Link;
-use crate::{Adapter, CanId, CanTarget, Error, Fault, Protocol, ReadRequest};
+use crate::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest};
 use std::cell::RefCell;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -40,86 +41,132 @@ pub(crate) const FIXTURES: [Fixture; 7] = [
     fixture!("reset", reset),
 ];
 
-const NO_VEHICLE_PROTOCOL: &str = "HS CAN (ISO 15765, 500K/11B)";
+#[path = "scenarios.rs"]
+mod scenarios;
 
-fn supported_pids() -> ReadRequest {
-    ReadRequest::new(&[0x01, 0x00]).unwrap()
+use scenarios::{play, Scenario};
+
+/// What the calls of a scenario said, as `obdkit-adapter` prints it.
+fn said(adapter: &mut Adapter, scenario: Scenario) -> Vec<String> {
+    let mut lines = Vec::new();
+    play(adapter, scenario, &mut |what, result| {
+        lines.push(match result {
+            Ok(text) => format!("{what}: {text}"),
+            Err(error) => format!("{what}: error: {error}"),
+        })
+    });
+    lines
 }
 
+const PROTOCOL: &str = "selected protocol: HS CAN (ISO 15765, 500K/11B)";
 /// With no bus attached, the adapter answers a request with `CAN ERROR`.
-fn assert_can_error<T: std::fmt::Debug>(result: Result<T, Error>) {
-    match result {
-        Err(Error::Fault {
-            command,
-            fault: Fault::CanError,
-        }) => assert_eq!(command, "0100"),
-        other => panic!("expected a CAN error, got {other:?}"),
-    }
+const CAN_ERROR: &str = "error: `0100`: CAN error (is the adapter connected to a powered bus?)";
+
+fn expect(adapter: &mut Adapter, scenario: Scenario, expected: &[&str]) {
+    let expected: Vec<String> = expected
+        .iter()
+        .map(|line| line.replace("{CAN_ERROR}", CAN_ERROR))
+        .collect();
+    assert_eq!(said(adapter, scenario), expected, "{scenario:?}");
 }
 
 /// `obdkit-adapter info`.
 fn info(adapter: &mut Adapter) {
-    let identity = adapter.identity().unwrap();
-    assert_eq!(identity.device, "OBDLink EX r2.7.1");
-    assert_eq!(identity.firmware, "STN2232 v5.13.1 [2026.07.08]");
-    // The scrubber's stand-in for the twelve characters of the serial number.
-    assert_eq!(identity.serial, "XXXXXXXXXXXX");
-    assert_eq!(adapter.voltage().unwrap(), 0.0);
-    assert_eq!(adapter.protocol_description().unwrap(), NO_VEHICLE_PROTOCOL);
+    expect(
+        adapter,
+        Scenario::Info,
+        &[
+            // The scrubber's stand-in for the twelve characters of the serial number.
+            "identity: OBDLink EX r2.7.1, STN2232 v5.13.1 [2026.07.08], serial number XXXXXXXXXXXX",
+            "supply voltage: 0.0 V",
+            PROTOCOL,
+        ],
+    );
 }
 
 /// `obdkit-adapter probe`.
 fn probe(adapter: &mut Adapter) {
-    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
-    assert_can_error(adapter.can_request(&CanTarget::obd_functional(), &supported_pids()));
+    expect(
+        adapter,
+        Scenario::Probe,
+        &[
+            "select 500 kbps CAN: done",
+            "request 01 00 to everyone: {CAN_ERROR}",
+        ],
+    );
 }
 
 /// `obdkit-adapter run probe-29bit`.
 fn probe_29bit(adapter: &mut Adapter) {
-    adapter.set_protocol(Protocol::HsCan500Kbps29Bit).unwrap();
-    assert_can_error(adapter.can_request(&CanTarget::obd_functional_29bit(), &supported_pids()));
+    expect(
+        adapter,
+        Scenario::Probe29Bit,
+        &[
+            "select 500 kbps CAN with 29-bit identifiers: done",
+            "request 01 00 to everyone: {CAN_ERROR}",
+        ],
+    );
 }
 
-/// `obdkit-adapter run unit`.
+/// `obdkit-adapter run unit` and `run unit-29bit`.
+const UNIT: [&str; 3] = [
+    "select the protocol: done",
+    "request 01 00 to one control unit: {CAN_ERROR}",
+    "close the protocol: done",
+];
+
 fn unit(adapter: &mut Adapter) {
-    let engine =
-        CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap()).unwrap();
-    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
-    assert_can_error(adapter.can_request(&engine, &supported_pids()));
-    adapter.close_protocol().unwrap();
+    expect(adapter, Scenario::Unit, &UNIT);
 }
 
-/// `obdkit-adapter run unit-29bit`.
 fn unit_29bit(adapter: &mut Adapter) {
-    let engine = CanTarget::physical(
-        CanId::extended(0x18DA10F1).unwrap(),
-        CanId::extended(0x18DAF110).unwrap(),
-    )
-    .unwrap();
-    adapter.set_protocol(Protocol::HsCan500Kbps29Bit).unwrap();
-    assert_can_error(adapter.can_request(&engine, &supported_pids()));
-    adapter.close_protocol().unwrap();
+    expect(adapter, Scenario::Unit29Bit, &UNIT);
 }
 
 /// `obdkit-adapter run timing`.
 fn timing(adapter: &mut Adapter) {
-    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
-    adapter.set_response_timeout(1000).unwrap();
-    adapter.set_adaptive_timing(false).unwrap();
-    assert_can_error(adapter.can_request(&CanTarget::obd_functional(), &supported_pids()));
-    adapter.set_adaptive_timing(true).unwrap();
-    adapter.set_response_timeout(102).unwrap();
-    adapter.close_protocol().unwrap();
+    expect(
+        adapter,
+        Scenario::Timing,
+        &[
+            "select 500 kbps CAN: done",
+            "response timeout 1000 ms: done",
+            "adaptive timing off: done",
+            "request 01 00 to everyone: {CAN_ERROR}",
+            "adaptive timing on: done",
+            "response timeout 102 ms: done",
+            "close the protocol: done",
+        ],
+    );
 }
 
 /// `obdkit-adapter run reset`.
 fn reset(adapter: &mut Adapter) {
-    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
-    assert_eq!(adapter.protocol_description().unwrap(), NO_VEHICLE_PROTOCOL);
-    adapter.reinitialise().unwrap();
-    // The preset is still selected after the warm reset.
-    assert_eq!(adapter.protocol_description().unwrap(), NO_VEHICLE_PROTOCOL);
-    assert_eq!(adapter.voltage().unwrap(), 0.0);
+    expect(
+        adapter,
+        Scenario::Reset,
+        &[
+            "select 500 kbps CAN: done",
+            PROTOCOL,
+            "initialise again: done",
+            // The preset is still selected after the warm reset.
+            PROTOCOL,
+            "supply voltage: 0.0 V",
+        ],
+    );
+}
+
+#[test]
+fn there_is_a_fixture_for_every_scenario_of_the_tool() {
+    // `tools/record-fixtures.sh` records each scenario into the fixture of its name.
+    let fixtures: Vec<&str> = FIXTURES.iter().map(|(name, _, _)| *name).collect();
+    for (name, _) in Scenario::ALL {
+        assert!(fixtures.contains(&name), "no fixture for {name}");
+    }
+    for (name, scenario) in Scenario::ALL {
+        assert_eq!(Scenario::named(name), Some(scenario));
+    }
+    assert_eq!(Scenario::named("flash"), None);
 }
 
 fn fixture(name: &str) -> Fixture {
@@ -270,12 +317,12 @@ fn a_reply_missing_from_the_recording_is_a_timeout_on_the_clock_of_the_replay() 
 }
 
 const SMALL: &str = "obdkit-stn recording 1 scrubbed\n\
-                     1.000000 tx \"A\"\n\
-                     1.000000 tx \"B\\r\"\n\
-                     1.500000 rx \"CD\"\n\
-                     1.600000 rx \"E\"\n\
-                     3.000000 tx \"F\"\n\
-                     3.250000 rx \"G\"\n";
+                     0.000000 tx \"A\"\n\
+                     0.000000 tx \"B\\r\"\n\
+                     0.500000 rx \"CD\"\n\
+                     0.600000 rx \"E\"\n\
+                     0.700000 tx \"F\"\n\
+                     0.950000 rx \"G\"\n";
 
 fn passed(link: &ReplayLink, since: std::time::Instant) -> Duration {
     link.now() - since
@@ -288,36 +335,133 @@ fn bytes_become_readable_at_their_recorded_times_and_in_their_recorded_pieces() 
     let ms = Duration::from_millis;
     let mut buf = [0u8; 16];
     // Nothing is readable before the driver has written what the recording has first.
-    assert_eq!(link.read(&mut buf, ms(100)).unwrap(), 0);
-    assert_eq!(passed(&link, started), ms(100));
-    // A write moves the clock to its recorded time.
+    assert_eq!(link.read(&mut buf, ms(5)).unwrap(), 0);
+    assert_eq!(passed(&link, started), ms(5));
+    // A write within the tolerance of its recorded time leaves the clock where it is.
     link.write_all(b"A").unwrap();
-    assert_eq!(passed(&link, started), ms(1000));
     link.write_all(b"B\r").unwrap();
-    // The bytes are 500 ms away: a shorter read returns nothing and takes its timeout.
+    assert_eq!(passed(&link, started), ms(5));
+    // The bytes are 495 ms away: a shorter read returns nothing and takes its timeout.
     assert_eq!(link.read(&mut buf, ms(100)).unwrap(), 0);
-    assert_eq!(passed(&link, started), ms(1100));
-    assert_eq!(link.read(&mut buf, ms(399)).unwrap(), 0);
-    assert_eq!(passed(&link, started), ms(1499));
+    assert_eq!(passed(&link, started), ms(105));
+    assert_eq!(link.read(&mut buf, ms(394)).unwrap(), 0);
+    assert_eq!(passed(&link, started), ms(499));
     // A read that reaches them returns at their time, with the first piece only.
     assert_eq!(link.read(&mut buf, ms(1000)).unwrap(), 2);
     assert_eq!(&buf[..2], b"CD");
-    assert_eq!(passed(&link, started), ms(1500));
+    assert_eq!(passed(&link, started), ms(500));
     assert_eq!(link.read(&mut buf, ms(99)).unwrap(), 0);
     assert_eq!(link.read(&mut buf, ms(1)).unwrap(), 1);
     assert_eq!(&buf[..1], b"E");
-    assert_eq!(passed(&link, started), ms(1600));
+    assert_eq!(passed(&link, started), ms(600));
     // What follows was read after a write, so it is not readable before that write.
-    assert_eq!(link.read(&mut buf, ms(5000)).unwrap(), 0);
-    assert_eq!(passed(&link, started), ms(6600));
-    // The clock does not go back to the recorded time of a write.
+    assert_eq!(link.read(&mut buf, ms(95)).unwrap(), 0);
+    assert_eq!(passed(&link, started), ms(695));
+    // A write a little early moves the clock on to its recorded time.
     link.write_all(b"F").unwrap();
-    assert_eq!(passed(&link, started), ms(6600));
-    assert_eq!(link.read(&mut buf, Duration::ZERO).unwrap(), 1);
+    assert_eq!(passed(&link, started), ms(700));
+    assert_eq!(link.read(&mut buf, ms(249)).unwrap(), 0);
+    assert_eq!(link.read(&mut buf, ms(1)).unwrap(), 1);
     assert_eq!(&buf[..1], b"G");
+    assert_eq!(passed(&link, started), ms(950));
     // At the end of the recording there is nothing more to read.
     assert_eq!(link.read(&mut buf, ms(10)).unwrap(), 0);
-    assert_eq!(passed(&link, started), ms(6610));
+    assert_eq!(passed(&link, started), ms(960));
+}
+
+/// Plays SMALL up to the write of `F`, then reads for `wait` and writes it.
+fn write_f_after(wait: Duration) {
+    let mut link = ReplayLink::new("small", SMALL);
+    let mut buf = [0u8; 8];
+    link.write_all(b"AB\r").unwrap();
+    assert_eq!(link.read(&mut buf, Duration::from_secs(1)).unwrap(), 2);
+    assert_eq!(link.read(&mut buf, Duration::from_secs(1)).unwrap(), 1);
+    if !wait.is_zero() {
+        assert_eq!(link.read(&mut buf, wait).unwrap(), 0);
+    }
+    link.write_all(b"F").unwrap();
+    std::mem::forget(link);
+}
+
+#[test]
+fn a_write_made_too_early_or_too_late_fails() {
+    let ms = Duration::from_millis;
+    // On time, and at the edges of the tolerance.
+    for wait in [ms(100), ms(80), ms(120)] {
+        write_f_after(wait);
+    }
+    let message = failure(|| write_f_after(Duration::ZERO));
+    assert!(
+        message.contains("the driver wrote \"F\" 0.100000 s early, more than 20 ms from its recorded time of 0.700000 s"),
+        "{message}"
+    );
+    let message = failure(|| write_f_after(ms(79)));
+    assert!(message.contains("0.021000 s early"), "{message}");
+    let message = failure(|| write_f_after(ms(1100)));
+    assert!(
+        message.contains("the driver wrote \"F\" 1.000000 s late"),
+        "{message}"
+    );
+}
+
+/// A link that waits for `wait` on the replay's clock before every write, as a driver
+/// with an extra wait would.
+struct Slow {
+    inner: ReplayLink,
+    wait: Duration,
+}
+
+impl Link for Slow {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.read(&mut [], self.wait)?;
+        self.inner.write_all(bytes)
+    }
+
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+}
+
+/// The fixture's text with every time from the entry on line `from` on moved by `shift`.
+fn shifted(text: &str, from: usize, shift: Duration) -> String {
+    let mut recording = Recording::parse(text).unwrap();
+    for entry in &mut recording.entries {
+        if entry.line >= from {
+            entry.at += shift;
+        }
+    }
+    recording.to_text(&[])
+}
+
+#[test]
+fn a_driver_that_waits_more_or_less_than_it_did_fails_on_every_fixture() {
+    for (name, text, calls) in FIXTURES {
+        // A second more before every write.
+        let message = failure(|| {
+            let link = Slow {
+                inner: ReplayLink::new(name, text),
+                wait: Duration::from_secs(1),
+            };
+            calls(&mut Adapter::with_link(Box::new(link)).unwrap());
+        });
+        assert!(
+            message.contains(" s late, more than 20 ms"),
+            "{name}: {message}"
+        );
+        // The recording waited 200 ms longer after the first write than the driver does,
+        // as if the driver had left out part of its quiet period.
+        let first = Recording::parse(text).unwrap().entries[1].line;
+        let longer = shifted(text, first, Duration::from_millis(200));
+        let message = failure(|| calls(&mut replay(name, &longer)));
+        assert!(
+            message.contains(" s early, more than 20 ms"),
+            "{name}: {message}"
+        );
+    }
 }
 
 #[test]
@@ -330,7 +474,7 @@ fn a_read_into_a_small_buffer_gets_the_rest_at_once_on_the_next_read() {
     assert_eq!(&one, b"C");
     assert_eq!(link.read(&mut one, Duration::ZERO).unwrap(), 1);
     assert_eq!(&one, b"D");
-    assert_eq!(passed(&link, started), Duration::from_millis(1500));
+    assert_eq!(passed(&link, started), Duration::from_millis(500));
     assert_eq!(link.read(&mut one, Duration::ZERO).unwrap(), 0);
     std::mem::forget(link);
 }
@@ -387,7 +531,9 @@ fn the_replay_link_fails_on_each_kind_of_wrong_write() {
         link.write_all(b"AB\r").unwrap();
         let mut buf = [0u8; 8];
         let second = Duration::from_secs(1);
-        while link.read(&mut buf, second).unwrap() > 0 {}
+        assert_eq!(link.read(&mut buf, second).unwrap(), 2);
+        assert_eq!(link.read(&mut buf, second).unwrap(), 1);
+        assert_eq!(link.read(&mut buf, Duration::from_millis(100)).unwrap(), 0);
         link.write_all(b"F").unwrap();
         assert_eq!(link.read(&mut buf, second).unwrap(), 1);
         let _ = link.write_all(b"H");
@@ -468,9 +614,9 @@ pub(crate) fn entries(text: &str) -> Vec<(Duration, Direction, Vec<u8>)> {
 
 #[test]
 fn recording_a_replay_gives_the_recording_back() {
-    // The recorder stamps each entry with the time at which a replay hands it over, so a
+    // The recorder stamps each read with the time at which a replay hands it over, so a
     // recording of a replay is the recording that was replayed: same bytes, same pieces,
-    // same times.
+    // same read times.
     for (name, text, calls) in FIXTURES {
         let tape = Tape::default();
         let link = RecordingLink::new(
@@ -482,7 +628,21 @@ fn recording_a_replay_gives_the_recording_back() {
         calls(&mut adapter);
         drop(adapter);
         assert!(tape.text().starts_with("obdkit-stn recording 1 raw\n# "));
-        assert_eq!(entries(&tape.text()), entries(text), "{name}");
+        let (again, recorded) = (entries(&tape.text()), entries(text));
+        assert_eq!(again.len(), recorded.len(), "{name}");
+        for (again, recorded) in again.iter().zip(&recorded) {
+            assert_eq!((again.1, &again.2), (recorded.1, &recorded.2), "{name}");
+            if recorded.1 == Direction::Read {
+                assert_eq!(again.0, recorded.0, "{name}");
+            } else {
+                // A write is stamped before it reaches the replay, on whose clock it may
+                // come a little before its recorded time.
+                assert!(
+                    again.0 <= recorded.0 && recorded.0 - again.0 <= WRITE_TOLERANCE,
+                    "{name}: {again:?} {recorded:?}"
+                );
+            }
+        }
     }
 }
 
@@ -535,4 +695,134 @@ fn the_simulated_adapter_says_what_the_real_one_said() {
             "{name}: read"
         );
     }
+}
+
+/// A recording that fails once: on the first line containing `on`, after a line
+/// containing `after` has been written.
+struct FailingTape {
+    tape: Tape,
+    after: &'static str,
+    on: &'static str,
+    armed: bool,
+    failed: bool,
+}
+
+impl io::Write for FailingTape {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(bytes);
+        if self.armed && !self.failed && text.contains(self.on) {
+            self.failed = true;
+            return Err(io::Error::other("the disk is full"));
+        }
+        if text.contains(self.after) {
+            self.armed = true;
+        }
+        self.tape.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type Shared<T> = Rc<RefCell<T>>;
+
+/// A link that counts the calls that reach it and keeps what was written to it.
+struct Counting {
+    inner: Box<dyn Link>,
+    calls: Rc<RefCell<usize>>,
+    written: Rc<RefCell<Vec<u8>>>,
+}
+
+impl Link for Counting {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        *self.calls.borrow_mut() += 1;
+        self.written.borrow_mut().extend_from_slice(bytes);
+        self.inner.write_all(bytes)
+    }
+
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        *self.calls.borrow_mut() += 1;
+        self.inner.read(buf, timeout)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+}
+
+/// The driver on a simulated adapter, recorded to a tape that fails once as `after` and
+/// `on` say. Returns the driver, the tape, the calls that reached the adapter and what
+/// was written to it.
+fn recorded_until_it_fails(
+    after: &'static str,
+    on: &'static str,
+) -> (Adapter, Tape, Shared<usize>, Shared<Vec<u8>>) {
+    let tape = Tape::default();
+    let calls = Rc::new(RefCell::new(0));
+    let written = Rc::new(RefCell::new(Vec::new()));
+    let link = Counting {
+        inner: Box::new(crate::sim::SimLink::new(crate::sim::Sim::new())),
+        calls: calls.clone(),
+        written: written.clone(),
+    };
+    let out = FailingTape {
+        tape: tape.clone(),
+        after,
+        on,
+        armed: after.is_empty(),
+        failed: false,
+    };
+    let recorder = RecordingLink::new(Box::new(link), Box::new(out)).unwrap();
+    let adapter = Adapter::with_link(Box::new(recorder)).unwrap();
+    (adapter, tape, calls, written)
+}
+
+/// Asserts that every later call fails with the recording's error and reaches nothing.
+fn nothing_more_reaches_the_adapter(adapter: &mut Adapter, calls: &Rc<RefCell<usize>>) {
+    let before = *calls.borrow();
+    for _ in 0..3 {
+        match adapter.voltage() {
+            Err(Error::Io(error)) => assert!(
+                error.to_string().contains("the recording stopped"),
+                "{error}"
+            ),
+            other => panic!("expected the recording's error, got {other:?}"),
+        }
+        assert!(matches!(adapter.identity(), Err(Error::Io(_))));
+    }
+    assert_eq!(*calls.borrow(), before, "a call reached the adapter");
+}
+
+#[test]
+fn a_write_that_cannot_be_recorded_is_not_sent_and_nothing_follows_it() {
+    let (mut adapter, tape, calls, written) = recorded_until_it_fails("", "tx \"STSN\\r\"");
+    match adapter.identity() {
+        Err(Error::Io(error)) => assert_eq!(error.to_string(), "the disk is full"),
+        other => panic!("expected the recording's error, got {other:?}"),
+    }
+    // The adapter never had the command, and the recording ends before it.
+    let sent = String::from_utf8(written.borrow().clone()).unwrap();
+    assert!(
+        sent.ends_with("STIX\r") && !sent.contains("STSN"),
+        "{sent:?}"
+    );
+    assert!(!tape.text().contains("STSN"));
+    nothing_more_reaches_the_adapter(&mut adapter, &calls);
+    // Nothing was written after the recording stopped, so it ends with what was sent.
+    let recorded = stream(&tape.text(), Direction::Written);
+    assert_eq!(recorded, sent);
+}
+
+#[test]
+fn a_read_that_cannot_be_recorded_fails_and_nothing_follows_it() {
+    let (mut adapter, tape, calls, written) = recorded_until_it_fails("tx \"STDI\\r\"", " rx \"");
+    assert!(matches!(adapter.identity(), Err(Error::Io(_))));
+    // The reply was taken from the adapter and lost with the recording: the driver
+    // neither resynchronises nor asks again.
+    let sent = String::from_utf8(written.borrow().clone()).unwrap();
+    assert!(sent.ends_with("STDI\r"), "{sent:?}");
+    assert!(tape.text().ends_with("tx \"STDI\\r\"\n"), "{}", tape.text());
+    nothing_more_reaches_the_adapter(&mut adapter, &calls);
+    assert_eq!(*written.borrow(), sent.as_bytes());
 }

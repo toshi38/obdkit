@@ -1,7 +1,9 @@
 #!/bin/sh
-# Blocks commits that contain secrets, VINs or a raw adapter recording, or that stage
-# anything from local/.
+# Blocks commits that contain secrets, VINs, a raw adapter recording or anything on the
+# never-publish list, or that stage anything from local/.
 # Enable once per clone with: git config core.hooksPath .githooks
+
+hooks=$(dirname "$0")
 
 if git diff --cached --name-only | grep -q '^local/'; then
     echo "pre-commit: files under local/ are staged; local/ must never be committed" >&2
@@ -9,10 +11,36 @@ if git diff --cached --name-only | grep -q '^local/'; then
 fi
 
 # A raw recording of an adapter holds its serial number and whatever a vehicle sent.
-if git grep --cached -l -e '^obdkit-stn recording [0-9]* raw$' -- ':(exclude).githooks' >/dev/null; then
-    echo "pre-commit: a raw recording is in the index; only scrubbed recordings are committed" >&2
-    git grep --cached -l -e '^obdkit-stn recording [0-9]* raw$' -- ':(exclude).githooks' >&2
+if ! "$hooks/../tools/find-raw-recordings.sh" --cached; then
+    echo "pre-commit: only scrubbed recordings are committed" >&2
     exit 1
+fi
+
+# local/never-publish.txt, which git ignores, lists literal strings that must never be
+# committed, one per line (blank lines and lines starting with # are skipped). It is read
+# from the main checkout and, when committing from a linked worktree, from that worktree.
+# Every staged file is searched for each of them.
+top=$(git rev-parse --show-toplevel)
+main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+patterns=$(mktemp) || exit 1
+trap 'rm -f "$patterns"' EXIT
+for list in "$main/local/never-publish.txt" "$top/local/never-publish.txt"; do
+    if [ -f "$list" ]; then
+        tr -d '\r' <"$list" | grep -v -e '^[[:space:]]*$' -e '^#' >>"$patterns"
+    fi
+done
+if [ -s "$patterns" ]; then
+    found=$(git grep --cached -l -F -f "$patterns")
+    status=$?
+    if [ "$status" -gt 1 ]; then
+        echo "pre-commit: could not search the staged files for the never-publish list" >&2
+        exit 1
+    fi
+    if [ -n "$found" ]; then
+        echo "pre-commit: staged files contain an entry of local/never-publish.txt:" >&2
+        echo "$found" >&2
+        exit 1
+    fi
 fi
 
 if ! command -v gitleaks >/dev/null 2>&1; then
@@ -20,4 +48,5 @@ if ! command -v gitleaks >/dev/null 2>&1; then
     exit 1
 fi
 
+rm -f "$patterns"
 exec gitleaks git --pre-commit --staged --redact --no-banner
