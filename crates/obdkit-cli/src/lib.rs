@@ -1,0 +1,310 @@
+//! The `obdkit` command-line tool: read-only vehicle diagnostics with an OBDLink adapter.
+//!
+//! The binary only hands its arguments to [`run`]. Everything else is here:
+//!
+//! - [`args`]: the command line.
+//! - [`commands`]: each command, from its arguments to a [`report::Report`].
+//! - [`reader`]: reading the values a definitions file describes.
+//! - [`report`]: printing, as text or JSON.
+//! - [`privacy`]: masking vehicle identification numbers and serial numbers.
+//! - [`device`]: what the tool needs from an adapter.
+//! - [`failure`]: what is said when a command does not succeed.
+//!
+//! The tool reaches a vehicle only through [`obdkit_diag::Transport`], which takes an
+//! [`obdkit_stn::ReadRequest`] and nothing else. It has no command that writes.
+
+pub mod args;
+pub mod commands;
+pub mod device;
+pub mod failure;
+pub mod privacy;
+pub mod reader;
+pub mod report;
+
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+mod tests;
+
+use args::{Command, Invocation};
+use commands::{Bus, Job};
+use device::{Device, PortError};
+use failure::{Failure, Kind};
+use obdkit_defs::Definitions;
+use obdkit_stn::Adapter;
+use privacy::Privacy;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+/// Runs the tool: `args` are the arguments after the program name, `open` opens the
+/// adapter on a serial device (`None`: find it) at a baud rate. Returns the exit code.
+///
+/// The arguments are parsed, a definitions file is loaded and every request that can be
+/// built beforehand is built before `open` is called. Before the first request, the
+/// protocol and the target are written to `stderr`.
+pub fn run<D: Device>(
+    args: impl IntoIterator<Item = OsString>,
+    open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match attempt(args, open, stdout, stderr) {
+        Ok(()) => 0,
+        Err(failure) => {
+            // The message can quote the arguments, a file and the adapter. Nothing more
+            // can be done if standard error is gone too.
+            let _ = writeln!(stderr, "error: {}", report::escaped_lines(&failure.message));
+            failure.exit_code()
+        }
+    }
+}
+
+fn attempt<D: Device>(
+    args: impl IntoIterator<Item = OsString>,
+    open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), Failure> {
+    let invocation: Invocation = args::parse(args)?;
+    if invocation.command == Command::Help {
+        return writeln!(stdout, "{}", args::USAGE).map_err(output);
+    }
+    let privacy = Privacy::new(invocation.show_identifiers);
+    let mut printed = false;
+    let outcome = execute(&invocation, open, &privacy, stdout, stderr, &mut printed);
+    // Also after a failure: its message may have been masked, or a report printed.
+    if privacy.masked_anything() {
+        writeln!(
+            stderr,
+            "note: identifiers are masked (VINs, serial numbers, and text in records that \
+             may be one). --show-identifiers prints them in full."
+        )
+        .map_err(output)?;
+    }
+    if printed && privacy.shows_identifiers() {
+        writeln!(
+            stderr,
+            "note: identifiers are printed in full. They are personal data: keep saved \
+             output under local/, which git ignores."
+        )
+        .map_err(output)?;
+    }
+    outcome
+}
+
+fn output(error: std::io::Error) -> Failure {
+    Failure::new(Kind::Output, format!("output: {error}"))
+}
+
+/// Runs the command of `invocation`. `printed` is set once the report is written.
+fn execute<D: Device>(
+    invocation: &Invocation,
+    open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
+    privacy: &Privacy,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    printed: &mut bool,
+) -> Result<(), Failure> {
+    let definitions = match &invocation.command {
+        Command::Values { file, .. } => Some(load(file)?),
+        _ => None,
+    };
+    let job = Job::prepare(
+        &invocation.command,
+        invocation.protocol,
+        definitions.as_ref(),
+    )?;
+    let bus = invocation.protocol.map(|protocol| Bus {
+        protocol,
+        timeout_ms: invocation.timeout_ms,
+        interval: Duration::from_millis(invocation.interval_ms),
+    });
+
+    let mut report = match bus {
+        Some(bus) if !job.needs_adapter() => {
+            for line in job.announcement(bus.protocol) {
+                writeln!(stderr, "obdkit: {line}").map_err(output)?;
+            }
+            job.run_without_adapter(bus.protocol)?
+        }
+        _ => {
+            let mut device = open(invocation.port.as_deref(), invocation.baud, privacy)?;
+            if let Some(bus) = bus {
+                for line in job.announcement(bus.protocol) {
+                    writeln!(stderr, "obdkit: {line}").map_err(output)?;
+                }
+                let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
+                device.set_protocol(bus.protocol).map_err(driver)?;
+                if let Some(timeout) = bus.timeout_ms {
+                    device.set_response_timeout(timeout).map_err(driver)?;
+                }
+            }
+            job.run(&mut device, bus, privacy)?
+        }
+    };
+
+    let text = if invocation.json {
+        report::json_text(&report.json(privacy))
+            .map_err(|error| Failure::new(Kind::Output, format!("output: {error}")))?
+    } else {
+        report.text(privacy)
+    };
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(output)?;
+    *printed = true;
+
+    let (failed, total) = report.failures();
+    let unverified = report.unverified();
+    if unverified > 0 {
+        writeln!(
+            stderr,
+            "note: {unverified} of {total} values use an UNVERIFIED definition or control \
+             unit: nobody has seen it hold on a vehicle."
+        )
+        .map_err(output)?;
+    }
+    if let Some(stopped) = report.stopped.take() {
+        return Err(stopped);
+    }
+    if failed > 0 {
+        return Err(Failure::new(
+            Kind::Partial,
+            format!("{failed} of {total} reads failed"),
+        ));
+    }
+    Ok(())
+}
+
+/// The largest definitions file that is read, in bytes.
+const MAX_DEFINITIONS_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads and checks a definitions file.
+fn load(file: &str) -> Result<Definitions, Failure> {
+    let text = read_file(Path::new(file), MAX_DEFINITIONS_BYTES)
+        .map_err(|why| Failure::input(format!("{file}: {why}")))?;
+    Definitions::from_json(&text).map_err(|error| Failure::input(format!("{file}: {error}")))
+}
+
+/// The text of the regular file at `path`, if it is at most `limit` bytes long.
+///
+/// Anything else is refused before it is opened: opening a serial device talks to what is
+/// plugged into it, opening a named pipe waits for a writer, and a device such as
+/// `/dev/zero` never ends.
+fn read_file(path: &Path, limit: u64) -> Result<String, String> {
+    use std::io::Read;
+    let regular = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err("not a regular file".to_owned());
+        }
+        if metadata.len() > limit {
+            return Err(format!(
+                "{} bytes long, and a definitions file of more than {limit} bytes is not read",
+                metadata.len()
+            ));
+        }
+        Ok(())
+    };
+    let io = |error: std::io::Error| error.to_string();
+    regular(std::fs::metadata(path).map_err(io)?)?;
+    let file = std::fs::File::open(path).map_err(io)?;
+    // The path may name something else by now.
+    regular(file.metadata().map_err(io)?)?;
+    let mut text = String::new();
+    // One byte more than the limit shows a file that grew after it was measured.
+    let read = file.take(limit + 1).read_to_string(&mut text).map_err(io)?;
+    if read as u64 > limit {
+        return Err(format!(
+            "a definitions file of more than {limit} bytes is not read"
+        ));
+    }
+    Ok(text)
+}
+
+/// Opens the adapter on `port`, or on the only `/dev/cu.usbserial-*` device.
+pub fn open_adapter(port: Option<&str>, baud: u32, privacy: &Privacy) -> Result<Adapter, Failure> {
+    let port = match port {
+        Some(port) => port.to_owned(),
+        None => device::find_port(Path::new("/dev")).map_err(|error| no_port(error, privacy))?,
+    };
+    Adapter::open(&port, baud).map_err(|error| {
+        let failure = Failure::driver(&error, privacy);
+        let kind = match error {
+            obdkit_stn::Error::Io(_) => Kind::Port,
+            _ => failure.kind,
+        };
+        Failure::new(
+            kind,
+            format!("{}: {}", privacy.port(&port), failure.message),
+        )
+    })
+}
+
+/// Why no serial device was chosen, in words.
+fn no_port(error: PortError, privacy: &Privacy) -> Failure {
+    Failure::new(
+        Kind::Port,
+        match error {
+            PortError::Unreadable(why) => format!("cannot list the serial devices: {why}"),
+            PortError::None => {
+                "no cu.usbserial-* device found; plug the adapter in or pass --port".into()
+            }
+            PortError::Several(found) => format!(
+                "several serial devices found, pass --port: {}",
+                found
+                    .iter()
+                    .map(|path| privacy.port(path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+    )
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::read_file;
+    use std::path::Path;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("obdkit-cli-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_regular_file_within_the_limit_is_read() {
+        let path = temp("read-file");
+        std::fs::write(&path, "0123456789").unwrap();
+        assert_eq!(read_file(&path, 10).as_deref(), Ok("0123456789"));
+        let too_long = read_file(&path, 9).unwrap_err();
+        assert!(too_long.contains("10 bytes long"), "{too_long}");
+        assert!(too_long.contains("more than 9 bytes"), "{too_long}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_file(&path, 10).is_err());
+    }
+
+    #[test]
+    fn what_is_not_a_regular_file_is_refused_without_being_opened() {
+        // A device that never ends, one that is always empty, and a directory. None of
+        // them is a serial device: the check is the same and is made before opening.
+        for path in ["/dev/zero", "/dev/null", "/dev"] {
+            assert_eq!(
+                read_file(Path::new(path), 1024).unwrap_err(),
+                "not a regular file",
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_device_is_refused_like_the_device() {
+        let link = temp("link-to-zero");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert_eq!(read_file(&link, 1024).unwrap_err(), "not a regular file");
+        std::fs::remove_file(&link).unwrap();
+    }
+}

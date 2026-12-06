@@ -220,7 +220,7 @@ later.
 
 | Field | Meaning |
 | ----- | ------- |
-| `offset` | Bits to skip, counted from the first data byte after the response service byte and the repeated identifier. Bit 0 is the most significant bit of that byte. |
+| `offset` | Bits to skip, counted from the first data byte after the response service byte and the repeated identifier. Bit 0 is the most significant bit of that byte. For service 09 that first byte is the count of data items, so the count is bits 0 to 7 and the first item starts at bit 8. |
 | `length` | Number of bits, 1 to 64. |
 | `signed` | Whether the bits are a two's complement number. Default `false`. |
 | `byte_order` | `"big"` (default) or `"little"`. A little-endian field must start on a byte and be whole bytes long. |
@@ -387,10 +387,10 @@ Nothing in this crate has been checked against a vehicle or a real control unit.
 - No imported value has been compared with what a vehicle reports. Whether OBDb's
   definitions are right for a given vehicle is exactly what `verification` records, and
   everything imported starts as `unverified`.
-- Definitions are not connected to the driver: nothing builds a driver request from a
-  value or feeds the driver's answers to `decode`. The importer drops `freq`, `tmo` and
-  `fcm1`, which say how often to ask, how long to wait and whether a long answer needs
-  flow control.
+- This crate does not send anything. `obdkit-cli` builds driver requests from values and
+  decodes the answers (`docs/cli.md`, "Values from a definitions file"); that has run
+  against a scripted adapter only. The importer drops `freq`, `tmo` and `fcm1`, which say
+  how often to ask, how long to wait and whether a long answer needs flow control.
 
 ## Tests
 
