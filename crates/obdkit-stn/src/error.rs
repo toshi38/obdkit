@@ -26,9 +26,11 @@ pub enum Fault {
     RxError,
     /// `FB ERROR`: the transmitter state did not match what the receiver saw.
     FeedbackError,
-    /// `FC RX TIMEOUT`: no flow control frame arrived for a multi-frame transmission.
+    /// `FC RX TIMEOUT`: the control unit sent no flow control frame in time while the
+    /// adapter was transmitting a request longer than one frame.
     FlowControlTimeout,
-    /// `OUT OF MEMORY`.
+    /// `OUT OF MEMORY`: the adapter has no memory for the operation, for example for the
+    /// message it was asked to send.
     OutOfMemory,
     /// `STOPPED`: a character sent to the adapter interrupted the command.
     Stopped,
@@ -118,6 +120,15 @@ pub enum Error {
     RequestRefused(String),
     /// The frames received do not form valid ISO 15765-2 messages.
     Reassembly(String),
+    /// A control unit answered the first frame of a long request with a flow control frame
+    /// whose status is "overflow": it has no room for a request of that length, and the
+    /// request was not delivered. The text names the control unit and the frame.
+    FlowControlOverflow(String),
+    /// The adapter said `NO DATA` after a request longer than one frame. Unlike after a
+    /// single frame this is not "nothing answered": the control unit may have refused or
+    /// held back the request without the adapter printing its flow control frame, so the
+    /// request may not have been delivered, or it took the request and did not answer.
+    LongRequestUnanswered(String),
     /// The adapter restarted, losing its configuration. Nothing more is sent until
     /// `Adapter::reinitialise` succeeds.
     AdapterReset,
@@ -135,6 +146,14 @@ impl fmt::Display for Error {
             }
             Error::RequestRefused(why) => write!(f, "request refused: {why}"),
             Error::Reassembly(why) => write!(f, "bad response framing: {why}"),
+            Error::FlowControlOverflow(which) => {
+                write!(f, "the control unit has no room for the request: {which}")
+            }
+            Error::LongRequestUnanswered(why) => write!(
+                f,
+                "no answer to a request longer than one frame, which may not have been \
+                 delivered: {why}"
+            ),
             Error::AdapterReset => {
                 f.write_str("the adapter restarted and must be initialised again")
             }
@@ -228,5 +247,11 @@ mod tests {
         let io = Error::from(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
         assert!(io.to_string().contains("unplugged") && io.source().is_some());
         assert!(Error::AdapterReset.to_string().contains("restarted"));
+        let overflow = Error::FlowControlOverflow("from 7E8: `32 00 00`".into());
+        assert!(overflow.to_string().contains("no room") && overflow.to_string().contains("7E8"));
+        let unanswered = Error::LongRequestUnanswered("`STPX` was answered `NO DATA`".into());
+        assert!(unanswered
+            .to_string()
+            .contains("may not have been delivered"));
     }
 }

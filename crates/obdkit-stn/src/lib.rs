@@ -6,19 +6,46 @@
 //! nothing else, and the only targets it accepts are diagnostic identifiers: 11-bit ones
 //! from 700 to 7FF, and 29-bit ones in ISO 15765-4 normal fixed addressing with the tester
 //! at address F1 (`18DA tt F1` answered on `18DA F1 tt`, and the functional `18DB33F1`). A
-//! target is only used on a protocol with identifiers of the same length.
+//! target is only used on a protocol with identifiers of the same length. A request fits one
+//! frame (up to 7 bytes), except UDS read data by identifier with 4 to 32 identifiers, which
+//! the adapter segments and which goes to one control unit only.
 //!
 //! Inside:
 //!
 //! - `link`: a byte pipe to the adapter, a serial port in real use. Private.
-//! - `channel`: one command in, one reply out, ending at the adapter's `>` prompt. Private.
+//! - `channel`: one command in, one reply out, ending at the adapter's `>` prompt. It
+//!   writes every line, and gives each the ending described below. Private.
 //! - [`adapter`]: typed operations and per-target setup.
 //! - [`isotp`]: reassembly of ISO 15765-2 frames into messages. The adapter sends the flow
-//!   control frames; the host only puts the frames back together.
+//!   control frames and segments long requests; the host only puts the frames back
+//!   together.
 //! - [`request`]: the read-only request type.
+//! - [`recording`]: recordings of the bytes exchanged with an adapter. Opening an adapter
+//!   can make one, the scrubber makes it fit to publish, and tests in this crate replay it.
 //!
 //! The link and the channel are private so that code using this crate has no way to send
 //! the adapter bytes or commands of its own.
+//!
+//! # What a restarted adapter can transmit
+//!
+//! An adapter that restarts on its own is back on its defaults, where it sends any line of
+//! hex digits as a request on the functional address, and it can start reading in the
+//! middle of a line. Initialisation therefore turns the adapter's batched commands on, and
+//! from then on every line written ends with `|ATSS`: a separator that a restarted adapter
+//! refuses, and a command that does nothing. A request is never a line of hex digits: it
+//! is `STPX` with the identifier it goes to. So a restarted adapter that receives a line
+//! the driver wrote, whole or from any character on, transmits nothing, and the reply to
+//! every line has to end with the `OK` of `ATSS`, which only an adapter that has not
+//! restarted prints.
+//!
+//! Two things are outside this. Three lines are written without the ending in every
+//! initialisation, before batched commands are on: `ATI` (several times, if the adapter
+//! is slow to identify itself or the channel resynchronises), `ATWS` and `STBC 1` (once
+//! each). Two ends of `STBC 1` (`BC 1`, `C 1`) are hex digits: a restart at exactly that
+//! point sends one frame of one byte, or starts a protocol search if the adapter has no
+//! protocol stored. And nothing covers characters lost from the middle of a line. `docs/driver.md` ("What it
+//! will and will not send", "Line tails and the terminator") has the details and says
+//! what has run on a real adapter.
 
 pub mod adapter;
 mod api_guarantees;
@@ -26,6 +53,8 @@ mod channel;
 pub mod error;
 pub mod isotp;
 mod link;
+mod powersave;
+pub mod recording;
 pub mod request;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};

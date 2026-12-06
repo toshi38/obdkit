@@ -48,10 +48,10 @@ The services it uses: OBD 01, 02, 03, 07, 09 and 0A; UDS 19 and 22; KWP2000 1A a
 Within service 19 it sends sub-functions 01, 02, 03, 04, 06 and 0A, all of which read, and
 never sets the bit that asks a control unit to suppress its answer.
 
-Every request it builds is 6 bytes or fewer, inside the driver's limit of 7. Each call
-sends one identifier per request. Reading several identifiers at once would need a request
-that can outgrow one frame and, for UDS, an answer that can only be taken apart by someone
-who knows the length of each record.
+Every request it builds is 6 bytes or fewer. The driver's limit is 7 bytes, except UDS 22
+with 4 to 32 identifiers to one control unit. This layer still sends one identifier per
+request: reading several at once needs, for UDS, an answer that can only be taken apart by
+someone who knows the length of each record (#39).
 
 ## From messages to answers
 
@@ -556,13 +556,11 @@ are:
   `18DAF1F1` on `18DAF1F1`, all identifiers that `CanTarget::physical` refuses as a target.
 - **Flow control during identifier reads.** A record longer than one frame draws a flow
   control frame on the unit's request identifier, which is the probe's own.
-- **An undetected adapter restart.** If the adapter restarts and the driver has not seen
-  it by the time the next request is written, that one request goes out on the
-  adapter's defaults: broadcast on `7DF` (or `18DB33F1`), with flow control on `7E0` to
-  `7E7` (or `18DA tt F1`) if a unit starts a long answer. The reply reveals the restart
-  and the run stops with `StopKind::AdapterReset`. The request is still one of the
-  plan's reads, but it reaches every unit that speaks OBD. Discovery sends more requests
-  in a row than any other part of this crate, so it is the most exposed to this case.
+An adapter that restarts without the driver having seen it adds no frame to these. Every
+line the driver writes ends in a way that a restarted adapter refuses, so the next
+request is not transmitted at all, and the run stops with `StopKind::AdapterReset`.
+`docs/driver.md` ("Line tails and the terminator") says what this rests on and what it
+does not cover: characters lost from the middle of a line.
 
 The printed plan ends with these frames for the plan at hand. Whether the adapter
 behaves as described is taken from the OBDLink manual and has not been checked on a bus

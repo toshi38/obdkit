@@ -4,7 +4,9 @@
 //! own line: the identifier (three hex digits for an 11-bit one, eight for a 29-bit one),
 //! one digit giving the frame's data length code, then the data bytes including the
 //! protocol control information. The adapter itself answers a first frame with a flow
-//! control frame, so the host only has to put the frames back together.
+//! control frame, so the host only has to put the frames back together. A request longer
+//! than one frame is also segmented by the adapter, which acts on the control unit's flow
+//! control frames. If it prints them, they stand at the start of the reply.
 
 use crate::error::{Error, Result};
 use std::fmt;
@@ -143,9 +145,10 @@ struct Partial {
 ///
 /// Frames from different senders may be interleaved. Any frame that breaks the protocol, and
 /// any message still incomplete at the end, is an error: a partial message is never returned.
-/// So is a flow control frame: it answers the first frame of a long request, and requests
-/// here are single frames. No frame is passed over, so frames never reassemble to an empty
-/// list.
+/// So is a flow control frame, wherever it stands: the only ones that belong in a reply are
+/// those at its start that answer a long request, and the adapter checks and takes those
+/// off before it calls this. No frame is passed over, so frames never reassemble to an
+/// empty list.
 pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     let mut partials: Vec<Partial> = Vec::new();
@@ -230,12 +233,12 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
                     });
                 }
             }
-            // A flow control frame answers a first frame, and none is ever sent from here.
+            // A flow control frame answers a first frame. Those that answer a long request
+            // come before anything else and are not given to this function.
             0x3 => {
-                let bytes: Vec<String> = frame.data.iter().map(|b| format!("{b:02X}")).collect();
                 return Err(bad(format!(
-                    "flow control frame `{}` where no long request was sent",
-                    bytes.join(" ")
+                    "flow control frame `{}` that does not answer the start of a long request",
+                    hex(&frame.data)
                 )));
             }
             other => return Err(bad(format!("unknown frame type {other:X}"))),
@@ -251,6 +254,79 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
         )));
     }
     Ok(messages)
+}
+
+/// How many frames at the start of `frames` are flow control frames from a control unit
+/// that is receiving a long request.
+///
+/// A control unit answers the first frame of a long request with a flow control frame,
+/// and again after each block of consecutive frames if it asked for blocks. The adapter
+/// acts on them. Whether it also prints them is not in its manual, so a reply to a long
+/// request may begin with them. This function is for such a reply only: after a
+/// single-frame request no flow control frame is expected and [`reassemble`] refuses it.
+///
+/// Only frames before the first frame of any other kind are counted. Each must carry its
+/// three bytes and a status of "continue" (0) or "wait" (1). The status "overflow" (2)
+/// means the control unit did not take the request, which is
+/// [`Error::FlowControlOverflow`]. Anything else is [`Error::Reassembly`], and so is a run
+/// that ends in "wait": the control unit never let the rest of the request go, so the
+/// request was not sent in full. A flow control frame further on is left where it is, for
+/// [`reassemble`] to refuse.
+pub(crate) fn leading_flow_control(frames: &[CanFrame]) -> Result<usize> {
+    let mut count = 0;
+    let mut waiting = None;
+    for frame in frames {
+        let Some(&pci) = frame.data.first() else {
+            break;
+        };
+        if pci >> 4 != 0x3 {
+            break;
+        }
+        let sender = frame.bits.format_id(frame.id);
+        if frame.data.len() < 3 {
+            return Err(Error::Reassembly(format!(
+                "from {sender}: flow control frame `{}` with {} bytes where 3 are needed",
+                hex(&frame.data),
+                frame.data.len()
+            )));
+        }
+        match pci & 0x0F {
+            0 => {
+                count += 1;
+                waiting = None;
+            }
+            1 => {
+                count += 1;
+                waiting = Some(frame);
+            }
+            2 => {
+                return Err(Error::FlowControlOverflow(format!(
+                    "from {sender}: flow control frame `{}`",
+                    hex(&frame.data)
+                )))
+            }
+            status => {
+                return Err(Error::Reassembly(format!(
+                    "from {sender}: flow control frame `{}` with the unknown status {status:X}",
+                    hex(&frame.data)
+                )))
+            }
+        }
+    }
+    if let Some(frame) = waiting {
+        return Err(Error::Reassembly(format!(
+            "from {}: the last flow control frame `{}` says wait, so the request was not \
+             sent in full",
+            frame.bits.format_id(frame.id),
+            hex(&frame.data)
+        )));
+    }
+    Ok(count)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let bytes: Vec<String> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+    bytes.join(" ")
 }
 
 #[cfg(test)]
@@ -743,6 +819,135 @@ mod tests {
         }
         // The error carries the frame.
         assert!(error_text(&[flow_control]).contains("from 7E8: flow control frame `30 00 00`"));
+    }
+
+    #[test]
+    fn flow_control_frames_at_the_start_of_a_reply_to_a_long_request_are_counted() {
+        let go = frame(0x7E8, &[0x30, 0x00, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55]);
+        let wait = frame(0x7E8, &[0x31, 0x00, 0x00]);
+        let blocks = frame(0x7E8, &[0x30, 0x02, 0x7F]);
+        let answer = frame(0x7E8, &[0x03, 0x62, 0xF1, 0x00]);
+        assert_eq!(leading_flow_control(&[]).unwrap(), 0);
+        assert_eq!(
+            leading_flow_control(std::slice::from_ref(&answer)).unwrap(),
+            0
+        );
+        assert_eq!(leading_flow_control(std::slice::from_ref(&go)).unwrap(), 1);
+        assert_eq!(
+            leading_flow_control(&[wait.clone(), wait, go.clone(), blocks, answer.clone()])
+                .unwrap(),
+            4
+        );
+        // One that comes after the answer began is not counted, and reassembly refuses it.
+        let late = [go.clone(), answer.clone(), go.clone()];
+        assert_eq!(leading_flow_control(&late).unwrap(), 1);
+        assert!(error_text(&late[1..]).contains("does not answer the start of a long request"));
+        // The same sender's identifier at the other length is counted like any other:
+        // which senders belong to the target is the caller's check.
+        let extended = frame(0x18DAF110, &[0x30, 0x00, 0x00]);
+        assert_eq!(leading_flow_control(&[extended, answer]).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_flow_control_frame_that_refuses_the_request_or_is_malformed_is_an_error() {
+        let answer = frame(0x7E8, &[0x03, 0x62, 0xF1, 0x00]);
+        match leading_flow_control(&[frame(0x7E8, &[0x32, 0x00, 0x00]), answer.clone()]) {
+            Err(Error::FlowControlOverflow(which)) => {
+                assert_eq!(which, "from 7E8: flow control frame `32 00 00`")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A run that ends in "wait" never let the request go in full, with or without
+        // frames after it.
+        let wait = frame(0x7E8, &[0x31, 0x00, 0x00]);
+        let go = frame(0x7E8, &[0x30, 0x00, 0x00]);
+        for frames in [
+            vec![wait.clone()],
+            vec![wait.clone(), answer.clone()],
+            vec![go.clone(), wait.clone(), answer.clone()],
+            vec![wait.clone(), go.clone(), wait.clone()],
+        ] {
+            match leading_flow_control(&frames) {
+                Err(Error::Reassembly(text)) => assert_eq!(
+                    text,
+                    "from 7E8: the last flow control frame `31 00 00` says wait, so the \
+                     request was not sent in full"
+                ),
+                other => panic!("{frames:?}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            leading_flow_control(&[wait, go, answer.clone()]).unwrap(),
+            2
+        );
+        // An overflow after a wait is still an overflow.
+        assert!(matches!(
+            leading_flow_control(&[
+                frame(0x7E8, &[0x31, 0x00, 0x00]),
+                frame(0x7E8, &[0x32, 0x00, 0x00])
+            ]),
+            Err(Error::FlowControlOverflow(_))
+        ));
+        for status in 3..=0xFu8 {
+            match leading_flow_control(&[frame(0x7E8, &[0x30 | status, 0x00, 0x00])]) {
+                Err(Error::Reassembly(text)) => {
+                    assert!(text.contains("unknown status"), "{text}")
+                }
+                other => panic!("status {status:X}: {other:?}"),
+            }
+        }
+        for short in [&[0x30][..], &[0x30, 0x00], &[0x31], &[0x32, 0x00]] {
+            match leading_flow_control(&[frame(0x7E8, short)]) {
+                Err(Error::Reassembly(text)) => {
+                    assert!(text.contains("where 3 are needed"), "{text}")
+                }
+                other => panic!("{short:02X?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_count_never_passes_a_frame_that_does_not_let_the_request_go() {
+        // Every run of up to three frames from these first bytes and lengths.
+        let mut alphabet = Vec::new();
+        for first in [0x30u8, 0x31, 0x32, 0x33, 0x3F, 0x01, 0x10, 0x21] {
+            for length in [1usize, 2, 3, 8] {
+                let mut data = vec![first];
+                data.resize(length, 0x01);
+                alphabet.push(frame(0x7E8, &data));
+            }
+        }
+        let mut runs: Vec<Vec<CanFrame>> = vec![Vec::new()];
+        for _ in 0..3 {
+            let longer: Vec<Vec<CanFrame>> = runs
+                .iter()
+                .filter(|run| run.len() == runs.last().unwrap().len())
+                .flat_map(|run| {
+                    alphabet.iter().map(move |next| {
+                        let mut run = run.clone();
+                        run.push(next.clone());
+                        run
+                    })
+                })
+                .collect();
+            runs.extend(longer);
+        }
+        assert_eq!(runs.len(), 1 + 32 + 32 * 32 + 32 * 32 * 32);
+        for frames in &runs {
+            let Ok(count) = leading_flow_control(frames) else {
+                continue;
+            };
+            for passed in &frames[..count] {
+                assert!(matches!(passed.data[0], 0x30 | 0x31), "{frames:?}");
+                assert!(passed.data.len() >= 3, "{frames:?}");
+            }
+            if count > 0 {
+                assert_eq!(frames[count - 1].data[0], 0x30, "{frames:?}");
+            }
+            if let Some(next) = frames.get(count) {
+                assert_ne!(next.data[0] >> 4, 0x3, "{frames:?}");
+            }
+        }
     }
 
     #[test]

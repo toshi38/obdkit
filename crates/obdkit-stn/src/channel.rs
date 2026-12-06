@@ -1,7 +1,7 @@
 //! One command in, one reply out.
 //!
 //! The adapter reads a line ending in a carriage return, prints its reply, and ends with a
-//! `>` prompt. Three properties of the command line shape this module:
+//! `>` prompt. Four properties of the command line shape this module:
 //!
 //! - An empty line makes the adapter repeat its previous command, so an empty command is
 //!   never sent.
@@ -9,27 +9,78 @@
 //!   adapter may still be busy, so the next command is preceded by a resynchronisation.
 //! - The adapter can restart on its own (a supply voltage dip, a wake from sleep) and comes
 //!   back with its default settings. A command sent after that would run on those defaults.
+//! - An adapter that is restarting can start reading in the middle of a line, and runs
+//!   what is left of the line as a command of its own. On its defaults it transmits any
+//!   line of hex digits as a request on the functional address.
 //!
-//! Restarts are caught three ways. Once initialisation has turned echo off, every byte
+//! # The shape of a line
+//!
+//! Every line is written by `Channel::write_line`, and nowhere else. Initialisation
+//! turns the adapter's batched commands on (`STBC 1`), which lets one line hold several
+//! commands separated by `|`, and tells the channel so. From then on a line is one
+//! command, `|`, and the command `ATSS`, which the manual documents as doing nothing and
+//! answering `OK`. The channel adds that ending itself and refuses to write a line
+//! without it. What follows from it:
+//!
+//! - No suffix of a line is a line of hex digits, with or without the spaces the adapter
+//!   ignores: every suffix ends in `S`.
+//! - A suffix that includes the `|` is refused by a restarted adapter, on which batched
+//!   commands are off again. That covers the whole line too.
+//! - The suffixes left are `ATSS`, `TSS`, `SS`, `S` and the carriage return alone. Only
+//!   `ATSS` is a command, and it does nothing.
+//!
+//! So a restarted adapter that reads a line, or the end of one, transmits nothing. This
+//! holds for what the adapter receives without losing characters from its middle: a line
+//! that lost its `|ATSS` and kept hex digits before it is outside what a line's shape can
+//! prevent.
+//!
+//! Before batching is on, the lines written are `ATI`, `ATWS` and `STBC 1` (after the
+//! space that starts a resynchronisation), and no others. Their suffixes are listed in
+//! `docs/driver.md`: two suffixes of `STBC 1` are hex digits.
+//!
+//! # The reply to a line
+//!
+//! The adapter answers each command of a batch in turn, with `|` between the answers:
+//! `12.6V\r\r|OK\r\r>`. The second answer is the `OK` of `ATSS`, and only an adapter with
+//! batching on prints it, which means one that has not restarted since initialisation. A
+//! reply without it is accepted in one case only: a single answer that holds one of the
+//! adapter's error messages, since the adapter ends a batch at an error. Anything else is
+//! an error here, and the next command is preceded by a resynchronisation.
+//!
+//! # Restarts
+//!
+//! Restarts are caught four ways. Once initialisation has turned echo off, every byte
 //! received passes through one scanner that looks for the restart banner, wherever it
 //! falls: between commands, inside a reply, after a prompt, or split across reads. (The
 //! scanner is off only while the driver asks the adapter to identify itself, whose answer
 //! looks like a banner.) Any input at all arriving between commands is treated as a sign
-//! that something is off and forces a resynchronisation before the next command. And a
-//! reply that begins with an echo of the command proves the settings were lost. After a restart is seen, nothing is sent until the channel
-//! is told that a fresh initialisation is starting.
+//! that something is off and forces a resynchronisation before the next command. A reply
+//! that begins with an echo of the line, or of the end of the line, proves the settings
+//! were lost. And the `OK` of the terminator is missing from whatever a restarted adapter
+//! answers. After a restart is seen, nothing is sent until the channel is told that a
+//! fresh initialisation is starting.
 //!
 //! This module is private to the crate. Everything sent to the adapter is composed by the
 //! `adapter` module.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Fault, Result};
 use crate::link::Link;
 use std::time::Duration;
 
 /// Longest reply accepted, to bound memory if something other than an adapter is talking.
 pub(crate) const MAX_REPLY_BYTES: usize = 1 << 20;
-/// Longest command line the driver will send.
+/// Longest command the driver will send.
 pub(crate) const MAX_COMMAND_BYTES: usize = 512;
+/// The command that turns the adapter's batched commands on.
+pub(crate) const BATCHING_ON: &str = "STBC 1";
+/// What separates the commands of a batch, and their answers.
+const SEPARATOR: char = '|';
+/// The command that ends every line once batching is on. The manual: "implemented as a
+/// no-op", "returns 'OK' for backwards compatibility but has no effect on the device
+/// behavior".
+const NO_OPERATION: &str = "ATSS";
+/// The only lines written while batching is off.
+const UNSHAPED_LINES: [&str; 3] = ["ATI", "ATWS", BATCHING_ON];
 /// How long the line must stay silent after an interrupt, or after unprompted input.
 const QUIET: Duration = Duration::from_millis(200);
 /// Longest wait for unprompted input to stop.
@@ -63,10 +114,42 @@ impl From<Duration> for Patience {
     }
 }
 
+/// What the adapter printed in answer to one line, up to the prompt.
+struct Reply {
+    /// The lines of each answer. A line written without the terminator has one answer.
+    answers: Vec<Vec<String>>,
+    /// Whether a `|` stood anywhere but at the start of a line, where the adapter puts
+    /// the one that separates two answers.
+    stray_separator: bool,
+}
+
+impl Reply {
+    /// Whether the reply is one answer followed by the `OK` of the terminator.
+    fn is_terminated(&self) -> bool {
+        !self.stray_separator && self.answers.len() == 2 && self.answers[1] == ["OK"]
+    }
+
+    /// Whether the reply is a single answer in which the adapter reports an error. The
+    /// adapter ends a batch there, so no `OK` follows.
+    fn ended_at_an_error(&self) -> bool {
+        !self.stray_separator
+            && self.answers.len() == 1
+            && self.answers[0].iter().any(|line| ends_a_batch(line))
+    }
+
+    fn describe(&self) -> String {
+        let answers: Vec<String> = self.answers.iter().map(|lines| lines.join(" | ")).collect();
+        answers.join(" || ")
+    }
+}
+
 /// The command/reply channel to an adapter.
 pub(crate) struct Channel {
     link: Box<dyn Link>,
     in_sync: bool,
+    /// Whether initialisation has turned the adapter's batched commands on. Every line
+    /// written while this is set ends with the terminator.
+    shaped: bool,
     /// Whether the driver has turned the adapter's echo off.
     echo_off: bool,
     /// Whether received bytes are being checked for a restart banner.
@@ -86,6 +169,7 @@ impl Channel {
         Self {
             link,
             in_sync: false,
+            shaped: false,
             echo_off: false,
             watching: false,
             restart_seen: false,
@@ -97,13 +181,22 @@ impl Channel {
     }
 
     /// Starts an initialisation: forgets any restart seen, stops watching for banners (the
-    /// initialisation prints one itself) and brings the adapter to an idle prompt.
+    /// initialisation prints one itself), takes batching and echo to be in an unknown
+    /// state and brings the adapter to an idle prompt.
     pub(crate) fn begin_initialisation(&mut self) -> Result<()> {
+        self.shaped = false;
         self.echo_off = false;
         self.watching = false;
         self.restart_seen = false;
         self.tail.clear();
         self.resync()
+    }
+
+    /// Records that the adapter has answered `OK` to [`BATCHING_ON`]. Every line from now
+    /// on is written with the terminator, and its reply has to end with the terminator's
+    /// `OK`, so the first line written after this proves that batching really is on.
+    pub(crate) fn batching_is_on(&mut self) {
+        self.shaped = true;
     }
 
     /// Records that the adapter's echo is now off, and starts watching for restarts.
@@ -113,14 +206,17 @@ impl Channel {
         self.tail.clear();
     }
 
-    /// Sends one command and returns the reply lines, without the prompt and without the
-    /// echo that an adapter with echo on prints.
+    /// Sends one command and returns the lines of its answer, without the prompt, without
+    /// the echo that an adapter with echo on prints, and without the `OK` of the
+    /// terminator, which has to be there.
     ///
     /// Fault messages are returned as lines like any other; callers decide what they mean.
-    /// Returns `Error::AdapterReset` if the adapter has restarted. When the restart is
-    /// noticed before the command is written, the command is not sent.
+    /// A reply that ends without the terminator's `OK` is returned only if one of its
+    /// lines is such a message. Returns `Error::AdapterReset` if the adapter has
+    /// restarted. When the restart is noticed before the command is written, the command
+    /// is not sent.
     pub(crate) fn command(&mut self, command: &str, timeout: Duration) -> Result<Vec<String>> {
-        validate(command)?;
+        self.check(command)?;
         self.prepare()?;
         self.send(command, timeout.into())
     }
@@ -134,7 +230,7 @@ impl Channel {
         command: &str,
         patience: impl Into<Patience>,
     ) -> Result<Vec<String>> {
-        validate(command)?;
+        self.check(command)?;
         if self.prepare()? {
             return Err(Error::UnexpectedReply {
                 command: command.into(),
@@ -142,6 +238,22 @@ impl Channel {
             });
         }
         self.send(command, patience.into())
+    }
+
+    /// Refuses a command that could not be written as a line, before anything is done
+    /// for it.
+    fn check(&self, command: &str) -> Result<()> {
+        validate(command)?;
+        check_shape(&self.line_for(command), self.shaped)
+    }
+
+    /// The line that `command` is written as: with the terminator once batching is on.
+    fn line_for(&self, command: &str) -> String {
+        if self.shaped {
+            format!("{command}{SEPARATOR}{NO_OPERATION}")
+        } else {
+            command.to_owned()
+        }
     }
 
     /// Makes sure the adapter is at an idle prompt, resynchronising if a command timed out
@@ -177,11 +289,22 @@ impl Channel {
     }
 
     fn send(&mut self, command: &str, patience: Patience) -> Result<Vec<String>> {
+        // Until the reply has been accepted, the next command resynchronises first.
         self.in_sync = false;
-        let lines = self.exchange(command, patience)?;
+        let mut reply = self.exchange(command, patience)?;
+        if self.shaped && !reply.is_terminated() && !reply.ended_at_an_error() {
+            return Err(Error::UnexpectedReply {
+                command: command.into(),
+                reply: format!(
+                    "`{}`, which does not end with the `OK` of `{NO_OPERATION}`: the line did \
+                     not run as a batch, or this is not its reply",
+                    reply.describe()
+                ),
+            });
+        }
         // Anything that came after the prompt was not asked for: resynchronise next time.
         self.in_sync = !self.trailing_input;
-        Ok(lines)
+        Ok(reply.answers.swap_remove(0))
     }
 
     /// Brings the adapter to an idle prompt, whatever it was doing, and checks that it
@@ -198,8 +321,7 @@ impl Channel {
             }
         }
         self.check_restart()?;
-        // A space interrupts a running command and is ignored at the start of an idle line.
-        self.link.write_all(b" ")?;
+        self.interrupt()?;
         let quiet_until = self.link.now() + QUIET;
         while self.link.now() < quiet_until {
             if self.pull(READ_SLICE)?.contains(&b'>') {
@@ -223,52 +345,79 @@ impl Channel {
     /// Asks the adapter to identify itself. A late reply to an earlier command can arrive
     /// first, so after a wrong answer the line is left to go quiet before asking again.
     ///
-    /// With echo off, one good answer is not enough: the banner of an adapter that has just
-    /// restarted looks exactly like it. The question is asked again, and a restarted
-    /// adapter gives itself away by echoing it. This narrows the window without closing
-    /// it: a restart between the two questions can still pass. What keeps a request off
-    /// the bus in that case is that no request is ever the first command after a
-    /// resynchronisation, and the command that is first comes back echoed.
+    /// With batching on, the question is a line like any other, and its answer counts
+    /// only with the `OK` of the terminator after it. The banner of an adapter that has
+    /// just restarted reads the same as the answer, but has no such `OK`, and a restarted
+    /// adapter asked the question echoes it and answers `?`.
     fn identify(&mut self) -> Result<()> {
-        let mut last = Vec::new();
+        let mut last = String::new();
         for _ in 0..IDENTIFY_ATTEMPTS {
-            last = self.exchange("ATI", IDENTIFY_TIMEOUT.into())?;
-            if is_identity(&last) && !self.trailing_input {
-                if !self.echo_off {
-                    return Ok(());
-                }
-                last = self.exchange("ATI", IDENTIFY_TIMEOUT.into())?;
-                if is_identity(&last) && !self.trailing_input {
-                    return Ok(());
-                }
+            let reply = self.exchange("ATI", IDENTIFY_TIMEOUT.into())?;
+            let whole = if self.shaped {
+                reply.is_terminated()
+            } else {
+                reply.answers.len() == 1
+            };
+            if whole && is_identity(&reply.answers[0]) && !self.trailing_input {
+                return Ok(());
             }
+            last = reply.describe();
             self.wait_for_quiet()?;
         }
         Err(Error::UnexpectedReply {
             command: "ATI".into(),
-            reply: last.join(" | "),
+            reply: last,
         })
     }
 
-    /// Writes a command and reads its reply.
-    fn exchange(&mut self, command: &str, patience: Patience) -> Result<Vec<String>> {
-        let mut line = Vec::with_capacity(command.len() + 1);
-        line.extend_from_slice(command.as_bytes());
-        line.push(b'\r');
-        self.link.write_all(&line)?;
+    /// Writes a command as a line and reads its reply.
+    fn exchange(&mut self, command: &str, patience: Patience) -> Result<Reply> {
+        let line = self.line_for(command);
+        self.write_line(&line)?;
         let raw = self.read_to_prompt(command, patience);
         self.check_restart()?;
-        let mut lines = reply_lines(&raw?);
-        self.last_echoed = lines.first().map(String::as_str) == Some(command.trim());
-        if self.last_echoed {
-            if self.echo_off {
-                // Echo was off. It is back, so the adapter has lost its settings.
-                self.restart_seen = true;
-                return Err(Error::AdapterReset);
-            }
-            lines.remove(0);
+        let text = printable(&raw?);
+        let mut body = text.trim_start_matches(['\r', '\n', ' ']);
+        let first = body.split(['\r', '\n']).next().unwrap_or("").trim_end();
+        self.last_echoed = first == line;
+        // Echo was off. An adapter that echoes the line, or the end of it that it read
+        // while restarting, has lost its settings. No answer of the adapter's own ends in
+        // the last characters of a line.
+        if self.echo_off && !first.is_empty() && line.ends_with(first) {
+            self.restart_seen = true;
+            return Err(Error::AdapterReset);
         }
-        Ok(lines)
+        if self.last_echoed {
+            body = &body[first.len()..];
+        }
+        Ok(if self.shaped {
+            answers(body)
+        } else {
+            Reply {
+                answers: vec![reply_lines(body)],
+                stray_separator: false,
+            }
+        })
+    }
+
+    /// Writes one line and its carriage return. Every line the driver sends is written
+    /// here, and is refused here unless it has the shape described at the top of this
+    /// module: with batching on, one command and the terminator; before that, one of the
+    /// three lines an initialisation starts with.
+    fn write_line(&mut self, line: &str) -> Result<()> {
+        check_shape(line, self.shaped)?;
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\r');
+        self.link.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Writes the one thing that is not a line: a single space, which interrupts a
+    /// running command and is ignored at the start of an idle line.
+    fn interrupt(&mut self) -> Result<()> {
+        self.link.write_all(b" ")?;
+        Ok(())
     }
 
     /// Reads input that arrived unprompted until the line has been silent for a while.
@@ -302,10 +451,13 @@ impl Channel {
         self.check_restart()
     }
 
+    /// Reads a reply up to its prompt. The adapter prints the prompt at the start of a
+    /// line, so a `>` anywhere else is part of a line: the PowerSave summary has one in
+    /// `VL WAKE: OFF, >13.20V FOR 1 s`.
     fn read_to_prompt(&mut self, command: &str, patience: Patience) -> Result<Vec<u8>> {
         let give_up = self.link.now() + patience.limit;
         let mut silent_since = self.link.now();
-        let mut reply = Vec::new();
+        let mut reply: Vec<u8> = Vec::new();
         self.trailing_input = false;
         loop {
             let now = self.link.now();
@@ -319,12 +471,18 @@ impl Channel {
             if !chunk.is_empty() {
                 silent_since = self.link.now();
             }
-            if let Some(prompt) = chunk.iter().position(|&byte| byte == b'>') {
-                reply.extend_from_slice(&chunk[..prompt]);
-                self.trailing_input = prompt + 1 < chunk.len();
-                return Ok(reply);
+            for (index, &byte) in chunk.iter().enumerate() {
+                let line_start = matches!(reply.last(), None | Some(b'\r' | b'\n'));
+                if byte == b'>' && line_start {
+                    self.trailing_input = index + 1 < chunk.len();
+                    return Ok(reply);
+                }
+                // NUL bytes carry nothing and are left out, so that one cannot hide the
+                // start of a line.
+                if byte != 0 {
+                    reply.push(byte);
+                }
             }
-            reply.extend_from_slice(&chunk);
             if reply.len() > MAX_REPLY_BYTES {
                 return Err(Error::UnexpectedReply {
                     command: command.into(),
@@ -368,7 +526,17 @@ fn is_identity(lines: &[String]) -> bool {
     lines.len() == 1 && lines[0].contains("ELM327")
 }
 
-/// Refuses anything that is not a single line of printable ASCII with a letter or digit in it.
+/// Whether the adapter ends a batch after printing `line`. The manual: "If any command in
+/// the batch produces an error message, other than NO DATA, batch execution will
+/// terminate immediately."
+fn ends_a_batch(line: &str) -> bool {
+    Fault::from_line(line)
+        .or_else(|| Fault::from_line_suffix(line))
+        .is_some_and(|fault| fault != Fault::NoData)
+}
+
+/// Refuses anything that is not a single command of printable ASCII with a letter or digit
+/// in it. The `|` that separates the commands of a batch is the channel's to write.
 fn validate(command: &str) -> Result<()> {
     if !command.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
         return Err(Error::InvalidCommand(
@@ -384,27 +552,74 @@ fn validate(command: &str) -> Result<()> {
     }
     if let Some(bad) = command
         .bytes()
-        .find(|byte| !(0x20..=0x7E).contains(byte) || *byte == b'>')
+        .find(|byte| !(0x20..=0x7E).contains(byte) || *byte == b'>' || *byte == SEPARATOR as u8)
     {
         return Err(Error::InvalidCommand(format!(
-            "contains byte 0x{bad:02X}; only printable ASCII without `>` is sent"
+            "contains byte 0x{bad:02X}; only printable ASCII without `>` and `{SEPARATOR}` is \
+             sent"
         )));
     }
     Ok(())
 }
 
-/// Splits a raw reply into lines, dropping NUL bytes and blank lines.
-fn reply_lines(raw: &[u8]) -> Vec<String> {
-    let text: String = raw
-        .iter()
+/// Refuses a line that may not be written in the state the adapter is in.
+///
+/// With batching on (`shaped`), a line is one command, the separator and the no-op, so
+/// that no end of it is a line of hex digits and the only end that is a command does
+/// nothing. With batching off, only the lines that an initialisation starts with are
+/// written.
+fn check_shape(line: &str, shaped: bool) -> Result<()> {
+    if !shaped {
+        return if UNSHAPED_LINES.contains(&line) {
+            Ok(())
+        } else {
+            Err(Error::InvalidCommand(format!(
+                "`{line}` is not one of the lines sent before batched commands are on"
+            )))
+        };
+    }
+    match line.split_once(SEPARATOR) {
+        Some((command, NO_OPERATION)) => validate(command),
+        _ => Err(Error::InvalidCommand(format!(
+            "`{line}` is not one command followed by `{SEPARATOR}{NO_OPERATION}`"
+        ))),
+    }
+}
+
+/// What was received as text: NUL bytes dropped, anything else that is not ASCII marked.
+fn printable(raw: &[u8]) -> String {
+    raw.iter()
         .filter(|&&byte| byte != 0)
         .map(|&byte| if byte.is_ascii() { byte as char } else { '?' })
-        .collect();
+        .collect()
+}
+
+/// Splits text into lines, dropping blank lines.
+fn reply_lines(text: &str) -> Vec<String> {
     text.split(['\r', '\n'])
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Splits the reply to a batch into the answers to its commands. The adapter ends each
+/// answer with an empty line and starts the next with the separator, as in
+/// `0.0V\r\r|OK\r\r`. A separator anywhere but at the start of a line is not one the
+/// adapter put between two answers.
+fn answers(body: &str) -> Reply {
+    let mut stray_separator = false;
+    let mut previous = '\r';
+    for character in body.chars() {
+        if character == SEPARATOR && !matches!(previous, '\r' | '\n') {
+            stray_separator = true;
+        }
+        previous = character;
+    }
+    Reply {
+        answers: body.split(SEPARATOR).map(reply_lines).collect(),
+        stray_separator,
+    }
 }
 
 #[cfg(test)]
@@ -414,25 +629,57 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    /// A channel that has been through the start of an initialisation: in step, echo off.
+    /// A request as the driver writes one, and the same as the simulated adapter knows
+    /// it: without spaces.
+    const REQUEST: &str = "STPX h:7E0, d:0100";
+    const REQUEST_KEY: &str = "STPXH:7E0,D:0100";
+    const OTHER_REQUEST: &str = "STPX h:7E0, d:22F190";
+
+    /// A channel that has been through the start of an initialisation: in step, batching
+    /// on, echo off.
     fn channel(sim: Sim) -> (SimLink, Channel) {
         let link = SimLink::new(sim);
         let mut channel = Channel::new(Box::new(link.clone()));
         channel.begin_initialisation().unwrap();
+        assert_eq!(channel.command(BATCHING_ON, SECOND).unwrap(), ["OK"]);
+        channel.batching_is_on();
         assert_eq!(channel.command("ATE0", SECOND).unwrap(), ["OK"]);
         channel.echo_is_off();
         link.0.borrow_mut().log.clear();
         (link, channel)
     }
 
+    /// The lines the adapter received, each without the terminator if it had one.
     fn log(link: &SimLink) -> Vec<String> {
+        let lines = link.0.borrow().log.clone();
+        lines
+            .iter()
+            .map(|line| line.strip_suffix("|ATSS").unwrap_or(line).to_owned())
+            .collect()
+    }
+
+    /// The lines the adapter received, exactly as written.
+    fn lines(link: &SimLink) -> Vec<String> {
         link.0.borrow().log.clone()
     }
 
     #[test]
     fn validate_refuses_empty_punctuation_control_and_prompt_characters() {
         for bad in [
-            "", "   ", ",", " , ", "ATI\r", "ATI\nATZ", "AT>", "AT\u{e9}", "AT\t", "AT\u{7f}",
+            "",
+            "   ",
+            ",",
+            " , ",
+            "ATI\r",
+            "ATI\nATZ",
+            "AT>",
+            "AT\u{e9}",
+            "AT\t",
+            "AT\u{7f}",
+            // The separator of a batch is the channel's to write.
+            "ATRV|ATSS",
+            "ATSH 7E0|0100",
+            "|",
         ] {
             assert!(
                 matches!(validate(bad), Err(Error::InvalidCommand(_))),
@@ -447,14 +694,337 @@ mod tests {
 
     #[test]
     fn reply_lines_drop_blank_lines_and_nul_bytes_and_mark_non_ascii() {
-        assert_eq!(reply_lines(b"ATE0\rOK\r\r"), ["ATE0", "OK"]);
-        assert_eq!(reply_lines(b"\r\rELM327 v1.4b\r\r"), ["ELM327 v1.4b"]);
+        let lines = |raw: &[u8]| reply_lines(&printable(raw));
+        assert_eq!(lines(b"ATE0\rOK\r\r"), ["ATE0", "OK"]);
+        assert_eq!(lines(b"\r\rELM327 v1.4b\r\r"), ["ELM327 v1.4b"]);
         assert_eq!(
-            reply_lines(b"\x007E8 06 41 00\r\n7E9 06 41 00\r\r"),
+            lines(b"\x007E8 06 41 00\r\n7E9 06 41 00\r\r"),
             ["7E8 06 41 00", "7E9 06 41 00"]
         );
-        assert_eq!(reply_lines(b"12.\xFF6V\r"), ["12.?6V"]);
-        assert!(reply_lines(b"\r\r").is_empty());
+        assert_eq!(lines(b"12.\xFF6V\r"), ["12.?6V"]);
+        assert!(lines(b"\r\r").is_empty());
+    }
+
+    #[test]
+    fn a_line_is_refused_unless_it_has_the_shape_for_the_state_the_adapter_is_in() {
+        let refused = |line: &str, shaped: bool| {
+            matches!(check_shape(line, shaped), Err(Error::InvalidCommand(_)))
+        };
+        // With batching on: one command, the separator and the no-op, and nothing else.
+        for good in [
+            "ATRV|ATSS",
+            "ATI|ATSS",
+            "ATSH 7E0|ATSS",
+            "STFFCA 7E8, 7FF|ATSS",
+            "STPX h:18DA10F1, d:22F190|ATSS",
+        ] {
+            assert!(check_shape(good, true).is_ok(), "{good}");
+            assert!(refused(good, false), "{good} with batching off");
+        }
+        for bad in [
+            "ATRV",
+            "ATI",
+            "ATWS",
+            "STBC 1",
+            "0100",
+            "22F190",
+            "STPX h:7E0, d:22F190",
+            "ATSH 7E0",
+            "ATRV|",
+            "ATRV|ATS",
+            "ATRV|ATSS ",
+            "ATRV|ATSS|",
+            "ATRV|ATI",
+            "ATRV|0100",
+            "ATRV|ATSS|0100",
+            "ATSH 7E0|0100|ATSS",
+            "ATSS|ATRV",
+            "|ATSS",
+            " |ATSS",
+            "ATSS",
+            "",
+        ] {
+            assert!(refused(bad, true), "{bad:?}");
+        }
+        // With batching off: the three lines of the start of an initialisation, exactly.
+        for good in UNSHAPED_LINES {
+            assert!(check_shape(good, false).is_ok(), "{good}");
+        }
+        assert_eq!(UNSHAPED_LINES, ["ATI", "ATWS", "STBC 1"]);
+        for bad in [
+            "ATE0", "ATRV", "STI", "0100", "ATZ", "STBC 0", "STBC1", " ATI", "ATI ", "",
+        ] {
+            assert!(refused(bad, false), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_for_a_line_without_the_terminator_once_batching_is_on() {
+        let (link, mut channel) = channel(Sim::new());
+        let before = written(&link);
+        for line in ["ATRV", "0100", "STPX h:7E0, d:0100", "ATWS", "STBC 1"] {
+            assert!(
+                matches!(channel.write_line(line), Err(Error::InvalidCommand(_))),
+                "{line}"
+            );
+        }
+        assert_eq!(written(&link), before);
+        // The terminator is added to every command on its way out, the identity question
+        // of a resynchronisation included.
+        channel.command("ATRV", SECOND).unwrap();
+        channel.command_if_idle(REQUEST, SECOND).unwrap();
+        link.0.borrow_mut().inject(b"noise\r\r>");
+        channel.command("STDI", SECOND).unwrap();
+        assert_eq!(
+            lines(&link),
+            [
+                "ATRV|ATSS",
+                "STPX h:7E0, d:0100|ATSS",
+                " ATI|ATSS",
+                "STDI|ATSS"
+            ]
+        );
+        let all = String::from_utf8(link.0.borrow().written[before..].to_vec()).unwrap();
+        assert_eq!(
+            all,
+            "ATRV|ATSS\rSTPX h:7E0, d:0100|ATSS\r ATI|ATSS\rSTDI|ATSS\r"
+        );
+    }
+
+    #[test]
+    fn before_batching_is_on_only_the_lines_of_an_initialisation_are_written() {
+        let link = SimLink::new(Sim::new());
+        let mut channel = Channel::new(Box::new(link.clone()));
+        channel.begin_initialisation().unwrap();
+        let before = written(&link);
+        for command in ["ATE0", "ATRV", "STI", "STPX h:7E0, d:0100", "0100"] {
+            assert!(
+                matches!(
+                    channel.command(command, SECOND),
+                    Err(Error::InvalidCommand(_))
+                ),
+                "{command}"
+            );
+        }
+        assert_eq!(written(&link), before);
+        assert_eq!(channel.command("ATWS", SECOND).unwrap(), ["ELM327 v1.4b"]);
+        assert_eq!(channel.command(BATCHING_ON, SECOND).unwrap(), ["OK"]);
+        // A new initialisation starts from an adapter in an unknown state again.
+        channel.batching_is_on();
+        channel.begin_initialisation().unwrap();
+        assert!(matches!(
+            channel.command("ATRV", SECOND),
+            Err(Error::InvalidCommand(_))
+        ));
+    }
+
+    /// The reply of a channel with batching on and echo off to `ATRV`, when the adapter
+    /// prints `reply` and nothing else.
+    fn replied(reply: &[u8]) -> (Result<Vec<String>>, SimLink, Channel) {
+        let mut sim = Sim::new();
+        sim.read_chunk = 512;
+        let (link, mut channel) = channel(sim);
+        link.0.borrow_mut().lose_next_command_and_print = Some(reply.to_vec());
+        let result = channel.command("ATRV", SECOND);
+        (result, link, channel)
+    }
+
+    #[test]
+    fn the_answers_of_a_batch_are_split_at_the_separator_the_adapter_prints() {
+        // The bytes a real adapter printed, with batching on and echo off.
+        for (reply, expected) in [
+            (&b"OK\r\r|OK\r\r>"[..], vec!["OK"]),
+            (b"STN2232 v5.13.1\r\r|OK\r\r>", vec!["STN2232 v5.13.1"]),
+            (b"0.0V\r\r|OK\r\r>", vec!["0.0V"]),
+            // The batch goes on after a bus error.
+            (b"CAN ERROR\r\r|OK\r\r>", vec!["CAN ERROR"]),
+            // And stops at an unknown command: no `OK` follows.
+            (b"?\r\r>", vec!["?"]),
+        ] {
+            let (result, _, _) = replied(reply);
+            assert_eq!(result.unwrap(), expected);
+        }
+        // Several lines in the answer, a `>` inside one of them, and line feeds.
+        let (result, _, _) = replied(
+            b"VL SLEEP:   OFF, <13.00V FOR 600 s\rVL WAKE:    OFF, >13.20V FOR 1 s\r\r|OK\r\r>",
+        );
+        assert_eq!(
+            result.unwrap(),
+            [
+                "VL SLEEP:   OFF, <13.00V FOR 600 s",
+                "VL WAKE:    OFF, >13.20V FOR 1 s"
+            ]
+        );
+        let (result, _, _) = replied(b"7E8 03 41 0C 00\r\n7E9 03 41 0C 00\r\n\r\n|OK\r\n\r\n>");
+        assert_eq!(result.unwrap(), ["7E8 03 41 0C 00", "7E9 03 41 0C 00"]);
+        // An answer with nothing in it, and NUL bytes anywhere.
+        let (result, _, _) = replied(b"\r\r|OK\r\r>");
+        assert!(result.unwrap().is_empty());
+        let (result, _, _) = replied(b"\x0012.6V\r\r\x00|\x00OK\r\r\x00>");
+        assert_eq!(result.unwrap(), ["12.6V"]);
+    }
+
+    #[test]
+    fn an_error_message_in_the_only_answer_explains_a_missing_ok() {
+        // The manual: every error message but `NO DATA` ends a batch.
+        for reply in [
+            &b"?\r\r>"[..],
+            b"CAN ERROR\r\r>",
+            b"BUS BUSY\r\r>",
+            b"FC RX TIMEOUT\r\r>",
+            b"7E8 03 41 0C 00\rBUFFER FULL\r\r>",
+            b"7E8 03 41 0C 00 <RX ERROR\r\r>",
+            b"SEARCHING...\rUNABLE TO CONNECT\r\r>",
+            b"OUT OF MEMORY\r\r>",
+            b"STOPPED\r\r>",
+        ] {
+            let (result, _, mut channel) = replied(reply);
+            let lines = result.unwrap();
+            assert!(lines.iter().any(|line| ends_a_batch(line)), "{lines:?}");
+            // The reply was the line's own: no resynchronisation follows.
+            let before = channel.resynchronisations();
+            assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+            assert_eq!(channel.resynchronisations(), before);
+        }
+        assert!(!ends_a_batch("NO DATA") && !ends_a_batch("OK") && !ends_a_batch("12.6V"));
+    }
+
+    #[test]
+    fn a_reply_without_the_ok_of_the_terminator_is_an_error_and_forces_a_resynchronisation() {
+        for reply in [
+            // The answer alone: what an adapter that did not run the line as a batch prints.
+            &b"12.6V\r\r>"[..],
+            b"OK\r\r>",
+            b"NO DATA\r\r>",
+            b"7E8 03 41 0C 00\r\r>",
+            b"\r\r>",
+            b">",
+            // Something else where the `OK` should stand, or after it.
+            b"12.6V\r\r|FINE\r\r>",
+            b"12.6V\r\r|?\r\r>",
+            b"12.6V\r\r|OK\rOK\r\r>",
+            b"12.6V\r\r|\r\r>",
+            b"12.6V\r\r|12.6V\r\r>",
+            b"12.6V\r\r|CAN ERROR\r\r>",
+            // An error message in the answer does not excuse a wrong second answer.
+            b"?\r\r|?\r\r>",
+            b"CAN ERROR\r\r|NO DATA\r\r>",
+            // More answers than the line has commands.
+            b"12.6V\r\r|OK\r\r|OK\r\r>",
+            b"OK\r\r|12.6V\r\r|OK\r\r>",
+            b"?\r\r|OK\r\r|OK\r\r>",
+            // A separator that does not stand at the start of a line.
+            b"12.6V|OK\r\r>",
+            b"12.6V\r\r|OK|\r\r>",
+            b"12.6V\r\r |OK\r\r>",
+            b"? |\r\r>",
+            b"12|6V\r\r|OK\r\r>",
+        ] {
+            let (result, link, mut channel) = replied(reply);
+            match result {
+                Err(Error::UnexpectedReply { command, reply }) => {
+                    assert_eq!(command, "ATRV");
+                    assert!(
+                        reply.contains("does not end with the `OK` of `ATSS`"),
+                        "{reply}"
+                    );
+                }
+                other => panic!("{:?}: {other:?}", String::from_utf8_lossy(reply)),
+            }
+            // The next command starts with a resynchronisation, whose answer has to come
+            // with the `OK`, so a request cannot follow directly.
+            let before = channel.resynchronisations();
+            assert!(matches!(
+                channel.command_if_idle(REQUEST, SECOND),
+                Err(Error::UnexpectedReply { .. })
+            ));
+            assert_eq!(channel.resynchronisations(), before + 1);
+            assert_eq!(link.0.borrow().requests("0100"), 0);
+            assert_eq!(log(&link).last().unwrap(), " ATI");
+        }
+    }
+
+    #[test]
+    fn a_prompt_inside_a_line_does_not_end_the_reply_and_one_at_the_start_of_a_line_does() {
+        // Bytes after the prompt are unprompted input.
+        let (result, _, mut channel) = replied(b"12.6V\r\r|OK\r\r>7E8 03 41 0C 00\r\r>");
+        assert_eq!(result.unwrap(), ["12.6V"]);
+        let before = channel.resynchronisations();
+        channel.command("ATRV", SECOND).unwrap();
+        assert_eq!(channel.resynchronisations(), before + 1);
+        // A prompt in the middle of the first answer cuts the reply short: an error.
+        let (result, _, _) = replied(b"12.6V\r>\r|OK\r\r>");
+        assert!(matches!(result, Err(Error::UnexpectedReply { .. })));
+        // A `>` that is not at the start of a line is part of the line.
+        let (result, _, _) = replied(b"A>B\r\r|OK\r\r>");
+        assert_eq!(result.unwrap(), ["A>B"]);
+    }
+
+    #[test]
+    fn an_echo_of_the_line_or_of_its_end_proves_a_restart() {
+        // A restarted adapter echoes what it read and refuses it. It may have read the
+        // whole line or only the end of it.
+        let line = "ATRV|ATSS";
+        for from in 0..line.len() {
+            let mut reply = line.as_bytes()[from..].to_vec();
+            reply.extend_from_slice(b"\r?\r\r>");
+            let (result, link, mut channel) = replied(&reply);
+            assert!(
+                matches!(result, Err(Error::AdapterReset)),
+                "{:?}",
+                &line[from..]
+            );
+            let before = written(&link);
+            assert!(matches!(
+                channel.command("ATRV", SECOND),
+                Err(Error::AdapterReset)
+            ));
+            assert_eq!(written(&link), before);
+        }
+        // Whatever follows the echo: an adapter that kept its settings does not echo.
+        for reply in [
+            &b"ATRV|ATSS\r12.6V\r\r|OK\r\r>"[..],
+            b"ATRV|ATSS\rOK\r\r>",
+            b"\r\rATRV|ATSS\r?\r\r>",
+            b"SS\r\r>",
+        ] {
+            let (result, _, _) = replied(reply);
+            assert!(matches!(result, Err(Error::AdapterReset)));
+        }
+        // The carriage return alone, read by an adapter that restarted: the reply is the
+        // refusal of an empty line, with nothing in it that tells it from a refused
+        // command. The next line shows the restart.
+        let (result, _, _) = replied(b"\r?\r\r>");
+        assert_eq!(result.unwrap(), ["?"]);
+        // While echo is on, an echoed line is no sign of anything, and only the whole
+        // line counts as an echo.
+        let link = SimLink::new(Sim::new());
+        let mut echoing = Channel::new(Box::new(link.clone()));
+        echoing.begin_initialisation().unwrap();
+        echoing.command(BATCHING_ON, SECOND).unwrap();
+        echoing.batching_is_on();
+        assert_eq!(echoing.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert!(echoing.last_reply_was_echoed());
+        link.0.borrow_mut().lose_next_command_and_print = Some(b"SS\r12.6V\r\r|OK\r\r>".to_vec());
+        assert_eq!(echoing.command("ATRV", SECOND).unwrap(), ["SS", "12.6V"]);
+        assert!(!echoing.last_reply_was_echoed());
+    }
+
+    #[test]
+    fn a_restart_banner_inside_a_batch_reply_is_a_restart() {
+        for reply in [
+            &b"12.6V\r\r|\r\rELM327 v1.4b\r\r>"[..],
+            b"\r\rLV RESET\r\rELM327 v1.4b\r\r>",
+            b"12.6V\r\r|OK\r\r>\r\rELM327 v1.4b\r\r>",
+            b"7E8 03 41\r\rLV RESET\r\r|OK\r\r>",
+        ] {
+            let (result, _, _) = replied(reply);
+            assert!(
+                matches!(result, Err(Error::AdapterReset)),
+                "{:?}",
+                String::from_utf8_lossy(reply)
+            );
+        }
     }
 
     #[test]
@@ -462,15 +1032,30 @@ mod tests {
         let link = SimLink::new(Sim::new());
         let mut channel = Channel::new(Box::new(link.clone()));
         channel.begin_initialisation().unwrap();
-        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
-        assert_eq!(channel.command("BOGUS", SECOND).unwrap(), ["?"]);
         assert_eq!(channel.command("ATWS", SECOND).unwrap(), ["ELM327 v1.4b"]);
+        assert_eq!(channel.command(BATCHING_ON, SECOND).unwrap(), ["OK"]);
+        assert!(channel.last_reply_was_echoed());
+        channel.batching_is_on();
+        // Echo is still on: the whole line comes back, and then the answers.
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert!(channel.last_reply_was_echoed());
+        assert_eq!(channel.command("BOGUS", SECOND).unwrap(), ["?"]);
         assert_eq!(channel.command("ATE0", SECOND).unwrap(), ["OK"]);
+        assert!(channel.last_reply_was_echoed());
         channel.echo_is_off();
         assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert!(!channel.last_reply_was_echoed());
         assert_eq!(
-            log(&link),
-            [" ATI", "ATRV", "BOGUS", "ATWS", "ATE0", "ATRV"]
+            lines(&link),
+            [
+                " ATI",
+                "ATWS",
+                "STBC 1",
+                "ATRV|ATSS",
+                "BOGUS|ATSS",
+                "ATE0|ATSS",
+                "ATRV|ATSS"
+            ]
         );
     }
 
@@ -478,8 +1063,8 @@ mod tests {
     fn a_new_channel_resynchronises_before_its_first_command() {
         let link = SimLink::new(Sim::new());
         let mut channel = Channel::new(Box::new(link.clone()));
-        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
-        assert_eq!(log(&link), [" ATI", "ATRV"]);
+        assert_eq!(channel.command("ATWS", SECOND).unwrap(), ["ELM327 v1.4b"]);
+        assert_eq!(lines(&link), [" ATI", "ATWS"]);
     }
 
     #[test]
@@ -507,33 +1092,49 @@ mod tests {
     #[test]
     fn a_request_is_refused_after_a_timeout_forced_a_resynchronisation() {
         let mut sim = Sim::new();
-        sim.hang_on = Some("0100".into());
+        sim.hang_on = Some(REQUEST_KEY.into());
         let (link, mut channel) = channel(sim);
         assert!(matches!(
-            channel.command_if_idle("0100", Duration::from_millis(40)),
+            channel.command_if_idle(REQUEST, Duration::from_millis(40)),
             Err(Error::Timeout { .. })
         ));
         link.0.borrow_mut().hang_on = None;
         let before = channel.resynchronisations();
         assert!(matches!(
-            channel.command_if_idle("22F190", SECOND),
+            channel.command_if_idle(OTHER_REQUEST, SECOND),
             Err(Error::UnexpectedReply { .. })
         ));
-        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(link.0.borrow().requests("22F190"), 0);
         assert_eq!(channel.resynchronisations(), before + 1);
         assert_eq!(channel.command_if_idle("ATRV", SECOND).unwrap(), ["12.6V"]);
         assert_eq!(channel.resynchronisations(), before + 1);
     }
 
     #[test]
-    fn the_identity_answer_must_be_right_both_times_once_echo_is_off() {
-        // First answer good, second not: not believed, and asked again from the start.
-        let (link, mut channel) = channel(Sim::new());
+    fn an_identity_answer_counts_only_with_the_ok_of_the_terminator_after_it() {
+        // The banner of a restart reads the same as the answer and has no `OK` after it.
+        // Here it arrives in place of the answer, with the adapter otherwise as it was.
+        let (link, mut lost) = channel(Sim::new());
         link.0.borrow_mut().inject(b"noise\r\r>");
-        link.0.borrow_mut().ati_answers =
-            [vec!["ELM327 v1.4b".to_string()], vec!["OK".to_string()]].into();
-        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
-        assert_eq!(log(&link), [" ATI", "ATI", "ATI", "ATI", "ATRV"]);
+        link.0.borrow_mut().lose_next_command_and_print = Some(b"ELM327 v1.4b\r\r>".to_vec());
+        assert_eq!(lost.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        // The first question never reached the adapter's log, and the second did.
+        assert_eq!(log(&link), ["ATI", "ATRV"]);
+        let written = String::from_utf8(link.0.borrow().written.clone()).unwrap();
+        assert_eq!(written.matches("ATI|ATSS\r").count(), 2);
+
+        // An answer that is not the identity is not believed either, `OK` or not.
+        let (link, mut odd) = channel(Sim::new());
+        link.0.borrow_mut().inject(b"noise\r\r>");
+        link.0.borrow_mut().ati_answers = [vec!["OK".to_string()]].into();
+        assert_eq!(odd.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(log(&link), [" ATI", "ATI", "ATRV"]);
+
+        // One good answer with its `OK` is enough.
+        let (link, mut good) = channel(Sim::new());
+        link.0.borrow_mut().inject(b"noise\r\r>");
+        assert_eq!(good.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(lines(&link), [" ATI|ATSS", "ATRV|ATSS"]);
     }
 
     #[test]
@@ -543,11 +1144,11 @@ mod tests {
         let link = SimLink::new(sim);
         let mut channel = Channel::new(Box::new(link.clone()));
         assert!(matches!(
-            channel.command("ATRV", SECOND),
+            channel.command("ATWS", SECOND),
             Err(Error::UnexpectedReply { .. })
         ));
         assert_eq!(link.0.borrow().count("ATI"), 3);
-        assert_eq!(link.0.borrow().count("ATRV"), 0);
+        assert_eq!(link.0.borrow().count("ATWS"), 0);
     }
 
     #[test]
@@ -581,9 +1182,8 @@ mod tests {
         link.0.borrow_mut().inject(b"noise\r\r>");
         link.0.borrow_mut().noise_after = Some(("ATI".into(), b"EXTRA\r\r>".to_vec()));
         assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
-        // The first answer came with something after it, so the question was asked again,
-        // and then once more to confirm.
-        assert_eq!(log(&link), [" ATI", "ATI", "ATI", "ATRV"]);
+        // The first answer came with something after it, so the question was asked again.
+        assert_eq!(log(&link), [" ATI", "ATI", "ATRV"]);
     }
 
     #[test]
@@ -595,11 +1195,11 @@ mod tests {
         ] {
             for read_chunk in [1, 3, 512] {
                 let mut sim = Sim::new();
-                sim.hang_on = Some("0100".into());
+                sim.hang_on = Some(REQUEST_KEY.into());
                 sim.read_chunk = read_chunk;
                 let (link, mut channel) = channel(sim);
                 assert!(matches!(
-                    channel.command("0100", Duration::from_millis(30)),
+                    channel.command(REQUEST, Duration::from_millis(30)),
                     Err(Error::Timeout { .. })
                 ));
                 link.0.borrow_mut().reboot(banner);
@@ -651,10 +1251,10 @@ mod tests {
         assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
         let before = channel.resynchronisations();
         assert!(matches!(
-            channel.command_if_idle("22F190", SECOND),
+            channel.command_if_idle(OTHER_REQUEST, SECOND),
             Err(Error::UnexpectedReply { .. })
         ));
-        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(link.0.borrow().requests("22F190"), 0);
         assert_eq!(channel.resynchronisations(), before + 1);
     }
 
@@ -679,25 +1279,25 @@ mod tests {
         let mut channel = Channel::new(Box::new(link.clone()));
         channel.begin_initialisation().unwrap();
         assert_eq!(link.0.borrow().count("ATI"), 1);
-        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.command("ATWS", SECOND).unwrap(), ["ELM327 v1.4b"]);
     }
 
     #[test]
     fn recovers_after_a_command_that_never_finished() {
         for delay in [Duration::ZERO, Duration::from_millis(30)] {
             let mut sim = Sim::new();
-            sim.hang_on = Some("0100".into());
+            sim.hang_on = Some(REQUEST_KEY.into());
             sim.reply_delay = delay;
             let (link, mut channel) = channel(sim);
             assert!(matches!(
-                channel.command("0100", Duration::from_millis(60)),
+                channel.command(REQUEST, Duration::from_millis(60)),
                 Err(Error::Timeout { .. })
             ));
             link.0.borrow_mut().hang_on = None;
             assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
             // The interrupted request was not repeated.
             // The space that interrupted it was swallowed by the adapter.
-            assert_eq!(log(&link), ["0100", "ATI", "ATI", "ATRV"]);
+            assert_eq!(log(&link), [REQUEST, "ATI", "ATRV"]);
             assert_eq!(link.0.borrow().interrupted, 1);
         }
     }
@@ -713,7 +1313,7 @@ mod tests {
             let mut channel = Channel::new(Box::new(SimLink::new(sim)));
             assert!(
                 matches!(
-                    channel.command("ATRV", SECOND),
+                    channel.command("ATWS", SECOND),
                     Err(Error::UnexpectedReply { .. })
                 ),
                 "{reply:?}"
@@ -752,7 +1352,7 @@ mod tests {
         sim.reply_delay = Duration::from_millis(250);
         let link = SimLink::new(sim);
         let mut channel = Channel::new(Box::new(link));
-        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.command("ATWS", SECOND).unwrap(), ["ELM327 v1.4b"]);
     }
 
     #[test]
@@ -760,7 +1360,7 @@ mod tests {
         let (link, mut channel) = channel(Sim::new());
         link.0.borrow_mut().inject(b"7E8 03 41 0C 00\r\r>");
         assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
-        assert_eq!(log(&link), [" ATI", "ATI", "ATRV"]);
+        assert_eq!(log(&link), [" ATI", "ATRV"]);
     }
 
     #[test]
@@ -769,10 +1369,10 @@ mod tests {
         assert_eq!(channel.command_if_idle("ATRV", SECOND).unwrap(), ["12.6V"]);
         link.0.borrow_mut().inject(b"7E8 03 41 0C 00\r\r>");
         assert!(matches!(
-            channel.command_if_idle("22F190", SECOND),
+            channel.command_if_idle(OTHER_REQUEST, SECOND),
             Err(Error::UnexpectedReply { .. })
         ));
-        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(link.0.borrow().requests("22F190"), 0);
         // The line is idle again, so the next one goes through.
         assert_eq!(channel.command_if_idle("ATRV", SECOND).unwrap(), ["12.6V"]);
     }
@@ -789,10 +1389,10 @@ mod tests {
             sim.lose_next_command_and_print = Some(b"\r\rELM327 v1.4b\r\r>".to_vec());
         }
         assert!(matches!(
-            channel.command("22F190", SECOND),
+            channel.command(OTHER_REQUEST, SECOND),
             Err(Error::AdapterReset)
         ));
-        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(link.0.borrow().requests("22F190"), 0);
         assert!(link.0.borrow().transmitted.is_empty());
     }
 
@@ -814,17 +1414,17 @@ mod tests {
     #[test]
     fn a_timeout_right_after_a_forced_resynchronisation_still_forces_the_next_one() {
         let mut sim = Sim::new();
-        sim.hang_on = Some("0100".into());
+        sim.hang_on = Some(REQUEST_KEY.into());
         let (link, mut channel) = channel(sim);
         link.0.borrow_mut().inject(b"noise\r\r>");
         assert!(matches!(
-            channel.command("0100", Duration::from_millis(40)),
+            channel.command(REQUEST, Duration::from_millis(40)),
             Err(Error::Timeout { .. })
         ));
         link.0.borrow_mut().hang_on = None;
         link.0.borrow_mut().log.clear();
         assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
-        assert_eq!(log(&link), ["ATI", "ATI", "ATRV"]);
+        assert_eq!(log(&link), ["ATI", "ATRV"]);
     }
 
     #[test]
@@ -834,7 +1434,7 @@ mod tests {
         let link = SimLink::new(sim);
         let mut channel = Channel::new(Box::new(link.clone()));
         channel.begin_initialisation().unwrap();
-        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.command("ATWS", SECOND).unwrap(), ["ELM327 v1.4b"]);
         assert_eq!(link.0.borrow().interrupted, 1);
     }
 
@@ -843,6 +1443,8 @@ mod tests {
         let link = SimLink::new(Sim::new());
         let mut channel = Channel::new(Box::new(link));
         channel.begin_initialisation().unwrap();
+        channel.command(BATCHING_ON, SECOND).unwrap();
+        channel.batching_is_on();
         channel.command("ATE1", SECOND).unwrap();
         assert!(channel.last_reply_was_echoed());
         channel.command("ATE0", SECOND).unwrap();
@@ -879,11 +1481,14 @@ mod tests {
             assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
             arrange(&mut link.0.borrow_mut());
             assert!(
-                matches!(channel.command("22F190", SECOND), Err(Error::AdapterReset)),
+                matches!(
+                    channel.command(OTHER_REQUEST, SECOND),
+                    Err(Error::AdapterReset)
+                ),
                 "{name}"
             );
             assert_eq!(
-                link.0.borrow().count("22F190"),
+                link.0.borrow().requests("22F190"),
                 0,
                 "{name}: the command was not sent"
             );
@@ -895,6 +1500,12 @@ mod tests {
             );
             assert_eq!(log(&link).len(), sent, "{name}");
             channel.begin_initialisation().unwrap();
+            assert_eq!(
+                channel.command(BATCHING_ON, SECOND).unwrap(),
+                ["OK"],
+                "{name}"
+            );
+            channel.batching_is_on();
             assert_eq!(
                 channel.command("ATRV", SECOND).unwrap(),
                 ["12.6V"],
@@ -925,7 +1536,7 @@ mod tests {
         ));
         let sent = log(&link).len();
         assert!(matches!(
-            after.command("22F190", SECOND),
+            after.command(OTHER_REQUEST, SECOND),
             Err(Error::AdapterReset)
         ));
         assert_eq!(log(&link).len(), sent);
@@ -941,7 +1552,7 @@ mod tests {
         ));
         let sent = log(&link).len();
         assert!(matches!(
-            channel.command("22F190", SECOND),
+            channel.command(OTHER_REQUEST, SECOND),
             Err(Error::AdapterReset)
         ));
         assert_eq!(log(&link).len(), sent);
@@ -950,20 +1561,20 @@ mod tests {
     #[test]
     fn a_restart_during_a_timed_out_command_is_noticed_by_the_resync() {
         let mut sim = Sim::new();
-        sim.hang_on = Some("0100".into());
+        sim.hang_on = Some(REQUEST_KEY.into());
         let (link, mut channel) = channel(sim);
         assert!(matches!(
-            channel.command("0100", Duration::from_millis(30)),
+            channel.command(REQUEST, Duration::from_millis(30)),
             Err(Error::Timeout { .. })
         ));
         link.0
             .borrow_mut()
             .reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
         assert!(matches!(
-            channel.command("22F190", SECOND),
+            channel.command(OTHER_REQUEST, SECOND),
             Err(Error::AdapterReset)
         ));
-        assert_eq!(link.0.borrow().count("22F190"), 0);
+        assert_eq!(link.0.borrow().requests("22F190"), 0);
     }
 
     #[test]
@@ -1035,7 +1646,7 @@ mod tests {
         let (_, mut channel) = channel_with_a_slow_unit();
         assert_eq!(
             channel
-                .command_if_idle("22F100", patience(103, 10_000))
+                .command_if_idle("STPX h:7E0, d:22F100", patience(103, 10_000))
                 .unwrap(),
             SLOW_REPLY
         );
@@ -1046,7 +1657,7 @@ mod tests {
         let (link, mut channel) = channel_with_a_slow_unit();
         let started = link.now();
         assert!(matches!(
-            channel.command_if_idle("22F100", patience(99, 10_000)),
+            channel.command_if_idle("STPX h:7E0, d:22F100", patience(99, 10_000)),
             Err(Error::Timeout { .. })
         ));
         // A millisecond checking that the line was idle, the first line after 5 ms, and
@@ -1061,7 +1672,7 @@ mod tests {
         let (link, mut channel) = channel_with_a_slow_unit();
         let started = link.now();
         assert!(matches!(
-            channel.command_if_idle("22F100", patience(150, 250)),
+            channel.command_if_idle("STPX h:7E0, d:22F100", patience(150, 250)),
             Err(Error::Timeout { .. })
         ));
         assert_eq!(link.now() - started, Duration::from_millis(251));
@@ -1069,7 +1680,7 @@ mod tests {
         let (_, mut channel) = channel_with_a_slow_unit();
         assert_eq!(
             channel
-                .command_if_idle("22F100", patience(150, 450))
+                .command_if_idle("STPX h:7E0, d:22F100", patience(150, 450))
                 .unwrap(),
             SLOW_REPLY
         );

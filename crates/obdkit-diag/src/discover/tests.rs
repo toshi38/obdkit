@@ -754,8 +754,6 @@ Frames the adapter may send by itself:
 to a request on 7DF
        flow control on the request identifier of a probe, after the first frame of a long \
 answer from its response identifier
-       the next request once on 7DF, with flow control on 7E0 to 7E7, if the adapter \
-restarts unnoticed
 ";
     assert_eq!(plan.to_string(), expected);
 }
@@ -774,7 +772,7 @@ fn a_plan_prints_every_reason_and_leaves_out_what_it_does_not_do() {
     assert!(!text.contains("Then"), "{text}");
 
     // Without a functional probe there is no functional answer to draw flow control,
-    // and without a sweep no probe to draw it. The restart case is always there.
+    // and without a sweep no probe to draw it.
     let text = plan(
         HS,
         &Options {
@@ -788,7 +786,8 @@ fn a_plan_prints_every_reason_and_leaves_out_what_it_does_not_do() {
         "{text}"
     );
     assert!(text.contains("flow control on the request identifier of a probe"));
-    assert!(text.contains("the next request once on 7DF"));
+    // A request never goes anywhere but to the identifier the plan names for it.
+    assert!(!text.contains("restarts") && !text.contains("the next request"));
     let text = plan(HS, &presence_only(Sweep::None)).to_string();
     assert!(text.contains("flow control on 7E0 to 7E7, after"), "{text}");
     assert!(!text.contains("flow control on the request identifier of a probe"));
@@ -805,9 +804,6 @@ fn a_plan_prints_every_reason_and_leaves_out_what_it_does_not_do() {
         "       flow control on 18DA tt F1, for any tt from 00 to FF (33, F1, FE and FF, \
          which are no target, included), after the first frame of a long answer from \
          18DA F1 tt to a request on 18DB33F1\n",
-        "       the next request once on 18DB33F1, with flow control on 18DA tt F1, for any \
-         tt from 00 to FF (33, F1, FE and FF, which are no target, included), if the \
-         adapter restarts unnoticed\n",
     ] {
         assert!(text.contains(line), "`{line}` missing from:\n{text}");
     }
@@ -1837,6 +1833,16 @@ fn every_kind_of_failure_has_its_name() {
             kind(obdkit_stn::Error::InvalidCommand("x".into())),
             StopKind::InvalidCommand,
             "refused a command",
+        ),
+        (
+            kind(obdkit_stn::Error::FlowControlOverflow("x".into())),
+            StopKind::LongRequest,
+            "may not have been delivered",
+        ),
+        (
+            kind(obdkit_stn::Error::LongRequestUnanswered("x".into())),
+            StopKind::LongRequest,
+            "may not have been delivered",
         ),
     ];
     for (found, expected, text) in cases {

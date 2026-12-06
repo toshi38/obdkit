@@ -597,6 +597,9 @@ impl fmt::Display for Plan {
                 }
             }
         }
+        if self.functional.is_none() && self.sweep.is_empty() {
+            return Ok(());
+        }
         writeln!(f, "Frames the adapter may send by itself:")?;
         let (functional_request, flow_control, first_frame) = match self.protocol.id_bits() {
             IdBits::Eleven => ("7DF", "7E0 to 7E7", "7E8 to 7EF"),
@@ -621,11 +624,7 @@ impl fmt::Display for Plan {
                  frame of a long answer from its response identifier"
             )?;
         }
-        writeln!(
-            f,
-            "       the next request once on {functional_request}, with flow control on \
-             {flow_control}, if the adapter restarts unnoticed"
-        )
+        Ok(())
     }
 }
 
@@ -914,6 +913,10 @@ pub enum StopKind {
     RequestRefused,
     /// The driver refused a command to the adapter.
     InvalidCommand,
+    /// A request longer than one frame may not have reached the control unit: it had no
+    /// room for it, or the adapter said `NO DATA`. Discovery sends no such request, so
+    /// this kind is not expected.
+    LongRequest,
     /// A message came from an identifier outside the target.
     OutsideTarget,
     /// This crate refused to make the request.
@@ -936,6 +939,9 @@ impl fmt::Display for StopKind {
             StopKind::Reassembly => f.write_str("the frames received do not form valid messages"),
             StopKind::RequestRefused => f.write_str("the driver refused the request"),
             StopKind::InvalidCommand => f.write_str("the driver refused a command"),
+            StopKind::LongRequest => {
+                f.write_str("a request longer than one frame may not have been delivered")
+            }
             StopKind::OutsideTarget => {
                 f.write_str("a message came from an identifier outside the target")
             }
@@ -977,6 +983,8 @@ impl Stopped {
                 obdkit_stn::Error::Reassembly(_) => StopKind::Reassembly,
                 obdkit_stn::Error::RequestRefused(_) => StopKind::RequestRefused,
                 obdkit_stn::Error::InvalidCommand(_) => StopKind::InvalidCommand,
+                obdkit_stn::Error::FlowControlOverflow(_)
+                | obdkit_stn::Error::LongRequestUnanswered(_) => StopKind::LongRequest,
             },
             Error::BadAnswer {
                 fault: AnswerFault::OutsideTarget,
@@ -1037,9 +1045,8 @@ impl std::error::Error for Stopped {}
 /// Any failure to exchange a request ends discovery at once with [`Stopped`], which holds
 /// the error and everything found until then. It is never counted as "no answer".
 ///
-/// These are the requests. The adapter also transmits flow control frames by itself, and
-/// a restart of the adapter that goes unnoticed sends one request to the functional
-/// address: see `docs/diagnostics.md` and the printed plan.
+/// These are the requests. The adapter also transmits flow control frames by itself: see
+/// `docs/diagnostics.md` and the printed plan.
 ///
 /// Nothing is printed or logged.
 pub fn discover<T, P>(

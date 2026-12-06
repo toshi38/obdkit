@@ -9,6 +9,7 @@ use obdkit_stn::{
     Responders,
 };
 use std::collections::HashSet;
+use std::path::Path;
 
 const READ_ONLY: [u8; 17] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
@@ -37,22 +38,34 @@ impl Random {
 
 // ---- requests
 
+/// Whether a request of `length` bytes exists for `service`. Written out from
+/// `docs/driver.md`: one frame (1 to 7 bytes) for every read-only service, and beyond that
+/// only service 22 with 4 to 32 whole identifiers, which is 9, 11, 13 and so on to 65
+/// bytes.
+fn a_request_exists(service: u8, length: usize) -> bool {
+    let one_frame = (1..=7).contains(&length);
+    let several_identifiers = service == 0x22 && (9..=65).contains(&length) && length % 2 == 1;
+    READ_ONLY.contains(&service) && (one_frame || several_identifiers)
+}
+
 #[test]
-fn a_request_exists_only_for_a_read_only_service_of_one_to_seven_bytes() {
+fn a_request_exists_only_for_a_read_only_service_in_one_frame_or_as_several_identifiers() {
     let mut random = Random(0x0BD0_1001);
+    let mut long = 0;
     for service in 0u8..=0xFF {
-        for length in 0usize..=12 {
-            for _ in 0..8 {
+        for length in 0usize..=70 {
+            for _ in 0..4 {
                 let mut bytes = vec![service];
                 bytes.extend(random.bytes(length.saturating_sub(1)));
                 bytes.truncate(length);
-                let allowed = READ_ONLY.contains(&service) && (1..=7).contains(&length);
+                let allowed = a_request_exists(service, length);
                 match ReadRequest::new(&bytes) {
                     Ok(request) => {
                         assert!(allowed, "{bytes:02X?} was accepted");
                         assert_eq!(request.bytes(), bytes);
                         assert_eq!(request.service(), service);
                         assert_eq!(request.clone(), request);
+                        long += usize::from(length > 7);
                     }
                     Err(Error::RequestRefused(_)) => {
                         assert!(!allowed, "{bytes:02X?} was refused");
@@ -61,6 +74,64 @@ fn a_request_exists_only_for_a_read_only_service_of_one_to_seven_bytes() {
                 }
             }
         }
+    }
+    // 29 lengths from 9 to 65, four requests each, all of them service 22.
+    assert_eq!(long, 29 * 4);
+}
+
+#[test]
+fn the_lengths_of_a_request_are_these_and_no_others() {
+    // Every accepted length, written out for each kind of service.
+    let lengths = |service: u8| -> Vec<usize> {
+        (0..=4200usize)
+            .filter(|&length| ReadRequest::new(&vec![service; length]).is_ok())
+            .collect()
+    };
+    let one_frame: Vec<usize> = vec![1, 2, 3, 4, 5, 6, 7];
+    let with_identifiers: Vec<usize> = vec![
+        1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43,
+        45, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65,
+    ];
+    for service in 0u8..=0xFF {
+        let expected = match service {
+            0x22 => &with_identifiers,
+            _ if READ_ONLY.contains(&service) => &one_frame,
+            _ => &Vec::new(),
+        };
+        assert_eq!(&lengths(service), expected, "service 0x{service:02X}");
+    }
+}
+
+#[test]
+fn a_longer_request_gives_no_other_service_a_form_of_its_own() {
+    // What follows the service in a request above seven bytes is refused whatever it is:
+    // sub-functions with and without the bit that suppresses the positive response, the
+    // tester present variants, local identifiers with a transmission mode, lists of
+    // parameter identifiers.
+    let mut random = Random(0x0BD0_1003);
+    for service in READ_ONLY {
+        if service == 0x22 {
+            continue;
+        }
+        for length in 8usize..=70 {
+            for second in [0x00u8, 0x01, 0x02, 0x80, 0x81, 0x82, 0xFF] {
+                let mut bytes = vec![service, second];
+                bytes.extend(random.bytes(length - 2));
+                match ReadRequest::new(&bytes) {
+                    Err(Error::RequestRefused(why)) => {
+                        assert!(why.contains("has no request longer than 7 bytes"), "{why}")
+                    }
+                    other => panic!("{bytes:02X?}: {other:?}"),
+                }
+            }
+        }
+    }
+    // Service 22 with whole identifiers has an odd length and no other service goes beyond
+    // seven bytes: no request of eight bytes exists, for any service.
+    for service in 0u8..=0xFF {
+        let mut bytes = vec![service];
+        bytes.extend(random.bytes(7));
+        assert!(ReadRequest::new(&bytes).is_err(), "{bytes:02X?}");
     }
 }
 
@@ -79,14 +150,19 @@ fn services_that_change_a_vehicle_are_refused_whatever_follows_them() {
     for service in writers {
         assert!(!READ_ONLY.contains(&service));
         assert!(ReadRequest::service_name(service).is_none());
-        for length in 1usize..=7 {
-            for _ in 0..50 {
+        // One frame, and every length a request for several identifiers can have.
+        for length in 1usize..=70 {
+            for _ in 0..20 {
                 let mut bytes = vec![service];
                 bytes.extend(random.bytes(length - 1));
                 assert!(
                     matches!(ReadRequest::new(&bytes), Err(Error::RequestRefused(_))),
                     "{bytes:02X?}"
                 );
+                // Dressed as identifiers of service 22 after the first byte.
+                let mut dressed = vec![service];
+                dressed.resize(length, 0x22);
+                assert!(ReadRequest::new(&dressed).is_err(), "{dressed:02X?}");
             }
         }
     }
@@ -460,6 +536,7 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "preset",
             "id_bits",
             "open",
+            "open_recording",
             "reinitialise",
             "identity",
             "voltage",
@@ -474,6 +551,130 @@ fn the_adapter_module_exposes_exactly_these_functions() {
     assert_eq!(
         public_functions(include_str!("../src/request.rs")),
         ["new", "bytes", "service", "service_name"]
+    );
+    // These only read what the adapter printed.
+    assert_eq!(
+        public_functions(include_str!("../src/isotp.rs")),
+        ["format_id", "parse_line", "reassemble"]
+    );
+}
+
+/// Every `.rs` file under `directory`, with its path below it and its text.
+fn source_files(directory: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, directory: &Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(directory).expect("a source directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let name: Vec<_> = path
+                    .strip_prefix(root)
+                    .expect("a path under the root")
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect();
+                let text = std::fs::read_to_string(&path).expect("a source file");
+                found.push((name.join("/"), text));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(directory, directory, &mut found);
+    found.sort();
+    found
+}
+
+/// `source` up to the module of tests at its end, if it has one: a `mod tests` that is
+/// not inside another module and is compiled only for tests.
+fn without_test_module(source: &str) -> &str {
+    let Some(module) = source.find("\nmod tests {\n") else {
+        return source;
+    };
+    let before = &source[..module];
+    let attribute = before.rfind('\n').map_or(0, |at| at + 1);
+    let condition = &before[attribute..];
+    assert!(
+        condition == "#[cfg(test)]" || condition.starts_with("#[cfg(all(test, "),
+        "a module named tests that is compiled outside tests: {condition}"
+    );
+    &source[..attribute]
+}
+
+#[test]
+fn every_line_is_written_in_one_place_that_checks_its_shape_first() {
+    // The channel writes to the link twice: a line, and the single space that starts a
+    // resynchronisation. A third write would be a way past the check of a line's shape.
+    let channel = include_str!("../src/channel.rs");
+    assert_eq!(channel.matches("link.write_all(").count(), 2);
+    assert_eq!(channel.matches("self.link.write_all(b\" \")").count(), 1);
+    let start = channel.find("fn write_line(").expect("the function");
+    let body = &channel[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    let checked = body.find("check_shape(line, self.shaped)?;");
+    let written = body.find("self.link.write_all(&bytes)?;");
+    assert!(
+        matches!((checked, written), (Some(checked), Some(written)) if checked < written),
+        "{body}"
+    );
+    // The check: with batching on, exactly one command and the no-op. Before that, only
+    // the lines listed.
+    assert!(channel.contains("const NO_OPERATION: &str = \"ATSS\";"));
+    assert!(channel.contains("const SEPARATOR: char = '|';"));
+    assert!(channel.contains("const UNSHAPED_LINES: [&str; 3] = [\"ATI\", \"ATWS\", BATCHING_ON];"));
+    assert!(channel.contains("pub(crate) const BATCHING_ON: &str = \"STBC 1\";"));
+    // Nothing else in the crate writes to a link. Every source file is read, so a file
+    // added later is covered too. Calls are counted in what is compiled outside tests.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = source_files(&root);
+    let source = |name: &str| -> &str {
+        let found = sources.iter().find(|(file, _)| file == name);
+        &found.unwrap_or_else(|| panic!("{name} was not read")).1
+    };
+    for name in [
+        "adapter.rs",
+        "bin/obdkit-adapter.rs",
+        "recording/replay.rs",
+        "recording/scenarios.rs",
+    ] {
+        source(name);
+    }
+    for (name, text) in &sources {
+        let allowed = match name.as_str() {
+            // A line and the space of a resynchronisation, as counted above.
+            "channel.rs" => 2,
+            // The recorder hands the channel's writes on to the link it wraps, from the
+            // two branches of its own `Link::write_all`.
+            "recording/record.rs" => 2,
+            // The serial port itself, under the `Link` trait.
+            "link.rs" => 1,
+            // A file of tests, which writes to simulated adapters, if it is compiled
+            // for tests only.
+            _ if name.ends_with("_tests.rs") => {
+                let (parent, module) = match name.rsplit_once('/') {
+                    Some((directory, file)) => (format!("{directory}/mod.rs"), file),
+                    None => ("lib.rs".to_string(), name.as_str()),
+                };
+                let module = module.trim_end_matches(".rs");
+                assert!(
+                    source(&parent).contains(&format!("#[cfg(test)]\nmod {module};")),
+                    "{name} is not compiled for tests only"
+                );
+                continue;
+            }
+            _ => 0,
+        };
+        let calls = without_test_module(text).matches(".write_all(").count();
+        assert_eq!(calls, allowed, "{name}");
+    }
+    let recorder = without_test_module(source("recording/record.rs"));
+    assert_eq!(recorder.matches("self.inner.write_all(bytes)").count(), 2);
+    let serial = without_test_module(source("link.rs"));
+    assert_eq!(serial.matches("self.port.write_all(bytes)").count(), 1);
+    // A request is composed in one place, as a message with its identifier.
+    let adapter = include_str!("../src/adapter.rs");
+    assert_eq!(
+        adapter.matches("format!(\"STPX h:{}, d:{bytes}\"").count(),
+        1
     );
 }
 
@@ -512,6 +713,69 @@ fn the_link_and_the_channel_stay_private() {
 }
 
 #[test]
+fn recording_adds_nothing_that_writes_to_an_adapter() {
+    // Outside the crate a recording can be made, by opening the adapter with one, and
+    // scrubbed, which is text in and text out. The link that records, the link that
+    // replays and the file format are for the crate alone.
+    let _: fn(&str, u32, &std::path::Path) -> Result<Adapter, Error> = Adapter::open_recording;
+    let _: fn(&str) -> Result<obdkit_stn::recording::Scrubbed, obdkit_stn::recording::Refused> =
+        obdkit_stn::recording::scrub;
+    assert_eq!(
+        public_functions(include_str!("../src/recording/scrub.rs")),
+        ["scrub"]
+    );
+    let module = include_str!("../src/recording/mod.rs");
+    let public: Vec<&str> = module
+        .lines()
+        .filter(|line| line.starts_with("pub ") || line.starts_with("pub("))
+        .collect();
+    assert_eq!(
+        public,
+        [
+            "pub(crate) mod replay;",
+            "pub(crate) use record::RecordingLink;",
+            "pub use scrub::{scrub, Refused, Scrubbed};",
+        ]
+    );
+    assert!(module.contains("#[cfg(test)]\npub(crate) mod replay;"));
+    for (name, source) in [
+        ("format.rs", include_str!("../src/recording/format.rs")),
+        ("record.rs", include_str!("../src/recording/record.rs")),
+        ("replay.rs", include_str!("../src/recording/replay.rs")),
+    ] {
+        for line in source.lines().map(str::trim_start) {
+            assert!(
+                !line.starts_with("pub ") && !line.starts_with("pub(super)"),
+                "{name}: `{line}` is visible outside the crate's own modules"
+            );
+        }
+    }
+    // The replay shares nothing with the simulated adapter, and the scrubber touches no
+    // link at all.
+    let replay = include_str!("../src/recording/replay.rs");
+    assert!(!replay.contains("sim::") && !replay.contains("channel::"));
+    let scrubber = include_str!("../src/recording/scrub.rs");
+    assert!(!scrubber.contains("link::") && !scrubber.contains("dyn Link"));
+}
+
+#[test]
+fn opening_with_a_recording_sends_nothing_when_the_port_cannot_be_opened() {
+    let missing = std::env::temp_dir().join("obdkit-no-such-port");
+    let recording =
+        std::env::temp_dir().join(format!("obdkit-recording-{}.rec", std::process::id()));
+    let _ = std::fs::remove_file(&recording);
+    match Adapter::open_recording(missing.to_str().unwrap(), 115_200, &recording) {
+        Err(Error::Io(_)) => {}
+        Err(other) => panic!("expected an I/O error, got {other:?}"),
+        Ok(_) => panic!("opened a port that does not exist"),
+    }
+    assert!(
+        !recording.exists(),
+        "no recording is started without a port"
+    );
+}
+
+#[test]
 fn the_driver_and_its_simulator_tests_do_not_use_the_system_clock() {
     // The driver measures every wait on the clock of its link, so that the simulated
     // adapter can supply one that does not depend on how fast a test runs.
@@ -534,6 +798,33 @@ fn the_driver_and_its_simulator_tests_do_not_use_the_system_clock() {
         ),
     ] {
         assert_eq!(text.matches("Instant::now").count(), 1, "{name}");
+        for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+    // A recording is stamped by the clock of the link it records, and a replay keeps a
+    // clock of its own.
+    for (name, text, system_clock_reads) in [
+        ("record.rs", include_str!("../src/recording/record.rs"), 0),
+        ("format.rs", include_str!("../src/recording/format.rs"), 0),
+        ("scrub.rs", include_str!("../src/recording/scrub.rs"), 0),
+        ("replay.rs", include_str!("../src/recording/replay.rs"), 1),
+        (
+            "replay_tests.rs",
+            include_str!("../src/recording/replay_tests.rs"),
+            0,
+        ),
+        (
+            "scrub_tests.rs",
+            include_str!("../src/recording/scrub_tests.rs"),
+            0,
+        ),
+    ] {
+        assert_eq!(
+            text.matches("Instant::now").count(),
+            system_clock_reads,
+            "{name}"
+        );
         for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
             assert!(!text.contains(clock), "{name} uses {clock}");
         }
@@ -607,6 +898,8 @@ fn every_fault_and_error_describes_itself() {
         },
         Error::RequestRefused("why".into()),
         Error::Reassembly("why".into()),
+        Error::FlowControlOverflow("which".into()),
+        Error::LongRequestUnanswered("why".into()),
         Error::AdapterReset,
     ];
     let texts: HashSet<String> = errors.iter().map(|error| error.to_string()).collect();

@@ -83,9 +83,62 @@ source has an optional `note`.
 
 Identifiers are written as hexadecimal text without a prefix, the way diagnostic documents
 write them: `"7E5"`, `"22"`, `"1E3B"`. Unknown fields are refused everywhere, so a
-misspelt field cannot be silently ignored. A key that appears twice in one object is refused
+misspelt field cannot be silently ignored. The top level is an object, and so is every
+source, every entry and every part of one that has named fields: a list of the fields in
+order is refused, not read as the fields by name. A key that appears twice in one object is refused
 too, wherever it is, so a second `mul` cannot quietly replace the first. Numbers load as
 the nearest 64-bit floating point value.
+
+### Text
+
+Text from a definitions file ends up on a terminal and in reports, so some characters are
+refused. A file that holds one is refused when it is loaded and when it is written, with an
+error that names the entry, the field and the character. Nothing is cleaned out or escaped.
+
+```text
+value `PACK_VOLTAGE`: `name` holds the character U+000A, which is not allowed there
+```
+
+Refused in every string and every field name:
+
+- Control characters (Unicode category Cc): U+0000 to U+001F, U+007F, and U+0080 to
+  U+009F. Tab, line feed and carriage return are among them, and they are refused in
+  descriptions and notes as they are in names. A line break can print a line of its own,
+  and an escape character can drive a terminal.
+- The line separator U+2028 and the paragraph separator U+2029, which break a line too.
+- Characters that mark or change the direction of text: U+061C, U+200E, U+200F, U+202A to
+  U+202E and U+2066 to U+2069. They can make a line show something other than what the
+  file says.
+- The deprecated format characters U+206A to U+206F, which change how the text after them
+  is shaped.
+
+Free text is the `title`, a `name`, a `description`, a `unit`, a `label`, a `note`, the
+`text` of a trouble code, and the `reference` and `licence` of a source. Everything else
+in it is allowed: letters of any script, accents, symbols such as `°` and `µ`, the no-break
+space, emoji, and the format characters not listed above, such as the joiners some scripts
+are written with (U+200C, U+200D) and the soft hyphen.
+
+Every other string is an identifier, refers to one, or is read as something else: an
+`id`, a `control_unit`, a `code`, a provenance `source`, a key of `sources`, `retrieved`,
+the hexadecimal identifiers, and every field name. Those are held to more, because two
+identifiers that differ by a character nobody can see print the same. Refused in them as
+well:
+
+- Every format character (Unicode category Cf, as of Unicode 16): U+00AD, U+0600 to
+  U+0605, U+061C, U+06DD, U+070F, U+0890, U+0891, U+08E2, U+180E, U+200B to U+200F, U+202A
+  to U+202E, U+2060 to U+2064, U+2066 to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+110BD,
+  U+110CD, U+13430 to U+1343F, U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A, U+E0001 and U+E0020
+  to U+E007F.
+- Every noncharacter: U+FDD0 to U+FDEF and the last two code points of each plane (U+FFFE,
+  U+FFFF, U+1FFFE and so on).
+
+Text that must not be empty (a title, a name, a unit, a label, the text of a trouble code,
+what a source says of itself) is empty when it holds only white space and format
+characters.
+
+The check runs before every other check, so no other error repeats such a character. An
+entry whose own identifier holds one is named by its position (`value number 3`), and a
+field name that holds one is written `<key>`.
 
 ### Top level
 
@@ -133,6 +186,15 @@ is per entry, because values are confirmed one at a time.
 | `request_id` | The identifier requests are sent to, three hexadecimal digits, 700 to 7FF and not 7DF or 7E8 to 7EF. |
 | `response_id` | The identifier the unit answers from: 700 to 7FF, not 7DF or 7E0 to 7E7, and different from `request_id`. If either identifier is in 7E0 to 7EF the two are a pair 8 apart, such as 7E0 and 7E8. `null` when the source does not say. It must be present. A unit with `null` cannot be queried until the identifier is known. |
 | `provenance` | As above. |
+
+No two control units answer from the same identifier. A file in which two entries have
+the same `response_id` is refused, whether their request identifiers differ or not, with
+an error that names both. When both are asked the same request, an answer from that
+identifier, a late one included, could be either unit's and would be decoded for the wrong
+one. Two entries with the same `request_id` and a `null` `response_id` are refused as
+well: nothing tells them apart. Entries that differ in what they answer from are accepted,
+including one request identifier stated once with its answering identifier and once with
+`null`, which is what an imported signalset can hold.
 
 ### Values
 
@@ -244,15 +306,30 @@ Left out, and listed in the import report with the reason:
   file is imported and each later one is reported. OBDb's reference decoder keeps them
   apart by command, and where two commands compete it prefers the later one, so check the
   report before relying on such a value.
+- A command whose `rax` is the answering identifier of a control unit that an earlier
+  command brought in under another `hdr`. A definitions file with both is refused, so the
+  first is kept and each later command is reported.
+- A command or a signal with a character that a definitions file may not hold (see
+  "Text"), in any string or field name. A signal's `name` and `description` and the labels
+  of a `map` are free text, and everything else is held to the rule for identifiers. The
+  report gives the field. A signal is left out on its own, without the other signals of its command, and a character in the rest of
+  a command leaves the command out. Nothing is cleaned: a description with a line break is
+  a reason to leave the signal out. A command or signal whose own identifier holds such a
+  character is named by its position in the report, so the report never repeats one.
+  A command that would write is still reported as that.
 - `synthetics`, which are computed from other signals.
 - Any command, signal, format or filter with a field the importer does not know, and any
   entry that does not follow the schema.
 
-An unknown field at the top level of the signalset refuses the whole import.
+An unknown field at the top level of the signalset refuses the whole import. So does a
+refused character in a top-level field name, in any entry of the `ecu` list (its `type` is
+free text), or in the name, reference, licence or date given for the origin. That includes
+an `ecu` entry the importer would pass over (#108).
 
 Ignored, because they do not change what a value means: `notice`, `signalGroups`, `freq`,
 `tmo`, `fcm1`, `dbg`, `dbgfilter`, `path`, `hidden`, `suggestedMetric`, `omin`, `omax`,
-`oval`, and `min`, `max` and `unit` on an enumeration.
+`oval`, and `min`, `max` and `unit` on an enumeration. `notice` and `signalGroups` are not
+read at all, so their text is not checked.
 
 Entries of the `ecu` list that carry a `filter` or an `eax`, or whose identifiers are not
 11-bit, are passed over: they name nothing the importer brings in. A control unit that no
@@ -297,7 +374,16 @@ Nothing in this crate has been checked against a vehicle or a real control unit.
   other and with the reading of the OBDb schema they share. It does not run OBDb's own
   decoder.
 - Real OBDb signalsets are not part of the test suite. `tests/obdb_real.rs` imports and
-  checks whatever signalsets it is pointed at, and does nothing otherwise.
+  checks whatever signalsets it is pointed at, and does nothing otherwise. How many
+  signals of real signalsets hold a line break or another refused character, and so are
+  left out, has not been measured, nor whether any real signalset is refused whole for one
+  in its `ecu` list (#108).
+- Whether a real vehicle has two control units that answer from one identifier is not
+  known. A gateway answering for several units could look like this. So could two units on
+  different buses of one vehicle: a control unit entry cannot name the bus it is on, so
+  the format cannot tell them apart. Such a file is refused (#106).
+- A control unit that answers from the identifier another unit is asked on is accepted, in
+  a file and by the importer (#107).
 - No imported value has been compared with what a vehicle reports. Whether OBDb's
   definitions are right for a given vehicle is exactly what `verification` records, and
   everything imported starts as `unverified`.

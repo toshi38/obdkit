@@ -1,21 +1,56 @@
 //! Talks to an OBDLink adapter: `info` prints what it is, `probe` sends one OBD request.
 
-use obdkit_stn::{Adapter, CanTarget, Error, Protocol, ReadRequest};
+use obdkit_stn::recording::scrub;
+use obdkit_stn::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest};
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: obdkit-adapter <info|probe> [--port DEVICE] [--baud RATE]
+#[path = "../recording/scenarios.rs"]
+mod scenarios;
+
+use scenarios::{play, Scenario};
+
+const USAGE: &str =
+    "usage: obdkit-adapter <info|probe|run SCENARIO> [--port DEVICE] [--baud RATE] [--record FILE]
+       obdkit-adapter scrub RAW FIXTURE [--never-publish LIST]
 
   info    print the adapter's identity, supply voltage and selected protocol
   probe   ask for supported OBD PIDs (service 01, PID 00) on 500 kbps CAN
+  run     go through a fixed sequence of calls and print how each one ended:
+            info, probe  the same as the actions of those names
+            probe-29bit  the probe on 500 kbps CAN with 29-bit identifiers
+            unit         one request to the control unit at 7E0, then close the protocol
+            unit-29bit   the same to the control unit at 18DA10F1
+            timing       the probe with a longer response timeout and adaptive timing off
+            reset        select a protocol, initialise again, ask what is selected
+  scrub   make a fixture that can be published out of the raw recording RAW
 
-  --port  serial device (default: the only /dev/cu.usbserial-* device)
-  --baud  baud rate the adapter is set to (default 115200)";
+  Each call is printed with how it ended. The exit status is 1 if any call failed.
+
+  --port    serial device (default: the only /dev/cu.usbserial-* device)
+  --baud    baud rate the adapter is set to (default 115200)
+  --record  write every byte sent and received to FILE, which must not exist yet and
+            must end in .raw.rec. The file holds the adapter's serial number and
+            whatever a vehicle sends: keep it under local/. Inside a git work tree it
+            must be a place git ignores, or nothing is opened.
+  --never-publish
+            add every value the scrubber replaced to LIST, one per line, for the
+            pre-commit hook (local/never-publish.txt). LIST must be ignored by git too.
+
+  Errors never show what follows `usbserial-` in a device name: on macOS that is the
+  adapter's serial number.";
+
+/// What a raw recording's file name must end in. `.gitignore` ignores it.
+const RAW_SUFFIX: &str = ".raw.rec";
 
 #[derive(Debug, PartialEq)]
 enum Action {
-    Info,
-    Probe,
+    Play(Scenario),
+    Scrub {
+        raw: String,
+        fixture: String,
+        never_publish: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -23,6 +58,7 @@ struct Options {
     action: Action,
     port: Option<String>,
     baud: u32,
+    record: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -35,17 +71,52 @@ fn main() -> ExitCode {
     match parse(&args).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("error: {message}");
+            eprintln!("error: {}", masked(&message));
             ExitCode::FAILURE
         }
     }
 }
 
+/// `text` with whatever follows `usbserial-` replaced by `XXXX`.
+fn masked(text: &str) -> String {
+    const MARK: &str = "usbserial-";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at + MARK.len()]);
+        rest = &rest[at + MARK.len()..];
+        let name = rest
+            .find(|character: char| !character.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        if name > 0 {
+            out.push_str("XXXX");
+        }
+        rest = &rest[name..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter();
+    let scenario = |name: Option<&String>| match name.map(String::as_str) {
+        Some(name) => {
+            Scenario::named(name).ok_or_else(|| format!("unknown scenario `{name}`\n{USAGE}"))
+        }
+        None => Err(format!("run needs a scenario\n{USAGE}")),
+    };
     let action = match args.next().map(String::as_str) {
-        Some("info") => Action::Info,
-        Some("probe") => Action::Probe,
+        Some("info") => Action::Play(Scenario::Info),
+        Some("probe") => Action::Play(Scenario::Probe),
+        Some("run") => Action::Play(scenario(args.next())?),
+        Some("scrub") => match (args.next(), args.next()) {
+            (Some(raw), Some(fixture)) => Action::Scrub {
+                raw: raw.clone(),
+                fixture: fixture.clone(),
+                never_publish: None,
+            },
+            _ => return Err(format!("scrub needs two files\n{USAGE}")),
+        },
         Some(other) => return Err(format!("unknown action `{other}`\n{USAGE}")),
         None => return Err(USAGE.into()),
     };
@@ -53,16 +124,33 @@ fn parse(args: &[String]) -> Result<Options, String> {
         action,
         port: None,
         baud: 115_200,
+        record: None,
     };
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(format!("{flag} needs a value"))?;
-        match flag.as_str() {
-            "--port" => options.port = Some(value.clone()),
-            "--baud" => {
+        match (&mut options.action, flag.as_str()) {
+            (Action::Scrub { never_publish, .. }, "--never-publish") if never_publish.is_none() => {
+                *never_publish = Some(value.clone())
+            }
+            (Action::Scrub { .. }, _) => {
+                return Err(format!(
+                    "scrub takes two files and --never-publish, nothing else\n{USAGE}"
+                ))
+            }
+            (_, "--port") => options.port = Some(value.clone()),
+            (_, "--baud") => {
                 options.baud = match value.parse() {
                     Ok(baud) if baud > 0 => baud,
                     _ => return Err(format!("bad baud rate `{value}`")),
                 }
+            }
+            (_, "--record") => {
+                if !value.ends_with(RAW_SUFFIX) || value.ends_with(&format!("/{RAW_SUFFIX}")) {
+                    return Err(format!(
+                        "the name of a raw recording must end in {RAW_SUFFIX}: `{value}`"
+                    ));
+                }
+                options.record = Some(value.clone())
             }
             _ => return Err(format!("unknown option `{flag}`\n{USAGE}")),
         }
@@ -71,48 +159,153 @@ fn parse(args: &[String]) -> Result<Options, String> {
 }
 
 fn run(options: Options) -> Result<(), String> {
+    let scenario = match &options.action {
+        Action::Scrub {
+            raw,
+            fixture,
+            never_publish,
+        } => {
+            if let Some(list) = never_publish {
+                ignored_by_git(Path::new(list))?;
+            }
+            return scrub_file(
+                Path::new(raw),
+                Path::new(fixture),
+                never_publish.as_deref().map(Path::new),
+            );
+        }
+        Action::Play(scenario) => *scenario,
+    };
+    if let Some(file) = &options.record {
+        ignored_by_git(Path::new(file))?;
+    }
     let port = match options.port {
         Some(port) => port,
         None => find_port(Path::new("/dev"))?,
     };
-    let mut adapter =
-        Adapter::open(&port, options.baud).map_err(|error| format!("{port}: {error}"))?;
-    match options.action {
-        Action::Info => {
-            let identity = adapter.identity().map_err(text)?;
-            println!("Device:    {}", identity.device);
-            println!("Firmware:  {}", identity.firmware);
-            println!("Serial #:  {}", identity.serial);
-            println!("Voltage:   {:.1} V", adapter.voltage().map_err(text)?);
-            println!(
-                "Protocol:  {}",
-                adapter.protocol_description().map_err(text)?
-            );
-        }
-        Action::Probe => {
-            adapter.set_protocol(Protocol::HsCan500Kbps).map_err(text)?;
-            let request = ReadRequest::new(&[0x01, 0x00]).map_err(text)?;
-            let answers = adapter
-                .can_request(&CanTarget::obd_functional(), &request)
-                .map_err(text)?;
-            if answers.is_empty() {
-                println!("no answer");
-            }
-            for answer in answers {
-                let bytes: Vec<String> = answer
-                    .data
-                    .iter()
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect();
-                println!("{:03X}: {}", answer.id, bytes.join(" "));
-            }
-        }
+    let mut adapter = match &options.record {
+        Some(file) => Adapter::open_recording(&port, options.baud, Path::new(file)),
+        None => Adapter::open(&port, options.baud),
     }
+    .map_err(|error| format!("{port}: {error}"))?;
+    let (mut calls, mut failed) = (0, 0);
+    play(&mut adapter, scenario, &mut |what, result| {
+        calls += 1;
+        match result {
+            Ok(text) => println!("{what}: {text}"),
+            Err(error) => {
+                failed += 1;
+                println!("{what}: error: {}", masked(&error.to_string()));
+            }
+        }
+    });
+    match failed {
+        0 => Ok(()),
+        _ => Err(format!("{failed} of {calls} calls failed")),
+    }
+}
+
+/// Refuses a place for a file that holds what must not be published, unless git would
+/// ignore it there or it is outside any git work tree. Fails if git cannot say.
+fn ignored_by_git(file: &Path) -> Result<(), String> {
+    let directory = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = file
+        .file_name()
+        .ok_or_else(|| format!("`{}` is not a file name", file.display()))?;
+    let git = |args: &[&std::ffi::OsStr]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()
+            .map_err(|error| {
+                format!(
+                    "cannot run git to check that {} is ignored: {error}",
+                    file.display()
+                )
+            })
+    };
+    let inside = git(&["rev-parse".as_ref(), "--is-inside-work-tree".as_ref()])?;
+    if !inside.status.success() {
+        if directory.is_dir() {
+            return Ok(());
+        }
+        return Err(format!("{} does not exist", directory.display()));
+    }
+    if String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Ok(());
+    }
+    let ignored = git(&["check-ignore".as_ref(), "-q".as_ref(), "--".as_ref(), name])?;
+    match ignored.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => Err(format!(
+            "{} is inside a git work tree and git does not ignore it; put it under local/",
+            file.display()
+        )),
+        _ => Err(format!(
+            "git could not say whether {} is ignored: {}",
+            file.display(),
+            String::from_utf8_lossy(&ignored.stderr).trim()
+        )),
+    }
+}
+
+/// Scrubs the recording in `raw` into `fixture`, or leaves `fixture` unwritten. Adds
+/// what was replaced to `never_publish`, if given, before the fixture is written.
+fn scrub_file(raw: &Path, fixture: &Path, never_publish: Option<&Path>) -> Result<(), String> {
+    let recording = std::fs::read_to_string(raw)
+        .map_err(|error| format!("cannot read {}: {error}", raw.display()))?;
+    let scrubbed = scrub(&recording).map_err(|refused| format!("{}: {refused}", raw.display()))?;
+    if let Some(list) = never_publish {
+        let added = add_to_list(list, &scrubbed.secrets)?;
+        println!("{}: {added} added", list.display());
+    }
+    std::fs::write(fixture, &scrubbed.text)
+        .map_err(|error| format!("cannot write {}: {error}", fixture.display()))?;
+    for line in &scrubbed.replaced {
+        println!("replaced: {line}");
+    }
+    println!(
+        "{}: {} replaced",
+        fixture.display(),
+        match scrubbed.replaced.len() {
+            1 => "1 value".to_string(),
+            count => format!("{count} values"),
+        }
+    );
     Ok(())
 }
 
-fn text(error: Error) -> String {
-    error.to_string()
+/// Adds each of `values` that is not in the list at `path` yet as a line of its own,
+/// making the list if there is none. Returns how many were added.
+fn add_to_list(path: &Path, values: &[String]) -> Result<usize, String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let mut text = existing.clone();
+    let mut added = 0;
+    for value in values {
+        let value = value.trim();
+        if value.is_empty() || text.lines().any(|line| line.trim() == value) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(value);
+        text.push('\n');
+        added += 1;
+    }
+    if text != existing {
+        std::fs::write(path, text)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    Ok(added)
 }
 
 /// The only `cu.usbserial-*` device in `directory`, if there is exactly one.
@@ -147,17 +340,66 @@ mod tests {
         assert_eq!(
             parse(&args(&["info"])).unwrap(),
             Options {
-                action: Action::Info,
+                action: Action::Play(Scenario::Info),
                 port: None,
-                baud: 115_200
+                baud: 115_200,
+                record: None
             }
         );
         assert_eq!(
             parse(&args(&["probe", "--baud", "500000", "--port", "/dev/x"])).unwrap(),
             Options {
-                action: Action::Probe,
+                action: Action::Play(Scenario::Probe),
                 port: Some("/dev/x".into()),
-                baud: 500_000
+                baud: 500_000,
+                record: None
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "run",
+                "unit-29bit",
+                "--record",
+                "local/captures/x.raw.rec"
+            ]))
+            .unwrap(),
+            Options {
+                action: Action::Play(Scenario::Unit29Bit),
+                port: None,
+                baud: 115_200,
+                record: Some("local/captures/x.raw.rec".into())
+            }
+        );
+        for (name, scenario) in Scenario::ALL {
+            assert_eq!(
+                parse(&args(&["run", name])).unwrap().action,
+                Action::Play(scenario)
+            );
+        }
+        assert_eq!(
+            parse(&args(&["scrub", "raw.rec", "fixture.rec"]))
+                .unwrap()
+                .action,
+            Action::Scrub {
+                raw: "raw.rec".into(),
+                fixture: "fixture.rec".into(),
+                never_publish: None,
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "scrub",
+                "raw.rec",
+                "fixture.rec",
+                "--never-publish",
+                "local/never-publish.txt"
+            ]))
+            .unwrap()
+            .action,
+            Action::Scrub {
+                raw: "raw.rec".into(),
+                fixture: "fixture.rec".into(),
+                never_publish: Some("local/never-publish.txt".into()),
             }
         );
     }
@@ -173,9 +415,136 @@ mod tests {
             &["info", "--baud", "0"],
             &["info", "--speed", "9600"],
             &["info", "extra"],
+            &["info", "--record"],
+            &["info", "--never-publish", "list.txt"],
+            &["run"],
+            &["run", "flash"],
+            &["run", "--port", "/dev/x"],
+            &["scrub"],
+            &["scrub", "raw.rec"],
+            &["scrub", "raw.rec", "fixture.rec", "more"],
+            &["scrub", "raw.rec", "fixture.rec", "--port", "/dev/x"],
+            &["scrub", "raw.rec", "fixture.rec", "--record", "x.raw.rec"],
+            &[
+                "scrub",
+                "raw.rec",
+                "fixture.rec",
+                "--never-publish",
+                "a",
+                "--never-publish",
+                "b",
+            ],
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_raw_recording_must_be_named_as_one() {
+        for name in [
+            "x.rec",
+            "x.raw",
+            "x.raw.rec.txt",
+            "local/captures/info.rec",
+            "local/captures/.raw.rec",
+        ] {
+            let message = parse(&args(&["info", "--record", name])).unwrap_err();
+            assert!(
+                message.contains("must end in .raw.rec"),
+                "{name}: {message}"
+            );
+        }
+        assert!(parse(&args(&["info", "--record", "a.raw.rec"])).is_ok());
+    }
+
+    /// A new empty directory for a test.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!("obdkit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn git(directory: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_raw_recording_is_only_made_where_git_ignores_it() {
+        let directory = scratch("ignored");
+        // Outside any work tree.
+        assert!(ignored_by_git(&directory.join("x.raw.rec")).is_ok());
+        assert!(ignored_by_git(&directory.join("missing/x.raw.rec"))
+            .unwrap_err()
+            .contains("does not exist"));
+        // Inside one, only where it is ignored.
+        git(&directory, &["init", "-q"]);
+        let message = ignored_by_git(&directory.join("x.raw.rec")).unwrap_err();
+        assert!(message.contains("git does not ignore it"), "{message}");
+        std::fs::create_dir_all(directory.join("local/captures")).unwrap();
+        std::fs::write(directory.join(".gitignore"), "/local/\n").unwrap();
+        assert!(ignored_by_git(&directory.join("local/captures/x.raw.rec")).is_ok());
+        assert!(ignored_by_git(&directory.join("x.raw.rec")).is_err());
+        std::fs::write(directory.join(".gitignore"), "*.raw.rec\n").unwrap();
+        assert!(ignored_by_git(&directory.join("x.raw.rec")).is_ok());
+        assert!(ignored_by_git(&directory.join("never-publish.txt")).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn this_repository_ignores_raw_recordings_and_the_list() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for file in [
+            "crates/obdkit-stn/tests/fixtures/x.raw.rec",
+            "x.raw.rec",
+            "local/never-publish.txt",
+        ] {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["check-ignore", "-q", "--no-index", "--", file])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{file} is not ignored");
+        }
+    }
+
+    #[test]
+    fn errors_never_show_the_serial_number_in_a_device_name() {
+        assert_eq!(
+            masked("/dev/cu.usbserial-AB12CD34: No such file"),
+            "/dev/cu.usbserial-XXXX: No such file"
+        );
+        assert_eq!(
+            masked("several: /dev/cu.usbserial-A, /dev/cu.usbserial-B9"),
+            "several: /dev/cu.usbserial-XXXX, /dev/cu.usbserial-XXXX"
+        );
+        assert_eq!(masked("usbserial-"), "usbserial-");
+        assert_eq!(masked("/dev/ttyUSB0: busy"), "/dev/ttyUSB0: busy");
+    }
+
+    #[test]
+    fn replaced_values_are_added_to_the_list_once() {
+        let directory = scratch("list");
+        let list = directory.join("never-publish.txt");
+        let values = ["ABC123".to_string(), "  ".to_string(), "DEF456".to_string()];
+        assert_eq!(add_to_list(&list, &values).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "ABC123\nDEF456\n");
+        assert_eq!(add_to_list(&list, &values).unwrap(), 0);
+        std::fs::write(&list, "# kept\nABC123").unwrap();
+        assert_eq!(add_to_list(&list, &values).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            "# kept\nABC123\nDEF456\n"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

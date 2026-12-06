@@ -11,7 +11,13 @@ cargo run --bin obdkit-adapter -- info     # identity, supply voltage, selected 
 cargo run --bin obdkit-adapter -- probe    # OBD service 01 PID 00 on 500 kbps CAN
 ```
 
-Both take `--port /dev/cu.usbserial-XXXX` and `--baud N` (the rate the adapter is set to;
+`obdkit-adapter run SCENARIO` goes through one of a few fixed sequences of calls and prints
+how each ended; `info` and `probe` are two of them. They exist to be recorded: see
+"Recording and replay". The tool exits with status 1 if any call failed. Its error
+messages never show what follows `usbserial-` in a device name, since on macOS that is the
+adapter's serial number.
+
+All of these take `--port /dev/cu.usbserial-XXXX` and `--baud N` (the rate the adapter is set to;
 115200 unless it has been changed). With no vehicle attached `probe` ends with a CAN error,
 which is the adapter saying it has no bus.
 
@@ -47,7 +53,11 @@ let everyone = CanTarget::obd_functional_29bit();
   Clearing fault codes, session changes, security access, writes, I/O control, routines and
   transfers are refused before anything is sent. Tester present does not change a control
   unit, but it does keep alive a session that another tester has opened.
-- **Size.** Requests are limited to 7 bytes, an ISO 15765-2 single frame.
+- **Size.** A request of 1 to 7 bytes, an ISO 15765-2 single frame, can be any service on
+  the list. Longer requests exist for one service only: UDS 22 (read data by identifier)
+  with 4 to 32 whole data identifiers, which is 9, 11, 13 and so on up to 65 bytes. They go
+  to one control unit only, never to a functional address. See "Requests longer than one
+  frame" below for why the limit is 32 and why length gives no service a writing form.
 - **Identifiers.** Targets are diagnostic identifiers only.
   - 11-bit: 700 to 7FF. One control unit by request and response identifier, or the
     legislated OBD functional address (7DF, with answers from 7E8 to 7EF). For one
@@ -97,16 +107,59 @@ functional target accepts answers from the whole range `18DAF100` to `18DAF1FF`,
 first frame from any source address in that range makes the adapter send a flow control
 frame on the identifier with the last two bytes swapped.
 
-One case sends a request somewhere other than its target. If the adapter restarts and the
-driver has not seen it by the time the next request is written, that request reaches an
-adapter that is back on its defaults. It broadcasts the request on the functional address
-7DF and, if a control unit starts a long answer, sends a flow control frame on that unit's
-answering identifier minus 8. (On a 29-bit protocol the manual gives the defaults as the
-functional address `18DB33F1`, and flow control on `18DA tt F1` for a long answer from
-`18DA F1 tt`.) The reply then reveals the restart and everything stops. The
-request is still one of the read-only services. This needs either a restart of which no
-byte reached the driver, or a banner arriving in the instant between the driver's last
-look at the line and its write. See "Adapter restarts" below.
+**A restarted adapter.** An adapter that restarts on its own comes back on its defaults.
+There it sends any line of hex digits as a request on the functional address, and it can
+start reading in the middle of a line that is on its way (measured, see Status). Every
+line the driver writes once it has turned the adapter's batched commands on therefore ends
+with `|ATSS`, and a request is never a line of hex digits: see "Line tails and the
+terminator". What that gives, and what it does not:
+
+- A restarted adapter that receives such a line, whole or from any character on,
+  transmits nothing. It refuses whatever has the `|` in it, because batched commands are
+  off again, and of what comes after the `|` only `ATSS` is a command, which does
+  nothing.
+- A request names the identifier it goes to in the same command as its data, so no
+  request depends on an identifier that an earlier command set.
+- Three lines are written before batched commands are on, in every initialisation:
+  `ATI`, `ATWS` and `STBC 1`. `ATWS` and `STBC 1` are written once each. `ATI` is
+  written up to three times while the adapter is asked to identify itself, and again if
+  the channel resynchronises before `STBC 1`. Two ends of `STBC 1` are hex digits,
+  `BC 1` and `C 1`. An adapter that restarts while that line is on its way and starts
+  reading at exactly one of those two characters sends one frame with the single byte
+  `BC` or `C1` on the functional address of the protocol it has stored. Neither byte is
+  a service this project knows a control unit to act on (ISO 14229-1 has `C1` among the
+  response identifiers and `BC` in a range left to system suppliers; that is the
+  standard's table, not something seen on a vehicle).
+- The worst case of those two ends is an adapter with no protocol stored, such as one
+  that has never been given a preset. For it a line of hex digits starts an automatic
+  protocol search, and a search transmits: the adapter tries its protocols one after
+  another and sends the request on each, so the byte goes out on more than one bus and
+  speed, at bit rates that need not be the vehicle's. Storing a preset beforehand
+  limits this to one frame on one bus (#97).
+- `STBC 1` is written as soon as the prompt after the reset has been read, about a
+  millisecond later. That the banner before that prompt is the answer to the driver's
+  `ATWS`, and not the banner of a restart the adapter made by itself at the same
+  moment, is not checked. On a supply that keeps dipping, the moment after a banner is
+  when the next restart is most likely, and that is when the one line with ends of hex
+  digits is on its way. A caller that answers `Error::AdapterReset` by calling
+  `Adapter::reinitialise` at once, again and again, writes `STBC 1` into every one of
+  those moments. Do not reinitialise in a tight loop: after `Error::AdapterReset`,
+  wait until the supply is steady (seconds, not milliseconds) and limit the number of
+  attempts. An exchange or a quiet time ahead of `STBC 1` is proposed in #105.
+- Nothing here covers characters that are lost from the middle of a line. On an adapter
+  that has not restarted, a request line that loses its beginning (`STPX h:7E0, d:`)
+  leaves hex digits and the terminator, which the adapter sends on the identifier of
+  the target setup: the same control unit, since the setup still sets it. A line that
+  loses digits from its data is another request: `221101`, a read of identifier 1101,
+  without its first two digits is `1101`, which resets a control unit. The reply to
+  either is whole, so the driver cannot tell. On a restarted adapter, a line that loses
+  both its beginning and its terminator leaves hex digits that are broadcast. Each of
+  these needs characters to vanish from inside a line. The one partial read that was
+  measured was a clean end of a line.
+
+That the adapter refuses a line is separate from the driver knowing that it restarted.
+The second rests on the banner, the echo and the `OK` of the terminator: see "Adapter
+restarts".
 
 Selecting a protocol does not transmit; the first request opens the bus. Choose the
 protocol that matches the bus: an adapter transmitting at the wrong bit rate disturbs the
@@ -117,11 +170,13 @@ other units on it.
 | Module | Job |
 | ------ | --- |
 | `link` (private) | A byte pipe: a serial port, or the simulated adapter in tests. |
-| `channel` (private) | One command in, one reply out, ending at the adapter's `>` prompt. |
+| `channel` (private) | One command in, one reply out, ending at the adapter's `>` prompt. It gives every line its ending and refuses to write one without it. |
 | `adapter` | Typed operations and the per-target adapter setup. |
 | `isotp` | Parses the frame lines the adapter prints and reassembles multi-frame messages. |
 | `request` | The read-only request type. |
 | `error` | Errors, including every fault message in the adapter manual. |
+| `powersave` (private) | Reads the adapter's PowerSave summary and says whether it can fall asleep by itself. |
+| `recording` | Recordings of the bytes exchanged with an adapter: making one, scrubbing it for publication and, in tests, replaying it. |
 
 ## Design notes
 
@@ -129,13 +184,125 @@ other units on it.
 the flow control frame that lets a control unit continue a long answer; both are timing
 sensitive. The host only puts the received frames back together, which has no timing in it.
 The adapter runs with headers on, so every received frame is printed with its identifier and
-protocol control byte.
+protocol control byte. A request longer than one frame is segmented by the adapter too: the
+host never builds a first or consecutive frame.
 
-**Initialisation.** A warm reset (`ATWS`), then every setting the driver depends on is set
-explicitly, because the adapter's power-on defaults are programmable: echo off (`ATE0`),
-no line feeds (`ATL0`), no spaces (`ATS0`), headers on (`ATH1`), the length digit on
-(`ATD1`), CAN formatting on (`ATCAF1`), flow control on (`ATCFC1`), adaptive timing on
-(`ATAT1`). The device must then answer `STI` with a firmware name starting `STN`.
+**Requests longer than one frame.** What is accepted, and why length opens nothing:
+
+- Only UDS 22 (read data by identifier) has a longer form. In ISO 14229-1 every two bytes
+  after the service are one more data identifier to read; the service has no sub-function,
+  so no suppress-positive-response bit, and nothing follows the identifiers. A long
+  request is accepted only as the service and 4 to 32 whole identifiers (an odd length
+  from 9 to 65 bytes). Up to three identifiers fit one frame.
+- No other service on the list has a request above seven bytes. OBD services 01 to 0A take
+  at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
+  answer, the read is the same), then a mask, a trouble code or a record number, seven
+  bytes at most. Tester present (3E) is one sub-function byte. The KWP2000 services take a
+  record number, a group, a code, a status, an option or a local identifier; none is
+  longer than five bytes. So every one of them is refused above seven bytes, whatever
+  follows the service, including sub-functions with bit 7 set.
+- Service 22 is also KWP2000 read data by common identifier, which takes one identifier.
+  The KWP2000 standard defines no form of it with several, and how a KWP2000 control unit
+  treats a long one is not known.
+- KWP2000 services 21 and 22 take an optional transmission mode byte after the
+  identifier: single, slow, medium, fast or stop. All but single start periodic
+  transmission of the record, which runs until it is stopped or the session times out.
+  That changes the control unit's state, though it writes nothing to memory. It fits one
+  frame, so it is not a matter of length, and the single frame rule accepts it today, as
+  it accepts a service 22 request with half an identifier (`22 F1`, `22 F190 F1`). Whether
+  to refuse both is open (issue #93).
+- No request of eight bytes can be built (service 22 with whole identifiers has an odd
+  length).
+- The limit of 32 identifiers is what grouping values for a read needs, far below the 4095
+  bytes ISO 15765-2 allows and the "4k" the manual gives as the largest `STPX` message on
+  an OBDLink EX. At 65 bytes the request is a first frame and nine consecutive frames,
+  and the command line is at most 149 characters.
+
+The tests that pin this are in `src/request.rs` and `tests/public_api.rs`.
+
+How it is sent. The manual offers two ways: `STCSEGT 1`, a setting after which a line of
+hex digits longer than seven bytes is segmented, or `STPX h:<identifier>, d:<data>`, one
+command that "will turn on segmentation but will revert segmentation back to its previous
+state (on or off) after sending the message", with the header given in the command ("If
+omitted, the value set by ATSH is used"). The driver uses `STPX` with both `h:` and `d:`,
+and nothing else (`t:`, `r:`, `l:`, `x:` and `f:` are never sent). With `STCSEGT` what goes
+on the bus would depend on a setting that a restart turns off, and the transmit identifier
+on `ATSH`, which a restart sets back to the functional address. With `STPX` neither
+depends on the adapter's state. A request of one frame is sent with the same command:
+see "Line tails and the terminator".
+
+What the manual says the adapter does while it transmits: it inserts the protocol control
+bytes, waits for the control unit's flow control frame (`STCTOR`, "fcTimeout = 75 ms" by
+default, which the driver does not change) and spaces the consecutive frames by the STmin
+the unit gives ("The total separation time will never exceed 127 milliseconds"). If no
+flow control frame comes, it prints `FC RX TIMEOUT` (`Fault::FlowControlTimeout`); the
+manual names a filter that blocks the frame and a missing flow control pair as causes, and
+the per-target setup provides both (`STFFCA` and `STCFCPA`). `OUT OF MEMORY` and the other
+fault messages end a long request as they end any. The manual says nothing about the block
+size, the "wait" status or the "overflow" status of a flow control frame, and documents no
+message for them.
+
+Whether the adapter prints the control unit's flow control frames is not in the manual.
+Its reception flowchart sends frames that pass the flow control filter on to the block
+filters and then to the serial port, which suggests it does. The driver accepts either:
+
+- After a long request, flow control frames from the target that stand before every other
+  frame of the reply are checked and not returned. Each must carry three bytes and the
+  status "continue" or "wait", and the last must be "continue". "Overflow" is
+  `Error::FlowControlOverflow`; an unknown status, a short frame or a run ending in "wait"
+  is `Error::Reassembly`. Flow control frames and then a prompt, with no answer and no
+  `NO DATA`, is `Error::UnexpectedReply`.
+- A flow control frame anywhere else, and any flow control frame after a request of one
+  frame, is still `Error::Reassembly`.
+
+If the adapter does not print them, an overflow the control unit answers is not visible.
+
+`NO DATA` after a long request is never returned as an empty list. A long request reaches
+the control unit only through its flow control frames, and a unit that is not there shows
+as `FC RX TIMEOUT`, so `NO DATA` means the unit refused or held back the request without
+the adapter printing its flow control frame, or took it and stayed silent, which a unit
+given a read data by identifier request to its own address should not do. Either way it
+is `Error::LongRequestUnanswered`, which says the request may not have been delivered.
+After a request of one frame, `NO DATA` alone is still the empty list.
+
+A long request is refused on the functional targets (7DF and `18DB33F1`) before anything
+is written: ISO 15765-2 allows only single frames to a functional address.
+
+A long request that ends early (a fault message, a timeout of the host, a restart, a
+character that interrupts the adapter) may have put the first frame and some consecutive
+frames on the bus. A control unit discards an incomplete segmented message, so nothing
+acts on part of it, and the whole of it would only have read. The driver ends in an error,
+resynchronises where it always does, and sets the target up again before the next request.
+
+**Initialisation.** A warm reset (`ATWS`), then batched commands on (`STBC 1`), and from
+there every line with the terminator. The PowerSave summary is read (`STSLCS`) and an
+adapter with a sleep trigger on is refused. Then every setting the driver depends on is
+set explicitly, because the adapter's power-on defaults are programmable: echo off
+(`ATE0`), no line feeds (`ATL0`), no spaces (`ATS0`), headers on (`ATH1`), the length
+digit on (`ATD1`), CAN formatting on (`ATCAF1`), flow control on (`ATCFC1`), adaptive
+timing on (`ATAT1`). The device must then answer `STI` with a firmware name starting
+`STN`.
+
+- *Batched commands.* The manual (sections 8.15 and 16): `STBC 1` turns them on, the
+  setting is "saved in volatile memory and will not survive a reset or power cycle", and
+  the default output format puts a `|` between the answers. The driver does not send
+  `STBCOF` to select that format: the command has an end that is hex digits (`F 0`), and
+  a reset has just restored the default. Another format would leave out the `OK` the
+  driver requires, so it would be an error and not a misreading. An adapter that
+  answers `STBC 1` with anything but `OK` is refused, with an error that says its
+  firmware has no batched commands. One that answers `OK` and still does not run a line
+  as a batch is refused at the next line, whose reply then has no `OK` of the
+  terminator.
+- *No sleep.* An adapter that sleeps wakes up through a reset that keeps its serial rate
+  (the manual: it "will wake up and perform an ATWS reset"), and the driver sees a
+  restart only in what the adapter prints afterwards. `STSLCS` lists the triggers. The
+  reply is read line by line in the form the manual gives for it. Initialisation fails
+  if a line is not one of those, if `UART SLEEP`, `EXT SLEEP` or `VL SLEEP` is missing,
+  if any line whose name ends in `SLEEP` says `ON`, or if the control mode is not
+  `NATIVE` (in the ELM327 mode other settings decide when the adapter sleeps). The
+  summary is asked for before echo is turned off, which is when the driver starts
+  looking for a restart banner in everything it reads: the summary can name the ELM327
+  itself. The `STSLEEP` command is never sent.
 
 **Frame lines carry their own length.** A frame line is hex digits with nothing to say
 where it should end, so the driver has the adapter print the data length code of each
@@ -180,7 +347,10 @@ identifier (`ATSH`), normal addressing (`STCAF 0`), clear all filters (`STFAC`),
 flow control address pairs (`STCFCPC`), a flow control filter for the expected answers
 (`STFFCA`) and, for a single control unit, the pair that says which identifier flow control
 frames go out on (`STCFCPA`). The pair matters when request and response identifiers are
-not eight apart. The setup is cached. It is sent again when the target or protocol changes,
+not eight apart. Every request names its identifier itself, so nothing that is
+transmitted depends on `ATSH`. It is still set, so that a request line which lost its
+beginning on the way to the adapter, and is run as hex digits, goes to the same control
+unit and not to the functional address. The setup is cached. It is sent again when the target or protocol changes,
 after `close_protocol`, after any request that failed for any reason, and after a query
 or setting (the response timeout, adaptive timing) that was answered with anything but what
 was expected. When a response timeout is not confirmed with `OK`, the adapter may be using
@@ -237,7 +407,150 @@ is an error, not an extra answer.
 
 **An empty line repeats the previous command.** The adapter does this by design, so the
 channel refuses any command without a letter or digit in it, and any command containing a
-control character.
+control character. It also refuses a command with a `|` in it: the separator of a batch
+is the channel's to write.
+
+**Line tails and the terminator.** A restarting adapter can start reading in the middle
+of a line and runs what is left as a line of its own (measured: 1 partial read in 134
+trials around the end of the time the adapter is deaf after `ATZ`; it echoed the last 37
+of 62 characters and answered `?`). On its defaults it sends any line of two or more
+hex digits as a request on the functional address. Without a countermeasure, `ATSH 704`
+ends in `04`, `STFFCA 7E8, 7FF` in `7FF`, and a read of identifier 1101, `221101`, in
+`1101`.
+
+*The rule.* Once initialisation has turned batched commands on, every line the driver
+writes is one command, a `|`, and the command `ATSS`. Lines are written in one place in
+the channel, which adds that ending and refuses to write a line that does not have it
+(`Channel::write_line`, `check_shape`). Before batched commands are on, the same place
+writes `ATI`, `ATWS` and `STBC 1` and refuses anything else. What follows for a line
+with the ending, as a restarted adapter reads it:
+
+- No end of the line is hex digits, with or without the spaces the adapter ignores:
+  every end finishes in `S`.
+- An end that includes the `|`, the whole line among them, is refused: with batched
+  commands off the adapter answers `?` to a line with a `|` in it and runs none of it.
+- The ends that are left are `ATSS`, `TSS`, `SS`, `S` and the carriage return alone.
+  The last four are answered `?`. `ATSS` is a command.
+
+*What `ATSS` does.* The manual: "Set standard protocol search sequence. This command is
+implemented as a no-op, since OBDLink already uses the standard search order, specified
+in SAE J1978. It returns 'OK' for backwards compatibility but has no effect on the device
+behavior." On an ELM327 it selects the order in which protocols are tried by an automatic
+search, which the driver never starts: it always selects a preset. The driver refuses
+devices that are not STN adapters.
+
+*Requests.* A line of hex digits cannot be given an ending: anything added is a digit
+or makes the line invalid. So every request, of one frame or of several, is
+`STPX h:<identifier>, d:<bytes>` with the terminator, and a line of hex digits is never
+written. What the manual says changes for a request of one frame, compared with the
+same bytes as a line of hex digits:
+
+- The transmit identifier is the one given with `h:` ("If omitted, the value set by ATSH
+  is used"). The driver always gives it.
+- The response timeout is the one set with `STPTO`, unless `t:` is given, which it never
+  is ("ATAT setting is still obeyed"). The number of responses waited for is the
+  same as for a line of hex digits: `r:` is never given.
+- The command "will turn on segmentation but will revert segmentation back to its
+  previous state". For up to seven bytes that is one frame. The manual does not say
+  that this single frame gets its length byte, as a line of hex digits does with
+  `ATCAF1`. The driver takes it that it does, and the simulated adapter does it that
+  way, so the tests agree with the driver and prove nothing about the adapter. The real
+  adapter accepted `STPX h:7E0, d:22F190` and answered `CAN ERROR` with no bus, as it
+  answers `22F190`, which shows nothing about the frame either.
+- Filters and the flow control for answers are those of the target setup, which do not
+  depend on how the request was written.
+- The manual's remark that `STPX` "will open the protocol but will not close it when it
+  finishes" is what any request does.
+
+What a request sent this way looks like on a bus has not been seen (#91, #99), and
+every request the driver sends depends on it. If the adapter put the data of a short
+`STPX` on the bus without a length byte, the first byte of the request would be read as
+that length byte. `STPX h:7DF, d:0104` would be the frame `01 04 ..`: to a control unit
+a single frame of one byte, service 04, which clears the stored trouble codes, sent on
+the functional address to every control unit. In the same way any OBD request with a
+service from 01 to 07 would become a message made of the bytes after the service. The
+reply would be whole and correctly formed, so the driver could not tell. **The driver
+must not be connected to a vehicle until this has been checked on a bench bus with a
+second node:** `STPX h:7DF, d:0104|ATSS` has to appear on the wire as `02 01 04` followed
+by padding (#99).
+
+*The reply.* The adapter answers the commands of a line in turn. Each answer ends with
+an empty line, and a `|` stands before every answer but the first:
+`12.6V\r\r|OK\r\r>`, as recorded. The channel accepts a reply to a line in two forms
+only:
+
+- One answer, a `|` at the start of a line, and the single line `OK`. The caller gets
+  the lines of the answer. This `OK` is the answer of `ATSS`, and only an adapter with
+  batched commands on prints it: one that has not restarted since initialisation. So it
+  is proof, for every line, that the line was run by the adapter the driver set up.
+- One answer in which a line is one of the adapter's error messages, other than
+  `NO DATA`, and no `|`. The manual: "If any command in the batch produces an error
+  message, other than NO DATA, batch execution will terminate immediately." The real
+  adapter stopped after `?` and went on after `CAN ERROR`. Both forms give the caller
+  the same lines, which every caller turns into an error.
+
+Anything else is `Error::UnexpectedReply` and is followed by a resynchronisation before
+the next command: an answer with no `OK` after it and no error message in it, something
+other than `OK` in the second place, more answers than the line has commands, and a
+`|` that does not stand at the start of a line (so a `|` inside data is never taken for
+a separator). A reply that starts with an echo is a restart: see "Adapter restarts".
+
+The prompt is recognised at the start of a line only. The PowerSave summary has a `>`
+in the middle of a line (`VL WAKE:    OFF, >13.20V FOR 1 s`).
+
+*The lines without the ending.* Before batched commands are on there is nothing a line
+can be ended with, since a restarted adapter and one that has just been reset are in
+the same state. Three lines and a space are written then. `ATWS` and `STBC 1` are
+written once in an initialisation. The space is written once, and after it `ATI` up
+to three times until the adapter has identified itself. Both are written again each
+time the channel resynchronises before `STBC 1`:
+
+| Written | Its ends | What a restarted adapter does with each |
+| ------- | -------- | --------------------------------------- |
+| a space | none | It is ignored at the start of a line. |
+| `ATI` | `ATI`, `TI`, `I`, the carriage return | Identifies itself. `?` for the others. |
+| `ATWS` | `ATWS`, `TWS`, `WS`, `S`, the carriage return | Resets once more. `?` for the others. |
+| `STBC 1` | `STBC 1`, `TBC 1`, `BC 1`, `C 1`, `1`, the carriage return | Turns batched commands on. `?` for `TBC 1`. **Sends `BC`** (an odd number of digits: the last one is a count of responses). **Sends `C1`**. `?` for `1` and for the carriage return. |
+
+`STBC 1` is sent directly after the prompt that follows the reset, ahead of every
+setting, so that the settings with an end that is hex digits (`ATE0` ends in `E0`,
+`ATD1` in `D1`, `ATCAF1` in `F1`) are all written with the ending. The two ends in bold are the whole of what a
+restarted adapter can be made to transmit by a line the driver writes, as long as the
+line reaches it without a gap. With a protocol stored each is one frame on that bus.
+With none stored each starts a protocol search, which transmits on more than one bus
+and speed. Of the ends in the table, the real adapter was given `S`, `SS`, `TSS`, the
+carriage return alone, a single digit and an odd number of digits. `TI`, `I`, `TWS`,
+`WS` and `TBC 1` are taken to be refused as those were. How soon after the reset
+`STBC 1` is written, and what that means for a caller that reinitialises repeatedly, is
+under "A restarted adapter" in "What it will and will not send".
+
+A resynchronisation in the middle of a session is written with the ending like any
+other line (a space, then `ATI|ATSS`), and its answer counts only with the `OK`. That
+line has not been written to the real adapter: no recording has a resynchronisation
+with batched commands on in it (see Status). A new
+initialisation starts from an adapter whose state is unknown: batched commands may be
+on from an earlier session, or off. `ATI` and `ATWS` are answered the same either way
+and have no end that is hex digits, so they are written without it.
+
+The tests: a model of a restarted adapter, written from the measurements and sharing
+nothing with the simulated one, is applied to every end of every line of a tour through
+everything the public interface can make the driver write, and of every random session
+(`src/api_guarantees.rs`). On the simulated adapter, a restart is placed at every byte
+of every line of a session, on 11-bit and 29-bit protocols, with the adapter on a bus
+where anything taken for a request would be sent and answered, and nothing is
+transmitted; the same for an initialisation, where exactly the two frames above are;
+and the same for the first initialisation of an adapter with no protocol stored, where
+exactly those two ends start a search (`src/driver_tests.rs`). The cases of characters
+lost from the middle of a line are pinned by tests named `known_limitation_...` there.
+
+Still open: the length byte of a request of one frame, which has to be seen on a bench
+bus before the driver is connected to a vehicle (#99), what else is left to confirm on
+the real adapter and on a bus (#99), characters
+lost from the middle of a line (#100), a stored serial rate that would make a fully
+reset adapter unable to hear the driver (#96), a stored protocol that keeps a restarted
+adapter off the vehicle's buses (#97), and what the adapter does on a real supply dip
+(#98).
+An exchange or a quiet time between the reset and `STBC 1` is proposed in #105.
 
 **Resynchronising.** A character arriving while a command runs interrupts it. Before the
 first command, after a timeout, and whenever input arrives unprompted (including bytes that
@@ -248,11 +561,10 @@ first, so after a wrong answer the driver waits for a full quiet period and asks
 three attempts in all. An adapter found streaming (left in a monitoring mode) is stopped
 by the space.
 
-Once echo is off, a good identity answer is confirmed by asking a second time: the banner
-of an adapter that has just restarted reads the same as the answer, but a restarted adapter
-echoes the question. This narrows the window without closing it, since the adapter could
-restart between the two questions. What keeps a request off the bus in that case is the
-next rule.
+Once batched commands are on, the question is a line like any other, `ATI|ATSS`, and the
+answer counts only with the `OK` of the terminator after it. The banner of an adapter
+that has just restarted reads the same as the answer but has no such `OK`, and a
+restarted adapter that is asked the question echoes it and answers `?`.
 
 **No request on a setup made before a resynchronisation.** The channel counts its
 resynchronisations. The target setup is trusted only while that count is unchanged since
@@ -262,9 +574,11 @@ error). If the line turns out not to be idle at the moment the request is about 
 written, the request is refused. So the first command after any resynchronisation is a
 setup command, never a request, and a restarted adapter gives itself away by echoing it.
 
-**Adapter restarts.** If the adapter loses power briefly, or wakes from sleep, it restarts
-with its default settings and prints a banner unprompted. The stored protocol preset
-survives, so a restarted adapter would happily transmit. Three mechanisms catch this:
+**Adapter restarts.** If the adapter loses power briefly it restarts with its default
+settings and prints a banner unprompted. The stored protocol preset survives. (A wake
+from sleep would do the same, which is why an adapter that can fall asleep by itself is
+refused.) What a restarted adapter can transmit is described under "What it will and
+will not send". Four mechanisms tell the driver that it happened:
 
 - Once initialisation has turned echo off, every byte the driver receives passes through
   one scanner that looks for the banner (`LV RESET` or `ELM327`), wherever it falls:
@@ -273,18 +587,28 @@ survives, so a restarted adapter would happily transmit. Three mechanisms catch 
 - Any input at all arriving between commands is unexpected. The driver waits for the line
   to go quiet and resynchronises before sending the next command.
 - Initialisation turns echo off, and a restart turns it back on. A reply that starts with
-  an echo of the command therefore proves a restart, even if no banner was ever seen.
-  Initialisation checks that this works: after the reset, the command that turns echo off
-  must itself come back echoed. An adapter whose echo default has been programmed off is
-  refused.
+  an echo of the line, or of the end of the line that the adapter read while it was
+  restarting, therefore proves a restart, even if no banner was ever seen. No answer of
+  the adapter's own ends in the last characters of a line. Initialisation checks that
+  this works: after the reset, the line that turns echo off must itself come back
+  echoed. An adapter whose echo default has been programmed off is refused.
+- A restarted adapter cannot print the `OK` of the terminator, so whatever it answers is
+  not accepted as the reply to a line.
+
+The echo and the `OK` look at the same reply from two sides. The echo is what names the
+restart: it gives `Error::AdapterReset` at once, where a missing `OK` alone gives
+`Error::UnexpectedReply` and a resynchronisation, whose question the restarted adapter
+then echoes. The `OK` is what does not depend on the echo: a reply is refused without
+it whatever the adapter's echo setting is. One case shows neither at first. An adapter
+that restarted and read nothing of a line but its carriage return answers `?` with no
+echo, which reads like a refused command (`Error::Fault`). The next line then comes
+back echoed.
 
 Once a restart is detected, no further command is sent and every operation returns
 `Error::AdapterReset` until `Adapter::reinitialise` succeeds. The protocol then has to be
 selected again. When the banner is seen before the next command is written, which is the
-usual case, that command is never sent. The echo check can only fire after a command has
-been sent, which is the case described under "What it will and will not send". A late
-identity reply can also be mistaken for a banner; the cost is an unnecessary
-reinitialisation.
+usual case, that command is never sent. A late identity reply can also be mistaken for a
+banner; the cost is an unnecessary reinitialisation.
 
 **No partial data, and no answer only when the adapter says so.** A fault message after
 data (`BUFFER FULL`, `<RX ERROR`, `<DATA ERROR`), a frame out of sequence, or a message
@@ -292,9 +616,12 @@ still incomplete at the end is an error. So is every line that is neither a mess
 the adapter's nor a whole frame with a matching length digit.
 
 An empty list means that nothing answered, and it is returned for one reply only: the
-single line `NO DATA`, which is what the manual has the adapter print when "there was no
-response from the vehicle before a timeout occurred". Everything else that carries no
-message is an error that says what was received:
+single line `NO DATA` after a request of one frame, which is what the manual has the
+adapter print when "there was no response from the vehicle before a timeout occurred".
+Everything else that carries no message is an error that says what was received:
+
+- `NO DATA` after a request longer than one frame (`Error::LongRequestUnanswered`): the
+  request may not have been delivered. See "Requests longer than one frame".
 
 - A reply with nothing before the prompt (`Error::UnexpectedReply`). The adapter is not
   documented to answer a request that way. It is what a prompt belonging to something
@@ -304,11 +631,12 @@ message is an error that says what was received:
   is that fault (`Error::Fault`), and together with a line that is not a frame it is the
   error for that line (`Error::Reassembly`).
 - A flow control frame, alone or among other frames (`Error::Reassembly`, with the
-  frame). A control unit sends one in answer to the first frame of a long request, and
-  every request this driver sends is a single frame.
+  frame). A control unit sends one in answer to the first frame of a long request. After
+  a request of one frame none is expected; after a long request only those at the start
+  of the reply are taken off, as described under "Requests longer than one frame".
 
-So a list of messages is empty only after `NO DATA`, and never because frames were
-passed over.
+So a list of messages is empty only after `NO DATA` to a request of one frame, and
+never because frames were passed over.
 
 **The adapter's own fault message comes first.** A reply is searched for fault messages,
 on lines of their own or appended to a frame line, before any line is read as a frame.
@@ -397,35 +725,129 @@ and the target is set up again. This assumes the adapter prints each frame as it
 it. An adapter that held its output back until the end, or that waited longer than five
 seconds in silence, would produce a timeout, not a short answer.
 
+While it transmits a long request the adapter may print nothing, so for such a request
+the silence and the whole wait are each longer by the most the transmission can take: 75
+ms for a flow control frame and 127 ms of separation before every consecutive frame (a
+control unit may ask for blocks of one, so a flow control frame comes after the first
+frame and after every consecutive frame but the last). That is 1818 ms for the longest
+request. "Wait" frames that the adapter does not
+print are not allowed for: a control unit that holds a request back longer than that
+produces a timeout.
+
 ## Status
 
 Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
 
-- Initialisation, identity, voltage and protocol description (`obdkit-adapter info`),
-  with every setting but the length digit.
-- The length digit setting, typed by hand after `ATWS`, `ATE0`, `ATL0`, `ATS0` and
-  `ATH1`: `ATD1`, `ATD0` and `ATD1` again are each answered `OK`. The driver's own
-  initialisation with `ATD1` in it has not been run against the adapter, and no frame
-  line has been seen with the digit on.
-- Protocol selection, the setup for the OBD functional target, and a request ending in the
-  adapter's CAN error (`obdkit-adapter probe`).
+- Recorded from that adapter and replayed in the tests (`tests/fixtures`, see "Recording
+  and replay"), so the driver is checked against these exchanges on every run:
+  - Initialisation as the driver does it: batched commands turned on directly after the
+    reset, the PowerSave summary, then every setting, the length digit (`ATD1`)
+    included. Each line from the summary on is written with the terminator and
+    answered with its `OK`, the first two of them echoed whole. Then identity, voltage
+    and protocol description (`info`).
+  - Protocol selection, the setup for the OBD functional target, and a request ending in
+    the adapter's CAN error, on the 11-bit preset 33 (`probe`) and the 29-bit preset 34
+    (`probe-29bit`).
+  - The setup for a single control unit, a request ending in the CAN error, and closing
+    the protocol, for 7E0 answered on 7E8 (`unit`) and for `18DA10F1` answered on
+    `18DAF110` (`unit-29bit`).
+  - A response timeout of 1000 ms and adaptive timing off, a request, and both set back
+    (`timing`). The CAN error came about 30 ms after the request, as it did with the
+    default settings.
+  - A second initialisation in the same session: the warm reset banner, echo back on
+    after it, and the protocol preset still selected (`reset`).
+
+  All of it is the adapter talking to the driver with no bus: every command was accepted
+  and every request, sent with `STPX` and the terminator, ended in `CAN ERROR` followed
+  by the `OK` of the terminator. No frame was received, so no frame line has been seen,
+  with the length digit or without, alone or in the reply to a batch. Every recording starts from an adapter
+  that the driver had initialised before (echo off, batched commands on, preset 33
+  selected); the recording
+  script puts it there first with a probe it does not record. An adapter that starts with
+  echo on, as after power-on, is not among the fixtures (#82).
+- With the bytes of the recordings the simulated adapter agrees: a test makes the same
+  calls against it and compares what was written and what was read. Times are not
+  compared.
+- The replay checks when the driver writes as well as what: each write must come within
+  20 ms of its recorded time. The recorded time of a read is when the read returned,
+  moved if need be into the span of that read's timeout. So a replay checks that the
+  driver would have waited long enough for each reply, not when the adapter sent it: a
+  driver that gives up a little sooner than the adapter took to answer, but after the
+  recorded read returned, still replays. The real adapter took about 15 ms to answer a command over USB, 80 ms to
+  print its banner after `ATWS` and 30 ms to report the CAN error. The simulated one
+  answers at once unless a test says otherwise.
 - The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
   `STP 36` with the protocol descriptions quoted under "29-bit identifiers", and on preset
   34 `ATSH 18DA10F1`, `ATSH 18DB33F1`, `STFAC`, `STFFCA 18DAF110, 1FFFFFFF`,
   `STFFCA 18DAF100, 1FFFFF00`, `STCFCPC` and `STCFCPA 18DA10F1, 18DAF110`. Also that
-  `ATSH 7E0` on preset 34 and `ATSH 18DA10F1` on preset 33 are answered `OK`. The driver
-  itself has not been run against the adapter with a 29-bit target.
+  `ATSH 7E0` on preset 34 and `ATSH 18DA10F1` on preset 33 are answered `OK`.
 - The timing commands, typed by hand: `ATAT0`, `ATAT1` and `ATAT2` are answered `OK`, as
   are `STPTO 5100`, `STPTO 102`, `STPTO 0`, `STPTO 65535`, `ATST 19` and `ATST 00`.
   `STPTO 65536` is answered `?`. `ATPPS` lists programmable parameter 2A with the value 04
   and not switched on by the user, so the factory default applies, in which the
   processing of `7F xx 78` is enabled. What these settings do on a bus has not been seen.
+- `STPX`, typed by hand after the driver's initialisation (with `ATH1`, `ATD1` and
+  `ATCAF1`). On `STP 33`, `STPX h:7E0, d:22F190F18CF187F189`, `STPX h:7E0, d:22F190`
+  and the longest line the driver sends, `STPX h:7E0, d:22` followed by `F100` 32 times
+  (149 characters), are each answered `CAN ERROR`, not `?` and not `OUT OF MEMORY`. On
+  `STP 34`, `STPX h:18DA10F1, d:22F190F18CF187F189` is answered `CAN ERROR`. Afterwards
+  `ATSH 7DF` and `0100` behave as before. The driver's own requests of one frame go
+  through `STPX` in the recordings above. Its requests longer than one frame have not
+  been run against the adapter.
+- Batched commands, typed by hand with echo off after `STBC 1` (answered `OK`). The
+  replies, byte for byte: `ATSS` gives `OK\r\r>`; `ATSS|ATSS` and `STP 33|ATSS` give
+  `OK\r\r|OK\r\r>`; `ATSH 7DF|STCAF 0|STFAC|STCFCPC|STFFCA 7E8, 7F8|ATSS` gives six
+  `OK\r\r` with a `|` between them; `STI|ATSS` gives `STN2232 v5.13.1\r\r|OK\r\r>`;
+  `ATRV|ATSS` gives `0.0V\r\r|OK\r\r>`; `STPX h:7DF, d:0100|ATSS` gives
+  `CAN ERROR\r\r|OK\r\r>`, so the batch goes on after a bus error; `BOGUS|ATSS` gives
+  `?\r\r>`, so it stops at an unknown command.
+- A restarted adapter and a line with a `|` in it, typed by hand after `ATWS` (echo on,
+  batched commands off): `ATSS|ATSS`, `STPX h:7DF, d:0100|ATSS`, `|ATSS` and `STBC` are
+  each echoed and answered `?`. With no bus a line that is transmitted ends in
+  `CAN ERROR`, so nothing was sent.
+- The ends of a line on the adapter's defaults, typed by hand after `ATWS`. Answered
+  `?`: the carriage return alone, `S`, `SS`, `TSS`, `90|ATSS`, `F8|ATSS`, `100|ATSS`,
+  `, 7F8|ATSS`, `h:7DF, d:0100|ATSS`, the single digit `0`, and `0100,`, `0100:`,
+  `0100|`, `D:0100` and `7E8,7FF`. Answered `CAN ERROR`, so sent: `01001`, an odd
+  number of digits, of which the last is a count of responses.
+- That a restarting adapter can read a line from its middle. A line of letters written
+  at different times after a reset was dropped whole, read whole or, once in 134 trials
+  around the end of the deaf time after `ATZ`, read from its 26th character on: the
+  adapter echoed the last 37 of 62 characters and answered `?`. After `ATWS` the adapter
+  was deaf for roughly 60 to 80 ms and printed its banner after about 110 ms; after
+  `ATZ` it was deaf for roughly 850 ms. The stored protocol preset survived both.
+- A line as the driver writes it, written while the adapter restarts. After a reset the
+  line `STPX h:7DF, d:0100|ATSS` was written at delays 0.5 ms apart across the moment
+  the adapter starts to listen: 160 trials around the end of the deaf time after `ATWS`
+  and 160 around the end of it after `ATZ`. After `ATWS`, 146 trials had the whole line
+  refused with `?`, 2 were partial reads refused with `?` and 12 had no reply. After
+  `ATZ` the numbers were 74, 3 and 83. No trial ended in `CAN ERROR`, so none
+  transmitted. The ends the adapter was seen to read in the 5 partial reads include
+  `X h:7DF, d:0100|ATSS` and `S`. That is one line and the ends of it that those trials
+  happened to produce. No other line the driver writes has been swept, and no line has
+  been cut at each of its characters on the real adapter.
+- The PowerSave summary (`STSLCS`): ten lines, with `UART SLEEP`, `EXT SLEEP` and
+  `VL SLEEP` all `OFF` and the control mode `NATIVE`. This adapter does not go to sleep
+  by itself.
 - The simulated adapter reproduces behaviour recorded from the same adapter: the reply
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
 
-**The first thing to check on a bus: what a frame line looks like with the length digit
-on.** The driver reads no answer at all unless the digit equals the number of data bytes
+**Before the driver is connected to a vehicle: what a request of one frame looks like
+on the wire.** Every request goes out through `STPX`, requests of one frame included.
+That the adapter puts the length byte in front of a short `STPX` message is taken from
+the manual's statement that the command turns segmentation on. The manual does not say
+it for a message of up to seven bytes, the simulated adapter was written to do it, and
+with no bus the real adapter only answered `CAN ERROR`. If the adapter does not add the
+byte, `STPX h:7DF, d:0104` puts `01 04 ..` on the bus, which a control unit reads as a
+single frame of one byte carrying service 04: clear the stored trouble codes, on the
+functional address. The driver would see a well formed reply and could not tell. So the
+driver must not be connected to a vehicle until a bench bus with a second node, one
+that shows the frames as they are on the wire, has shown that `STPX h:7DF, d:0104|ATSS`
+produces `02 01 04` and padding (#99; #91 has the other open questions about `STPX`).
+
+**The first thing to check on a bus after that: what a frame line looks like with the
+length digit on.** The driver reads no answer at all unless the digit equals the number of data bytes
 printed on the line. The manual's one example of a received line with headers on (the
 batch command example `STP 33|ATAT 0|ATH 1|ATSH 7E0|0100 1`) prints
 `7E8 06 41 00 BE 1F A8 13`: seven data bytes and no eighth, for a frame that legislated
@@ -458,8 +880,9 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 - Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next
   to other lines, and flow control frames from a control unit are errors. Whether a real
   adapter ever prints any of these has not been seen.
-- The setup for a single control unit, response timeout changes, switching adaptive timing
-  and closing the protocol.
+- What the setup for a single control unit, a response timeout change and switching
+  adaptive timing do on a bus. The adapter accepted the commands (see the recordings
+  above).
 - Everything about time on the bus beyond the adapter accepting the commands. The
   simulated adapter follows the manual for the response timeout before the first frame
   (`STPTO`, `ATST`, the 102 ms default) and for the existence of a fixed wait with adaptive
@@ -489,24 +912,239 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   driver believes, the host could give up first: the result is a timeout and a
   resynchronisation, never a short answer.
 - Restart detection and recovery. The banner text after a voltage dip is taken from the
-  manual, not observed. The protocol preset was seen to survive a warm reset; whether it
-  survives a loss of power has not been checked. If it does not, a restarted adapter would
-  search for a protocol when it receives a request, which transmits on more than one bus
-  speed.
+  manual, not observed, and no supply dip has been produced on the real adapter. The
+  protocol preset was seen to survive `ATWS` and `ATZ`; whether it survives a loss of
+  power has not been checked. The stored protocol matters only for the two ends of
+  `STBC 1` that are hex digits: with a preset stored they are one frame on that bus,
+  and with none they start a protocol search, which transmits on more than one bus and
+  speed. That is the worst case of a restart during an initialisation. The simulated
+  adapter records that a search started and with which bytes, answers `SEARCHING...`
+  and `UNABLE TO CONNECT`, and does not model the frames of the search or which
+  protocols are tried. Neither end has been given to the real adapter.
+- The length byte of a request of one frame sent with `STPX`. See "Before the driver is
+  connected to a vehicle" above.
+- Line tails beyond what was typed by hand and what the sweep of
+  `STPX h:7DF, d:0100|ATSS` produced (both above). That a restart at every byte of
+  every line the driver writes transmits nothing, and at two bytes of `STBC 1` one frame
+  each, has run against the simulated adapter only, which takes the rules from those
+  measurements: a line with a `|` is refused whole with batched commands off, one hex
+  digit is refused, two or more are sent, and anything else that is not a command is
+  refused. Not given to the real adapter: the ends `TI`, `I`, `TWS`, `WS` and `TBC 1`,
+  taken to be refused like `S` and `TSS`; the ends `BC 1` and `C 1`, taken to be sent;
+  a sweep of any line but that one, such as `ATSH 7E0|ATSS` or
+  `STFFCA 7E8, 7FF|ATSS`; and the ends of any line that the trials did not produce
+  (#99).
+- The resynchronisation with batched commands on: a space, then `ATI|ATSS`. No
+  recording has it and it was not typed by hand. That the real adapter ignores the
+  space ahead of a batched line and answers the line with the identity and `|OK` is
+  taken from the same behaviour seen for `ATI` alone and for `STI|ATSS` (#99).
+- A restart between the reset and `STBC 1`. The adapter restarting again within the
+  millisecond between its prompt and that line has only been placed there in the
+  simulated adapter. How the simulated adapter comes to read part of a
+  line is its own model: bytes arrive a byte time apart, and the adapter is deaf from
+  the restart until a time the test sets.
+- The reply to a batch with a request in it on a bus. The manual's example prints the
+  frame line, an empty line and then the prompt, and the simulated adapter follows it:
+  frames, an empty line, `|OK`. With no bus the real adapter printed
+  `CAN ERROR\r\r|OK\r\r>`. `NO DATA` followed by `|OK` is from the manual ("NO DATA is
+  not considered a terminating error").
+- Which error messages end a batch. The real adapter stopped after `?` and went on after
+  `CAN ERROR`. For the others the manual says the batch ends. The simulated adapter can
+  do either, and the driver is tested against both: it reports the fault with or
+  without an `OK` after it.
+- Characters lost from the middle of a line. The simulated adapter can lose a run of
+  bytes of a chosen line. The three tests named `known_limitation_...` in
+  `src/driver_tests.rs` show what then reaches the bus. Whether a real adapter or a real
+  serial link ever does this has not been seen (#100).
+- The refusal of an adapter with a sleep trigger on, of one in the ELM327 control mode,
+  and of one whose firmware has no batched commands. The real adapter has none of
+  these.
+- Requests longer than one frame on a bus. The adapter accepts the `STPX` lines the
+  driver sends (see above); everything about a segmented transmit has only run against
+  the simulated adapter: flow control handling, block size, STmin, the "wait" and
+  "overflow" statuses, whether and how the control unit's flow control frames are
+  printed, what is printed after an overflow, and which response timeout `STPX` uses when
+  `t:` is left out. The simulated adapter follows the manual for `STPX` (`h`, `d` and `t`; the others
+  are answered `?` there), `STCSEGT`, the inserted protocol control bytes, the 75 ms wait
+  for a flow control frame ending in `FC RX TIMEOUT`, the filter and the flow control pair
+  that frame must pass, and the STmin spacing. Its own choices, which the manual does not
+  settle: block sizes are obeyed with a flow control frame before each block; "wait"
+  starts the 75 ms again, without limit; after "overflow" nothing more is sent and the
+  adapter prints `NO DATA` after the response timeout; the response timeout runs from the
+  last consecutive frame; the header given to `STPX` holds for that message only; and the
+  control unit's flow control frames are printed like any received frame, with a setting
+  that leaves them out. The driver is tested both with and without them printed, with
+  block sizes and separation times up to the slowest a control unit can ask for, with no
+  flow control frame, a request to an identifier nobody listens on, overflow, wait frames
+  printed and not, a control unit that stops between blocks, a restart part way through
+  and an unseen restart before the request. The simulated adapter's own tests add a flow
+  control frame that comes too late, one the filter blocks and one from an identifier that
+  is not paired with the header.
 
-Not modelled by the simulated adapter, so untested: the receive timeouts for flow control
-and consecutive frames (`STCTOR`), the transmission timeout (`STPTOT`), a long answer
+Not modelled by the simulated adapter, so untested: changing the flow control and
+consecutive frame timeouts (`STCTOR`, used at its defaults) and the separation added by
+`STCSTM`, the transmission timeout (`STPTOT`), a long answer
 whose first frame arrives after the adapter has stopped listening for one request and
-while it is listening for the next, and frames that reach the bus while the adapter is
-restarting.
+while it is listening for the next, frames that reach the bus while the adapter is
+restarting, the other output formats of a batch (`STBCOF`), a count of responses after a
+request (it is accepted and not acted on), the protocol search of an adapter with no
+preset stored, and a serial rate that differs between the two ends.
 
 Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing with the
 tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on
-medium speed CAN, extended addressing, requests longer than one frame, raw CAN, K-line and
+medium speed CAN, extended addressing, requests longer than one frame other than service
+22 with several identifiers, long requests to a functional address, raw CAN, K-line and
 J1850 protocols, bus monitoring, and changing the adapter's baud rate.
 
-The serial link is tested over a pseudo-terminal, not a real serial port. The command-line
-tool has tests for its argument handling and port discovery, not for its actions.
+The serial link is tested over a pseudo-terminal, not a real serial port. Opening the
+adapter with a recording (`Adapter::open_recording`) has run on the real adapter, which is
+how the fixtures were made. The recorder's handling of a recording it cannot write has
+only run against the simulated adapter. The scrubber passes no frame at all, so no frame
+from a vehicle can be in a fixture yet (#81). The command-line tool has tests for its
+argument handling, port discovery, error masking and the git checks on `--record`; its
+actions run in `tools/record-fixtures.sh`.
+
+## Recording and replay
+
+The simulated adapter is written from the manual, by the same hand as the driver. A
+recording is the other kind of evidence: the bytes a real adapter exchanged with the
+driver, kept and played back to the driver in the tests.
+
+**Making a recording.** `Adapter::open_recording(port, baud, file)` opens the adapter as
+`Adapter::open` does and writes every byte the driver sends and every byte it receives to
+`file`, which must not exist yet. The command-line tool takes `--record FILE` with `info`,
+`probe` and `run`. What is sent to the adapter, and when, is the same with or without a
+recording. Without one the link is the plain serial port. Recording is the only thing
+added to the public interface: it gives no way to send anything.
+
+A write is put in the recording before it is sent, so a write that cannot be recorded is
+never sent. A read is put in the recording after it returns, so bytes that cannot be
+recorded are lost. Either way the first failure stops the recording for good: that call
+fails, and every later write and read fails with it without reaching the adapter. The
+driver sees an I/O error each time and sends nothing more, so a recording never has a
+gap, and the adapter never has a command the recording does not hold.
+
+**The format** is text, one line for each write and for each read that returned bytes,
+with the time on the clock of the link. It is described at the top of
+`src/recording/mod.rs`. A reply that arrived in several reads is recorded as several
+lines, and replayed that way.
+
+**Privacy.** A raw recording holds the adapter's serial number. With a vehicle attached it
+also holds whatever the control units sent: vehicle identification numbers, control unit
+serial numbers and names. So:
+
+- Raw recordings live under `local/captures/`, which git ignores, and nowhere else. The
+  name of a raw recording must end in `.raw.rec`, which `.gitignore` ignores anywhere,
+  and the tool refuses to open the adapter if the file would be inside a git work tree in
+  a place git does not ignore (it asks git, and refuses if git cannot be run). The
+  recorder does not put the name of the serial device into the file, because on macOS
+  that name contains a serial number too.
+- Only a scrubbed recording is tracked. `obdkit-adapter scrub RAW FIXTURE` makes one, and
+  prints what it replaced. With `--never-publish local/never-publish.txt` it also adds
+  every value it replaced to that list (see below).
+- The scrubber passes only what it knows. It follows the recording line by line. Every
+  line written must have the shape the driver gives it: `ATI`, `ATWS` or `STBC 1` alone,
+  or one command it knows followed by `|ATSS`. A known command without the terminator,
+  a line of hex digits and a line with two commands before the terminator are refused.
+  A request is `STPX` with an identifier and 1 to 65 bytes of data, and nothing else.
+  The reply is the echo of the whole line, if there is one, and then one answer for
+  each command of the line, with a `|` at the start of a line between them. Every line
+  of an answer must be of a kind the scrubber knows for that command: `OK`, the
+  adapter's own messages, the banner (`ELM327 v` and a version), the firmware name
+  (`STN`, a chip number, a version of up to four groups of one to three digits, and
+  perhaps a date of the form `dddd.dd.dd`), the hardware name (up to three short words,
+  each with a letter, and a revision), a voltage, a protocol name from a fixed list
+  (those the adapter was seen to print and the preset descriptions in the manual's
+  table under `STP`), and the lines of the PowerSave summary in the forms the manual
+  gives, with every number in them short. The answer of `ATSS` can only be `OK`. A
+  reply with more answers than its line has commands is refused. The serial number
+  (`STSN`) is replaced by `X` of the same length.
+- No frame from a bus passes. A recording with a frame line in it, or any line that could
+  be one, is refused, whatever it answers and wherever it stands. In answer to a request
+  only the adapter's own messages, such as `CAN ERROR` or `NO DATA`, pass.
+  How a frame can be scrubbed is to be settled once a vehicle or a bench bus has been
+  recorded (#81).
+- It fails closed. An unknown command, a reply line of an unknown kind, a frame, bytes
+  that are not text, six characters of a replaced value anywhere else in what was read or
+  written (forwards, backwards or as hex, with everything but letters and digits taken
+  out, so across spaces, line ends and reads), or a line with the shape of a vehicle
+  identification number: each makes it refuse, and no fixture is written. A refusal names
+  the line of the raw recording and never quotes what was read.
+- A test scrubs every tracked fixture again and requires the result to be the fixture
+  itself, so a file in `tests/fixtures` that the scrubber would change or refuse fails
+  the tests. gitleaks, with its rule for vehicle identification numbers, runs over the
+  fixtures as over everything else.
+- The pre-commit hook refuses a staged file whose first line marks it as a raw recording,
+  with any line ending, and CI runs the same check (`tools/find-raw-recordings.sh`) over
+  every tracked file. Neither can know a serial number. For that the hook reads
+  `local/never-publish.txt`, which git ignores: one literal string per line, blank lines
+  and lines starting with `#` skipped. It refuses a commit if any staged file contains any
+  of them. `tools/record-fixtures.sh` adds the adapter's serial number and the one in the
+  name of its USB serial device to the list each time it records. The list itself is
+  never tracked.
+- Read a fixture before committing it. The scrubber is a filter, not a proof.
+
+**Replay.** `src/recording/replay.rs` is a link that plays a recording back, for tests
+inside the crate. It shares no code with the simulated adapter and knows nothing about
+adapters. It is strict about what the driver writes: each write must be the bytes the
+recording has next, and nothing may be written while the recording has bytes that were
+read first. Anything else stops the test and shows the recorded bytes, the written bytes,
+where they first differ, and the entries before. A driver that stops before the end of
+the recording fails the test as well, and so does one that goes on after it.
+
+It is faithful about when bytes can be read. It has a clock of its own, which the driver
+reads through `Link::now`. A read returns the next recorded bytes if their time lies
+within the read's timeout, and otherwise returns nothing and moves the clock on by the
+timeout, so a timeout in the driver takes no real time to reach. The recorder stamps each
+read with the time at which a replay hands it over: the time the read returned, kept
+within the span of that read's own timeout. Recording a replay therefore gives back the
+recording, with the same reads at the same times, which is tested for every fixture.
+
+It checks when the driver writes. The clock moves only when the driver reads, so it does
+not count the time the driver spends between a read and its next write; in the fixtures
+that was at most about 9 ms. A write that comes more than 20 ms before or after its
+recorded time on the replay's clock fails the test, so a driver that waits longer than it
+did, or leaves out a wait such as the quiet period before initialisation, fails. Only
+writes are checked this way. Read times are the times the reads returned, so a replay
+cannot show when the adapter sent a reply, only that the driver waited for it.
+
+**The fixtures** are in `crates/obdkit-stn/tests/fixtures`, and
+`src/recording/replay_tests.rs` makes, for each, the calls that were made when it was
+recorded and checks how each ended. The calls come from `src/recording/scenarios.rs`,
+which the command-line tool includes as well, so the tool and the tests cannot drift
+apart. They come from an OBDLink EX with no bus attached; the Status section lists
+what they cover.
+
+**Recording them again.** Every fixture starts with the driver's initialisation, so a
+change to what the driver sends there, or in a target setup, makes the replay tests fail
+until the fixtures are recorded again. With the adapter plugged in, no vehicle attached
+and nothing else using the port:
+
+```sh
+tools/record-fixtures.sh
+cargo test -p obdkit-stn
+```
+
+The script first runs the probe without recording it, so that every fixture starts from
+the same state whatever the adapter was doing before: initialised by the driver, with echo
+off, batched commands on and the 500 kbps 11-bit preset (33) selected. The tests take that state as given
+(`every_fixture_starts_from_an_adapter_with_echo_off`, and the comparison with the
+simulated adapter, which is brought to the same state first). It then records each
+scenario into `local/captures/` of the main checkout and scrubs it into `tests/fixtures`.
+It checks how the adapter answered the first `ATI` of each recording, and writes no fixture
+if the echo was not as expected. A scenario may end with failed calls only if each failure is the
+adapter's CAN error; anything else stops the script. It does not show what the calls
+printed, since `info` prints the serial number. If a recording shows the adapter doing something new, the
+replay tests or the comparison with the simulated adapter say so. Do not edit a fixture
+by hand to make a test pass. `tools/record-fixtures.sh --replugged`, run right after
+unplugging the adapter and plugging it in again, also records `info-echo-on`, the `info`
+scenario on an adapter that starts with echo on, before the probe that sets the starting
+state. That fixture needs an entry in the table in `replay_tests.rs`, and an exception in
+the tests that take echo off as the starting state.
+
+No test depends on how a recording happens to be laid out: the times, how replies were
+split across reads, or which line an entry is on. Tests find entries by their bytes and
+compare streams, so a fresh recording of the same exchanges passes the same tests.
 
 ## Tests
 
@@ -515,7 +1153,9 @@ cargo test
 ```
 
 `src/sim.rs` is a simulated adapter on a simulated bus, compiled only for tests. It uses
-nothing from the driver except the `Link` trait. It does share its author's reading of the
+nothing from the driver except the `Link` trait. `src/api_guarantees.rs` has a second,
+much smaller stand-in for an adapter and a model of a restarted one, which share nothing
+with the first: they record and check every line the driver writes. It does share its author's reading of the
 manual, which is why the status section separates what a real adapter has confirmed from
 what it has not.
 

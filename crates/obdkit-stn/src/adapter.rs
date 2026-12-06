@@ -1,12 +1,15 @@
 //! Typed operations on an adapter.
 
-use crate::channel::{Channel, Patience};
+use crate::channel::{Channel, Patience, BATCHING_ON};
 use crate::error::{Error, Fault, Result};
-use crate::isotp::{reassemble, CanFrame, IdBits, Message};
+use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
-use crate::request::ReadRequest;
+use crate::powersave;
+#[cfg(feature = "serial")]
+use crate::recording::RecordingLink;
+use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
 use std::fmt;
 use std::time::Duration;
 
@@ -21,6 +24,12 @@ const PENDING_ALLOWANCE: Duration = Duration::from_secs(5);
 /// allowed is waited out even when it is longer than this, which it is for a response
 /// timeout above 58 seconds.
 const REQUEST_LIMIT: Duration = Duration::from_secs(60);
+/// The longest separation a control unit can ask for between the consecutive frames of a
+/// long request (STmin in its flow control frame, ISO 15765-2).
+const LONGEST_SEPARATION: Duration = Duration::from_millis(127);
+/// How long the adapter waits for a flow control frame while it transmits a long request,
+/// unless it has been told otherwise with `STCTOR`, which this driver never sends.
+const FLOW_CONTROL_WAIT: Duration = Duration::from_millis(75);
 /// The adapter's power-on response timeout in milliseconds.
 const DEFAULT_RESPONSE_TIMEOUT_MS: u16 = 102;
 /// How many times a target setup is started before giving up on an adapter that keeps
@@ -401,6 +410,29 @@ impl Adapter {
         Self::with_link(Box::new(SerialLink::open(path, baud)?))
     }
 
+    /// Opens the serial port like [`Adapter::open`] and writes every byte sent to the
+    /// adapter and every byte received from it to a new file at `recording`, in the
+    /// format described in [`crate::recording`]. The file must not exist yet. What is sent
+    /// to the adapter, and when, is the same as without a recording.
+    ///
+    /// The file holds the adapter's serial number and whatever a vehicle sends. Keep it
+    /// under the git-ignored `local/` directory.
+    #[cfg(feature = "serial")]
+    pub fn open_recording(path: &str, baud: u32, recording: &std::path::Path) -> Result<Self> {
+        Self::recording_to(Box::new(SerialLink::open(path, baud)?), recording)
+    }
+
+    /// Starts a recording of `link` in a new file and initialises the adapter on it.
+    /// Nothing is written to the link if the file cannot be created.
+    #[cfg(feature = "serial")]
+    pub(crate) fn recording_to(link: Box<dyn Link>, recording: &std::path::Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(recording)?;
+        Self::with_link(Box::new(RecordingLink::new(link, Box::new(file))?))
+    }
+
     /// Takes over the adapter on `link` and initialises it.
     pub(crate) fn with_link(link: Box<dyn Link>) -> Result<Self> {
         let mut adapter = Adapter {
@@ -415,9 +447,17 @@ impl Adapter {
         Ok(adapter)
     }
 
-    /// Resets the adapter's settings and sets every one this driver depends on: echo off, no
-    /// line feeds, no spaces, headers on, the length digit on, CAN formatting, flow control
-    /// and adaptive timing on. Fails if the device is not an STN adapter.
+    /// Resets the adapter's settings, turns its batched commands on and sets every setting
+    /// this driver depends on: echo off, no line feeds, no spaces, headers on, the length
+    /// digit on, CAN formatting, flow control and adaptive timing on.
+    ///
+    /// Fails if the device is not an STN adapter, if its firmware has no batched commands,
+    /// or if one of its sleep triggers is on, since an adapter that wakes from sleep has
+    /// restarted without the driver having seen it.
+    ///
+    /// From the moment batched commands are on, every line written to the adapter ends
+    /// with `|ATSS`, a command that does nothing, and has to be answered with that
+    /// command's `OK`. See "Line tails and the terminator" in `docs/driver.md`.
     ///
     /// The selected protocol is forgotten: call [`Adapter::set_protocol`] again.
     pub fn reinitialise(&mut self) -> Result<()> {
@@ -430,6 +470,29 @@ impl Adapter {
         if !banner.iter().any(|line| line.contains("ELM327")) {
             return Err(unexpected("ATWS", &banner));
         }
+        // Directly after the reset, so that as few lines as possible are written without
+        // the terminator. The settings that follow are the first lines with it, and their
+        // replies show whether the adapter really runs a line as a batch.
+        let batching = self.send(BATCHING_ON)?;
+        if batching != ["OK"] {
+            return Err(Error::UnexpectedReply {
+                command: BATCHING_ON.into(),
+                reply: format!(
+                    "{}: the adapter did not turn batched commands on, and without them a \
+                     line cannot be given an ending that a restarted adapter refuses",
+                    batching.join(" | ")
+                ),
+            });
+        }
+        self.channel.batching_is_on();
+        // A wake from sleep is a restart that the driver may never see. This is asked
+        // before the driver starts looking for restart banners in what it reads, because
+        // the summary can name the ELM327, as a banner does.
+        let power_save = self.send(powersave::SUMMARY)?;
+        powersave::never_sleeps(&power_save).map_err(|why| Error::UnexpectedReply {
+            command: powersave::SUMMARY.into(),
+            reply: why,
+        })?;
         for command in [
             "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
         ] {
@@ -542,17 +605,52 @@ impl Adapter {
     /// Sends a read-only diagnostic request and returns every complete message the
     /// adapter received before it stopped listening, in the order they were completed.
     ///
-    /// No answer at all is `Ok` with an empty list, and only a reply that is exactly the
-    /// adapter's `NO DATA` message counts as that. Anything else that is not a set of
+    /// No answer at all is `Ok` with an empty list, and only a reply to a request of one
+    /// frame that is exactly the adapter's `NO DATA` message counts as that. Anything else that is not a set of
     /// complete messages from the target is an error: a fault reported by the adapter, a
     /// reply with nothing in it, `NO DATA` next to anything else, a line that is not a
     /// frame, a frame whose length digit does not match its data bytes, a frame from an
-    /// identifier outside the target, a flow control frame, or frames that do not form
-    /// complete messages. A list of messages is never empty unless the adapter said
-    /// `NO DATA`. After any error the target is set up afresh on the next request.
+    /// identifier outside the target, a flow control frame that the request cannot have
+    /// drawn, or frames that do not form complete messages. A list of messages is never
+    /// empty unless the adapter said `NO DATA` to a request of one frame. After any error the target is set up
+    /// afresh on the next request.
     ///
     /// A target whose identifiers are not as long as the selected protocol's is refused
     /// before anything is sent.
+    ///
+    /// The request is written as one command that names the target's request identifier
+    /// (`STPX`), on a line that ends like every line of the driver's, with `|ATSS`. An
+    /// adapter that has restarted refuses such a line and transmits nothing. A reply that
+    /// does not end with the `OK` of that last command is an error, never data
+    /// ([`Error::UnexpectedReply`], or [`Error::AdapterReset`] when the adapter echoed
+    /// the line).
+    ///
+    /// A request longer than 7 bytes (see [`ReadRequest`]) is sent as a first frame and
+    /// consecutive frames. The adapter does the segmentation and obeys the control unit's
+    /// flow control frames. Such a request is refused on a functional target before
+    /// anything is sent: ISO 15765-2 allows a first frame only to one control unit. Its
+    /// own ways to fail:
+    ///
+    /// - [`Fault::FlowControlTimeout`] (`FC RX TIMEOUT`): the control unit did not send a
+    ///   flow control frame in time, at the start or between blocks.
+    /// - [`Error::FlowControlOverflow`]: the adapter printed the control unit's flow
+    ///   control frame, and it says the unit has no room for the request.
+    /// - [`Error::Reassembly`] when the last flow control frame the adapter printed says
+    ///   "wait": the rest of the request was never let go.
+    /// - [`Error::LongRequestUnanswered`] when the adapter says `NO DATA`, with or without
+    ///   flow control frames before it. The request reaches the control unit only through
+    ///   its flow control frames, so the unit refused or held back the request without the
+    ///   adapter printing it, or took it and stayed silent: the request may not have been
+    ///   delivered, which is not the same as no answer.
+    /// - [`Fault::OutOfMemory`], [`Fault::UnknownCommand`] and the other fault messages,
+    ///   as for any request.
+    ///
+    /// After any of these, a timeout or a restart, the control unit may have received the
+    /// first frame and some of the consecutive frames. It discards an incomplete request,
+    /// and the complete one would only have read. Flow control frames that the adapter
+    /// prints at the start of the reply are checked and not returned. The wait described
+    /// below is longer for such a request by the time the adapter can take to transmit
+    /// it.
     ///
     /// The messages are not interpreted. A control unit that needs more time answers
     /// "response pending" (`7F`, the service, `78`), possibly several times, and sends its
@@ -593,6 +691,14 @@ impl Adapter {
                 protocol.id_bits()
             )));
         }
+        if is_long(request) && !matches!(target.responders, Responders::One(_)) {
+            return Err(Error::RequestRefused(format!(
+                "a request of {} bytes is longer than one frame and can only be sent to one \
+                 control unit, not to the functional address {}",
+                request.bytes().len(),
+                target.request
+            )));
+        }
         let result = self.exchange_request(target, request);
         if result.is_err() {
             self.configured = None;
@@ -625,14 +731,9 @@ impl Adapter {
             }
         }
 
-        let command: String = request
-            .bytes()
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect();
-        let sent = self
-            .channel
-            .command_if_idle(&command, self.request_patience());
+        let command = request_command(target, request);
+        let patience = self.request_patience(request);
+        let sent = self.channel.command_if_idle(&command, patience);
         let lines = self.note_restart(sent)?;
 
         // The adapter prints `NO DATA` when nothing answered. A reply with nothing in it
@@ -645,11 +746,7 @@ impl Adapter {
         }
         // What the adapter itself says went wrong comes before anything read from the
         // other lines, wherever in the reply it stands.
-        let fault_in = |line: &String| {
-            Fault::from_line(line)
-                .or_else(|| Fault::from_line_suffix(line))
-                .filter(|fault| *fault != Fault::NoData)
-        };
+        let fault_in = |line: &String| fault_on(line).filter(|fault| *fault != Fault::NoData);
         if lines.iter().any(|line| line.starts_with("SEARCHING")) {
             // The adapter is hunting for a protocol, so it is not set up as this driver
             // left it.
@@ -659,11 +756,11 @@ impl Adapter {
         if let Some(fault) = lines.iter().find_map(fault_in) {
             return Err(self.fault(&command, fault));
         }
-        let mut no_data = false;
+        let mut no_data = 0;
         let mut frames = Vec::new();
         for line in &lines {
             match Fault::from_line(line) {
-                Some(_) => no_data = true,
+                Some(_) => no_data += 1,
                 None => {
                     let frame = CanFrame::parse_line(line, target.id_bits())?;
                     let sender = match frame.bits {
@@ -683,20 +780,51 @@ impl Adapter {
                 }
             }
         }
-        if no_data {
-            // Nothing answered only if `NO DATA` is all the adapter printed.
-            return if lines.len() == 1 {
-                Ok(Vec::new())
-            } else {
-                Err(unexpected(&command, &lines))
+        // The control unit's flow control frames for a long request, if the adapter
+        // printed them, stand before everything else. After a request of one frame there
+        // are none to take off, and any flow control frame is refused below.
+        let answer = if is_long(request) {
+            &frames[leading_flow_control(&frames)?..]
+        } else {
+            &frames[..]
+        };
+        if no_data > 0 {
+            // Nothing answered only if `NO DATA` is all the adapter printed, apart from
+            // those flow control frames.
+            let alone = no_data == 1
+                && answer.is_empty()
+                && lines.last().and_then(|line| Fault::from_line(line)) == Some(Fault::NoData);
+            return match (alone, is_long(request)) {
+                (true, false) => Ok(Vec::new()),
+                // A long request reaches the control unit only through its flow control
+                // frames, and a unit that is not there shows as `FC RX TIMEOUT`. So
+                // `NO DATA` here means the unit refused or held back the request without
+                // the adapter printing it, or took it and stayed silent.
+                (true, true) => Err(Error::LongRequestUnanswered(format!(
+                    "`{command}` was answered `NO DATA`"
+                ))),
+                (false, _) => Err(unexpected(&command, &lines)),
             };
         }
-        reassemble(&frames)
+        if answer.is_empty() {
+            // Flow control frames and then a prompt, with neither an answer nor `NO DATA`.
+            return Err(unexpected(&command, &lines));
+        }
+        reassemble(answer)
     }
 
-    fn request_patience(&self) -> Patience {
-        self.host_timing
-            .patience(Duration::from_millis(u64::from(self.response_timeout_ms)))
+    /// How long the adapter is waited for during `request`. While it transmits a long
+    /// request the adapter may print nothing, so the time that can take is allowed for on
+    /// top of the wait for answers.
+    fn request_patience(&self, request: &ReadRequest) -> Patience {
+        let patience = self
+            .host_timing
+            .patience(Duration::from_millis(u64::from(self.response_timeout_ms)));
+        let transmit = transmit_allowance(request.bytes().len());
+        Patience {
+            silence: patience.silence + transmit,
+            limit: patience.limit + transmit,
+        }
     }
 
     /// Shortens the host's waits so that tests of them do not take seconds.
@@ -779,7 +907,7 @@ impl Adapter {
     /// Sends a setup command during initialisation, when a restart banner is expected.
     fn send(&mut self, command: &str) -> Result<Vec<String>> {
         let lines = self.channel.command(command, COMMAND_TIMEOUT)?;
-        match lines.iter().find_map(|line| Fault::from_line(line)) {
+        match lines.iter().find_map(|line| fault_on(line)) {
             Some(fault) => Err(Error::Fault {
                 command: command.into(),
                 fault,
@@ -802,7 +930,7 @@ impl Adapter {
 
     fn single_line(&mut self, command: &str) -> Result<String> {
         let mut lines = self.exchange(command, COMMAND_TIMEOUT)?;
-        if let Some(fault) = lines.iter().find_map(|line| Fault::from_line(line)) {
+        if let Some(fault) = lines.iter().find_map(|line| fault_on(line)) {
             return Err(self.fault(command, fault));
         }
         if lines.len() == 1 {
@@ -823,6 +951,49 @@ impl Adapter {
             Err(unexpected(command, &[reply]))
         }
     }
+}
+
+/// Whether `request` does not fit one frame, so that the adapter has to segment it.
+fn is_long(request: &ReadRequest) -> bool {
+    request.bytes().len() > MAX_SINGLE_FRAME
+}
+
+/// The command that sends `request` to `target`: `STPX`, which takes the transmit
+/// identifier (`h:`) and the data (`d:`) together, for a request of any length.
+///
+/// A request is never written as a bare line of hex digits. Such a line is what an
+/// adapter on its defaults broadcasts on the functional address, and nothing can be added
+/// to it that is not a digit. `STPX` names the identifier the request goes to in the same
+/// command as the data, and the channel ends the line with the terminator. The command
+/// also turns the adapter's transmit segmentation on for the one message, so a request
+/// longer than one frame needs no setting (`STCSEGT`) that a restart would turn off.
+fn request_command(target: &CanTarget, request: &ReadRequest) -> String {
+    let bytes: String = request
+        .bytes()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    format!("STPX h:{}, d:{bytes}", target.request)
+}
+
+/// The fault message on a reply line, standing alone or after a frame.
+fn fault_on(line: &str) -> Option<Fault> {
+    Fault::from_line(line).or_else(|| Fault::from_line_suffix(line))
+}
+
+/// The longest the adapter can take to transmit a request of `length` bytes without
+/// printing anything: nothing for a single frame. For a longer request, each consecutive
+/// frame can be preceded by a wait for a flow control frame (a control unit may ask for
+/// blocks of one frame, so a flow control frame comes after the first frame and after every
+/// consecutive frame but the last) and by the longest separation a control unit can ask
+/// for.
+fn transmit_allowance(length: usize) -> Duration {
+    if length <= MAX_SINGLE_FRAME {
+        return Duration::ZERO;
+    }
+    // The first frame carries six bytes and each consecutive frame seven.
+    let consecutive = (length - 6).div_ceil(7) as u32;
+    (FLOW_CONTROL_WAIT + LONGEST_SEPARATION) * consecutive
 }
 
 fn unexpected(command: &str, lines: &[String]) -> Error {
@@ -994,6 +1165,71 @@ mod tests {
                 "{response_timeout}"
             );
         }
+    }
+
+    #[test]
+    fn the_host_allows_for_the_time_a_long_request_takes_to_transmit() {
+        assert_eq!(LONGEST_SEPARATION, Duration::from_millis(127));
+        assert_eq!(FLOW_CONTROL_WAIT, Duration::from_millis(75));
+        for length in 0..=7 {
+            assert_eq!(transmit_allowance(length), Duration::ZERO, "{length}");
+        }
+        // Bytes, then the consecutive frames they take after the six in the first frame:
+        // a wait for a flow control frame and a separation before each.
+        for (length, consecutive) in [
+            (8usize, 1u64),
+            (9, 1),
+            (13, 1),
+            (14, 2),
+            (15, 2),
+            (33, 4),
+            (63, 9),
+            (65, 9),
+            (69, 9),
+            (70, 10),
+        ] {
+            assert_eq!(
+                transmit_allowance(length),
+                Duration::from_millis((75 + 127) * consecutive),
+                "{length}"
+            );
+        }
+        // The longest request: 1818 ms on top of the wait for answers.
+        assert_eq!(transmit_allowance(65), Duration::from_millis(1818));
+    }
+
+    #[test]
+    fn every_request_is_one_command_that_names_its_identifier() {
+        let engine =
+            CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap()).unwrap();
+        let short = ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87]).unwrap();
+        assert_eq!(
+            request_command(&engine, &short),
+            "STPX h:7E0, d:22F190F18CF187"
+        );
+        let one_byte = ReadRequest::new(&[0x03]).unwrap();
+        assert_eq!(
+            request_command(&CanTarget::obd_functional(), &one_byte),
+            "STPX h:7DF, d:03"
+        );
+        assert_eq!(
+            request_command(&CanTarget::obd_functional_29bit(), &one_byte),
+            "STPX h:18DB33F1, d:03"
+        );
+        let long =
+            ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87, 0xF1, 0x89]).unwrap();
+        assert_eq!(
+            request_command(&engine, &long),
+            "STPX h:7E0, d:22F190F18CF187F189"
+        );
+        let extended = CanTarget::physical(extended(0x18DA10F1), extended(0x18DAF110)).unwrap();
+        assert_eq!(
+            request_command(&extended, &long),
+            "STPX h:18DA10F1, d:22F190F18CF187F189"
+        );
+        // The longest command line is well inside what the channel sends.
+        let longest = ReadRequest::new(&[0x22; 65]).unwrap();
+        assert_eq!(request_command(&extended, &longest).len(), 149);
     }
 
     #[test]
@@ -1226,5 +1462,56 @@ mod tests {
         assert!(accepts(one, 0x18DAF110));
         assert!(!accepts(one, 0x18DAF111) && !accepts(one, 0x18DA10F1) && !accepts(one, 0x110));
         assert!(!one.accepts(CanId::new(0x110).unwrap()));
+    }
+}
+
+#[cfg(all(test, feature = "serial"))]
+mod recording_tests {
+    use super::*;
+    use crate::recording::replay::ReplayLink;
+
+    #[test]
+    fn nothing_is_sent_when_the_recording_cannot_be_started() {
+        let existing =
+            std::env::temp_dir().join(format!("obdkit-existing-{}.rec", std::process::id()));
+        std::fs::write(&existing, "kept").unwrap();
+        // The replay of an empty recording fails the test on the first byte written.
+        let link = ReplayLink::new("nothing", "obdkit-stn recording 1 scrubbed\n");
+        // A recording is never written over a file that is already there.
+        match Adapter::recording_to(Box::new(link), &existing) {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists),
+            Err(other) => panic!("expected an I/O error, got {other:?}"),
+            Ok(_) => panic!("started a recording over an existing file"),
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "kept");
+        std::fs::remove_file(&existing).unwrap();
+    }
+
+    #[test]
+    fn an_adapter_opened_with_a_recording_writes_it_to_the_file() {
+        let file = std::env::temp_dir().join(format!("obdkit-new-{}.rec", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let fixture = include_str!("../tests/fixtures/info.rec");
+        let link = ReplayLink::new("info", fixture);
+        let mut adapter = Adapter::recording_to(Box::new(link), &file).unwrap();
+        adapter.identity().unwrap();
+        adapter.voltage().unwrap();
+        adapter.protocol_description().unwrap();
+        drop(adapter);
+        let recorded = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(recorded.starts_with("obdkit-stn recording 1 raw\n# Raw: "));
+        // Every entry is recorded again. Reads keep their times; a write is stamped just
+        // before the replay takes it, so only its direction and bytes are compared.
+        let entries = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with(|first: char| first.is_ascii_digit()))
+                .map(|line| match line.split_once(" tx ") {
+                    Some((_, bytes)) => format!("tx {bytes}"),
+                    None => line.to_owned(),
+                })
+                .collect()
+        };
+        assert_eq!(entries(&recorded), entries(fixture));
     }
 }

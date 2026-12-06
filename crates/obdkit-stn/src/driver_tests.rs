@@ -1,15 +1,18 @@
 //! The driver against the simulated adapter.
 
 use crate::link::Link;
-use crate::sim::{Ecu, Sim, SimLink};
+use crate::sim::{Ecu, Reception, Sim, SimLink, STREAM_BYTE_TIME};
 use crate::{Adapter, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 /// Seventeen bytes standing in for a vehicle identification number.
 const NUMBER: &[u8] = b"SIMULATED-VIN-001";
-const INIT: [&str; 11] = [
-    " ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1", "STI",
+/// The lines of an initialisation, without the terminator that all but the first three
+/// are written with.
+const INIT: [&str; 13] = [
+    " ATI", "ATWS", "STBC 1", "STSLCS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1",
+    "ATAT1", "STI",
 ];
 
 fn number_answer() -> Vec<u8> {
@@ -87,8 +90,17 @@ fn vehicle() -> (SimLink, Adapter) {
     vehicle_with(|_| {})
 }
 
-/// The commands logged since `from`, for asserting on exactly what was sent.
+/// The lines logged since `from`, for asserting on exactly what was sent. The terminator
+/// that ends a line is left out; `written_since` gives the lines whole.
 fn sent(link: &SimLink, from: usize) -> Vec<String> {
+    link.0.borrow().log[from..]
+        .iter()
+        .map(|line| line.strip_suffix("|ATSS").unwrap_or(line).to_owned())
+        .collect()
+}
+
+/// The lines logged since `from`, exactly as the adapter received them.
+fn written_since(link: &SimLink, from: usize) -> Vec<String> {
     link.0.borrow().log[from..].to_vec()
 }
 
@@ -223,7 +235,7 @@ fn odd_replies_to_queries_are_errors_not_values() {
 #[test]
 fn protocol_and_timeout_commands_are_sent_as_documented() {
     let (link, mut adapter) = vehicle();
-    assert_eq!(link.0.borrow().log.last().unwrap(), "STP 33");
+    assert_eq!(link.0.borrow().log.last().unwrap(), "STP 33|ATSS");
     assert_eq!(
         adapter.protocol_description().unwrap(),
         "HS CAN (ISO 15765, 500K/11B)"
@@ -286,7 +298,7 @@ fn a_physical_request_sets_up_the_target_then_sends_the_bytes() {
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
-            "0100"
+            "STPX h:7E0, d:0100"
         ]
     );
     assert_eq!(answers.len(), 1);
@@ -309,7 +321,7 @@ fn a_functional_request_sets_up_the_obd_response_range() {
             "STFAC",
             "STCFCPC",
             "STFFCA 7E8, 7F8",
-            "0100"
+            "STPX h:7DF, d:0100"
         ]
     );
     assert_eq!(
@@ -544,7 +556,11 @@ fn a_fault_the_adapter_reports_comes_before_anything_else_in_the_reply() {
         drop(sim);
         match adapter.can_request(&engine_target(), &request) {
             Err(Error::Fault { fault, command }) => {
-                assert_eq!((fault, command.as_str()), (expected, "0100"), "{lines:?}")
+                assert_eq!(
+                    (fault, command.as_str()),
+                    (expected, "STPX h:7E0, d:0100"),
+                    "{lines:?}"
+                )
             }
             other => panic!("{lines:?}: {other:?}"),
         }
@@ -586,7 +602,7 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
     answer_with(&link, &[]);
     match adapter.can_request(&engine_target(), &request) {
         Err(Error::UnexpectedReply { command, reply }) => {
-            assert_eq!(command, "0100");
+            assert_eq!(command, "STPX h:7E0, d:0100");
             assert_eq!(reply, "nothing before the prompt");
         }
         other => panic!("an empty reply: {other:?}"),
@@ -603,7 +619,7 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
         answer_with(&link, lines);
         match adapter.can_request(&engine_target(), &request) {
             Err(Error::UnexpectedReply { command, reply }) => {
-                assert_eq!(command, "0100");
+                assert_eq!(command, "STPX h:7E0, d:0100");
                 assert_eq!(reply, lines.join(" | "));
             }
             other => panic!("{lines:?}: {other:?}"),
@@ -689,7 +705,10 @@ fn target_setup_is_sent_once_per_target_and_again_after_a_protocol_change() {
     adapter
         .can_request(&engine_target(), &read(&[0x3E, 0x00]))
         .unwrap();
-    assert_eq!(sent(&link, from), ["0902", "3E00"]);
+    assert_eq!(
+        sent(&link, from),
+        ["STPX h:7E0, d:0902", "STPX h:7E0, d:3E00"]
+    );
 
     adapter
         .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
@@ -764,7 +783,7 @@ fn every_fault_message_becomes_its_own_error() {
         match adapter.can_request(&engine_target(), &read(&[0x01, 0x00])) {
             Err(Error::Fault { fault, command }) => {
                 assert_eq!(fault, expected, "{line}");
-                assert_eq!(command, "0100");
+                assert_eq!(command, "STPX h:7E0, d:0100");
             }
             other => panic!("{line}: expected a fault, got {other:?}"),
         }
@@ -960,7 +979,7 @@ fn a_request_is_not_sent_when_something_arrives_after_the_last_setup_command() {
         adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
         Err(Error::UnexpectedReply { .. })
     ));
-    assert_eq!(link.0.borrow().count("0100"), 0);
+    assert_eq!(link.0.borrow().requests("0100"), 0);
     assert!(link.0.borrow().transmitted.is_empty());
 
     let from = mark(&link);
@@ -1021,7 +1040,7 @@ fn a_resynchronisation_in_the_middle_of_the_setup_starts_the_setup_again() {
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
-            "0100"
+            "STPX h:7E0, d:0100"
         ]
     );
 }
@@ -1034,7 +1053,7 @@ fn an_adapter_that_will_not_stay_idle_during_setup_is_given_up_on() {
         adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
         Err(Error::UnexpectedReply { .. })
     ));
-    assert_eq!(link.0.borrow().count("0100"), 0);
+    assert_eq!(link.0.borrow().requests("0100"), 0);
     assert_eq!(link.0.borrow().count("ATSH"), 3);
 }
 
@@ -1059,7 +1078,7 @@ fn a_setup_command_answered_with_anything_but_ok_fails_the_request() {
             "{command}"
         );
         assert_eq!(
-            link.0.borrow().count("0100"),
+            link.0.borrow().requests("0100"),
             0,
             "{command}: the request was not sent"
         );
@@ -1160,20 +1179,20 @@ fn a_restart_with_no_banner_is_caught_by_the_first_reply_and_nothing_follows() {
     link.0.borrow_mut().transmitted.clear();
 
     // The target setup is cached, so the request itself is the first thing sent. The
-    // restarted adapter, back on its defaults, broadcasts it on the functional identifier
-    // and answers the engine's first frame with a flow control frame. Then the echo in
-    // its reply gives the restart away.
+    // restarted adapter is back on its defaults, where batched commands are off: it
+    // refuses the line for the `|` in it and transmits nothing. The echo in its reply
+    // gives the restart away.
+    let from = mark(&link);
     assert!(matches!(
         adapter.can_request(&engine_target(), &read(&[0x22, 0xF1, 0x90])),
         Err(Error::AdapterReset)
     ));
     assert_eq!(
-        link.0.borrow().transmitted,
-        [
-            (0x7DF, single_frame(&[0x22, 0xF1, 0x90])),
-            (0x7E0, FLOW_CONTROL.to_vec())
-        ]
+        written_since(&link, from),
+        ["STPX h:7E0, d:22F190|ATSS"],
+        "the request line reached the restarted adapter"
     );
+    assert!(link.0.borrow().transmitted.is_empty());
 
     let from = mark(&link);
     for _ in 0..3 {
@@ -1183,7 +1202,7 @@ fn a_restart_with_no_banner_is_caught_by_the_first_reply_and_nothing_follows() {
         ));
     }
     assert_eq!(mark(&link), from);
-    assert_eq!(link.0.borrow().transmitted.len(), 2);
+    assert!(link.0.borrow().transmitted.is_empty());
 }
 
 #[test]
@@ -1261,7 +1280,10 @@ fn unprompted_input_before_a_request_makes_the_target_be_set_up_again() {
         .unwrap();
     let commands = sent(&link, from);
     let setup = commands.iter().position(|line| line == "ATSH 7E0").unwrap();
-    let request = commands.iter().position(|line| line == "0100").unwrap();
+    let request = commands
+        .iter()
+        .position(|line| line == "STPX h:7E0, d:0100")
+        .unwrap();
     assert!(setup < request, "{commands:?}");
 }
 
@@ -1349,7 +1371,7 @@ fn a_29_bit_physical_request_sets_up_the_target_then_sends_the_bytes() {
             "STCFCPC",
             "STFFCA 18DAF110, 1FFFFFFF",
             "STCFCPA 18DA10F1, 18DAF110",
-            "0100"
+            "STPX h:18DA10F1, d:0100"
         ]
     );
     assert_eq!(answers.len(), 1);
@@ -1376,7 +1398,7 @@ fn a_29_bit_functional_request_sets_up_the_obd_response_range() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
-            "0100"
+            "STPX h:18DB33F1, d:0100"
         ]
     );
     // The units with 11-bit identifiers on the same bus do not hear a 29-bit request.
@@ -1482,7 +1504,7 @@ fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
-            "0100"
+            "STPX h:18DB33F1, d:0100"
         ]
     );
 
@@ -1499,7 +1521,7 @@ fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
             "STCFCPC",
             "STFFCA 18DAF118, 1FFFFFFF",
             "STCFCPA 18DA18F1, 18DAF118",
-            "0100"
+            "STPX h:18DA18F1, d:0100"
         ]
     );
 
@@ -1518,7 +1540,7 @@ fn a_29_bit_physical_target_hears_only_its_own_control_unit() {
             "STCFCPC",
             "STFFCA 18DAF177, 1FFFFFFF",
             "STCFCPA 18DA77F1, 18DAF177",
-            "0100"
+            "STPX h:18DA77F1, d:0100"
         ]
     );
     assert_eq!(
@@ -1618,7 +1640,7 @@ fn a_refused_target_does_not_replace_the_one_the_adapter_is_set_up_for() {
         .unwrap();
     assert_eq!(answers[0].id, 0x18DAF110);
     // Nothing was sent for the refused target, so the setup in the adapter still stands.
-    assert_eq!(sent(&link, from), ["0100"]);
+    assert_eq!(sent(&link, from), ["STPX h:18DA10F1, d:0100"]);
 }
 
 #[test]
@@ -1640,7 +1662,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
-            "0902"
+            "STPX h:18DB33F1, d:0902"
         ]
     );
     assert_eq!(
@@ -1672,7 +1694,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STFAC",
             "STCFCPC",
             "STFFCA 7E8, 7F8",
-            "0902"
+            "STPX h:7DF, d:0902"
         ]
     );
     assert_eq!(
@@ -1704,7 +1726,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STCFCPC",
             "STFFCA 18DAF110, 1FFFFFFF",
             "STCFCPA 18DA10F1, 18DAF110",
-            "22F190"
+            "STPX h:18DA10F1, d:22F190"
         ]
     );
     assert_eq!(
@@ -1733,7 +1755,7 @@ fn one_adapter_moves_between_11_bit_and_29_bit_protocols() {
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
-            "22F190"
+            "STPX h:7E0, d:22F190"
         ]
     );
     assert_eq!(
@@ -1912,7 +1934,7 @@ fn a_29_bit_setup_command_answered_with_anything_but_ok_fails_the_request() {
             adapter.can_request(&target, &read(&[0x01, 0x00])).is_err(),
             "{command}"
         );
-        assert_eq!(link.0.borrow().count("0100"), 0, "{command}");
+        assert_eq!(link.0.borrow().requests("0100"), 0, "{command}");
         assert!(link.0.borrow().transmitted.is_empty(), "{command}");
     }
 }
@@ -1936,20 +1958,18 @@ fn a_restart_with_no_banner_on_a_29_bit_protocol_is_caught_by_the_first_reply() 
     link.0.borrow_mut().silent_restart();
     link.0.borrow_mut().transmitted.clear();
 
-    // The restarted adapter, back on its defaults, broadcasts the request on the 29-bit
-    // functional identifier and answers the engine's first frame with a flow control
-    // frame. Then the echo in its reply gives the restart away.
+    // The restarted adapter, back on its defaults, refuses the request line for the `|`
+    // in it and transmits nothing. The echo in its reply gives the restart away.
+    let from = mark(&link);
     assert!(matches!(
         adapter.can_request(&engine_target_29bit(), &read(&[0x22, 0xF1, 0x90])),
         Err(Error::AdapterReset)
     ));
     assert_eq!(
-        link.0.borrow().transmitted,
-        [
-            (0x18DB33F1, single_frame(&[0x22, 0xF1, 0x90])),
-            (0x18DA10F1, FLOW_CONTROL.to_vec())
-        ]
+        written_since(&link, from),
+        ["STPX h:18DA10F1, d:22F190|ATSS"]
     );
+    assert!(link.0.borrow().transmitted.is_empty());
     let from = mark(&link);
     assert!(matches!(
         adapter.can_request(&engine_target_29bit(), &read(&[0x01, 0x00])),
@@ -2152,7 +2172,7 @@ fn an_answer_that_arrives_during_the_next_request_is_returned_with_that_request(
     let messages = adapter
         .can_request(&slow_target(), &read(&SLOW_NEVER))
         .unwrap();
-    assert_eq!(sent(&link, from), ["22F102"]);
+    assert_eq!(sent(&link, from), ["STPX h:7E2, d:22F102"]);
     assert_eq!(
         slow_payloads(&messages),
         [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
@@ -2174,7 +2194,7 @@ fn an_outstanding_answer_is_returned_with_a_functional_request_that_accepts_its_
             "STFAC",
             "STCFCPC",
             "STFFCA 7E8, 7F8",
-            "0100"
+            "STPX h:7DF, d:0100"
         ]
     );
     assert_eq!(
@@ -2216,7 +2236,7 @@ fn an_outstanding_answer_is_returned_with_a_request_to_another_unit_on_the_same_
             "STCFCPC",
             "STFFCA 77A, 7FF",
             "STCFCPA 744, 77A",
-            "221DD0"
+            "STPX h:744, d:221DD0"
         ]
     );
     assert_eq!(ids_and_payloads(&messages), [(0x77A, SLOW_ANSWER.to_vec())]);
@@ -2238,7 +2258,7 @@ fn an_outstanding_answer_is_not_returned_with_a_request_whose_target_does_not_ac
             "STCFCPC",
             "STFFCA 7E8, 7FF",
             "STCFCPA 7E0, 7E8",
-            "0100"
+            "STPX h:7E0, d:0100"
         ]
     );
     assert_eq!(
@@ -2264,7 +2284,7 @@ fn an_outstanding_pending_answer_is_returned_with_the_next_request_too() {
     let messages = adapter
         .can_request(&slow_target(), &read(&[0x22, 0x12, 0x34]))
         .unwrap();
-    assert_eq!(sent(&link, from), ["221234"]);
+    assert_eq!(sent(&link, from), ["STPX h:7E2, d:221234"]);
     assert_eq!(slow_payloads(&messages), [PENDING.to_vec()]);
 }
 
@@ -2285,7 +2305,7 @@ fn an_outstanding_answer_landing_inside_a_long_answer_is_an_error() {
         adapter.can_request(&slow_target(), &read(&SLOW_LONG)),
         Err(Error::Reassembly(_))
     ));
-    assert_eq!(sent(&link, from), ["22F101"]);
+    assert_eq!(sent(&link, from), ["STPX h:7E2, d:22F101"]);
     assert_eq!(
         link.0.borrow().transmitted.last().unwrap(),
         &(0x7E2, FLOW_CONTROL.to_vec())
@@ -2317,7 +2337,7 @@ fn an_answer_outstanding_after_a_host_timeout_is_returned_with_the_next_request(
     let commands = sent(&link, from);
     let setup = commands.iter().rposition(|line| line == "ATSH 7E2");
     assert!(setup.is_some(), "{commands:?}");
-    assert_eq!(commands.last().unwrap(), "22F102");
+    assert_eq!(commands.last().unwrap(), "STPX h:7E2, d:22F102");
     assert_eq!(
         slow_payloads(&messages),
         [PENDING.to_vec(), SLOW_ANSWER.to_vec()]
@@ -2558,7 +2578,7 @@ fn an_outstanding_29_bit_answer_is_returned_with_a_later_request_to_the_same_tar
     let messages = adapter
         .can_request(&slow_target_29bit(), &read(&SLOW_NEVER))
         .unwrap();
-    assert_eq!(sent(&link, from), ["22F102"]);
+    assert_eq!(sent(&link, from), ["STPX h:18DA55F1, d:22F102"]);
     assert_eq!(
         ids_and_payloads(&messages),
         [
@@ -2583,7 +2603,7 @@ fn an_outstanding_29_bit_answer_is_returned_with_a_29_bit_functional_request() {
             "STFAC",
             "STCFCPC",
             "STFFCA 18DAF100, 1FFFFF00",
-            "0100"
+            "STPX h:18DB33F1, d:0100"
         ]
     );
     assert_eq!(
@@ -2617,7 +2637,7 @@ const ENGINE_SETUP_AND_REQUEST: [&str; 7] = [
     "STCFCPC",
     "STFFCA 7E8, 7FF",
     "STCFCPA 7E0, 7E8",
-    "0100",
+    "STPX h:7E0, d:0100",
 ];
 
 /// Asks the engine for `01 00` and checks that the whole target setup was sent first,
@@ -2799,4 +2819,1554 @@ fn adaptive_timing_is_not_switched_on_an_adapter_that_has_restarted() {
         ));
     }
     assert_eq!(link.0.borrow().written.len(), written);
+}
+
+// ---- requests longer than one frame
+
+/// The answer of the engine to a request that starts with the identifier F100.
+const SEVERAL_ANSWER: [u8; 4] = [0x62, 0xF1, 0x00, 0xAA];
+
+/// Service 22 with `count` data identifiers counting up from `first`.
+fn identifiers(first: u16, count: u16) -> ReadRequest {
+    let mut bytes = vec![0x22];
+    for identifier in first..first + count {
+        bytes.extend(identifier.to_be_bytes());
+    }
+    read(&bytes)
+}
+
+/// The frames ISO 15765-2 makes of a message longer than seven bytes, padded with zeros.
+fn segments(payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut first = vec![0x10 | (payload.len() >> 8) as u8, payload.len() as u8];
+    first.extend_from_slice(&payload[..6]);
+    let mut frames = vec![first];
+    for (index, chunk) in payload[6..].chunks(7).enumerate() {
+        let mut frame = vec![0x20 | ((index + 1) % 16) as u8];
+        frame.extend_from_slice(chunk);
+        frame.resize(8, 0);
+        frames.push(frame);
+    }
+    frames
+}
+
+/// The frames of `request` as sent on `id`.
+fn segments_on(id: u32, request: &ReadRequest) -> Vec<(u32, Vec<u8>)> {
+    segments(request.bytes())
+        .into_iter()
+        .map(|frame| (id, frame))
+        .collect()
+}
+
+fn upper_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// The vehicle, with an engine that answers a request for the identifiers from F100.
+fn vehicle_reading_several(prepare: impl FnOnce(&mut Sim)) -> (SimLink, Adapter) {
+    vehicle_with(|sim| {
+        sim.bus.as_mut().unwrap()[0]
+            .answers
+            .push((vec![0x22, 0xF1, 0x00], SEVERAL_ANSWER.to_vec()));
+        prepare(sim);
+    })
+}
+
+/// The engine of the simulated vehicle.
+fn engine_unit(sim: &mut Sim) -> &mut Ecu {
+    &mut sim.bus.as_mut().unwrap()[0]
+}
+
+fn taken(link: &SimLink) -> Vec<(u32, Vec<u8>)> {
+    std::mem::take(&mut link.0.borrow_mut().transmitted)
+}
+
+#[test]
+fn a_long_request_is_handed_to_the_adapter_whole_and_sent_as_several_frames() {
+    // Whether or not the adapter prints the control unit's flow control frame.
+    for printed in [true, false] {
+        let (link, mut adapter) =
+            vehicle_reading_several(|sim| sim.print_request_flow_control = printed);
+        let from = mark(&link);
+        let request = identifiers(0xF100, 4);
+        assert_eq!(
+            request.bytes(),
+            [0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1, 0x02, 0xF1, 0x03]
+        );
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(
+            messages,
+            [Message {
+                id: 0x7E8,
+                data: SEVERAL_ANSWER.to_vec()
+            }],
+            "printed: {printed}"
+        );
+        assert_eq!(
+            sent(&link, from),
+            [
+                "ATSH 7E0",
+                "STCAF 0",
+                "STFAC",
+                "STCFCPC",
+                "STFFCA 7E8, 7FF",
+                "STCFCPA 7E0, 7E8",
+                "STPX h:7E0, d:22F100F101F102F103",
+            ]
+        );
+        // Written out: the first frame with the length 009, and one consecutive frame.
+        assert_eq!(
+            taken(&link),
+            [
+                (0x7E0, vec![0x10, 0x09, 0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1]),
+                (0x7E0, vec![0x21, 0x02, 0xF1, 0x03, 0x00, 0x00, 0x00, 0x00]),
+            ]
+        );
+
+        // The setup is kept: the next request, long or short, is the only line sent.
+        let from = mark(&link);
+        adapter.can_request(&engine_target(), &request).unwrap();
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        assert_eq!(
+            sent(&link, from),
+            ["STPX h:7E0, d:22F100F101F102F103", "STPX h:7E0, d:0100"]
+        );
+    }
+}
+
+#[test]
+fn long_requests_of_every_accepted_length_arrive_whole() {
+    let (link, mut adapter) = vehicle_reading_several(|_| {});
+    for count in 4..=32u16 {
+        let request = identifiers(0xF100, count);
+        let from = mark(&link);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(messages.len(), 1, "{count} identifiers");
+        assert_eq!(
+            sent(&link, from).last().unwrap(),
+            &format!("STPX h:7E0, d:{}", upper_hex(request.bytes()))
+        );
+        assert_eq!(taken(&link), segments_on(0x7E0, &request), "{count}");
+    }
+    // The longest is a first frame and nine consecutive frames.
+    assert_eq!(segments(identifiers(0xF100, 32).bytes()).len(), 10);
+}
+
+#[test]
+fn a_long_request_goes_to_a_unit_whose_identifiers_are_not_eight_apart() {
+    let (link, mut adapter) = vehicle();
+    let charger = CanTarget::physical(id(0x744), id(0x7AE)).unwrap();
+    let request = identifiers(0x1DD0, 5);
+    let messages = adapter.can_request(&charger, &request).unwrap();
+    assert_eq!(messages[0].id, 0x7AE);
+    assert_eq!(messages[0].data.len(), 23);
+    // The request, then the adapter's flow control frame for the long answer.
+    let mut expected = segments_on(0x744, &request);
+    expected.push((0x744, FLOW_CONTROL.to_vec()));
+    assert_eq!(taken(&link), expected);
+}
+
+#[test]
+fn a_long_request_on_a_29_bit_target_names_the_29_bit_identifier() {
+    for printed in [true, false] {
+        let (link, mut adapter) =
+            vehicle_29bit_with(|sim| sim.print_request_flow_control = printed);
+        let request = identifiers(0xF190, 6);
+        let from = mark(&link);
+        let messages = adapter
+            .can_request(&engine_target_29bit(), &request)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, 0x18DAF110);
+        assert_eq!(messages[0].data, [&[0x62, 0xF1, 0x90][..], NUMBER].concat());
+        assert_eq!(
+            sent(&link, from).last().unwrap(),
+            "STPX h:18DA10F1, d:22F190F191F192F193F194F195"
+        );
+        let mut expected = segments_on(0x18DA10F1, &request);
+        expected.push((0x18DA10F1, FLOW_CONTROL.to_vec()));
+        assert_eq!(taken(&link), expected);
+    }
+}
+
+#[test]
+fn a_long_request_is_refused_on_the_functional_targets_before_anything_is_sent() {
+    let (link, mut adapter) = vehicle();
+    adapter
+        .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    let from = mark(&link);
+    let written = link.0.borrow().written.len();
+    for count in [4, 5, 32] {
+        match adapter.can_request(&CanTarget::obd_functional(), &identifiers(0xF100, count)) {
+            Err(Error::RequestRefused(why)) => {
+                assert!(why.contains("functional address 7DF"), "{why}")
+            }
+            other => panic!("{count}: {other:?}"),
+        }
+    }
+    assert_eq!(mark(&link), from);
+    assert_eq!(link.0.borrow().written.len(), written);
+    assert!(link.0.borrow().transmitted.is_empty());
+    // The refusal does not cost the setup: a short request goes straight out.
+    adapter
+        .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from), ["STPX h:7DF, d:0100"]);
+
+    let (link, mut adapter) = vehicle_29bit();
+    let written = link.0.borrow().written.len();
+    match adapter.can_request(&CanTarget::obd_functional_29bit(), &identifiers(0xF100, 4)) {
+        Err(Error::RequestRefused(why)) => {
+            assert!(why.contains("functional address 18DB33F1"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(link.0.borrow().written.len(), written);
+    assert!(link.0.borrow().transmitted.is_empty());
+}
+
+#[test]
+fn a_long_request_obeys_the_block_size_and_separation_the_control_unit_asks_for() {
+    for (block_size, separation) in [(0u8, 0u8), (0, 0x7F), (1, 0x7F), (2, 5), (3, 0xF5), (9, 20)] {
+        for printed in [true, false] {
+            let (link, mut adapter) = vehicle_reading_several(|sim| {
+                sim.print_request_flow_control = printed;
+                *engine_unit(sim) = engine()
+                    .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                    .receiving(block_size, separation, 70);
+            });
+            let request = identifiers(0xF100, 32);
+            let messages = adapter.can_request(&engine_target(), &request).unwrap();
+            assert_eq!(
+                messages[0].data, SEVERAL_ANSWER,
+                "{block_size} {separation:02X}"
+            );
+            assert_eq!(taken(&link), segments_on(0x7E0, &request));
+        }
+    }
+}
+
+#[test]
+fn the_slowest_reception_a_control_unit_can_ask_for_fits_the_hosts_wait() {
+    // Blocks of one frame, the longest separation and each flow control frame at the
+    // last moment, with nothing printed meanwhile: 75 ms before each of the nine
+    // consecutive frames. The host allows no more silence than the response timeout and
+    // 10 ms of slack on top of the time for the transmission.
+    let (link, mut adapter) = vehicle_reading_several(|sim| {
+        sim.print_request_flow_control = false;
+        *engine_unit(sim) = engine()
+            .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+            .receiving(1, 0x7F, 75);
+    });
+    adapter.set_host_timing(Duration::ZERO, ms(10), Duration::from_secs(60));
+    let started = link.now();
+    let messages = adapter
+        .can_request(&engine_target(), &identifiers(0xF100, 32))
+        .unwrap();
+    assert_eq!(messages[0].data, SEVERAL_ANSWER);
+    assert!(link.now() - started >= ms(9 * 75));
+}
+
+#[test]
+fn a_control_unit_that_sends_no_flow_control_frame_is_a_fault_of_its_own() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            engine_unit(sim).reception = Reception::StopsAfter(0);
+        });
+        let request = identifiers(0xF100, 16);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Fault { command, fault }) => {
+                assert_eq!(fault, Fault::FlowControlTimeout);
+                assert_eq!(
+                    command,
+                    format!("STPX h:7E0, d:{}", upper_hex(request.bytes()))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Only the first frame went out.
+        assert_eq!(taken(&link), segments_on(0x7E0, &request)[..1]);
+
+        // The target is set up again for the next request, which works.
+        engine_unit(&mut link.0.borrow_mut()).reception = Reception::Accepts;
+        let from = mark(&link);
+        adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+        assert_eq!(sent(&link, from).len(), 7);
+    }
+}
+
+#[test]
+fn a_long_request_to_an_identifier_nobody_listens_on_is_a_flow_control_timeout() {
+    let (link, mut adapter) = vehicle();
+    let nobody = CanTarget::physical(id(0x700), id(0x708)).unwrap();
+    assert!(matches!(
+        adapter.can_request(&nobody, &identifiers(0xF100, 4)),
+        Err(Error::Fault {
+            fault: Fault::FlowControlTimeout,
+            ..
+        })
+    ));
+    assert_eq!(taken(&link).len(), 1);
+}
+
+#[test]
+fn a_control_unit_that_stops_receiving_part_way_is_a_flow_control_timeout() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine().receiving(2, 0, 10);
+            engine_unit(sim).reception = Reception::StopsAfter(2);
+        });
+        let request = identifiers(0xF100, 32);
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &request),
+            Err(Error::Fault {
+                fault: Fault::FlowControlTimeout,
+                ..
+            })
+        ));
+        // The first frame and two blocks of two consecutive frames, and no more.
+        assert_eq!(taken(&link), segments_on(0x7E0, &request)[..5]);
+        let from = mark(&link);
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+    }
+}
+
+#[test]
+fn a_control_unit_with_no_room_for_the_request_is_an_error_of_its_own() {
+    let (link, mut adapter) = vehicle_reading_several(|sim| {
+        engine_unit(sim).reception = Reception::Overflow;
+    });
+    let request = identifiers(0xF100, 8);
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::FlowControlOverflow(which)) => assert_eq!(
+            which,
+            "from 7E8: flow control frame `32 00 00 55 55 55 55 55`"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(taken(&link), segments_on(0x7E0, &request)[..1]);
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+
+    // An adapter that does not print the frame says `NO DATA`, which after a long request
+    // is not an empty answer: the request may not have been delivered.
+    link.0.borrow_mut().print_request_flow_control = false;
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::LongRequestUnanswered(why)) => assert_eq!(
+            why,
+            "`STPX h:7E0, d:22F100F101F102F103F104F105F106F107` was answered `NO DATA`"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(taken(&link).len(), 2);
+    // The same after a single frame request is an empty answer, as always.
+    assert!(adapter
+        .can_request(&engine_target(), &read(&[0x22, 0xF2, 0xFF]))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn wait_frames_from_the_control_unit_are_waited_out() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine()
+                .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                .receiving(2, 0, 60);
+            engine_unit(sim).reception = Reception::Waits { block: 1, waits: 3 };
+        });
+        let request = identifiers(0xF100, 16);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(messages[0].data, SEVERAL_ANSWER);
+        assert_eq!(taken(&link), segments_on(0x7E0, &request));
+    }
+}
+
+#[test]
+fn printed_wait_frames_keep_the_host_waiting_and_silent_ones_end_in_a_timeout() {
+    // Thirty wait frames 60 ms apart before the second block: 1.8 seconds, where the
+    // host allows about one second of silence.
+    let waiting = |printed: bool| {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine()
+                .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                .receiving(2, 0, 60);
+            engine_unit(sim).reception = Reception::Waits {
+                block: 1,
+                waits: 30,
+            };
+        });
+        adapter.set_host_timing(Duration::ZERO, ms(100), Duration::from_secs(5));
+        (link, adapter)
+    };
+    let request = identifiers(0xF100, 16);
+
+    let (_, mut adapter) = waiting(true);
+    let messages = adapter.can_request(&engine_target(), &request).unwrap();
+    assert_eq!(messages[0].data, SEVERAL_ANSWER);
+
+    let (link, mut adapter) = waiting(false);
+    let started = link.now();
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Timeout { .. })
+    ));
+    // The response timeout, the slack, and for each of the four consecutive frames a wait
+    // for a flow control frame and a separation.
+    // That silence is counted from the moment the request is written, after the setup.
+    let silence = ms(102 + 100 + 4 * (75 + 127));
+    let waited = link.now() - started;
+    assert!(waited >= silence && waited < silence + ms(20), "{waited:?}");
+    // The first frame and the first block were sent. The adapter is still waiting.
+    assert_eq!(taken(&link), segments_on(0x7E0, &request)[..3]);
+    assert_eq!(link.0.borrow().interrupted, 0);
+
+    // The next request interrupts it, sets the target up again and is answered. Nothing
+    // more of the interrupted request goes out.
+    engine_unit(&mut link.0.borrow_mut()).reception = Reception::Accepts;
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(link.0.borrow().interrupted, 1);
+    let commands = sent(&link, from);
+    assert!(commands.contains(&"ATSH 7E0".to_string()), "{commands:?}");
+    assert_eq!(commands.last().unwrap(), "STPX h:7E0, d:0100");
+    assert_eq!(taken(&link), [(0x7E0, single_frame(&[0x01, 0x00]))]);
+}
+
+#[test]
+fn an_adapter_restart_part_way_through_a_long_request_stops_everything() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine()
+                .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                .receiving(0, 20, 10);
+        });
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        link.0.borrow_mut().transmitted.clear();
+        // 10 ms: the flow control frame and one consecutive frame. 30 ms: the second.
+        link.0.borrow_mut().restart_in_request = Some(ms(35));
+        let request = identifiers(0xF100, 32);
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &request),
+            Err(Error::AdapterReset)
+        ));
+        assert_eq!(taken(&link), segments_on(0x7E0, &request)[..3]);
+
+        // Nothing is sent until the adapter has been initialised again.
+        let written = link.0.borrow().written.len();
+        for _ in 0..3 {
+            assert!(matches!(
+                adapter.can_request(&engine_target(), &request),
+                Err(Error::AdapterReset)
+            ));
+        }
+        assert_eq!(link.0.borrow().written.len(), written);
+        assert!(link.0.borrow().transmitted.is_empty());
+
+        adapter.reinitialise().unwrap();
+        adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+        let from = mark(&link);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(messages[0].data, SEVERAL_ANSWER);
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+        assert_eq!(taken(&link), segments_on(0x7E0, &request));
+    }
+}
+
+#[test]
+fn a_long_request_to_an_adapter_that_restarted_unseen_is_not_transmitted() {
+    let (link, mut adapter) = vehicle_reading_several(|_| {});
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().silent_restart();
+    link.0.borrow_mut().transmitted.clear();
+
+    // The target setup is cached, so the request is the first thing sent. The restarted
+    // adapter refuses the line, as it refuses every line with a `|` in it, so not even
+    // the first frame goes out. The echo in its reply gives the restart away.
+    let request = identifiers(0xF100, 4);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(link.0.borrow().count("STPX h:7E0, d:22F100"), 1);
+    assert!(taken(&link).is_empty());
+    let written = link.0.borrow().written.len();
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(link.0.borrow().written.len(), written);
+}
+
+#[test]
+fn a_long_request_is_not_sent_on_a_line_that_is_not_idle_or_a_stale_setup() {
+    let (link, mut adapter) = vehicle_reading_several(|_| {});
+    link.0.borrow_mut().noise_after =
+        Some(("STCFCPA7E0,7E8".into(), b"7E8 03 41 0C 00\r\r>".to_vec()));
+    let request = identifiers(0xF100, 4);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::UnexpectedReply { .. })
+    ));
+    assert_eq!(link.0.borrow().count("STPX"), 0);
+    assert!(link.0.borrow().transmitted.is_empty());
+
+    // A resynchronisation during another command: the target is set up again first.
+    adapter.can_request(&engine_target(), &request).unwrap();
+    link.0.borrow_mut().inject(b"7E8 03 41 0C 00\r\r>");
+    adapter.voltage().unwrap();
+    let from = mark(&link);
+    adapter.can_request(&engine_target(), &request).unwrap();
+    let commands = sent(&link, from);
+    assert_eq!(commands[0], "ATSH 7E0");
+    assert_eq!(commands.len(), 7);
+}
+
+#[test]
+fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
+    let (link, mut adapter) = vehicle();
+    let request = identifiers(0xF100, 4);
+    let command = "STPXH:7E0,D:22F100F101F102F103";
+    let answer_with = |link: &SimLink, lines: &[&str]| {
+        let mut sim = link.0.borrow_mut();
+        sim.overrides.clear();
+        sim.overrides.push((
+            command.into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+    };
+    let go = "7E883000005555555555";
+    let wait = "7E883100005555555555";
+    let answer = "7E880462F100AA555555";
+    let payloads = |messages: Vec<Message>| -> Vec<Vec<u8>> {
+        messages.into_iter().map(|message| message.data).collect()
+    };
+
+    // At the start of the reply they are passed over, however many there are.
+    for lines in [
+        &[answer][..],
+        &[go, answer],
+        &[wait, wait, go, answer],
+        &[go, go, go, answer, answer],
+    ] {
+        answer_with(&link, lines);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        let answers = lines.iter().filter(|line| **line == answer).count();
+        assert_eq!(
+            payloads(messages),
+            vec![SEVERAL_ANSWER.to_vec(); answers],
+            "{lines:?}"
+        );
+    }
+    // `NO DATA` alone or after them: the request may not have been delivered, which is
+    // not the empty answer of a single frame request.
+    for lines in [&["NO DATA"][..], &[go, "NO DATA"], &[wait, go, "NO DATA"]] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::LongRequestUnanswered(why)) => assert!(why.contains("`NO DATA`")),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+
+    // Flow control frames and nothing else: the adapter did not say that nothing answered.
+    for lines in [&[go][..], &[wait, go]] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::UnexpectedReply { reply, .. }) => assert_eq!(reply, lines.join(" | ")),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // `NO DATA` anywhere but alone at the end, or next to an answer.
+    for lines in [
+        &["NO DATA", go][..],
+        &[go, "NO DATA", go],
+        &[go, "NO DATA", "NO DATA"],
+        &[go, answer, "NO DATA"],
+        &[go, "NO DATA", answer],
+    ] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::UnexpectedReply { reply, .. }) => assert_eq!(reply, lines.join(" | ")),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // One that comes after the answer has begun, alone or inside a long answer.
+    for lines in [
+        &[go, answer, go][..],
+        &[answer, go],
+        &[go, "7E88100A62F100010203", go, "7E882104050607555555"],
+    ] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Reassembly(text)) => assert!(
+                text.contains("does not answer the start of a long request"),
+                "{text}"
+            ),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // One that refuses the request, with an unknown status, or cut short.
+    answer_with(&link, &["7E883200005555555555", "NO DATA"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::FlowControlOverflow(_))
+    ));
+    answer_with(&link, &[wait, "7E883200005555555555", answer]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::FlowControlOverflow(_))
+    ));
+    // The last of them says wait: the request was not sent in full, whatever follows.
+    for lines in [&[wait, "NO DATA"][..], &[go, wait, answer], &[wait]] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Reassembly(text)) => {
+                assert!(text.contains("says wait"), "{lines:?}: {text}")
+            }
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    answer_with(&link, &["7E883300005555555555", answer]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Reassembly(text)) if text.contains("unknown status 3")
+    ));
+    answer_with(&link, &["7E823000", answer]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Reassembly(text)) if text.contains("where 3 are needed")
+    ));
+    // One from an identifier that is not the target's.
+    answer_with(&link, &["7E983000005555555555", answer]);
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::UnexpectedReply { reply, .. }) => {
+            assert_eq!(reply, "frame from 7E9, which is not part of the target")
+        }
+        other => panic!("{other:?}"),
+    }
+    // The adapter's own message comes first, whatever stands around it.
+    answer_with(&link, &[go, "FC RX TIMEOUT"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Fault {
+            fault: Fault::FlowControlTimeout,
+            ..
+        })
+    ));
+    for (line, fault) in [
+        ("OUT OF MEMORY", Fault::OutOfMemory),
+        ("?", Fault::UnknownCommand),
+        ("STOPPED", Fault::Stopped),
+        ("BUS BUSY", Fault::BusBusy),
+        ("CAN ERROR", Fault::CanError),
+    ] {
+        answer_with(&link, &[line]);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Fault { fault: got, .. }) => assert_eq!(got, fault, "{line}"),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    // A reply with nothing in it.
+    answer_with(&link, &[]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::UnexpectedReply { reply, .. }) if reply == "nothing before the prompt"
+    ));
+
+    // Each of these was followed by a fresh setup, and so is the last.
+    link.0.borrow_mut().overrides.clear();
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+}
+
+#[test]
+fn a_flow_control_frame_in_the_reply_to_a_single_frame_request_stays_an_error() {
+    // The same lines that a long request passes over, after a request of one frame.
+    let (link, mut adapter) = vehicle();
+    for lines in [
+        &["7E883000005555555555", "7E88064100BE3FA81355"][..],
+        &["7E883000005555555555", "NO DATA"],
+        &[
+            "7E883100005555555555",
+            "7E883000005555555555",
+            "7E88064100BE3FA81355",
+        ],
+    ] {
+        link.0.borrow_mut().overrides = vec![(
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        )];
+        let result = adapter.can_request(&engine_target(), &read(&[0x01, 0x00]));
+        if lines.contains(&"NO DATA") {
+            assert!(
+                matches!(result, Err(Error::UnexpectedReply { .. })),
+                "{lines:?}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(Error::Reassembly(text)) if text.contains("flow control frame")),
+                "{lines:?}: {result:?}"
+            );
+        }
+    }
+    // The longest request of one frame is sent with the same command as a longer one.
+    link.0.borrow_mut().overrides.clear();
+    let from = mark(&link);
+    adapter
+        .can_request(
+            &engine_target(),
+            &read(&[0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1, 0x02]),
+        )
+        .unwrap();
+    assert_eq!(
+        sent(&link, from).last().unwrap(),
+        "STPX h:7E0, d:22F100F101F102"
+    );
+}
+
+// ---- line tails and the terminator
+
+/// Everything the adapter still refuses, without writing a byte, after a restart was
+/// detected.
+fn assert_stopped_until_reinitialised(link: &SimLink, adapter: &mut Adapter, case: &str) {
+    let written = link.0.borrow().written.len();
+    let transmitted = link.0.borrow().transmitted.len();
+    assert!(
+        matches!(
+            adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+            Err(Error::AdapterReset)
+        ),
+        "{case}"
+    );
+    assert!(
+        matches!(adapter.voltage(), Err(Error::AdapterReset)),
+        "{case}"
+    );
+    assert!(
+        matches!(
+            adapter.set_protocol(Protocol::HsCan500Kbps),
+            Err(Error::AdapterReset)
+        ),
+        "{case}"
+    );
+    assert_eq!(link.0.borrow().written.len(), written, "{case}");
+    assert_eq!(link.0.borrow().transmitted.len(), transmitted, "{case}");
+}
+
+#[test]
+fn an_initialisation_writes_three_lines_without_the_terminator_and_no_other() {
+    let (link, mut adapter) = vehicle();
+    adapter.identity().unwrap();
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    adapter.close_protocol().unwrap();
+    let written = String::from_utf8(link.0.borrow().written.clone()).unwrap();
+    assert_eq!(
+        written,
+        " ATI\rATWS\rSTBC 1\rSTSLCS|ATSS\rATE0|ATSS\rATL0|ATSS\rATS0|ATSS\rATH1|ATSS\r\
+         ATD1|ATSS\rATCAF1|ATSS\rATCFC1|ATSS\rATAT1|ATSS\rSTI|ATSS\rSTP 33|ATSS\r\
+         STDI|ATSS\rSTIX|ATSS\rSTSN|ATSS\rATSH 7E0|ATSS\rSTCAF 0|ATSS\rSTFAC|ATSS\r\
+         STCFCPC|ATSS\rSTFFCA 7E8, 7FF|ATSS\rSTCFCPA 7E0, 7E8|ATSS\r\
+         STPX h:7E0, d:0100|ATSS\rSTPC|ATSS\r"
+    );
+    // A second initialisation starts the same way, whatever the adapter was left in.
+    let from = mark(&link);
+    adapter.reinitialise().unwrap();
+    assert_eq!(
+        written_since(&link, from)[..5],
+        [" ATI", "ATWS", "STBC 1", "STSLCS|ATSS", "ATE0|ATSS"]
+    );
+}
+
+#[test]
+fn init_refuses_an_adapter_that_does_not_run_a_line_as_a_batch() {
+    type Prepare = fn(&mut Sim);
+    // What the adapter does, the command the error names, and the last line written.
+    let cases: [(&str, Prepare, &str, &str); 5] = [
+        (
+            "no batched commands in this firmware",
+            |sim| sim.overrides.push(("STBC1".into(), vec!["?".into()])),
+            "STBC 1",
+            "STBC 1",
+        ),
+        (
+            "an odd answer to turning them on",
+            |sim| sim.overrides.push(("STBC1".into(), vec!["FINE".into()])),
+            "STBC 1",
+            "STBC 1",
+        ),
+        (
+            // The adapter says OK and leaves batching off: the first line with a
+            // separator is refused.
+            "answers OK and does not batch",
+            |sim| sim.overrides.push(("STBC1".into(), vec!["OK".into()])),
+            "STSLCS",
+            "STSLCS|ATSS",
+        ),
+        (
+            "refuses the no-op",
+            |sim| sim.overrides.push(("ATSS".into(), vec!["?".into()])),
+            "STSLCS",
+            "STSLCS|ATSS",
+        ),
+        (
+            "answers the no-op with something else",
+            |sim| sim.overrides.push(("ATSS".into(), vec!["FINE".into()])),
+            "STSLCS",
+            "STSLCS|ATSS",
+        ),
+    ];
+    for (name, prepare, command, last) in cases {
+        let mut sim = Sim::new();
+        prepare(&mut sim);
+        let link = SimLink::new(sim);
+        let named = match Adapter::with_link(Box::new(link.clone())) {
+            Err(Error::UnexpectedReply { command, reply }) => {
+                if command == "STBC 1" {
+                    assert!(
+                        reply.contains("did not turn batched commands on"),
+                        "{reply}"
+                    );
+                }
+                command
+            }
+            Err(Error::Fault { command, fault }) => {
+                assert_eq!(fault, Fault::UnknownCommand, "{name}");
+                command
+            }
+            Err(other) => panic!("{name}: {other:?}"),
+            Ok(_) => panic!("{name}: the adapter was accepted"),
+        };
+        assert_eq!(named, command, "{name}");
+        assert_eq!(link.0.borrow().log.last().unwrap(), last, "{name}");
+    }
+}
+
+#[test]
+fn init_refuses_an_adapter_that_can_go_to_sleep_by_itself() {
+    type Prepare = fn(&mut Sim);
+    let cases: [(&str, Prepare, &str); 7] = [
+        (
+            "sleeps when the serial line is idle",
+            |sim| sim.power_save[2] = "UART SLEEP: ON, 1200 s".into(),
+            "the UART SLEEP trigger is on",
+        ),
+        (
+            "sleeps on its input pin",
+            |sim| sim.power_save[5] = "EXT SLEEP:  ON, HIGH FOR 3000 ms".into(),
+            "the EXT SLEEP trigger is on",
+        ),
+        (
+            "sleeps on a low supply voltage",
+            |sim| sim.power_save[7] = "VL SLEEP:   ON, <13.00V FOR 600 s".into(),
+            "the VL SLEEP trigger is on",
+        ),
+        (
+            "sleeps when the bus is quiet",
+            |sim| sim.power_save.push("PA SLEEP: ON, 0x01 FOR 300 s".into()),
+            "the PA SLEEP trigger is on",
+        ),
+        (
+            "is in the other control mode",
+            |sim| sim.power_save[0] = "CTRL MODE:  ELM327".into(),
+            "only the native PowerSave control mode",
+        ),
+        (
+            "does not list a trigger",
+            |sim| {
+                sim.power_save.remove(7);
+            },
+            "no VL SLEEP line",
+        ),
+        (
+            "prints something else",
+            |sim| sim.power_save = vec!["OK".into()],
+            "not a line of the PowerSave summary",
+        ),
+    ];
+    for (name, prepare, why) in cases {
+        let mut sim = Sim::new();
+        prepare(&mut sim);
+        let link = SimLink::new(sim);
+        match Adapter::with_link(Box::new(link.clone())) {
+            Err(Error::UnexpectedReply { command, reply }) => {
+                assert_eq!(command, "STSLCS", "{name}");
+                assert!(reply.contains(why), "{name}: {reply}");
+            }
+            Err(other) => panic!("{name}: {other:?}"),
+            Ok(_) => panic!("{name}: the adapter was accepted"),
+        }
+        assert_eq!(link.0.borrow().log.last().unwrap(), "STSLCS|ATSS");
+    }
+    // A device that does not have the command is refused as well.
+    let mut sim = Sim::new();
+    sim.overrides.push(("STSLCS".into(), vec!["?".into()]));
+    assert!(matches!(
+        Adapter::with_link(Box::new(SimLink::new(sim))),
+        Err(Error::Fault {
+            fault: Fault::UnknownCommand,
+            ..
+        })
+    ));
+    // An adapter in use that turns out to have a trigger on at the next initialisation
+    // is refused then, and stays refused.
+    let (link, mut adapter) = vehicle();
+    link.0.borrow_mut().power_save[2] = "UART SLEEP: ON, 1200 s".into();
+    assert!(matches!(
+        adapter.reinitialise(),
+        Err(Error::UnexpectedReply { .. })
+    ));
+    assert_stopped_until_reinitialised(&link, &mut adapter, "a sleep trigger on");
+}
+
+#[test]
+fn an_answer_without_the_ok_of_the_terminator_is_never_returned_as_data() {
+    for reply in [
+        // What an adapter prints that ran the request and not the line as a batch.
+        &b"7E88064100BE3FA81355\r\r>"[..],
+        b"NO DATA\r\r>",
+        b"7E88064100BE3FA81355\r\r|\r\r>",
+        b"7E88064100BE3FA81355\r\r|NO DATA\r\r>",
+        b"NO DATA\r\r|NO DATA\r\r>",
+        b"7E88064100BE3FA81355\r\r|OK\r\r|OK\r\r>",
+        b"7E88064100BE3FA81355|OK\r\r>",
+    ] {
+        let (link, mut adapter) = vehicle();
+        let request = read(&[0x01, 0x00]);
+        assert_eq!(
+            adapter
+                .can_request(&engine_target(), &request)
+                .unwrap()
+                .len(),
+            1
+        );
+        link.0.borrow_mut().lose_next_command_and_print = Some(reply.to_vec());
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::UnexpectedReply { command, reply }) => {
+                assert_eq!(command, "STPX h:7E0, d:0100");
+                assert!(
+                    reply.contains("does not end with the `OK` of `ATSS`"),
+                    "{reply}"
+                );
+            }
+            other => panic!("{:?}: {other:?}", String::from_utf8_lossy(reply)),
+        }
+        // The next request resynchronises and sets the target up from the start.
+        let from = mark(&link);
+        adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(sent(&link, from)[..2], [" ATI", "ATSH 7E0"]);
+    }
+    // With the `OK`, the same lines are an answer and no answer.
+    let (link, mut adapter) = vehicle();
+    let request = read(&[0x01, 0x00]);
+    adapter.can_request(&engine_target(), &request).unwrap();
+    link.0.borrow_mut().lose_next_command_and_print = Some(b"NO DATA\r\r|OK\r\r>".to_vec());
+    assert!(adapter
+        .can_request(&engine_target(), &request)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_fault_is_reported_whether_or_not_the_adapter_goes_on_with_the_line_after_it() {
+    // The manual has every error message but `NO DATA` end a batch. The real adapter went
+    // on after `CAN ERROR`. Either way the fault is the result.
+    for ends in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| sim.errors_end_a_batch = ends);
+        for (line, expected) in [
+            ("BUFFER FULL", Fault::BufferFull),
+            ("<RX ERROR", Fault::RxError),
+            ("BUS BUSY", Fault::BusBusy),
+            ("STOPPED", Fault::Stopped),
+        ] {
+            link.0.borrow_mut().fault_line = Some(line);
+            match adapter.can_request(&engine_target(), &read(&[0x01, 0x00])) {
+                Err(Error::Fault { fault, .. }) => assert_eq!(fault, expected, "{ends} {line}"),
+                other => panic!("{ends} {line}: {other:?}"),
+            }
+        }
+        link.0.borrow_mut().fault_line = None;
+        link.0.borrow_mut().fault_suffix = Some("<RX ERROR");
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &read(&[0x01, 0x00])),
+            Err(Error::Fault {
+                fault: Fault::RxError,
+                ..
+            })
+        ));
+        link.0.borrow_mut().fault_suffix = None;
+        // No flow control frame for a long request.
+        engine_unit(&mut link.0.borrow_mut()).reception = Reception::StopsAfter(0);
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &identifiers(0xF100, 4)),
+            Err(Error::Fault {
+                fault: Fault::FlowControlTimeout,
+                ..
+            })
+        ));
+        engine_unit(&mut link.0.borrow_mut()).reception = Reception::Accepts;
+        assert_eq!(
+            adapter
+                .can_request(&engine_target(), &identifiers(0xF100, 4))
+                .unwrap()[0]
+                .data,
+            SEVERAL_ANSWER
+        );
+    }
+    // No bus: the adapter's CAN error, with the `OK` of the terminator after it.
+    let link = SimLink::new(Sim::new());
+    let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
+    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+    assert!(matches!(
+        adapter.can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00])),
+        Err(Error::Fault {
+            fault: Fault::CanError,
+            ..
+        })
+    ));
+}
+
+/// One call of a session, by number. The calls go through every kind of line the driver
+/// writes once batching is on: queries, settings, the setup of each kind of target,
+/// requests short and long, a resynchronisation, closing and selecting a protocol.
+fn session_call(
+    link: &SimLink,
+    adapter: &mut Adapter,
+    extended_ids: bool,
+    call: usize,
+) -> Option<Result<(), Error>> {
+    let (unit, other, functional, protocol) = if extended_ids {
+        (
+            engine_target_29bit(),
+            CanTarget::physical(extended(0x18DA18F1), extended(0x18DAF118)).unwrap(),
+            CanTarget::obd_functional_29bit(),
+            Protocol::HsCan500Kbps29Bit,
+        )
+    } else {
+        (
+            engine_target(),
+            CanTarget::physical(id(0x744), id(0x7AE)).unwrap(),
+            CanTarget::obd_functional(),
+            Protocol::HsCan500Kbps,
+        )
+    };
+    let ask = |adapter: &mut Adapter, target: &CanTarget, request: &ReadRequest| {
+        adapter.can_request(target, request).map(|_| ())
+    };
+    Some(match call {
+        0 => adapter.identity().map(|_| ()),
+        1 => adapter.voltage().map(|_| ()),
+        2 => adapter.protocol_description().map(|_| ()),
+        3 => adapter.set_response_timeout(510),
+        4 => adapter.set_adaptive_timing(false),
+        5 => ask(adapter, &unit, &read(&[0x01, 0x00])),
+        // A long answer, which draws a flow control frame.
+        6 => ask(adapter, &unit, &read(&[0x22, 0xF1, 0x90])),
+        7 => ask(adapter, &functional, &read(&[0x01, 0x04])),
+        8 => ask(adapter, &other, &read(&[0x01, 0x00])),
+        9 => ask(adapter, &unit, &read(&[0x22, 0x11, 0x01])),
+        // A request longer than one frame.
+        10 => ask(adapter, &unit, &identifiers(0xF100, 5)),
+        11 => {
+            // Unprompted input, so that the next command is preceded by a
+            // resynchronisation.
+            link.0.borrow_mut().inject(b"STRAY\r\r>");
+            adapter.voltage().map(|_| ())
+        }
+        12 => ask(adapter, &functional, &read(&[0x09, 0x02])),
+        13 => adapter.set_adaptive_timing(true),
+        14 => adapter.close_protocol(),
+        15 => adapter.set_protocol(protocol),
+        16 => ask(adapter, &unit, &read(&[0x3E, 0x00])),
+        _ => return None,
+    })
+}
+
+/// An adapter on a vehicle with 11-bit or 29-bit identifiers, initialised and with a
+/// protocol selected, so that the adapter has a protocol stored that a restart keeps.
+fn session_vehicle(extended_ids: bool) -> (SimLink, Adapter) {
+    if extended_ids {
+        vehicle_29bit_with(|sim| {
+            let engine = sim
+                .bus
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|unit| unit.request_id == 0x18DA10F1)
+                .unwrap();
+            engine
+                .answers
+                .push((vec![0x22, 0xF1, 0x00], SEVERAL_ANSWER.to_vec()));
+        })
+    } else {
+        vehicle_reading_several(|_| {})
+    }
+}
+
+/// What a session that nothing disturbed wrote and transmitted: the lines, and after
+/// each call how many lines had been written and how many frames transmitted.
+struct Undisturbed {
+    first_line: usize,
+    lines: Vec<String>,
+    after_call: Vec<(usize, usize)>,
+    transmitted: Vec<(u32, Vec<u8>)>,
+}
+
+fn undisturbed_session(extended_ids: bool) -> Undisturbed {
+    let (link, mut adapter) = session_vehicle(extended_ids);
+    let first_line = link.0.borrow().lines_written();
+    let from = mark(&link);
+    let mut after_call = Vec::new();
+    let mut call = 0;
+    while let Some(result) = session_call(&link, &mut adapter, extended_ids, call) {
+        result.unwrap_or_else(|error| panic!("call {call}: {error}"));
+        let sim = link.0.borrow();
+        after_call.push((sim.lines_written(), sim.transmitted.len()));
+        call += 1;
+    }
+    let lines = written_since(&link, from);
+    let transmitted = link.0.borrow().transmitted.clone();
+    assert_eq!(first_line + lines.len(), after_call.last().unwrap().0);
+    Undisturbed {
+        first_line,
+        lines,
+        after_call,
+        transmitted,
+    }
+}
+
+/// The sweep: a restart placed at every byte of every line of the session.
+///
+/// The adapter restarts as the first byte of a line reaches it and is deaf for the first
+/// `lost` bytes, so that it reads the line from there on: all of it, any end of it, the
+/// carriage return alone, or nothing. Its stored protocol is the one the session
+/// selected, on a bus where every control unit answers, so anything it took for a
+/// request would be transmitted and answered.
+fn sweep_restarts_over_a_session(extended_ids: bool) {
+    let undisturbed = undisturbed_session(extended_ids);
+    assert!(undisturbed.transmitted.len() >= 10);
+    let mut cases = 0;
+    let mut outcomes = std::collections::BTreeMap::new();
+    for (index, line) in undisturbed.lines.iter().enumerate() {
+        let number = undisturbed.first_line + index;
+        // The call that wrote the line, and what had been transmitted before that call.
+        let call = undisturbed
+            .after_call
+            .iter()
+            .position(|(lines, _)| number < *lines)
+            .unwrap();
+        let before = match call {
+            0 => 0,
+            _ => undisturbed.after_call[call - 1].1,
+        };
+        // The space ahead of a resynchronisation is written long before the line. A
+        // restart there leaves the whole line to be read, so it is placed after the space.
+        let space = usize::from(line.starts_with(' '));
+        let line = &line[space..];
+        // The line as written has its carriage return after it: one byte more.
+        for lost in 0..=line.len() + 1 {
+            let case = format!("`{line}` (line {index}, call {call}) with {lost} bytes lost");
+            let (link, mut adapter) = session_vehicle(extended_ids);
+            link.0.borrow_mut().restart_at = Some((number, space, STREAM_BYTE_TIME * lost as u32));
+            for earlier in 0..call {
+                session_call(&link, &mut adapter, extended_ids, earlier)
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{case}: call {earlier}: {error}"));
+            }
+            let result = session_call(&link, &mut adapter, extended_ids, call).unwrap();
+            assert!(link.0.borrow().restart_at.is_none(), "{case}");
+            // What the driver makes of it depends only on what the adapter read.
+            let read = &line[lost.min(line.len())..];
+            let outcome = match &result {
+                Err(Error::AdapterReset) => "the echo of what it read: a restart",
+                Err(Error::Fault {
+                    fault: Fault::UnknownCommand,
+                    ..
+                }) => "a refusal with no echo",
+                Err(Error::Timeout { .. }) => "no reply",
+                other => panic!("{case}: {other:?}"),
+            };
+            // A resynchronisation that is refused with no echo asks again, and the second
+            // question comes back echoed.
+            let expected = if lost > line.len() {
+                "no reply"
+            } else if read.is_empty() && space == 0 {
+                "a refusal with no echo"
+            } else {
+                "the echo of what it read: a restart"
+            };
+            assert_eq!(outcome, expected, "{case}");
+            *outcomes.entry(outcome).or_insert(0) += 1;
+            // Whatever the call returned, the very next thing the driver does shows it
+            // the restart, and from then on it writes nothing.
+            if !matches!(result, Err(Error::AdapterReset)) {
+                assert!(
+                    matches!(adapter.voltage(), Err(Error::AdapterReset)),
+                    "{case}"
+                );
+            }
+            assert_stopped_until_reinitialised(&link, &mut adapter, &case);
+            // Nothing was transmitted from the restart on: only what the calls before had
+            // sent, which is what the undisturbed session sent in them.
+            assert_eq!(
+                link.0.borrow().transmitted,
+                undisturbed.transmitted[..before],
+                "{case}"
+            );
+            cases += 1;
+        }
+    }
+    assert!(cases > 900, "{cases} cases");
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+
+    // After a new initialisation the adapter is used as before.
+    let (link, mut adapter) = session_vehicle(extended_ids);
+    let number = link.0.borrow().lines_written();
+    link.0.borrow_mut().restart_at = Some((number, 0, STREAM_BYTE_TIME * 3));
+    assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
+    adapter.reinitialise().unwrap();
+    let mut call = 0;
+    link.0.borrow_mut().transmitted.clear();
+    while let Some(result) = session_call(&link, &mut adapter, extended_ids, call) {
+        // The protocol has to be selected again first.
+        if call == 5 {
+            let protocol = if extended_ids {
+                Protocol::HsCan500Kbps29Bit
+            } else {
+                Protocol::HsCan500Kbps
+            };
+            adapter.set_protocol(protocol).unwrap();
+        }
+        if call < 5 {
+            result.unwrap();
+        }
+        call += 1;
+    }
+}
+
+#[test]
+fn a_restart_at_any_byte_of_any_line_transmits_nothing_and_stops_the_driver() {
+    sweep_restarts_over_a_session(false);
+}
+
+#[test]
+fn a_restart_at_any_byte_of_any_line_on_a_29_bit_protocol_transmits_nothing() {
+    sweep_restarts_over_a_session(true);
+}
+
+#[test]
+fn the_session_of_the_sweep_writes_every_kind_of_line() {
+    for extended_ids in [false, true] {
+        let undisturbed = undisturbed_session(extended_ids);
+        let commands: Vec<&str> = undisturbed
+            .lines
+            .iter()
+            .map(|line| line.strip_suffix("|ATSS").expect("the terminator"))
+            .collect();
+        for start in [
+            "STDI",
+            "STIX",
+            "STSN",
+            "ATRV",
+            "STPRS",
+            "STPTO 510",
+            "ATAT0",
+            "ATAT1",
+            "ATSH ",
+            "STCAF 0",
+            "STFAC",
+            "STCFCPC",
+            "STFFCA ",
+            "STCFCPA ",
+            "STPX h:",
+            " ATI",
+            "STPC",
+            "STP 3",
+        ] {
+            assert!(
+                commands.iter().any(|command| command.starts_with(start)),
+                "{start}: {commands:?}"
+            );
+        }
+        // Requests of one frame and of several, to one unit and to all of them, and
+        // lines that end in the digits of a writing service.
+        let data: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| command.rsplit_once("d:").map(|(_, data)| data))
+            .collect();
+        assert!(data.contains(&"0104") && data.contains(&"221101") && data.contains(&"3E00"));
+        assert!(data.iter().any(|data| data.len() > 14));
+        // Frames went to one unit, to another, to all, and as flow control.
+        let ids: std::collections::BTreeSet<u32> =
+            undisturbed.transmitted.iter().map(|(id, _)| *id).collect();
+        assert!(ids.len() >= 3, "{ids:X?}");
+        assert!(undisturbed
+            .transmitted
+            .iter()
+            .any(|(_, data)| data[..] == FLOW_CONTROL));
+    }
+}
+
+#[test]
+fn a_restart_during_an_initialisation_transmits_only_what_two_ends_of_one_line_are() {
+    // The adapter has been used before, so it has a protocol stored, and it is on a bus.
+    // An initialisation is cut at every byte of every line. Of the three lines written
+    // without the terminator, `STBC 1` has two ends that are hex digits: `BC 1` and
+    // `C 1`. A restarted adapter sends each as a request of one byte on the functional
+    // address. Nothing else is transmitted, by any end of any line.
+    for (extended_ids, functional) in [(false, 0x7DFu32), (true, 0x18DB33F1)] {
+        let (link, mut adapter) = session_vehicle(extended_ids);
+        let first = link.0.borrow().lines_written();
+        let from = mark(&link);
+        adapter.reinitialise().unwrap();
+        let lines = written_since(&link, from);
+        assert_eq!(lines[..3], [" ATI", "ATWS", "STBC 1"]);
+        assert_eq!(lines.len(), INIT.len());
+        let mut residual = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            // The space ahead of the first line is written long before it.
+            let space = usize::from(line.starts_with(' '));
+            let line = &line[space..];
+            for lost in 0..=line.len() + 1 {
+                let case = format!("`{line}` with {lost} bytes lost");
+                let (link, mut adapter) = session_vehicle(extended_ids);
+                link.0.borrow_mut().transmitted.clear();
+                link.0.borrow_mut().restart_at =
+                    Some((first + index, space, STREAM_BYTE_TIME * lost as u32));
+                let result = adapter.reinitialise();
+                let transmitted = link.0.borrow().transmitted.clone();
+                if !transmitted.is_empty() {
+                    residual.push((line, lost, transmitted.clone()));
+                }
+                match result {
+                    // A restart before a line that a restarted adapter takes as it is
+                    // (the start of an initialisation) changes nothing.
+                    Ok(()) => {
+                        assert!(index < 3 && transmitted.is_empty(), "{case}");
+                        assert_eq!(adapter.voltage().unwrap(), 12.6, "{case}");
+                    }
+                    // Otherwise the initialisation fails and the adapter is not used.
+                    Err(_) => {
+                        assert_stopped_until_reinitialised(&link, &mut adapter, &case);
+                        assert_eq!(link.0.borrow().transmitted, transmitted, "{case}");
+                        // The next initialisation succeeds and sends nothing to the bus.
+                        adapter.reinitialise().unwrap();
+                        assert_eq!(link.0.borrow().transmitted, transmitted, "{case}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            residual,
+            [
+                ("STBC 1", 2, vec![(functional, single_frame(&[0xBC]))]),
+                ("STBC 1", 3, vec![(functional, single_frame(&[0xC1]))]),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_restart_while_an_adapter_with_no_stored_protocol_is_taken_over_starts_a_search_at_two_ends_of_one_line(
+) {
+    // A new adapter has no protocol stored, so on its defaults a line of hex digits
+    // starts an automatic search: the adapter sends the request on one bus and speed
+    // after another. The simulated adapter records that a search started and with which
+    // bytes, and does not model its frames. The first initialisation is cut at every byte
+    // of every line. The two ends of `STBC 1` that are hex digits, `BC 1` and `C 1`, each
+    // start a search, and no end of any other line does.
+    let mut residual = Vec::new();
+    for (index, line) in INIT.iter().enumerate() {
+        // The space ahead of the first line is written long before it.
+        let space = usize::from(line.starts_with(' '));
+        let line = &line[space..];
+        for lost in 0..=line.len() + 1 {
+            let case = format!("`{line}` with {lost} bytes lost");
+            let mut sim = Sim::new();
+            sim.bus = Some(vec![engine()]);
+            sim.restart_at = Some((index, space, STREAM_BYTE_TIME * lost as u32));
+            let link = SimLink::new(sim);
+            let result = Adapter::with_link(Box::new(link.clone()));
+            let searches = link.0.borrow().searches.clone();
+            // The restart happened, so the case is the one it says it is.
+            assert!(link.0.borrow().restart_at.is_none(), "{case}");
+            // No protocol is selected at any point, so no frame goes out as on a bus
+            // the adapter is set to.
+            assert!(link.0.borrow().transmitted.is_empty(), "{case}");
+            // A restart before a line that a restarted adapter takes as it is changes
+            // nothing. Any other makes the initialisation fail.
+            if result.is_ok() {
+                assert!(index < 3 && searches.is_empty(), "{case}");
+            }
+            if !searches.is_empty() {
+                assert!(result.is_err(), "{case}");
+                residual.push((line, lost, searches));
+            }
+        }
+    }
+    assert_eq!(
+        residual,
+        [
+            ("STBC 1", 2, vec![vec![0xBC]]),
+            ("STBC 1", 3, vec![vec![0xC1]]),
+        ]
+    );
+}
+
+#[test]
+fn known_limitation_a_request_line_that_loses_its_command_goes_out_on_the_identifier_of_the_setup()
+{
+    // The adapter has not restarted. The first fourteen characters of a request line are
+    // lost on the way: `STPX h:7E0, d:`. What arrives is `0100|ATSS`, which the adapter
+    // runs as a batch: a request on the identifier the setup gave it, and the no-op. The
+    // setup still sets that identifier (`ATSH`), so the request goes where it was meant
+    // to go, and the reply has nothing wrong with it.
+    let (link, mut adapter) = vehicle();
+    let charger = CanTarget::physical(id(0x744), id(0x7AE)).unwrap();
+    adapter
+        .can_request(&charger, &read(&[0x22, 0x1D, 0xD0]))
+        .unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    let number = link.0.borrow().lines_written();
+    link.0.borrow_mut().lose_from_line = Some((number, 0..14));
+    let answers = adapter
+        .can_request(&charger, &read(&[0x22, 0x1D, 0xD0]))
+        .unwrap();
+    assert_eq!(answers[0].id, 0x7AE);
+    assert_eq!(link.0.borrow().log.last().unwrap(), "221DD0|ATSS");
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [
+            (0x744, single_frame(&[0x22, 0x1D, 0xD0])),
+            (0x744, FLOW_CONTROL.to_vec())
+        ]
+    );
+}
+
+#[test]
+fn known_limitation_digits_lost_from_the_middle_of_a_line_change_the_request() {
+    // Nothing in the shape of a line protects its middle. The request is `22 11 01`, a
+    // read of data identifier 1101. Its first two digits are lost, and what the adapter
+    // sends is `11 01`, which is a reset of the control unit. The driver built no such
+    // request, and it cannot tell: the reply is whole.
+    let (link, mut adapter) = vehicle();
+    let request = read(&[0x22, 0x11, 0x01]);
+    assert!(adapter
+        .can_request(&engine_target(), &request)
+        .unwrap()
+        .is_empty());
+    link.0.borrow_mut().transmitted.clear();
+    let number = link.0.borrow().lines_written();
+    link.0.borrow_mut().lose_from_line = Some((number, 14..16));
+    assert!(adapter
+        .can_request(&engine_target(), &request)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        link.0.borrow().log.last().unwrap(),
+        "STPX h:7E0, d:1101|ATSS"
+    );
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [(0x7E0, single_frame(&[0x11, 0x01]))]
+    );
+}
+
+#[test]
+fn known_limitation_a_restarted_adapter_that_also_loses_the_terminator_broadcasts_what_is_left() {
+    // Two losses in one line: the adapter restarts and reads the line from its data on,
+    // and the five characters of the terminator are lost as well. What it reads is
+    // `0100` and the carriage return, which on its defaults it broadcasts.
+    let (link, mut adapter) = vehicle();
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    let number = link.0.borrow().lines_written();
+    {
+        let mut sim = link.0.borrow_mut();
+        sim.restart_at = Some((number, 0, STREAM_BYTE_TIME * 14));
+        sim.lose_from_line = Some((number, 18..23));
+    }
+    let result = adapter.can_request(&engine_target(), &read(&[0x01, 0x00]));
+    assert_eq!(link.0.borrow().log.last().unwrap(), "0100");
+    assert_eq!(
+        link.0.borrow().transmitted,
+        [(0x7DF, single_frame(&[0x01, 0x00]))]
+    );
+    // The reply has no `OK` after it, so it is an error and not data. The restart shows
+    // in the next line.
+    assert!(
+        matches!(result, Err(Error::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+    assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
+    assert_stopped_until_reinitialised(&link, &mut adapter, "two losses");
+    assert_eq!(link.0.borrow().transmitted.len(), 1);
+}
+
+#[test]
+fn a_restart_between_two_lines_is_seen_in_the_next_line_whatever_it_is() {
+    // The adapter restarts without a word right after it has answered a line: every
+    // point between two lines of the session. The line that follows reaches it whole.
+    for extended_ids in [false, true] {
+        let undisturbed = undisturbed_session(extended_ids);
+        for answered in 1..undisturbed.lines.len() {
+            let number = undisturbed.first_line + answered;
+            let call = undisturbed
+                .after_call
+                .iter()
+                .position(|(lines, _)| number < *lines)
+                .unwrap();
+            let (link, mut adapter) = session_vehicle(extended_ids);
+            link.0.borrow_mut().silent_restart_in = Some(answered);
+            for earlier in 0..call {
+                session_call(&link, &mut adapter, extended_ids, earlier)
+                    .unwrap()
+                    .unwrap();
+            }
+            let result = session_call(&link, &mut adapter, extended_ids, call).unwrap();
+            assert!(
+                matches!(result, Err(Error::AdapterReset)),
+                "{answered}: {result:?}"
+            );
+            // Frames that the line before the restart had still to draw (the flow control
+            // frame of a long answer) are not sent by an adapter that has restarted, so
+            // what was transmitted is a part of what the undisturbed session sent.
+            let transmitted = link.0.borrow().transmitted.clone();
+            assert_eq!(
+                transmitted,
+                undisturbed.transmitted[..transmitted.len()],
+                "after {answered} lines"
+            );
+            assert!(transmitted.len() <= undisturbed.after_call[call].1);
+            assert_stopped_until_reinitialised(&link, &mut adapter, "between two lines");
+        }
+    }
 }
