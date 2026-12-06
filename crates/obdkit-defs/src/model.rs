@@ -417,6 +417,7 @@ impl Definitions {
         let json: serde_json::Value =
             serde_json::from_str(text).map_err(|error| DefinitionError::Json(error.to_string()))?;
         check_text(&json)?;
+        check_shape(&json)?;
         check_before_typing(&json)?;
         let definitions: Definitions = serde_json::from_value(json)
             .map_err(|error| DefinitionError::Json(error.to_string()))?;
@@ -593,13 +594,33 @@ const ENTRY_LISTS: [(&str, &str, &str); 3] = [
 /// one that can be printed, and by its position when it does not.
 fn entry_name(kind: &str, key: &str, item: &serde_json::Value, index: usize) -> String {
     match item.get(key).and_then(|id| id.as_str()) {
-        Some(id) if text::refused_character(id).is_none() => format!("{kind} `{id}`"),
+        Some(id) if text::refused_in_identifier(id).is_none() => format!("{kind} `{id}`"),
         _ => format!("{kind} number {}", index + 1),
     }
 }
 
-/// Refuses a character that text may not hold ([`text`]) in any string and any field name
-/// of a file, and names the entry and the field it is in.
+/// Whether the string at `path` is text for people: a title, a name, a description, a
+/// unit, a label, a note, the text of a trouble code, and what a source says of itself.
+/// Every other string is an identifier, refers to one, or is read as something else.
+fn is_free_text(path: &[String]) -> bool {
+    matches!(
+        path.last().map(String::as_str),
+        Some(
+            "title"
+                | "name"
+                | "reference"
+                | "licence"
+                | "note"
+                | "description"
+                | "unit"
+                | "label"
+                | "text"
+        )
+    )
+}
+
+/// Refuses a character that a file may not hold ([`text`]) in any string and any field
+/// name, and names the entry and the field it is in.
 ///
 /// It is made on the untyped JSON so that it covers every string there is, whatever the
 /// rest of the file turns out to be, and it runs before every other check so that no other
@@ -612,17 +633,22 @@ fn check_text(json: &serde_json::Value) -> Result<(), DefinitionError> {
             character,
         })
     };
-    let in_entry = |entry: &str, value: &serde_json::Value| match text::find(value) {
+    let in_entry = |entry: &str, value: &serde_json::Value| match text::find(value, &is_free_text) {
         Some(found) => refused(entry, found.field, found.character),
         None => Ok(()),
     };
     let Some(file) = json.as_object() else {
-        // Not a definitions file, and refused as that. The text of the refusal quotes
-        // nothing from it.
-        return Ok(());
+        // Not a definitions file. Its strings are checked all the same, as identifiers.
+        return match text::find(json, &|_| false) {
+            Some(found) if found.field.is_empty() => {
+                refused("the file", "<top level>".into(), found.character)
+            }
+            Some(found) => refused("the file", found.field, found.character),
+            None => Ok(()),
+        };
     };
     for (key, value) in file {
-        if let Some(character) = text::refused_character(key) {
+        if let Some(character) = text::refused_in_identifier(key) {
             return refused("the file", "<key>".into(), character);
         }
         let list = ENTRY_LISTS.iter().find(|(list, _, _)| list == key);
@@ -634,21 +660,68 @@ fn check_text(json: &serde_json::Value) -> Result<(), DefinitionError> {
             }
             (None, serde_json::Value::Object(sources)) if key == "sources" => {
                 for (source, fields) in sources {
-                    if let Some(character) = text::refused_character(source) {
+                    if let Some(character) = text::refused_in_identifier(source) {
                         return refused("a source", "<key>".into(), character);
                     }
                     in_entry(&format!("source `{source}`"), fields)?;
                 }
             }
             _ => {
-                if let Some(found) = text::find(value) {
-                    let field = if found.field.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{key}.{}", found.field)
-                    };
-                    return refused("the file", field, found.character);
+                let found = text::find_in_fields(file, |field| field == key, &is_free_text);
+                if let Some(found) = found {
+                    return refused("the file", found.field, found.character);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a file whose top level is not an object, and a list wherever the format has an
+/// object: a source, an entry, and the `provenance`, `request`, `model_years`, `bits`,
+/// `interpretation`, `labels` and each label inside one. A list of the fields in order
+/// would otherwise be read as the fields by name, past the checks that are made on the
+/// untyped JSON and past the refusal of unknown fields.
+fn check_shape(json: &serde_json::Value) -> Result<(), DefinitionError> {
+    let Some(file) = json.as_object() else {
+        return Err(DefinitionError::Json(
+            "the top level is not an object".into(),
+        ));
+    };
+    let not_a_list = |entry: &str, field: &str, value: Option<&serde_json::Value>| {
+        if value.is_some_and(serde_json::Value::is_array) {
+            return Err(invalid(
+                entry,
+                format!("`{field}` is a list, not an object with named fields"),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(sources) = file.get("sources").and_then(|sources| sources.as_object()) {
+        for (key, source) in sources {
+            not_a_list("the file", &format!("sources.{key}"), Some(source))?;
+        }
+    }
+    for (list, kind, id) in ENTRY_LISTS {
+        let Some(items) = file.get(list).and_then(|items| items.as_array()) else {
+            continue;
+        };
+        for (index, item) in items.iter().enumerate() {
+            not_a_list("the file", &format!("{list}.{}", index + 1), Some(item))?;
+            let entry = entry_name(kind, id, item, index);
+            for field in ["provenance", "request", "model_years", "bits"] {
+                not_a_list(&entry, field, item.get(field))?;
+            }
+            let interpretation = item.get("interpretation");
+            not_a_list(&entry, "interpretation", interpretation)?;
+            let labels = interpretation.and_then(|interpretation| interpretation.get("labels"));
+            not_a_list(&entry, "interpretation.labels", labels)?;
+            for (raw, label) in labels
+                .and_then(|labels| labels.as_object())
+                .into_iter()
+                .flatten()
+            {
+                not_a_list(&entry, &format!("interpretation.labels.{raw}"), Some(label))?;
             }
         }
     }
@@ -698,7 +771,7 @@ fn invalid(entry: &str, problem: String) -> DefinitionError {
 }
 
 fn non_empty(entry: &str, field: &str, text: &str) -> Result<(), DefinitionError> {
-    if text.trim().is_empty() {
+    if text::is_blank(text) {
         return Err(invalid(entry, format!("`{field}` is empty")));
     }
     Ok(())

@@ -1045,8 +1045,7 @@ fn a_signal_with_a_control_character_in_its_text_is_skipped_and_its_neighbours_k
         "the report repeats a character it refused: {report:?}"
     );
     assert!(report.contains(
-        "skipped signal A: `name` holds the character U+000A, which text in a definitions \
-         file may not hold"
+        "skipped signal A: `name` holds the character U+000A, which is not allowed there"
     ));
     Definitions::from_json(&result.definitions.to_json().unwrap()).unwrap();
 }
@@ -1133,9 +1132,7 @@ fn control_characters_outside_the_commands_refuse_the_signalset_or_name_by_posit
     assert_eq!(
         error,
         ImportError::NotASignalset(
-            "a top-level field name holds the character U+001B, which text in a definitions \
-             file may not hold"
-                .into()
+            "a top-level field name holds the character U+001B, which is not allowed there".into()
         )
     );
 
@@ -1324,4 +1321,61 @@ fn commands_for_different_units_and_for_one_unit_stated_two_ways_are_all_importe
         .map(|unit| unit.id.as_str())
         .collect();
     assert_eq!(units, ["710", "710-77A", "711-77B", "712"]);
+}
+
+#[test]
+fn a_signal_whose_id_holds_a_character_that_cannot_be_seen_is_skipped() {
+    let signalset = json!({ "commands": [{
+        "hdr": "7E5", "rax": "7ED", "cmd": {"22": "1234"}, "freq": 1,
+        "signals": [
+            { "id": "A\u{200B}", "name": "A", "fmt": plain_fmt() },
+            { "id": "B", "name": "B", "description": "a\u{206A}b", "fmt": plain_fmt() },
+            { "id": "C", "name": "\u{200B}", "fmt": plain_fmt() },
+            { "id": "D", "name": "D", "fmt": { "len": 8, "map": { "1": "\u{FEFF}" } } },
+            { "id": "E", "name": "E", "fmt": { "len": 8, "max": 255, "unit": "volts\u{200B}" } },
+            { "id": "KEPT", "name": "می\u{200C}خواهم", "description": "soft\u{00AD}hyphen",
+              "fmt": { "len": 8, "map": { "1": "a\u{200D}b" } } }
+        ]
+    }]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    assert_eq!(result.definitions.values.len(), 1);
+    let kept = &result.definitions.values[0];
+    assert_eq!(kept.id, "KEPT");
+    assert_eq!(kept.name, "می\u{200C}خواهم");
+    assert_eq!(kept.description.as_deref(), Some("soft\u{00AD}hyphen"));
+    let reasons: Vec<_> = result
+        .report
+        .skipped
+        .iter()
+        .map(|skipped| (skipped.item.as_str(), skipped.reason.clone()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (
+                "command 7E5.7ED.221234 signal number 1",
+                unsafe_character("id", '\u{200B}')
+            ),
+            ("signal B", unsafe_character("description", '\u{206A}')),
+            (
+                "signal C",
+                SkipReason::Malformed("`name` is not a string with text in it".into())
+            ),
+            (
+                "signal D",
+                SkipReason::Malformed("map entry 1 has an empty label".into())
+            ),
+            ("signal E", unsafe_character("fmt.unit", '\u{200B}')),
+        ]
+    );
+    Definitions::from_json(&result.definitions.to_json().unwrap()).unwrap();
+
+    // The same in what names a command.
+    let text = one_signal(json!({ "hdr": "7E5\u{200B}" }), plain_fmt());
+    let result = import(&text, &origin()).unwrap();
+    assert_eq!(result.report.skipped[0].item, "command number 1");
+    assert_eq!(
+        result.report.skipped[0].reason,
+        unsafe_character("hdr", '\u{200B}')
+    );
 }

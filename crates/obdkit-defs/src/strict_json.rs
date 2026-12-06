@@ -69,7 +69,7 @@ impl<'de> Visitor<'de> for Walk {
             if seen.contains(&key) {
                 // A key that cannot be printed as it stands is not repeated in the error.
                 return Err(A::Error::custom(
-                    match crate::text::refused_character(&key) {
+                    match crate::text::refused_in_identifier(&key) {
                         None => format!("the key `{key}` appears twice"),
                         Some(character) => format!(
                             "a key that holds the character U+{:04X} appears twice",

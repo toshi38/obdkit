@@ -23,9 +23,11 @@ pub enum DefinitionError {
     DivisionByZero { entry: String },
     /// Two entries of one kind share an identifier.
     Duplicate { entry: String },
-    /// A string holds a control character, a line or paragraph separator, or a character
-    /// that marks or changes the direction of text. `field` is the path to the string
-    /// inside the entry. A field name that itself holds the character is written `<key>`.
+    /// A string holds a character it may not: a control character, a line or paragraph
+    /// separator or a character that changes the direction or the shaping of text, and in
+    /// an identifier or a field name any format character or noncharacter. `field` is the
+    /// path to the string inside the entry. A field name that itself holds the character
+    /// is written `<key>`.
     UnsafeCharacter {
         entry: String,
         field: String,
@@ -77,8 +79,7 @@ impl fmt::Display for DefinitionError {
                 character,
             } => write!(
                 f,
-                "{entry}: `{field}` holds the character U+{:04X}, which text in a \
-                 definitions file may not hold",
+                "{entry}: `{field}` holds the character U+{:04X}, which is not allowed there",
                 u32::from(*character)
             ),
             DefinitionError::SharedResponseId {
