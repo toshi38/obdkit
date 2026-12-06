@@ -1,4 +1,5 @@
-//! Raw CAN receive: what to listen to, for how long, and the frames that were heard.
+//! Raw CAN: the presets, and raw receive: what to listen to, for how long, and the frames
+//! that were heard.
 //!
 //! Raw means frames as they are on the bus (ISO 11898), without the ISO 15765-2 transport
 //! that [`Adapter::can_request`] uses. [`Adapter::listen`] puts the adapter in its
@@ -9,7 +10,8 @@
 //!
 //! Nothing in this module sends a frame. The values a caller chooses that reach the
 //! adapter are one of four preset numbers, patterns and masks that are identifiers by
-//! construction, and a count of frames.
+//! construction, and a count of frames. Sending raw frames is [`crate::transmit`], which
+//! uses the presets, the filters and the frame type of this module.
 //!
 //! [`Adapter::can_request`]: crate::Adapter::can_request
 //! [`Adapter::listen`]: crate::Adapter::listen
@@ -35,7 +37,8 @@ const MOST_DATA_BYTES: usize = 8;
 /// the frames listened for have.
 ///
 /// It is not a [`Protocol`](crate::Protocol): [`Adapter::can_request`] does not accept it,
-/// so no request can be sent on a raw preset.
+/// so no request can be sent on a raw preset. The identifier length is also the one a
+/// raw session transmits with.
 ///
 /// [`Adapter::can_request`]: crate::Adapter::can_request
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +128,11 @@ impl IdFilter {
     /// passes, whatever its value.
     pub fn accepts(&self, id: CanId) -> bool {
         id.bits() == self.pattern.bits() && id.raw() & self.mask == self.pattern.raw()
+    }
+
+    /// How long the identifiers this filter lets through are.
+    pub(crate) fn id_bits(&self) -> IdBits {
+        self.pattern.bits()
     }
 
     /// The command that adds this filter to the adapter's pass filters: the pattern and
@@ -243,7 +251,8 @@ pub struct RawFrame {
     /// When the host had read the frame's line, counted from the moment the adapter was
     /// told to start listening. The adapter prints no time, so this is later than the
     /// frame by the serial and USB delays, and frames read in one burst get the same
-    /// time.
+    /// time. For a frame returned by a raw session it is the time the whole reply had
+    /// been read, counted from the moment the frame of the session was written.
     pub at: Duration,
 }
 
@@ -359,7 +368,7 @@ pub(crate) fn capture(
 /// Reads one line as a frame with an identifier of length `bits`: the identifier (three
 /// hex digits, or eight), one length digit from 0 to 8, and exactly that many data bytes,
 /// with nothing between them.
-fn parse(line: &str, bits: IdBits) -> Result<(CanId, Vec<u8>)> {
+pub(crate) fn parse(line: &str, bits: IdBits) -> Result<(CanId, Vec<u8>)> {
     let bad = |why: &str| Error::Reassembly(format!("`{line}`: {why}"));
     if !line.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(bad("not a CAN frame"));

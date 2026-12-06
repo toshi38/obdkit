@@ -11,6 +11,10 @@ rust-version.workspace = true
 default = ["serial"]
 # Real serial ports. Without it the crate only needs a `Link` implementation.
 serial = ["dep:serialport"]
+# For tests and a bench rig, never for a build that is used on a vehicle: a raw session
+# can be given whole frames to send that belong to no framing, and can start on a bus on
+# which nothing is heard. See `docs/raw-can.md`, decisions R4 and R5.
+bench = []
 
 [dependencies]
 serialport = { version = "4.10", default-features = false, optional = true }

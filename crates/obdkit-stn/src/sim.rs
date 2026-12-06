@@ -104,6 +104,30 @@
 //! monitoring and discards a character sent to stop it. The real adapter was stopped
 //! by a space written 0.2 ms to 20 ms after the line in each of 36 trials.
 //!
+//! Raw transmit follows the manual's `STPX` on an ISO 11898 preset, and what the real
+//! adapter (no bus attached) was seen to do. From the manual: the message goes out on
+//! the header given with `h:`, "split into frames and sent without PCI bytes", on a
+//! preset whose frames are as long as their data; `t:` gives the response timeout for
+//! this message, and the `ATAT` setting is still obeyed; `STPX` opens the protocol and
+//! does not close it, and `STPC` closes it. Measured with no bus: every such line is
+//! answered `CAN ERROR` about 35 ms later, with `t:` from 1 to 1000, with 1, 7, 8, 9 and
+//! 16 data bytes, and with a header of the other identifier length, which the adapter
+//! accepts. The real adapter answered `t:0`, `r:0` and `r:1` the same way. Here `t:0`
+//! and `r:` are answered `?`: what they do on a bus is not known, and the driver never
+//! writes either. The simulator's choices, where neither speaks: a message of up to eight
+//! bytes is one frame with those bytes, and a longer one is cut every eight bytes, the
+//! frames a millisecond apart; while the protocol is open the adapter is a node that
+//! acknowledges, from a transmit attempt until `STPC`, a new preset or a restart; an
+//! answer is printed like a monitored frame, identifier, length digit and every byte,
+//! after it has passed the CAN hardware filter and the pass filters; with adaptive
+//! timing off the wait after each frame is the time of `t:`, and with it on the
+//! measured one, never longer than `t:`. What CAN formatting (`ATCAF1`, which is on) does
+//! on such a preset is not in the manual, so each reading of it is a setting a test can
+//! turn on: a PCI byte put in front of the data of a transmitted frame, a transmitted
+//! frame padded to eight bytes, answers whose first byte is not a valid ISO 15765 PCI
+//! byte ignored, and the first byte left off a printed answer while the length digit
+//! stays. `l:`, `x:` and `f:` are not modelled and are answered `?`.
+//!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
 //! a while: bytes that arrive in that time are lost, so a line that straddles the end of
@@ -290,6 +314,66 @@ impl Traffic {
     }
 }
 
+/// A control unit that speaks a framing of its own on raw CAN: it takes a frame on one
+/// identifier and answers on another, in one frame or several, with no flow control.
+#[derive(Clone)]
+pub struct RawUnit {
+    /// Whether its identifiers are 29 bits long.
+    pub extended: bool,
+    pub listens_on: u32,
+    pub answers_on: u32,
+    /// The start of a frame it answers, with the frames of the answer.
+    pub answers: Vec<(Vec<u8>, Vec<TimedFrame>)>,
+}
+
+/// The data of a frame and when it is on the bus, counted from the request it answers.
+pub type TimedFrame = (Duration, Vec<u8>);
+
+impl RawUnit {
+    /// A unit with 29-bit identifiers.
+    pub fn new_29bit(listens_on: u32, answers_on: u32) -> RawUnit {
+        RawUnit {
+            extended: true,
+            listens_on,
+            answers_on,
+            answers: Vec::new(),
+        }
+    }
+
+    /// The same with 11-bit identifiers.
+    pub fn new_11bit(listens_on: u32, answers_on: u32) -> RawUnit {
+        RawUnit {
+            extended: false,
+            ..RawUnit::new_29bit(listens_on, answers_on)
+        }
+    }
+
+    /// Answers a frame that starts with `request` with `frames`, each given with the
+    /// milliseconds after the request at which it is on the bus.
+    pub fn answer(mut self, request: &[u8], frames: &[(u64, &[u8])]) -> RawUnit {
+        let frames = frames
+            .iter()
+            .map(|(at, data)| (Duration::from_millis(*at), data.to_vec()))
+            .collect();
+        self.answers.push((request.to_vec(), frames));
+        self
+    }
+}
+
+/// What the adapter does with an answer on an ISO 11898 preset while CAN formatting is
+/// on. The manual does not say, so each reading is here.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RawAnswers {
+    /// Printed as it was on the bus.
+    AsOnTheBus,
+    /// "Ignore messages with invalid PCI": a frame whose first byte is not a valid ISO
+    /// 15765 PCI byte is not received at all.
+    InvalidPciIgnored,
+    /// "Omit PCI bytes from responses": the first byte is left off the line, and the
+    /// length digit is still the frame's.
+    PciOmitted,
+}
+
 /// A single frame on the bus at a time of its own: when it arrives, whether its identifier
 /// is 29 bits long, the identifier and the data.
 type Stray = (Instant, bool, u32, Vec<u8>);
@@ -417,7 +501,22 @@ pub struct Sim {
     /// reaches the bus. One that is still to come when a later request is listening is
     /// received then.
     unheard: Vec<Stray>,
+    /// Whether the protocol is open, so that the adapter is a node on the bus that
+    /// acknowledges frames: from a transmit attempt until `STPC`, a new preset or a
+    /// restart.
+    node: bool,
 
+    /// How many times the adapter became a node on the bus.
+    pub node_opened: usize,
+    /// Control units that speak a framing of their own on raw CAN.
+    pub raw_units: Vec<RawUnit>,
+    /// On an ISO 11898 preset, a PCI byte with the length is put in front of the data
+    /// of a transmitted message.
+    pub raw_transmit_adds_pci: bool,
+    /// On an ISO 11898 preset, a transmitted frame is filled up to eight bytes.
+    pub raw_transmit_pads: bool,
+    /// What becomes of an answer on an ISO 11898 preset.
+    pub raw_answers: RawAnswers,
     /// The next write to the adapter fails, as when the cable is pulled.
     pub fail_next_write: bool,
     /// How long the adapter is deaf after it restarts of its own accord.
@@ -502,6 +601,9 @@ pub struct Sim {
     pub lose_next_command_and_print: Option<Vec<u8>>,
     /// Programmable default restored by a reset: whether commands are echoed.
     pub default_echo: bool,
+    /// The line with this number, counted as `lines_written` counts, is lost, and the
+    /// adapter prints this in its place.
+    pub replace_reply_of_line: Option<(usize, Vec<u8>)>,
     /// Every byte written to the adapter, exactly as sent.
     pub written: Vec<u8>,
     /// After answering this command the adapter prints these bytes unprompted, once.
@@ -598,6 +700,12 @@ impl Sim {
             hardware: None,
             pass_filters: Vec::new(),
             unheard: Vec::new(),
+            node: false,
+            node_opened: 0,
+            raw_units: Vec::new(),
+            raw_transmit_adds_pci: false,
+            raw_transmit_pads: false,
+            raw_answers: RawAnswers::AsOnTheBus,
             fail_next_write: false,
             deaf_for: Duration::ZERO,
             restart_at: None,
@@ -633,6 +741,7 @@ impl Sim {
             stop_reply: None,
             lose_next_command_and_print: None,
             default_echo: true,
+            replace_reply_of_line: None,
             written: Vec::new(),
             noise_after: None,
             noise_after_every: None,
@@ -821,6 +930,40 @@ impl Sim {
         self.monitor_mode = self.default_monitor_mode;
         self.hardware = None;
         self.pass_filters.clear();
+        self.node = false;
+    }
+
+    /// Whether the adapter is a node on the bus that acknowledges frames.
+    pub fn is_a_node(&self) -> bool {
+        self.node
+    }
+
+    /// The adaptive timing mode (`ATAT`): 0 off, 1 normal, 2 aggressive.
+    pub fn adaptive_timing_mode(&self) -> u8 {
+        self.adaptive_timing
+    }
+
+    /// The header set with `ATSH`, if one is.
+    pub fn header_set(&self) -> Option<u32> {
+        self.header
+    }
+
+    /// How many pass filters are set.
+    pub fn pass_filter_count(&self) -> usize {
+        self.pass_filters.len()
+    }
+
+    /// The protocol is open from here on.
+    fn open_protocol(&mut self) {
+        if !self.node {
+            self.node = true;
+            self.node_opened += 1;
+        }
+    }
+
+    fn on_a_raw_preset(&self) -> bool {
+        self.protocol
+            .is_some_and(|preset| RAW_PRESETS.contains(&preset))
     }
 
     /// Prints what a request in progress has received by now, and the prompt once the
@@ -998,6 +1141,14 @@ impl Sim {
         self.line.clear();
         if let Some(instead) = self.lose_next_command_and_print.take() {
             self.emit(&instead);
+            return;
+        }
+        if self
+            .replace_reply_of_line
+            .take_if(|(number, _)| *number + 1 == self.line_number)
+            .map(|(_, instead)| self.emit(&instead))
+            .is_some()
+        {
             return;
         }
         let echo = self.reply_start(self.echo, &typed);
@@ -1188,7 +1339,8 @@ impl Sim {
             "ATI" => return vec!["ELM327 v1.4b".into()],
             "ATE0" => self.echo = false,
             "ATE1" => self.echo = true,
-            "ATL0" | "ATL1" | "ATCAF1" | "STPC" => {}
+            "ATL0" | "ATL1" | "ATCAF1" => {}
+            "STPC" => self.node = false,
             "ATAT0" => self.adaptive_timing = 0,
             "ATAT1" => self.adaptive_timing = 1,
             "ATAT2" => self.adaptive_timing = 2,
@@ -1283,6 +1435,8 @@ impl Sim {
                         {
                             self.protocol = Some(preset);
                             self.stored_protocol = Some(preset);
+                            // A protocol that is selected is not open.
+                            self.node = false;
                             // The hardware filter is set from the protocol again,
                             // whatever the user had set.
                             self.hardware = None;
@@ -1586,6 +1740,8 @@ impl Sim {
             self.searches.push(data.to_vec());
             return Some(vec!["SEARCHING...".into(), "UNABLE TO CONNECT".into()]);
         }
+        // The adapter tries to transmit, which opens the protocol.
+        self.open_protocol();
         if self.bus.is_none() {
             return Some(vec!["CAN ERROR".into()]);
         }
@@ -1606,6 +1762,9 @@ impl Sim {
         };
         if let Some(reply) = self.not_connected(&payload) {
             return reply;
+        }
+        if self.on_a_raw_preset() {
+            return self.send_raw(self.header(), payload, None);
         }
         if payload.len() > 7 && !self.segment_transmit {
             return vec!["?".into()];
@@ -1655,7 +1814,187 @@ impl Sim {
         if let Some(reply) = self.not_connected(&data) {
             return reply;
         }
+        if self.on_a_raw_preset() {
+            return self.send_raw(header.unwrap_or(self.header()), data, timeout);
+        }
         self.send(header.unwrap_or(self.header()), data, timeout)
+    }
+
+    /// Puts `data` on the bus of an ISO 11898 preset on `header`, as it is given, and
+    /// listens for answers for `response_timeout` if one is given and for the adapter's
+    /// own otherwise. Nothing is treated as ISO 15765, unless a test has turned on one
+    /// of the readings of CAN formatting.
+    fn send_raw(
+        &mut self,
+        header: u32,
+        data: Vec<u8>,
+        response_timeout: Option<Duration>,
+    ) -> Vec<String> {
+        let window = response_timeout.unwrap_or(self.response_timeout);
+        let started = self.clock;
+        if let Some(after) = self.restart_in_request.take() {
+            self.restart_due = Some(started + after);
+        }
+        // The frames as they go on the bus: the bytes cut every eight, a millisecond
+        // apart.
+        let mut message = data;
+        if self.raw_transmit_adds_pci {
+            message.insert(0, message.len() as u8);
+        }
+        let mut on_the_wire: Vec<Vec<u8>> = message.chunks(8).map(<[u8]>::to_vec).collect();
+        if self.raw_transmit_pads {
+            for frame in &mut on_the_wire {
+                frame.resize(8, 0x00);
+            }
+        }
+        let gap = Duration::from_millis(1);
+        let sent = started + gap * (on_the_wire.len() as u32 - 1);
+        let transmissions: VecDeque<(Instant, u32, Vec<u8>)> = on_the_wire
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| (started + gap * index as u32, header, frame.clone()))
+            .collect();
+
+        // What is on the bus afterwards: the answer of a unit that takes the frame, and
+        // the traffic of other nodes, of both identifier lengths.
+        let mut arrivals: Vec<Traffic> = Vec::new();
+        if let [frame] = &on_the_wire[..] {
+            for unit in &self.raw_units {
+                if unit.extended != self.extended() || unit.listens_on != header {
+                    continue;
+                }
+                if let Some((_, answer)) = unit
+                    .answers
+                    .iter()
+                    .find(|(request, _)| frame.starts_with(request))
+                {
+                    arrivals.extend(answer.iter().map(|(at, data)| Traffic {
+                        at: *at,
+                        extended: unit.extended,
+                        id: unit.answers_on,
+                        data: data.clone(),
+                        damaged: false,
+                    }));
+                }
+            }
+        }
+        let short = self.chatter.iter().map(|(id, data)| (false, *id, data));
+        let long = self
+            .chatter_extended
+            .iter()
+            .map(|(id, data)| (true, *id, data));
+        arrivals.extend(short.chain(long).map(|(extended, id, data)| Traffic {
+            at: Duration::ZERO,
+            extended,
+            id,
+            data: data.clone(),
+            damaged: false,
+        }));
+        arrivals.sort_by_key(|frame| frame.at);
+        // Every frame goes through the hardware filter and then to the pass filters.
+        arrivals.retain(|frame| self.passes(frame));
+        if self.raw_answers == RawAnswers::InvalidPciIgnored {
+            arrivals.retain(|frame| match frame.data.first() {
+                Some(first) if first >> 4 == 0 => {
+                    (1..=7).contains(first) && frame.data.len() > usize::from(*first)
+                }
+                Some(first) => first >> 4 <= 3,
+                None => false,
+            });
+        }
+
+        // The adapter listens until a wait runs out. With adaptive timing off the wait
+        // after a frame is the whole timeout of the message.
+        let wait_after_a_frame = match (self.adaptive_timing, self.measured.iter().max()) {
+            (0, _) | (_, None) => window,
+            (mode, Some(longest)) => {
+                let buffered = if mode == 1 {
+                    *longest * 3 / 2
+                } else {
+                    *longest * 5 / 4
+                };
+                buffered.min(window)
+            }
+        };
+        let mut closes = window;
+        let mut heard: Vec<Traffic> = Vec::new();
+        let mut longest_gap = Duration::ZERO;
+        for frame in arrivals {
+            if frame.at > closes {
+                continue;
+            }
+            let previous = heard.last().map_or(Duration::ZERO, |frame| frame.at);
+            longest_gap = longest_gap.max(frame.at - previous);
+            closes = frame.at.saturating_add(wait_after_a_frame);
+            heard.push(frame);
+        }
+        if !heard.is_empty() {
+            self.measured.push_back(longest_gap);
+            if self.measured.len() > ADAPTIVE_MEMORY {
+                self.measured.pop_front();
+            }
+        }
+
+        let separator = if self.spaces { " " } else { "" };
+        let mut lines: Vec<String> = heard
+            .iter()
+            .map(|frame| {
+                let mut fields: Vec<String> = Vec::new();
+                if self.headers && frame.extended {
+                    fields.extend(
+                        frame
+                            .id
+                            .to_be_bytes()
+                            .iter()
+                            .map(|byte| format!("{byte:02X}")),
+                    );
+                } else if self.headers {
+                    fields.push(format!("{:03X}", frame.id));
+                }
+                if self.headers && self.length_digit {
+                    fields.push(format!("{:X}", frame.data.len()));
+                }
+                let omitted = usize::from(self.raw_answers == RawAnswers::PciOmitted);
+                let printed = frame.data.get(omitted..).unwrap_or(&[]);
+                fields.extend(printed.iter().map(|byte| format!("{byte:02X}")));
+                fields.join(separator)
+            })
+            .collect();
+        if let (Some(suffix), Some(last)) = (self.fault_suffix, lines.last_mut()) {
+            last.push_str(separator);
+            last.push_str(suffix);
+        }
+        let mut output: VecDeque<(Instant, Vec<u8>)> = heard
+            .iter()
+            .zip(&lines)
+            .map(|(frame, line)| (sent + frame.at, format!("{line}\r").into_bytes()))
+            .collect();
+        let mut ending = String::new();
+        if let Some(fault) = self.fault_line {
+            ending = format!("{fault}\r");
+        } else if lines.is_empty() {
+            ending = "NO DATA\r".into();
+        }
+        ending.push('\r');
+        let ends_batch = self
+            .fault_line
+            .is_some_and(|fault| self.ends_a_batch(fault))
+            || lines.last().is_some_and(|line| self.ends_a_batch(line));
+        let end = sent.checked_add(closes);
+        output.extend(end.map(|end| (end, ending.into_bytes())));
+        self.listening = Some(Listening {
+            command: String::new(),
+            output,
+            transmissions,
+            singles: Vec::new(),
+            endless: end.is_none(),
+            ends_batch,
+            monitoring: false,
+            acknowledgements: VecDeque::new(),
+            deaf_to_a_stop_until: self.clock,
+        });
+        self.transmit_due(self.clock);
+        Vec::new()
     }
 
     /// The control unit that takes a first frame sent on `header`: one that is addressed
@@ -3627,5 +3966,215 @@ mod tests {
         assert_eq!(within(&mut link, 500), "");
         // It is back on its defaults: echo on, batched commands off.
         assert_eq!(bytes(&mut link, "STM|ATSS"), "STM|ATSS\r?\r\r>");
+    }
+
+    // ---- raw transmit
+
+    const ASKED: u32 = 0x000F_FFFE;
+
+    /// An adapter set up as `monitor()`, on a bus with a unit that answers the frame
+    /// `C1 02` on 000FFFFE from 01200021, in two frames 5 and 60 ms later.
+    fn raw_bus() -> SimLink {
+        let link = monitor();
+        {
+            let mut sim = link.0.borrow_mut();
+            sim.bus = Some(Vec::new());
+            sim.raw_units = vec![RawUnit::new_29bit(ASKED, HEARD)
+                .answer(&[0xC1, 0x02], &[(5, &[0xC8, 0x01, 0x02]), (60, &[0x21])])];
+        }
+        link
+    }
+
+    #[test]
+    fn a_message_on_an_iso_11898_preset_goes_out_as_it_is_given() {
+        // With no bus, as the real adapter answered each of these.
+        let mut link = monitor();
+        for line in [
+            "STPX h:000FFFFE, d:0000000000000000, t:200|ATSS",
+            "STPX h:000FFFFE, d:00, t:200|ATSS",
+            "STPX h:000FFFFE, d:0000000000000000, t:1|ATSS",
+            "STPX h:7E0, d:00, t:200|ATSS",
+            "STPX h:000FFFFE, d:000000000000000000|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), "CAN ERROR\r\r|OK\r\r>", "{line}");
+        }
+        assert!(link.0.borrow().transmitted.is_empty());
+        // Parameters that are not modelled, and a timeout of nothing.
+        for line in [
+            "STPX h:000FFFFE, d:00, r:0|ATSS",
+            "STPX h:000FFFFE, d:00, t:0|ATSS",
+            "STPX h:000FFFFE, t:200|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), "?\r\r>", "{line}");
+        }
+
+        // On a bus: one frame with the bytes given, as long as its data, on the header
+        // given, of either length. Nothing is added.
+        let mut link = raw_bus();
+        for (line, id, data) in [
+            ("STPX h:000FFFFE, d:C1, t:50|ATSS", ASKED, vec![0xC1]),
+            (
+                "STPX h:000FFFFE, d:01020304050607, t:50|ATSS",
+                ASKED,
+                vec![1, 2, 3, 4, 5, 6, 7],
+            ),
+            (
+                "STPX h:000FFFFE, d:0102030405060708, t:50|ATSS",
+                ASKED,
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            ("STPX h:7E0, d:0104, t:50|ATSS", 0x7E0, vec![0x01, 0x04]),
+        ] {
+            link.0.borrow_mut().transmitted.clear();
+            assert_eq!(bytes(&mut link, line), "NO DATA\r\r|OK\r\r>", "{line}");
+            assert_eq!(transmitted(&link), [(id, data)], "{line}");
+        }
+        // A longer message is cut every eight bytes.
+        link.0.borrow_mut().transmitted.clear();
+        bytes(
+            &mut link,
+            "STPX h:000FFFFE, d:0102030405060708090A, t:50|ATSS",
+        );
+        assert_eq!(
+            transmitted(&link),
+            [(ASKED, vec![1, 2, 3, 4, 5, 6, 7, 8]), (ASKED, vec![9, 10]),]
+        );
+        // The header set with `ATSH` is used when none is given, and a line of hex
+        // digits is a raw frame on it.
+        link.0.borrow_mut().transmitted.clear();
+        assert_eq!(bytes(&mut link, "ATSH 000FFFFE|ATSS"), "OK\r\r|OK\r\r>");
+        bytes(&mut link, "STPX d:0104, t:50|ATSS");
+        bytes(&mut link, "0104|ATSS");
+        assert_eq!(
+            transmitted(&link),
+            [(ASKED, vec![0x01, 0x04]), (ASKED, vec![0x01, 0x04])]
+        );
+    }
+
+    #[test]
+    fn the_adapter_is_a_node_from_a_transmit_attempt_until_the_protocol_is_closed() {
+        let mut link = raw_bus();
+        assert!(!link.0.borrow().is_a_node());
+        bytes(&mut link, "STPX h:000FFFFE, d:00, t:50|ATSS");
+        assert!(link.0.borrow().is_a_node());
+        bytes(&mut link, "ATRV|ATSS");
+        assert!(link.0.borrow().is_a_node());
+        assert_eq!(bytes(&mut link, "STPC|ATSS"), "OK\r\r|OK\r\r>");
+        assert!(!link.0.borrow().is_a_node());
+        // A new preset and a reset close it too, and so does a restart.
+        for closing in ["STP 33|ATSS", "ATWS"] {
+            bytes(&mut link, "STPX h:000FFFFE, d:00, t:50|ATSS");
+            assert!(link.0.borrow().is_a_node(), "{closing}");
+            link.write_all(format!("{closing}\r").as_bytes()).unwrap();
+            read_raw(&mut link);
+            assert!(!link.0.borrow().is_a_node(), "{closing}");
+            run(&mut link, "STBC 1");
+            run(&mut link, "STP 32|ATSS");
+        }
+        // With no bus the attempt opens the protocol as well.
+        let mut link = monitor();
+        bytes(&mut link, "STPX h:000FFFFE, d:00, t:50|ATSS");
+        assert!(link.0.borrow().is_a_node());
+        assert_eq!(link.0.borrow().node_opened, 1);
+        link.0.borrow_mut().silent_restart();
+        assert!(!link.0.borrow().is_a_node());
+    }
+
+    #[test]
+    fn answers_on_an_iso_11898_preset_are_printed_as_frames_within_the_window_of_the_message() {
+        let mut link = raw_bus();
+        run(&mut link, "ATAT0|ATSS");
+        // With adaptive timing off the wait after each frame is the time given.
+        let started = link.now();
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS"),
+            "012000213C80102\r01200021121\r\r|OK\r\r>"
+        );
+        assert_eq!(link.now() - started, ms(160));
+        // A window shorter than the gap loses the second frame.
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:50|ATSS"),
+            "012000213C80102\r\r|OK\r\r>"
+        );
+        // With adaptive timing on, the wait is the one measured, which the two answers
+        // above made 55 ms plus a half, and never longer than the time given.
+        run(&mut link, "ATAT1|ATSS");
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:1000|ATSS"),
+            "012000213C80102\r01200021121\r\r|OK\r\r>"
+        );
+        link.0.borrow_mut().measured = [ms(4)].into();
+        let started = link.now();
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:1000|ATSS"),
+            "012000213C80102\r\r|OK\r\r>"
+        );
+        assert_eq!(link.now() - started, ms(11));
+        // A frame the pass filters do not let through is not an answer.
+        run(&mut link, "ATAT0|ATSS");
+        run(&mut link, "STFAC|ATSS");
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS"),
+            "NO DATA\r\r|OK\r\r>"
+        );
+        // A frame that is not the one the unit answers gets no answer.
+        run(&mut link, "STFPA 01200021, 1FFFFFFF|ATSS");
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C202, t:100|ATSS"),
+            "NO DATA\r\r|OK\r\r>"
+        );
+    }
+
+    #[test]
+    fn each_reading_of_can_formatting_on_an_iso_11898_preset_can_be_turned_on() {
+        let mut link = raw_bus();
+        run(&mut link, "ATAT0|ATSS");
+        // A length byte in front of the data, and padding to eight bytes.
+        link.0.borrow_mut().raw_transmit_adds_pci = true;
+        bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS");
+        link.0.borrow_mut().raw_transmit_pads = true;
+        bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS");
+        link.0.borrow_mut().raw_transmit_adds_pci = false;
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS"),
+            "012000213C80102\r01200021121\r\r|OK\r\r>"
+        );
+        assert_eq!(
+            transmitted(&link),
+            [
+                (ASKED, vec![0x02, 0xC1, 0x02]),
+                (ASKED, vec![0x02, 0xC1, 0x02, 0, 0, 0, 0, 0]),
+                (ASKED, vec![0xC1, 0x02, 0, 0, 0, 0, 0, 0]),
+            ]
+        );
+        link.0.borrow_mut().raw_transmit_pads = false;
+        // Answers whose first byte is not a valid PCI byte are ignored: `C8` is not,
+        // and `21` reads as a consecutive frame.
+        link.0.borrow_mut().raw_answers = RawAnswers::InvalidPciIgnored;
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS"),
+            "01200021121\r\r|OK\r\r>"
+        );
+        // The first byte left off the line, with the frame's own length digit.
+        link.0.borrow_mut().raw_answers = RawAnswers::PciOmitted;
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS"),
+            "0120002130102\r012000211\r\r|OK\r\r>"
+        );
+    }
+
+    #[test]
+    fn a_restarted_adapter_on_a_stored_iso_11898_preset_sends_hex_digits_as_one_raw_frame() {
+        let mut link = raw_bus();
+        link.0.borrow_mut().silent_restart();
+        // Its defaults: echo on, batched commands off, the header of the preset.
+        assert_eq!(
+            bytes(&mut link, "STPX h:000FFFFE, d:C102, t:100|ATSS"),
+            "STPX h:000FFFFE, d:C102, t:100|ATSS\r?\r\r>"
+        );
+        assert!(link.0.borrow().transmitted.is_empty());
+        link.write_all(b"C102\r").unwrap();
+        read_raw(&mut link);
+        assert_eq!(transmitted(&link), [(0x18DB_33F1, vec![0xC1, 0x02])]);
     }
 }

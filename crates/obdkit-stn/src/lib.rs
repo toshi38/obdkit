@@ -3,19 +3,33 @@
 //! [`Adapter`] is the whole public surface for talking to a vehicle: open a serial port,
 //! initialise, identify, select a protocol, send a diagnostic request over CAN. The only
 //! request it accepts is a [`ReadRequest`], which admits read-only diagnostic services and
-//! nothing else, and the only targets it accepts are diagnostic identifiers: 11-bit ones
-//! from 700 to 7FF, and 29-bit ones in ISO 15765-4 normal fixed addressing with the tester
+//! nothing else, and the only targets a request goes to are diagnostic identifiers: 11-bit
+//! ones from 700 to 7FF, and 29-bit ones in ISO 15765-4 normal fixed addressing with the tester
 //! at address F1 (`18DA tt F1` answered on `18DA F1 tt`, and the functional `18DB33F1`). A
 //! target is only used on a protocol with identifiers of the same length. A request fits one
 //! frame (up to 7 bytes), except UDS read data by identifier with 4 to 32 identifiers, which
 //! the adapter segments and which goes to one control unit only.
 //!
-//! The one other thing an [`Adapter`] does on a bus is listen: [`Adapter::listen`] puts
-//! the adapter in its receive-only monitoring mode on a raw CAN preset and returns the
-//! frames whose identifiers the caller asked for. It sends nothing on the bus and takes
-//! nothing that could be sent. A protocol has to be selected first: listening selects it
-//! again when it is done, so the preset the adapter has stored is a raw one only while
-//! it listens.
+//! An [`Adapter`] can also listen: [`Adapter::listen`] puts the adapter in its
+//! receive-only monitoring mode on a raw CAN preset and returns the frames whose
+//! identifiers the caller asked for. It sends nothing on the bus and takes nothing that
+//! could be sent. A protocol has to be selected first: listening selects it again when
+//! it is done, so the preset the adapter has stored is a raw one only while it listens.
+//!
+//! The one way to send anything that is not a [`ReadRequest`] is a raw CAN session, for
+//! control units that do not speak ISO 15765-2. [`Adapter::raw_session`] takes a
+//! [`RawSanction`], in which the caller names, for that one session, the raw preset, the
+//! identifiers that may be transmitted on, for each the [`Framing`] its frames belong to
+//! and the unit addresses that may be addressed, and the identifiers answers come from.
+//! The adapter first has to hear a frame on the bus at the preset's bit rate. Then
+//! [`RawSession::exchange`] sends one frame at a time, and only a frame that the framing
+//! admits as a read: a frame of the framing's length, with a length marker that fits,
+//! to a unit the sanction names, with a service and an identifier or block on the
+//! framing's read list. Whole-frame patterns for a bus with no framing, and starting on
+//! a bus where nothing is heard, exist only with the cargo feature `bench`, which a
+//! build that is used on a vehicle does not have. Nothing in the crate sends a frame
+//! that writes to a control unit. Raw transmit is not to be connected to a vehicle
+//! until the frames it puts on a bus have been seen there: `docs/raw-can.md`.
 //!
 //! Inside:
 //!
@@ -28,6 +42,9 @@
 //!   together.
 //! - [`request`]: the read-only request type.
 //! - [`raw`]: what to listen for on a raw CAN preset, for how long, and what was heard.
+//! - [`transmit`]: the sanction for a raw CAN session, and the session.
+//! - [`framing`]: what the driver knows of a manufacturer's protocol on raw CAN: which
+//!   frames of it are reads.
 //! - [`recording`]: recordings of the bytes exchanged with an adapter. Opening an adapter
 //!   can make one, the scrubber makes it fit to publish, and tests in this crate replay it.
 //!
@@ -41,8 +58,8 @@
 //! middle of a line. Initialisation therefore turns the adapter's batched commands on, and
 //! from then on every line written ends with `|ATSS`: a separator that a restarted adapter
 //! refuses, and a command that does nothing. A request is never a line of hex digits: it
-//! is `STPX` with the identifier it goes to. So a restarted adapter that receives a line
-//! the driver wrote, whole or from any character on, transmits nothing, and the reply to
+//! is `STPX` with the identifier it goes to, and so is a raw frame. So a restarted adapter
+//! that receives a line the driver wrote, whole or from any character on, transmits nothing, and the reply to
 //! every line has to end with the `OK` of `ATSS`, which only an adapter that has not
 //! restarted prints.
 //!
@@ -59,18 +76,22 @@ pub mod adapter;
 mod api_guarantees;
 mod channel;
 pub mod error;
+pub mod framing;
 pub mod isotp;
 mod link;
 mod powersave;
 pub mod raw;
 pub mod recording;
 pub mod request;
+pub mod transmit;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use error::{Error, Fault};
+pub use framing::Framing;
 pub use isotp::{CanFrame, IdBits, Message};
 pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};
 pub use request::ReadRequest;
+pub use transmit::{RawSanction, RawSession};
 
 #[cfg(test)]
 mod driver_tests;
@@ -78,3 +99,5 @@ mod driver_tests;
 mod listen_tests;
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+mod transmit_tests;

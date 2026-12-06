@@ -29,6 +29,10 @@ jobs:
         run: tools/find-raw-recordings.sh
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: the driver with the cargo feature bench
+        run: |
+          cargo clippy --all-targets --locked -p obdkit-stn --features bench -- -D warnings
+          cargo test --locked -p obdkit-stn --features bench
 
   pytest-macos:
     name: pytest-macos
@@ -48,3 +52,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: the driver with the cargo feature bench
+        run: |
+          cargo clippy --all-targets --locked -p obdkit-stn --features bench -- -D warnings
+          cargo test --locked -p obdkit-stn --features bench

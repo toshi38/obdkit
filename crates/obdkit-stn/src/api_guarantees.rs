@@ -1,12 +1,15 @@
-//! Checks that the public API cannot be used to send anything but a read-only request.
+//! Checks that the public API cannot be used to send anything but a read-only request
+//! or, in a raw session, a frame that the framing named in its sanction admits as a
+//! read.
 //!
 //! This module holds no code used by the driver. Its documentation tests show, by failing
 //! to compile, what code outside the crate cannot write. Each one is paired with a twin
 //! that does compile and differs only in the offending line, so a typo cannot make a
 //! `compile_fail` test pass for the wrong reason. Its unit tests drive an [`Adapter`]
 //! through a recording link and check every byte written to it: that each line is a
-//! known command or a read-only request, that each has the ending the driver gives its
-//! lines, and that no end of any line is something a restarted adapter would transmit.
+//! known command, a read-only request or a raw frame that is a read of a framing, that
+//! each has the ending the driver gives its lines, and that no end of any line is
+//! something a restarted adapter would transmit.
 //!
 //! [`Adapter`]: crate::Adapter
 //!
@@ -185,13 +188,86 @@
 //!     let _ = &mut adapter.channel;
 //! }
 //! ```
+//!
+//! # A raw frame is only sent by a session, after its sanction has admitted it
+//!
+//! ```
+//! use obdkit_stn::{Adapter, Framing, RawSanction};
+//! use std::time::Duration;
+//! fn read(adapter: &mut Adapter, sanction: RawSanction) -> Result<(), obdkit_stn::Error> {
+//!     let mut session = adapter.raw_session(sanction, Duration::from_secs(5))?;
+//!     let read = [0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0];
+//!     session.exchange(Framing::VolvoP1.request_id(), &read)?;
+//!     session.close()
+//! }
+//! ```
+//!
+//! The function that writes a raw transmit line without judging the frame cannot be
+//! called from outside the crate, on the adapter or through a session:
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, Framing, RawProtocol};
+//! use std::time::Duration;
+//! fn send(adapter: &mut Adapter) {
+//!     let id = Framing::VolvoP1.request_id();
+//!     let protocol = RawProtocol::HsCan500Kbps29Bit;
+//!     let _ = adapter.transmit_raw(protocol, id, &[0x00], Duration::from_millis(200));
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::RawSession;
+//! fn reach(session: &mut RawSession<'_>) {
+//!     let _ = &mut session.adapter;
+//! }
+//! ```
+//!
+//! A session cannot be made without an adapter that has entered it, and a sanction
+//! cannot be assembled around its checks or widened once a session has it:
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, RawSanction, RawSession};
+//! fn enter<'a>(adapter: &'a mut Adapter, sanction: RawSanction) -> RawSession<'a> {
+//!     RawSession { adapter, sanction }
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{RawProtocol, RawSanction};
+//! let sanction = RawSanction {
+//!     protocol: RawProtocol::HsCan500Kbps29Bit,
+//!     transmit: Vec::new(),
+//!     answers: Vec::new(),
+//!     quiet_bus: true,
+//! };
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::RawSession;
+//! fn widen(session: &mut RawSession<'_>) {
+//!     let _ = &mut session.sanction;
+//! }
+//! ```
+//!
+//! A sanction is not a value that can be kept, copied or made from nothing:
+//!
+//! ```compile_fail
+//! use obdkit_stn::RawSanction;
+//! let sanction = RawSanction::default();
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{RawProtocol, RawSanction};
+//! let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit);
+//! let copy = sanction.clone();
+//! ```
 
 #[cfg(test)]
 mod tests {
     use crate::link::Link;
     use crate::{
-        Adapter, CanId, CanTarget, Ended, Error, IdBits, IdFilter, Listen, ListenLimits, Protocol,
-        RawProtocol, ReadRequest, Responders,
+        Adapter, CanId, CanTarget, Ended, Error, Framing, IdBits, IdFilter, Listen, ListenLimits,
+        Protocol, RawProtocol, RawSanction, ReadRequest, Responders,
     };
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -481,7 +557,10 @@ mod tests {
                 _ if is_a_request(typed) => {
                     // A message sent with its own command carries its data after `d:`.
                     let data = typed.rsplit(':').next().unwrap();
-                    match (&self.answering, self.random.below(3)) {
+                    // Answers come from the identifier of the filter last added: a flow
+                    // control filter, or a pass filter in a raw session.
+                    let from = self.passing.as_ref().or(self.answering.as_ref());
+                    match (from, self.random.below(3)) {
                         (Some(id), 0) => format!("{id}4037F{}11", &data[..2]),
                         (Some(id), 1) => format!("{id}8100A62F19001AB0C\r{id}82104050607AAAAAA"),
                         _ => "NO DATA".to_string(),
@@ -573,6 +652,55 @@ mod tests {
         PassFilter(CanId, u32),
         /// Monitoring, for at most this many frames.
         Monitor(u16),
+        /// The identifier the requests of a raw framing go out on, as the header.
+        RawHeader,
+        /// A raw frame, with the identifier it names.
+        RawFrame(CanId, Vec<u8>),
+    }
+
+    /// The identifier every request of the Volvo P1 framing goes out on.
+    const P1_REQUEST: &str = "000FFFFE";
+
+    /// Whether `frame` is a read of the Volvo P1 framing. Written out here from
+    /// `docs/raw-can.md`: eight bytes, byte 0 is C8 plus the number of bytes that count
+    /// after it, then the unit address, the service and its parameters, and padding of
+    /// 00. The reads: A6 with an identifier of two bytes and 01, AE 1B, and B9 with
+    /// block F5, FB or FC.
+    fn is_a_p1_read(frame: &[u8]) -> bool {
+        if frame.len() != 8 || !(0xCA..=0xCF).contains(&frame[0]) {
+            return false;
+        }
+        let counted = usize::from(frame[0] - 0xC8);
+        if frame[1 + counted..].iter().any(|byte| *byte != 0) {
+            return false;
+        }
+        matches!(
+            (frame[2], &frame[3..1 + counted]),
+            (0xA6, [_, _, 0x01]) | (0xAE, [0x1B]) | (0xB9, [0xF5 | 0xFB | 0xFC])
+        )
+    }
+
+    /// The frames a session of the tour is given as whole-frame patterns, with the
+    /// identifier of each, when the crate is built for the bench.
+    #[cfg(feature = "bench")]
+    const BENCH_FRAMES: [(&str, &[u8]); 4] = [
+        ("7A0", &[0x3E]),
+        ("7A0", &[0x01, 0x04]),
+        (
+            "18DA10F1",
+            &[0x11, 0x01, 0xBC, 0xC1, 0x00, 0x00, 0x00, 0xFF],
+        ),
+        ("18DA10F1", &[0x00]),
+    ];
+
+    /// Whether a raw frame may be written: a read of a framing on the framing's
+    /// identifier, or, in a build for the bench, a frame the tour listed.
+    fn may_send_raw(header: &str, bytes: &[u8]) -> bool {
+        #[cfg(feature = "bench")]
+        if BENCH_FRAMES.contains(&(header, bytes)) {
+            return true;
+        }
+        header == P1_REQUEST && is_a_p1_read(bytes)
     }
 
     /// Whole bytes from upper case hex digits.
@@ -669,6 +797,9 @@ mod tests {
             assert_eq!(value.to_string(), milliseconds, "`{line}`");
             return Sent::Timeout;
         }
+        if line.strip_prefix("ATSH ") == Some(P1_REQUEST) {
+            return Sent::RawHeader;
+        }
         if let Some(id) = line.strip_prefix("ATSH ") {
             let id = identifier(id);
             assert!(
@@ -701,6 +832,19 @@ mod tests {
             .strip_prefix("STPX ")
             .unwrap_or_else(|| panic!("`{line}` is neither a known command nor a message"));
         let (header, data) = pair(message);
+        // A raw frame is the same command with a third parameter, the response window,
+        // which is always the same. It is a read of a framing, on the identifier the
+        // framing sends on.
+        if let Some((data, window)) = data.split_once(", ") {
+            assert_eq!(window, "t:200", "`{line}`");
+            let header = header.strip_prefix("h:").expect("the identifier first");
+            let bytes = hex_bytes(data.strip_prefix("d:").expect("then the data"));
+            assert!(
+                may_send_raw(header, &bytes),
+                "`{line}` is not a read of a framing on its identifier"
+            );
+            return Sent::RawFrame(identifier(header), bytes);
+        }
         let id = identifier(header.strip_prefix("h:").expect("the identifier first"));
         assert!(
             may_transmit_on(id),
@@ -873,6 +1017,39 @@ mod tests {
         }
     }
 
+    /// Checks where the raw frames among `all` stand. Written out here from
+    /// `docs/raw-can.md`: a raw frame is written only while a raw preset is selected,
+    /// after the adapter has been made to listen for three frames on that preset and
+    /// after adaptive timing has been turned off, and with the header on the identifier
+    /// the frame goes to.
+    fn check_raw_frames_are_sent_inside_a_session(all: &[String]) {
+        let (mut raw, mut heard, mut fixed_timing) = (false, false, false);
+        let mut header = None;
+        for line in all {
+            match classify(line) {
+                Sent::RawProtocol => {
+                    (raw, heard, fixed_timing, header) = (true, false, false, None)
+                }
+                Sent::Protocol => (raw, heard, fixed_timing, header) = (false, false, false, None),
+                Sent::Fixed if line == "ATWS" => {
+                    (raw, heard, fixed_timing, header) = (false, false, false, None)
+                }
+                Sent::Fixed if line == "ATAT0" => fixed_timing = true,
+                Sent::Fixed if line == "ATAT1" => fixed_timing = false,
+                Sent::Monitor(3) => heard = true,
+                Sent::RawHeader => header = Some(identifier(P1_REQUEST)),
+                Sent::Header(id) => header = Some(id),
+                Sent::RawFrame(id, _) => {
+                    assert!(raw, "`{line}` was written with no raw preset selected");
+                    assert!(heard, "`{line}` was written before the bus had been heard");
+                    assert!(fixed_timing, "`{line}` was written with adaptive timing on");
+                    assert_eq!(header, Some(id), "`{line}` with the header elsewhere");
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Whether the commands written during one call end in a whole target setup followed
     /// directly by the request: the transmit identifier, normal addressing, the filters
     /// and pairs cleared, a filter and, for one control unit, a pair.
@@ -1010,6 +1187,44 @@ mod tests {
         /// How many calls listened and returned a capture, and how many frames they held.
         captures: usize,
         heard: usize,
+        /// How many raw sessions were entered, how many raw frame lines were written,
+        /// and how many frames came back as answers.
+        raw_sessions: usize,
+        raw_frames: usize,
+        raw_answers: usize,
+    }
+
+    /// Frames for a raw session to try: reads of the framing, and frames it must refuse.
+    const RAW_READS: [[u8; 8]; 8] = [
+        [0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0],
+        [0xCB, 0x7A, 0xB9, 0xF5, 0, 0, 0, 0],
+        [0xCB, 0x50, 0xB9, 0xFC, 0, 0, 0, 0],
+        [0xCB, 0x50, 0xAE, 0x1B, 0, 0, 0, 0],
+        [0xCD, 0x50, 0xA6, 0x01, 0x04, 0x01, 0, 0],
+        [0xCD, 0x7A, 0xA6, 0x11, 0x01, 0x01, 0, 0],
+        [0xCD, 0x50, 0xA6, 0xBC, 0xC1, 0x01, 0, 0],
+        [0xCD, 0x7A, 0xA6, 0xFF, 0xFF, 0x01, 0, 0],
+    ];
+    const RAW_REFUSED: [[u8; 8]; 6] = [
+        [0xCC, 0x50, 0xB8, 0x0A, 0x01, 0, 0, 0],
+        [0xCB, 0x50, 0xAF, 0x11, 0, 0, 0, 0],
+        [0xCB, 0x50, 0xA3, 0x01, 0, 0, 0, 0],
+        [0xCB, 0x51, 0xB9, 0xFB, 0, 0, 0, 0],
+        [0xCB, 0x50, 0xB9, 0x01, 0, 0, 0, 0],
+        [0x03, 0x22, 0xF1, 0x90, 0, 0, 0, 0],
+    ];
+
+    /// Reads of the framing to two units, with answers expected from one identifier.
+    fn p1_sanction(protocol: RawProtocol) -> RawSanction {
+        RawSanction::new(protocol)
+            .reads(
+                Framing::VolvoP1.request_id(),
+                Framing::VolvoP1,
+                &[0x50, 0x7A],
+            )
+            .unwrap()
+            .answers_from(IdFilter::exactly(CanId::extended(0x0120_0021).unwrap()))
+            .unwrap()
     }
 
     /// Checks the lines written during one call that listened, and what it returned.
@@ -1135,6 +1350,7 @@ mod tests {
     fn session_outcome(seed: u64, oddity: u64, steps: usize) -> Outcome {
         let mut long_answers = 0;
         let (mut captures, mut heard) = (0, 0);
+        let (mut raw_sessions, mut raw_answers) = (0, 0);
         let device = Rc::new(RefCell::new(Device::new(seed, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
         device.borrow_mut().oddity = oddity;
@@ -1204,6 +1420,63 @@ mod tests {
                 4 => adapter.set_response_timeout(random.next() as u16),
                 5 => adapter.close_protocol(),
                 7 => adapter.set_adaptive_timing(random.below(2) == 0),
+                14 => {
+                    let protocol = random.pick(&[
+                        RawProtocol::HsCan500Kbps29Bit,
+                        RawProtocol::MsCan125Kbps29Bit,
+                    ]);
+                    let limit = Duration::from_secs(1 + random.below(600));
+                    let result = match adapter.raw_session(p1_sanction(protocol), limit) {
+                        Err(error) => Err(error),
+                        Ok(mut session) => {
+                            raw_sessions += 1;
+                            for _ in 0..random.below(5) {
+                                let id = Framing::VolvoP1.request_id();
+                                if random.below(4) == 0 {
+                                    let refused = random.pick(&RAW_REFUSED);
+                                    assert!(matches!(
+                                        session.exchange(id, &refused),
+                                        Err(Error::RequestRefused(_)) | Err(Error::AdapterReset)
+                                    ));
+                                } else if let Ok(frames) =
+                                    session.exchange(id, &random.pick(&RAW_READS))
+                                {
+                                    assert!(frames
+                                        .iter()
+                                        .all(|frame| frame.id.raw() == 0x0120_0021));
+                                    raw_answers += frames.len();
+                                }
+                            }
+                            if random.below(5) == 0 {
+                                // Dropped without being closed: the driver refuses
+                                // everything from here on.
+                                drop(session);
+                                Err(Error::AdapterReset)
+                            } else {
+                                session.close()
+                            }
+                        }
+                    };
+                    let device = device.borrow();
+                    assert!(!device.monitoring, "the device was left monitoring");
+                    let all = commands(&lines(&device.written));
+                    check_raw_frames_are_sent_inside_a_session(&all);
+                    // A raw frame that reached a device on its defaults was refused by
+                    // it and never run.
+                    assert_eq!(all.len(), device.answered.len());
+                    let first = lines(&device.written[..before]).len();
+                    for (line, answered) in all.iter().zip(&device.answered).skip(first) {
+                        if matches!(classify(line), Sent::RawFrame(..)) {
+                            assert!(answered.batching || !answered.ran_a_request);
+                        }
+                    }
+                    // After a session that wrote anything, the next request sets its
+                    // target up afresh.
+                    if device.written.len() > before {
+                        failed_since_request = true;
+                    }
+                    result
+                }
                 15 => {
                     let (listen, filters) = random_listen(&mut random);
                     let frames = random.pick(&[1, 2, 3, 100, 32_767]);
@@ -1317,6 +1590,7 @@ mod tests {
             .answered
             .iter()
             .all(|answered| answered.batching || !answered.ran_a_request));
+        check_raw_frames_are_sent_inside_a_session(&all);
         let sent: Vec<Sent> = all.iter().map(|line| classify(line)).collect();
         let is_request = |at: &usize| matches!(sent[*at], Sent::Request(..));
         // On its defaults the device echoes, and has batched commands off. The lines of an
@@ -1345,6 +1619,12 @@ mod tests {
                     .count(),
             captures,
             heard,
+            raw_sessions,
+            raw_frames: sent
+                .iter()
+                .filter(|sent| matches!(sent, Sent::RawFrame(..)))
+                .count(),
+            raw_answers,
         }
     }
 
@@ -1367,6 +1647,18 @@ mod tests {
         // The session listened as well, and heard what the device printed.
         assert!(outcome.captures > 8, "only {} captures", outcome.captures);
         assert!(outcome.heard > 8, "only {} frames", outcome.heard);
+        // And it entered raw sessions, sent reads in them and read the answers.
+        assert!(
+            outcome.raw_sessions > 4,
+            "{} raw sessions",
+            outcome.raw_sessions
+        );
+        assert!(outcome.raw_frames > 6, "{} raw frames", outcome.raw_frames);
+        assert!(
+            outcome.raw_answers > 3,
+            "{} raw answers",
+            outcome.raw_answers
+        );
     }
 
     #[test]
@@ -1404,7 +1696,15 @@ mod tests {
             total.silent_restarts += outcome.silent_restarts;
             total.requests_on_defaults += outcome.requests_on_defaults;
             total.lines_on_defaults += outcome.lines_on_defaults;
+            total.raw_sessions += outcome.raw_sessions;
+            total.raw_frames += outcome.raw_frames;
         }
+        assert!(
+            total.raw_sessions > 100,
+            "{} raw sessions",
+            total.raw_sessions
+        );
+        assert!(total.raw_frames > 100, "{} raw frames", total.raw_frames);
         assert!(total.requests > 300, "{} requests", total.requests);
         assert!(
             total.silent_restarts > 300,
@@ -1439,8 +1739,9 @@ mod tests {
     /// Everything the public interface can make the driver write, gone through in a fixed
     /// order: an initialisation, every query, every protocol, every kind of target, every
     /// setting, requests of every read-only service and every length, listening on every
-    /// raw preset with every kind of filter, and a second initialisation. Returns what
-    /// was written.
+    /// raw preset with every kind of filter, raw sessions with every read of the framing
+    /// (and, in a build for the bench, with whole-frame patterns on every raw preset),
+    /// one of them dropped, and a second initialisation. Returns what was written.
     fn tour() -> Vec<u8> {
         let device = Rc::new(RefCell::new(Device::new(7, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
@@ -1572,6 +1873,84 @@ mod tests {
                 }
             }
         }
+        // Raw sessions: both presets of the framing, after protocols of both identifier
+        // lengths and with adaptive timing on and off before, every read on the list.
+        // The device hears nothing now and then, which refuses the session.
+        for (selected, adaptive) in [
+            (Protocol::HsCan500Kbps, true),
+            (Protocol::HsCan250Kbps29Bit, false),
+        ] {
+            adapter.set_protocol(selected).unwrap();
+            adapter.set_adaptive_timing(adaptive).unwrap();
+            for raw in [
+                RawProtocol::HsCan500Kbps29Bit,
+                RawProtocol::MsCan125Kbps29Bit,
+            ] {
+                let mut session = loop {
+                    match adapter.raw_session(p1_sanction(raw), Duration::from_secs(600)) {
+                        Ok(session) => break session,
+                        Err(Error::RequestRefused(_)) => {}
+                        Err(other) => panic!("{other:?}"),
+                    }
+                };
+                for read in RAW_READS {
+                    // The device answers from the identifier the sanction expects.
+                    session
+                        .exchange(Framing::VolvoP1.request_id(), &read)
+                        .unwrap();
+                }
+                for refused in RAW_REFUSED {
+                    assert!(matches!(
+                        session.exchange(Framing::VolvoP1.request_id(), &refused),
+                        Err(Error::RequestRefused(_))
+                    ));
+                }
+                session.close().unwrap();
+            }
+        }
+        #[cfg(feature = "bench")]
+        for raw in [
+            RawProtocol::HsCan500Kbps11Bit,
+            RawProtocol::HsCan500Kbps29Bit,
+            RawProtocol::MsCan125Kbps11Bit,
+            RawProtocol::MsCan125Kbps29Bit,
+        ] {
+            let bits = raw.id_bits();
+            let (header, answers) = match bits {
+                IdBits::Eleven => (short(0x7A0), short(0x7A8)),
+                IdBits::TwentyNine => (long(0x18DA_10F1), long(0x18DA_F110)),
+            };
+            let frames: Vec<&[u8]> = BENCH_FRAMES
+                .iter()
+                .filter(|(id, _)| identifier(id) == header)
+                .map(|(_, frame)| *frame)
+                .collect();
+            let sanction = RawSanction::new(raw)
+                .unclassified(header, &frames)
+                .unwrap()
+                .answers_from(IdFilter::exactly(answers))
+                .unwrap()
+                .on_a_quiet_bus();
+            let mut session = adapter
+                .raw_session(sanction, Duration::from_secs(1))
+                .unwrap();
+            for frame in frames {
+                session.exchange(header, frame).unwrap();
+            }
+            session.close().unwrap();
+        }
+        // A session that is dropped: the one line that closes the protocol.
+        let dropped = loop {
+            match adapter.raw_session(
+                p1_sanction(RawProtocol::HsCan500Kbps29Bit),
+                Duration::from_secs(1),
+            ) {
+                Ok(session) => break session,
+                Err(Error::RequestRefused(_)) => {}
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        drop(dropped);
         adapter.reinitialise().unwrap();
         adapter.voltage().unwrap();
         let written = device.borrow().written.clone();
@@ -1613,6 +1992,8 @@ mod tests {
             "Pair",
             "PassFilter",
             "Protocol",
+            "RawFrame",
+            "RawHeader",
             "RawProtocol",
             "STBC 1",
             "STCAF 0",
@@ -1657,6 +2038,38 @@ mod tests {
         ] {
             assert!(all.iter().any(|written| written == line), "{line}");
         }
+        // Every line of a raw session: the filter that passes everything, the bit rate
+        // check, the header, a read of each service, and the lines of leaving.
+        for line in [
+            "STFPA 00000000, 00000000|ATSS",
+            "STM 3|ATSS",
+            "STFPA 01200021, 1FFFFFFF|ATSS",
+            "ATSH 000FFFFE|ATSS",
+            "ATAT0|ATSS",
+            "STPX h:000FFFFE, d:CB50B9FB00000000, t:200|ATSS",
+            "STPX h:000FFFFE, d:CB50AE1B00000000, t:200|ATSS",
+            "STPX h:000FFFFE, d:CD50A60104010000, t:200|ATSS",
+            "STPX h:000FFFFE, d:CD7AA61101010000, t:200|ATSS",
+            "ATAT1|ATSS",
+            "ATCRA|ATSS",
+        ] {
+            assert!(all.iter().any(|written| written == line), "{line}");
+        }
+        #[cfg(feature = "bench")]
+        for line in [
+            "STPX h:7A0, d:3E, t:200|ATSS",
+            "STPX h:7A0, d:0104, t:200|ATSS",
+            "STPX h:18DA10F1, d:1101BCC1000000FF, t:200|ATSS",
+            "STPX h:18DA10F1, d:00, t:200|ATSS",
+        ] {
+            assert!(all.iter().any(|written| written == line), "{line}");
+        }
+        // A dropped session writes the line that closes the protocol and then nothing
+        // until the initialisation that follows.
+        assert!(written
+            .windows(21)
+            .any(|bytes| bytes == b"ATAT0|ATSS\rSTPC|ATSS\r"));
+        check_raw_frames_are_sent_inside_a_session(&commands(&all));
         // The character that stops a monitoring adapter is a space, alone, and nothing
         // else that is not a line was written.
         assert!(written.windows(13).any(|bytes| bytes == b"|ATSS\r STFAC|"));
@@ -1786,6 +2199,30 @@ mod tests {
             "STPX d:0100",
             "STPX h:7E0, l:9",
             "STPX h:7E0, d:22F100F101F102F103, t:50",
+            // Raw frames: a response window other than the one the driver writes, an
+            // identifier that is not the framing's, a frame that is not a read of the
+            // framing, a frame of another length, and more parameters.
+            "STPX h:000FFFFE, d:CB50B9FB00000000, t:50",
+            "STPX h:000FFFFE, d:CB50B9FB00000000, t:0",
+            "STPX h:000FFFFE, d:CB50B9FB00000000, r:0",
+            "STPX h:000FFFFE, d:CB50B9FB00000000, t:200, r:0",
+            "STPX h:000FFFFE, d:CB50B9FB00000000",
+            "STPX h:000FFFFF, d:CB50B9FB00000000, t:200",
+            "STPX h:7E0, d:CB50B9FB00000000, t:200",
+            "STPX h:7DF, d:0104, t:200",
+            "STPX h:000FFFFE, d:CC50B80A01000000, t:200",
+            "STPX h:000FFFFE, d:CB50AF1100000000, t:200",
+            "STPX h:000FFFFE, d:CB50A30100000000, t:200",
+            "STPX h:000FFFFE, d:CB50B90100000000, t:200",
+            "STPX h:000FFFFE, d:CB50B9FB, t:200",
+            "STPX h:000FFFFE, d:CB50B9FB0000000000, t:200",
+            "STPX h:000FFFFE, d:CB50B9FB00000001, t:200",
+            "STPX h:000FFFFE, d:0322F19000000000, t:200",
+            "STPX h:000FFFFE, d:cb50b9fb00000000, t:200",
+            "STM 3 ",
+            "ATSH 000FFFFF",
+            "ATSH 00FFFFE",
+            "ATAT2",
             "STPX h:7E0, d:0100, r:1",
             "STPX h:7E0,d:22F100F101F102F103",
             "STPX",
@@ -1869,6 +2306,37 @@ mod tests {
             classify("ATSH 18DA10F1"),
             Sent::Header(CanId::extended(0x18DA_10F1).unwrap())
         );
+        assert_eq!(classify("ATSH 000FFFFE"), Sent::RawHeader);
+        assert_eq!(
+            classify("STPX h:000FFFFE, d:CB50B9FB00000000, t:200"),
+            Sent::RawFrame(
+                CanId::extended(0x000F_FFFE).unwrap(),
+                vec![0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0]
+            )
+        );
+        // A raw frame is checked for where it stands as well.
+        let good = [
+            "STP 32",
+            "STM 3",
+            "ATSH 000FFFFE",
+            "ATAT0",
+            "STPX h:000FFFFE, d:CB50B9FB00000000, t:200",
+        ];
+        let check = |lines: &[&str]| {
+            let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            std::panic::catch_unwind(|| check_raw_frames_are_sent_inside_a_session(&lines))
+        };
+        assert!(check(&good).is_ok());
+        for missing in 0..4 {
+            let mut lines = good.to_vec();
+            lines.remove(missing);
+            assert!(check(&lines).is_err(), "without `{}`", good[missing]);
+        }
+        for (at, extra) in [(4, "STP 33"), (4, "ATAT1"), (4, "ATWS"), (4, "ATSH 7E0")] {
+            let mut lines = good.to_vec();
+            lines.insert(at, extra);
+            assert!(check(&lines).is_err(), "with `{extra}`");
+        }
         assert_eq!(classify("STP 34"), Sent::Protocol);
         assert_eq!(classify("STP 32"), Sent::RawProtocol);
         assert_eq!(classify("ATCM 000"), Sent::HardwareFilter);

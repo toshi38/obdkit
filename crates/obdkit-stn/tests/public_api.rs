@@ -5,8 +5,9 @@
 
 use obdkit_stn::isotp::reassemble;
 use obdkit_stn::{
-    Adapter, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, IdBits, IdFilter, Listen,
-    ListenLimits, Message, Protocol, RawFrame, RawProtocol, ReadRequest, Responders,
+    Adapter, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, Framing, IdBits, IdFilter,
+    Listen, ListenLimits, Message, Protocol, RawFrame, RawProtocol, RawSanction, RawSession,
+    ReadRequest, Responders,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -518,7 +519,8 @@ fn public_functions(source: &str) -> Vec<&str> {
 #[test]
 fn the_adapter_module_exposes_exactly_these_functions() {
     // A new public function here is a new way to reach the adapter. Add it to this list
-    // only after checking that it cannot send anything but a read-only request.
+    // only after checking that it cannot send anything but a read-only request, or, for
+    // a raw session, a frame that its sanction's framing admits as a read.
     assert_eq!(
         public_functions(include_str!("../src/adapter.rs")),
         [
@@ -547,7 +549,27 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "close_protocol",
             "can_request",
             "listen",
+            "raw_session",
         ]
+    );
+    // The sanction for a raw session, and the session. `exchange` is the one function
+    // here that reaches an adapter with bytes of the caller's, and it checks them first.
+    assert_eq!(
+        public_functions(include_str!("../src/transmit.rs")),
+        [
+            "new",
+            "reads",
+            "answers_from",
+            "on_a_quiet_bus",
+            "unclassified",
+            "exchange",
+            "close"
+        ]
+    );
+    // What a framing is defined on. Neither reaches an adapter.
+    assert_eq!(
+        public_functions(include_str!("../src/framing.rs")),
+        ["request_id", "is_defined_on"]
     );
     // What to listen to and for how long. None of these reaches an adapter.
     assert_eq!(
@@ -1111,7 +1133,7 @@ fn listening_adds_no_way_to_send_bytes_or_commands() {
     // never monitors in a mode that acknowledges, and composes no message.
     let adapter = without_test_module(include_str!("../src/adapter.rs"));
     let start = adapter.find("pub fn listen(").expect("the function");
-    let end = adapter.find("    /// How long the adapter is waited for during `request`.");
+    let end = adapter.find("    /// Starts a raw CAN session under `sanction`");
     let listening = &adapter[start..end.expect("the function after")];
     let written: Vec<&str> = listening
         .split('"')
@@ -1140,13 +1162,283 @@ fn listening_adds_no_way_to_send_bytes_or_commands() {
     }
     // The count and the time come from limits that were checked when they were built.
     assert!(listening.contains("format!(\"STM {}\", limits.frames())"));
-    // The crate still has one place that composes a message for the bus.
+    // The adapter module still has one place that composes a message for the bus.
     assert_eq!(adapter.matches("\"STPX h:").count(), 1);
     let library = include_str!("../src/lib.rs");
     assert!(library.contains("\npub mod raw;\n"));
     assert!(library.contains(
         "pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};"
     ));
+}
+
+// ---- raw transmit
+
+/// Whether a frame of the Volvo P1 framing is a read. Written out here from
+/// `docs/raw-can.md` and the documentation of `Framing::VolvoP1`: eight bytes, byte 0 is
+/// C8 plus the number of bytes that count after it, then the unit address, the service
+/// and its parameters, then padding of 00. The reads are A6 with an identifier of two
+/// bytes and 01, AE 1B, and B9 with block F5, FB or FC.
+fn a_p1_read(frame: &[u8]) -> bool {
+    if frame.len() != 8 || !(0xCA..=0xCF).contains(&frame[0]) {
+        return false;
+    }
+    let counted = usize::from(frame[0] - 0xC8);
+    if frame[1 + counted..].iter().any(|byte| *byte != 0) {
+        return false;
+    }
+    matches!(
+        (frame[2], &frame[3..1 + counted]),
+        (0xA6, [_, _, 0x01]) | (0xAE, [0x1B]) | (0xB9, [0xF5 | 0xFB | 0xFC])
+    )
+}
+
+#[test]
+fn a_sanction_names_a_framing_on_its_own_identifier_and_preset_and_nothing_wider() {
+    let p1 = Framing::VolvoP1;
+    assert_eq!(p1.request_id(), CanId::extended(0x000F_FFFE).unwrap());
+    let presets = [
+        RawProtocol::HsCan500Kbps11Bit,
+        RawProtocol::HsCan500Kbps29Bit,
+        RawProtocol::MsCan125Kbps11Bit,
+        RawProtocol::MsCan125Kbps29Bit,
+    ];
+    for protocol in presets {
+        let defined = [32, 52].contains(&protocol.preset());
+        assert_eq!(p1.is_defined_on(protocol), defined);
+        assert_eq!(
+            RawSanction::new(protocol)
+                .reads(p1.request_id(), p1, &[0x50])
+                .is_ok(),
+            defined
+        );
+    }
+    // Reads are sanctioned on the framing's identifier and on no other, of any length.
+    let mut random = Random(0x0BD0_7001);
+    for _ in 0..20_000 {
+        let value = random.next() as u32 & 0x1FFF_FFFF;
+        let ids = [CanId::extended(value), CanId::new(value & 0x7FF)];
+        for id in ids.into_iter().flatten() {
+            let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit).reads(id, p1, &[0x50]);
+            assert_eq!(sanction.is_ok(), id == p1.request_id(), "{id}");
+        }
+    }
+    // An answer filter is for identifiers as long as the preset's.
+    for protocol in presets {
+        for bits in [IdBits::Eleven, IdBits::TwentyNine] {
+            assert_eq!(
+                RawSanction::new(protocol)
+                    .answers_from(IdFilter::everything(bits))
+                    .is_ok(),
+                bits == protocol.id_bits()
+            );
+        }
+    }
+    // The signatures: a sanction is built by value, from checked types, and a session
+    // comes only out of an adapter and a sanction.
+    let _: fn(RawProtocol) -> RawSanction = RawSanction::new;
+    let _: fn(RawSanction, CanId, Framing, &[u8]) -> Result<RawSanction, Error> =
+        RawSanction::reads;
+    let _: fn(RawSanction, IdFilter) -> Result<RawSanction, Error> = RawSanction::answers_from;
+    let _: for<'a> fn(
+        &'a mut Adapter,
+        RawSanction,
+        std::time::Duration,
+    ) -> Result<RawSession<'a>, Error> = Adapter::raw_session;
+}
+
+/// A session sends one frame of bytes it checks and gives back frames, and is closed by
+/// value. Never called: it holds if it compiles.
+#[allow(dead_code)]
+fn a_session_takes_an_identifier_and_bytes_and_is_used_up_by_closing(
+    mut session: RawSession<'_>,
+    id: CanId,
+    data: &[u8],
+) -> Result<(), Error> {
+    let _: Vec<RawFrame> = session.exchange(id, data)?;
+    session.close()
+}
+
+#[test]
+fn the_read_list_of_the_p1_framing_is_the_one_written_out_here() {
+    // The read list lives in `src/framing.rs`, where a test walks every service through
+    // the check itself. From outside the crate the list shows in its documentation and
+    // in its constants, which are compared here with the list in `a_p1_read`.
+    let framing = without_test_module(include_str!("../src/framing.rs"));
+    for constant in [
+        "const P1_REQUEST_ID: u32 = 0x000F_FFFE;",
+        "const P1_FRAME_LENGTH: usize = 8;",
+        "const P1_SINGLE_FRAME_MARKER: u8 = 0xC8;",
+        "const P1_PADDING: u8 = 0x00;",
+        "const P1_READ_BY_IDENTIFIER: u8 = 0xA6;",
+        "const P1_READ_BY_IDENTIFIER_ENDING: u8 = 0x01;",
+        "const P1_READ_TROUBLE_CODES: u8 = 0xAE;",
+        "const P1_LIST_TROUBLE_CODES: u8 = 0x1B;",
+        "const P1_READ_DATA_BLOCK: u8 = 0xB9;",
+        "const P1_READABLE_BLOCKS: [u8; 3] = [0xF5, 0xFB, 0xFC];",
+    ] {
+        assert!(framing.contains(constant), "{constant}");
+    }
+    // No other service byte is named in the module: a service added to the list shows
+    // here as a constant that is not on this one.
+    let bytes: Vec<&str> = framing
+        .lines()
+        .filter(|line| line.starts_with("const ") && line.contains(": u8 = "))
+        .collect();
+    assert_eq!(bytes.len(), 7, "{bytes:?}");
+    assert!(a_p1_read(&[0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0]));
+    assert!(a_p1_read(&[0xCD, 0x50, 0xA6, 0x00, 0x7E, 0x01, 0, 0]));
+    assert!(a_p1_read(&[0xCB, 0x50, 0xAE, 0x1B, 0, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCC, 0x51, 0xB8, 0x0A, 0x01, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCB, 0x50, 0xAF, 0x11, 0, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCB, 0x50, 0xB9, 0x01, 0, 0, 0, 0]));
+}
+
+#[test]
+fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = source_files(&root);
+    let compiled = |name: &str| -> &str {
+        let found = sources.iter().find(|(file, _)| file == name);
+        without_test_module(&found.unwrap_or_else(|| panic!("{name} was not read")).1)
+    };
+    // The line is composed once, in the channel, always with the identifier, the data
+    // and the response window, and written through the function that refuses a line
+    // that is not idle.
+    let channel = compiled("channel.rs");
+    let line = "format!(\"STPX h:{identifier}, d:{digits}, t:{window_ms}\")";
+    assert_eq!(channel.matches(line).count(), 1);
+    assert_eq!(channel.matches("\"STPX").count(), 1);
+    let start = channel
+        .find("pub(crate) fn raw_transmit(")
+        .expect("the function");
+    let body = &channel[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    assert!(body.contains(line) && body.contains("self.command_if_idle(&command, patience)"));
+    // The line that a dropped session writes is a fixed one.
+    assert_eq!(
+        channel
+            .matches("const CLOSE_PROTOCOL: &str = \"STPC\";")
+            .count(),
+        1
+    );
+    // Across the crate, outside tests: the channel's function is called from the
+    // adapter's, and the adapter's from the session's `exchange`, and from nowhere
+    // else. Every source file is read, so a file added later is covered too.
+    let calls = |needle: &str| -> Vec<&str> {
+        sources
+            .iter()
+            .filter(|(name, _)| !name.ends_with("_tests.rs"))
+            .filter(|(_, text)| {
+                // Code only: a documentation test that shows the call failing to compile
+                // is not a call.
+                without_test_module(text)
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .any(|line| line.contains(needle))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    assert_eq!(calls(".raw_transmit("), ["adapter.rs"]);
+    assert_eq!(calls(".transmit_raw("), ["transmit.rs"]);
+    assert_eq!(calls(".close_protocol_unanswered("), ["adapter.rs"]);
+    assert_eq!(calls(".abandon_raw_session("), ["transmit.rs"]);
+    let adapter = compiled("adapter.rs");
+    assert_eq!(adapter.matches(".raw_transmit(").count(), 1);
+    assert!(adapter.contains("    pub(crate) fn transmit_raw(\n"));
+    assert!(!adapter.contains("pub fn transmit_raw"));
+    let session = compiled("transmit.rs");
+    assert_eq!(session.matches(".transmit_raw(").count(), 1);
+    // In the session, the frame is checked against the sanction before the function
+    // that sends is reached.
+    let start = session.find("pub fn exchange(").expect("the function");
+    let body = &session[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    let checked = body.find("let window = self.sanction.admits(id, data)?;");
+    let sent = body.find("self.send(id, data, window)");
+    assert!(
+        matches!((checked, sent), (Some(checked), Some(sent)) if checked < sent),
+        "{body}"
+    );
+    // The session and the framing reach neither the link nor the channel, and write no
+    // command of their own.
+    for name in ["transmit.rs", "framing.rs"] {
+        let text = compiled(name);
+        for reach in ["crate::channel", "crate::link", "write_all", "dyn Link"] {
+            assert!(!text.contains(reach), "{name} uses {reach}");
+        }
+        // The one text that starts like a command is the message `STOPPED`, which is
+        // read and never written.
+        let stopped = text.matches("\"STOPPED\"").count();
+        assert_eq!(text.matches("\"ST").count(), stopped, "{name}");
+        assert_eq!(text.matches("\"AT").count(), 0, "{name}");
+        // No public function there takes text.
+        for line in text.lines().map(str::trim_start) {
+            if line.starts_with("pub fn ") {
+                assert!(!line.contains("&str") && !line.contains("String"), "{line}");
+            }
+        }
+    }
+    // Whole-frame patterns and the override for a quiet bus are compiled only with the
+    // cargo feature `bench`.
+    for gated in [
+        "pub fn on_a_quiet_bus(",
+        "pub fn unclassified(",
+        "Frames(Vec<Vec<u8>>),",
+    ] {
+        let at = session.find(gated).expect(gated);
+        let before = session[..at].trim_end();
+        assert!(before.ends_with("#[cfg(feature = \"bench\")]"), "{gated}");
+    }
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.contains("\nbench = []\n"));
+    assert!(manifest.contains("default = [\"serial\"]"));
+    // What the adapter writes for a session: the lines of entering, in order, and the
+    // lines of leaving. It never opens the protocol itself, never monitors in a mode
+    // that acknowledges, and composes no message.
+    let start = adapter.find("pub fn raw_session(").expect("the function");
+    let end =
+        adapter.find("    /// Sets the identifier that a line of hex digits would be sent on");
+    let entering_and_leaving = &adapter[start..end.expect("the function after")];
+    let written: Vec<&str> = entering_and_leaving
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|text| text.starts_with("ST") || text.starts_with("AT"))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "STPC",
+            "STP {}",
+            "STCMM 0",
+            "ATCM {open}",
+            "ATCF {open}",
+            "STFAC",
+            "STFPA {open}, {open}",
+            "STM {BIT_RATE_CHECK_FRAMES}",
+            "STPC",
+            "STFAC",
+            "ATSH {header}",
+            "ATAT0",
+            "ATAT1",
+            "ATAT0",
+            "STFAC",
+            "ATCRA",
+            "STPC",
+            "STP {}",
+        ]
+    );
+    for never in [
+        "STPX", "STPO", "STMA", "ATMA", "STCMM 1", "STCMM 2", "ATCAF",
+    ] {
+        assert!(!entering_and_leaving.contains(never), "{never}");
+    }
+    assert!(session.contains("pub(crate) const BIT_RATE_CHECK_FRAMES: u16 = 3;"));
+    let library = include_str!("../src/lib.rs");
+    assert!(library.contains("\npub mod transmit;\n") && library.contains("\npub mod framing;\n"));
+    assert!(library.contains("pub use transmit::{RawSanction, RawSession};"));
+    assert!(library.contains("pub use framing::Framing;"));
 }
 
 // ---- errors

@@ -11,8 +11,8 @@ use super::replay::{ReplayLink, WRITE_TOLERANCE};
 use super::RecordingLink;
 use crate::link::Link;
 use crate::{
-    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
-    ReadRequest,
+    Adapter, CanId, CanTarget, Ended, Error, Framing, IdFilter, Listen, ListenLimits, Protocol,
+    RawProtocol, RawSanction, ReadRequest,
 };
 use std::cell::RefCell;
 use std::io;
@@ -34,7 +34,7 @@ macro_rules! fixture {
 }
 
 /// Every fixture in `tests/fixtures`.
-pub(crate) const FIXTURES: [Fixture; 8] = [
+pub(crate) const FIXTURES: &[Fixture] = &[
     fixture!("info", info),
     fixture!("probe", probe),
     fixture!("probe-29bit", probe_29bit),
@@ -43,6 +43,20 @@ pub(crate) const FIXTURES: [Fixture; 8] = [
     fixture!("timing", timing),
     fixture!("reset", reset),
     fixture!("listen", listen),
+    fixture!("raw-session", raw_session),
+    #[cfg(feature = "bench")]
+    fixture!("raw-session-quiet", raw_session_quiet),
+];
+
+/// The fixtures whose scenario this build does not have, by name and text: the one that
+/// sends a raw frame is replayed only by a build with the cargo feature `bench`. They
+/// are still checked for what a fixture may hold.
+pub(crate) const UNPLAYED: &[(&str, &str)] = &[
+    #[cfg(not(feature = "bench"))]
+    (
+        "raw-session-quiet",
+        include_str!("../../tests/fixtures/raw-session-quiet.rec"),
+    ),
 ];
 
 #[path = "scenarios.rs"]
@@ -185,14 +199,51 @@ fn listen(adapter: &mut Adapter) {
     );
 }
 
+/// `obdkit-adapter run raw-session`. With no bus attached the adapter hears nothing
+/// while it listens for traffic, so the session is refused, the setup is undone, and
+/// the request that follows ends as it always does.
+fn raw_session(adapter: &mut Adapter) {
+    expect(
+        adapter,
+        Scenario::RawSession,
+        "7DF",
+        &[
+            "select 500 kbps CAN: done",
+            "enter and leave a raw session on 500 kbps raw CAN with 29-bit identifiers: \
+             refused: no frame was heard on preset 32 in 500ms: the bus is silent, or it \
+             runs at another bit rate, and nothing is transmitted on it",
+            "request 01 00 to everyone: {CAN_ERROR}",
+        ],
+    );
+}
+
+/// `obdkit-adapter run raw-session-quiet`, of a build for the bench. With no bus
+/// attached the session starts although nothing was heard, the one frame ends in the
+/// adapter's CAN error, the session is left, and the request that follows ends as it
+/// always does.
+#[cfg(feature = "bench")]
+fn raw_session_quiet(adapter: &mut Adapter) {
+    expect(
+        adapter,
+        Scenario::RawSessionQuiet,
+        "7DF",
+        &[
+            "select 500 kbps CAN: done",
+            "one read in a raw session on a quiet 500 kbps raw CAN bus: error: `raw frame to \
+             000FFFFE`: CAN error (is the adapter connected to a powered bus?)",
+            "request 01 00 to everyone: {CAN_ERROR}",
+        ],
+    );
+}
+
 #[test]
 fn there_is_a_fixture_for_every_scenario_of_the_tool() {
     // `tools/record-fixtures.sh` records each scenario into the fixture of its name.
     let fixtures: Vec<&str> = FIXTURES.iter().map(|(name, _, _)| *name).collect();
     for (name, _) in Scenario::ALL {
-        assert!(fixtures.contains(&name), "no fixture for {name}");
+        assert!(fixtures.contains(name), "no fixture for {name}");
     }
-    for (name, scenario) in Scenario::ALL {
+    for (name, scenario) in Scenario::ALL.iter().copied() {
         assert_eq!(Scenario::named(name), Some(scenario));
     }
     assert_eq!(Scenario::named("flash"), None);
@@ -238,7 +289,7 @@ fn failure(run: impl FnOnce()) -> String {
 
 #[test]
 fn the_driver_does_again_what_it_did_with_the_real_adapter() {
-    for (name, text, calls) in FIXTURES {
+    for (name, text, calls) in FIXTURES.iter().copied() {
         let mut adapter = replay(name, text);
         calls(&mut adapter);
         // Dropping the link checks that the recording was played to its end.
@@ -248,7 +299,7 @@ fn the_driver_does_again_what_it_did_with_the_real_adapter() {
 
 #[test]
 fn every_fixture_starts_with_an_initialisation_that_turns_batching_on_after_the_reset() {
-    for (name, text, _) in FIXTURES {
+    for (name, text, _) in FIXTURES.iter().copied() {
         let recording = Recording::parse(text).unwrap();
         let written: Vec<u8> = recording
             .entries
@@ -297,7 +348,7 @@ fn every_fixture_starts_from_an_adapter_with_echo_off() {
     // `tools/record-fixtures.sh` initialises the adapter once before it records, so every
     // fixture starts with the driver's `ATI` answered without an echo. The comparison
     // with the simulated adapter below starts it in the same state.
-    for (name, text, _) in FIXTURES {
+    for (name, text, _) in FIXTURES.iter().copied() {
         let read = stream(text, Direction::Read);
         assert!(read.starts_with("ELM327 v1.4b\r\r>"), "{name}: {read:?}");
     }
@@ -528,7 +579,7 @@ fn shifted(text: &str, from: usize, shift: Duration) -> String {
 
 #[test]
 fn a_driver_that_waits_more_or_less_than_it_did_fails_on_every_fixture() {
-    for (name, text, calls) in FIXTURES {
+    for (name, text, calls) in FIXTURES.iter().copied() {
         // A second more before every write.
         let message = failure(|| {
             let link = Slow {
@@ -707,7 +758,7 @@ fn recording_a_replay_gives_the_recording_back() {
     // The recorder stamps each read with the time at which a replay hands it over, so a
     // recording of a replay is the recording that was replayed: same bytes, same pieces,
     // same read times.
-    for (name, text, calls) in FIXTURES {
+    for (name, text, calls) in FIXTURES.iter().copied() {
         let tape = Tape::default();
         let link = RecordingLink::new(
             Box::new(ReplayLink::new(name, text)),
@@ -761,7 +812,7 @@ fn simulated_without_a_bus() -> crate::sim::Sim {
 fn the_simulated_adapter_says_what_the_real_one_said() {
     // The same calls against the simulated adapter must exchange the same bytes as they
     // did with the real one. Only the timing and the pieces replies arrive in may differ.
-    for (name, text, calls) in FIXTURES {
+    for (name, text, calls) in FIXTURES.iter().copied() {
         let link = crate::sim::SimLink::new(simulated_without_a_bus());
         // Every fixture starts from an adapter the driver has initialised, with echo off
         // and the 500 kbps 11-bit preset selected: `tools/record-fixtures.sh` puts it
