@@ -38,7 +38,10 @@
 
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
   diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
-  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules).
+  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules). The one
+  other thing it can do on a bus is listen (`Adapter::listen`, `src/raw.rs`), which
+  sends nothing there: it takes no identifier to send to and no data, and a raw preset
+  is not a `Protocol` that a request can go out on. Keep that as well.
 - Every line the driver writes once batched commands are on ends with `|ATSS`, and a
   request is always `STPX` with its identifier, never a line of hex digits, so that an
   adapter which restarts and reads the end of a line transmits nothing. The channel is

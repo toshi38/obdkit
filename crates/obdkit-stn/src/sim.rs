@@ -67,6 +67,29 @@
 //! adapter answered `S`, `TSS`, `0100,`, `0100:`, `D:0100` and `7E8,7FF`. An empty line
 //! with no command before it is answered `?`.
 //!
+//! Monitoring follows the manual and what the real adapter (no bus attached) was seen to
+//! do. From the manual: on an ISO 11898 preset (31, 32, 51 and 52, all accepted by the
+//! real adapter) every received frame goes through the CAN hardware filter (`ATCM`,
+//! `ATCF`, reset by `ATCRA`) and then to the pass filters (`STFPA`, cleared by `STFAC`),
+//! which are compared with the first bytes of the frame like every filter; `STM` prints
+//! the frames that pass "using current filters" and `STM n` stops after `n` of them;
+//! `STCMM` selects whether the adapter acknowledges frames while it monitors (0: it
+//! does not, the default, which is a programmable parameter); a filter that does not
+//! fit is answered `OUT OF MEMORY`; and `BUFFER FULL` is printed when frames arrive
+//! faster than the serial line carries them away. Measured with no bus: `STM` and
+//! `STM n` wait without printing anything, a space stops them with `STOPPED` and the
+//! line goes on (`STOPPED\r\r|OK\r\r>`), a carriage return does the same and is not
+//! taken for an empty line, a line feed does nothing, and a space at an idle prompt
+//! does nothing. The simulator's choices, where neither speaks: a frame line is the
+//! identifier, the length digit and the data bytes as for a request, with a length of 0
+//! to 8; `STM n` counts the frames printed, and when the count is reached the answer
+//! ends with an empty line like the answer to a request; until both `ATCM` and `ATCF`
+//! have been given the hardware filter of an ISO 11898 preset lets nothing through;
+//! a damaged frame is printed with `<RX ERROR` after it and monitoring goes on; after
+//! `BUFFER FULL` monitoring ends, or goes on if a test says so; and how many pass
+//! filters fit is a setting (the real adapter took 16). `STM` on any other preset and
+//! `STMA` are not modelled and are answered `?`. Remote frames are not modelled.
+//!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
 //! a while: bytes that arrive in that time are lost, so a line that straddles the end of
@@ -210,6 +233,45 @@ struct Listening {
     endless: bool,
     /// Whether what the request ends with stops the batch it is part of.
     ends_batch: bool,
+    /// Whether this is the adapter monitoring a bus, not a request.
+    monitoring: bool,
+    /// When the adapter acknowledges a frame on the bus while it monitors.
+    acknowledgements: VecDeque<Instant>,
+}
+
+/// A frame from other nodes on the bus, there for the adapter to hear while it monitors.
+#[derive(Clone)]
+pub struct Traffic {
+    /// When it is on the bus, counted from the start of the monitoring.
+    pub at: Duration,
+    /// Whether its identifier is 29 bits long.
+    pub extended: bool,
+    pub id: u32,
+    /// 0 to 8 bytes.
+    pub data: Vec<u8>,
+    /// Whether the adapter's CAN peripheral sees an error in it.
+    pub damaged: bool,
+}
+
+impl Traffic {
+    /// A frame with an 11-bit identifier, `milliseconds` after the monitoring starts.
+    pub fn standard(milliseconds: u64, id: u32, data: &[u8]) -> Traffic {
+        Traffic {
+            at: Duration::from_millis(milliseconds),
+            extended: false,
+            id,
+            data: data.to_vec(),
+            damaged: false,
+        }
+    }
+
+    /// The same with a 29-bit identifier.
+    pub fn extended(milliseconds: u64, id: u32, data: &[u8]) -> Traffic {
+        Traffic {
+            extended: true,
+            ..Traffic::standard(milliseconds, id, data)
+        }
+    }
 }
 
 /// A single frame on the bus at a time of its own: when it arrives, whether its identifier
@@ -241,6 +303,8 @@ const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_millis(75);
 const LONGEST_MESSAGE: usize = 2048;
 /// The power-on response timeout (programmable parameter 03).
 const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_millis(102);
+/// The ISO 11898 presets of the manual's table, which the real adapter accepted.
+const RAW_PRESETS: [u8; 4] = [31, 32, 51, 52];
 /// How many measurements adaptive timing keeps. The manual says "several messages".
 const ADAPTIVE_MEMORY: usize = 4;
 /// The error messages of the manual's section 9, apart from `?`, `CAN ERROR` and
@@ -325,6 +389,14 @@ pub struct Sim {
     /// The longest wait for a frame in each of the last few answered requests.
     measured: VecDeque<Duration>,
     listening: Option<Listening>,
+    /// The monitoring mode (`STCMM`): 0 receive only, 1 a normal node that acknowledges,
+    /// 2 receive everything without acknowledging.
+    monitor_mode: u8,
+    /// The CAN hardware filter mask (`ATCM`) and pattern (`ATCF`), once given.
+    hardware_mask: Option<u32>,
+    hardware_pattern: Option<u32>,
+    /// The pass filters (`STFPA`): pattern and mask, as bytes of equal number.
+    pass_filters: Vec<(Vec<u8>, Vec<u8>)>,
     /// Single frames that arrived after the adapter stopped listening, with the time each
     /// reaches the bus. One that is still to come when a later request is listening is
     /// received then.
@@ -387,6 +459,25 @@ pub struct Sim {
     babble_at: usize,
     /// The adapter was left monitoring: it streams until any character interrupts it.
     pub monitoring: bool,
+    /// What is on the bus while the adapter monitors with `STM`.
+    pub traffic: Vec<Traffic>,
+    /// How many frames the adapter acknowledged while it monitored.
+    pub acknowledged: usize,
+    /// Programmable default restored by a reset: the monitoring mode (parameter 21).
+    pub default_monitor_mode: u8,
+    /// How many pass filters fit. The next one is answered `OUT OF MEMORY`.
+    pub pass_filter_room: usize,
+    /// How many bytes of frame lines the adapter can hold while the serial line is busy.
+    pub monitor_buffer: usize,
+    /// Whether the adapter leaves monitoring after `BUFFER FULL`. The manual counts the
+    /// message among the ways monitoring ends, and does not show what follows it.
+    pub buffer_full_ends_monitoring: bool,
+    /// Whether a stopped adapter drops the rest of its line. The real adapter went on
+    /// with it: `STOPPED`, then the `OK` of the next command.
+    pub stopping_ends_the_batch: bool,
+    /// What a monitoring adapter prints when it is stopped, in place of `STOPPED` and
+    /// the rest of its line. Nothing at all, if this is empty.
+    pub stop_reply: Option<Vec<u8>>,
     /// The next command line is lost (the adapter is still starting up) and these bytes
     /// are printed in its place.
     pub lose_next_command_and_print: Option<Vec<u8>>,
@@ -484,6 +575,10 @@ impl Sim {
             adaptive_timing: 1,
             measured: VecDeque::new(),
             listening: None,
+            monitor_mode: 0,
+            hardware_mask: None,
+            hardware_pattern: None,
+            pass_filters: Vec::new(),
             unheard: Vec::new(),
             fail_next_write: false,
             deaf_for: Duration::ZERO,
@@ -509,6 +604,14 @@ impl Sim {
             babble_text: None,
             babble_at: 0,
             monitoring: false,
+            traffic: Vec::new(),
+            acknowledged: 0,
+            default_monitor_mode: 0,
+            pass_filter_room: 16,
+            monitor_buffer: 4096,
+            buffer_full_ends_monitoring: true,
+            stopping_ends_the_batch: false,
+            stop_reply: None,
             lose_next_command_and_print: None,
             default_echo: true,
             written: Vec::new(),
@@ -631,10 +734,15 @@ impl Sim {
     fn next_output(&self) -> Option<Instant> {
         let printed = self.listening.as_ref().and_then(|l| l.output.front());
         let landing = self.in_flight.front();
+        let acknowledged = self
+            .listening
+            .as_ref()
+            .and_then(|l| l.acknowledgements.front());
         [printed, landing]
             .into_iter()
             .flatten()
             .map(|(at, _)| *at)
+            .chain(acknowledged.copied())
             .chain(self.restart_due)
             .min()
     }
@@ -651,6 +759,14 @@ impl Sim {
         {
             let (_, id, data) = listening.transmissions.pop_front().unwrap();
             self.transmitted.push((id, data));
+        }
+        while listening
+            .acknowledgements
+            .front()
+            .is_some_and(|at| now >= *at)
+        {
+            listening.acknowledgements.pop_front();
+            self.acknowledged += 1;
         }
     }
 
@@ -683,6 +799,10 @@ impl Sim {
         self.response_timeout = DEFAULT_RESPONSE_TIMEOUT;
         self.adaptive_timing = 1;
         self.measured.clear();
+        self.monitor_mode = self.default_monitor_mode;
+        self.hardware_mask = None;
+        self.hardware_pattern = None;
+        self.pass_filters.clear();
     }
 
     /// Prints what a request in progress has received by now, and the prompt once the
@@ -740,7 +860,7 @@ impl Sim {
 
     /// Whether the selected protocol uses 29-bit identifiers.
     fn extended(&self) -> bool {
-        matches!(self.protocol, Some(34 | 36))
+        matches!(self.protocol, Some(32 | 34 | 36 | 52))
     }
 
     /// The header requests go out on.
@@ -800,6 +920,30 @@ impl Sim {
             self.emit(b"STOPPED\r\r>");
             let residue = std::mem::take(&mut self.monitoring_residue);
             self.emit(&residue);
+            return;
+        }
+        if self.listening.as_ref().is_some_and(|l| l.monitoring) {
+            // A line feed is ignored. Any other character stops the monitoring and is
+            // itself discarded, a carriage return included.
+            if byte == b'\n' {
+                return;
+            }
+            self.listening = None;
+            self.interrupted += 1;
+            if let Some(instead) = self.stop_reply.clone() {
+                self.batch.clear();
+                self.ran.clear();
+                self.emit(&instead);
+                return;
+            }
+            self.emit(b"STOPPED\r\r");
+            if self.stopping_ends_the_batch {
+                self.batch.clear();
+            }
+            if !self.batch.is_empty() {
+                self.emit(b"|");
+            }
+            self.run_batch();
             return;
         }
         if self.busy || self.listening.is_some() {
@@ -1041,7 +1185,16 @@ impl Sim {
             "STFAC" => {
                 self.automatic_filter = false;
                 self.flow_control_filters.clear();
+                self.pass_filters.clear();
             }
+            "STCMM0" => self.monitor_mode = 0,
+            "STCMM1" => self.monitor_mode = 1,
+            "STCMM2" => self.monitor_mode = 2,
+            "ATCRA" => {
+                self.hardware_mask = None;
+                self.hardware_pattern = None;
+            }
+            "STM" => return self.monitor(None),
             "STCFCPC" => self.flow_control_pairs.clear(),
             "STCAF0" => self.extended_addressing = false,
             "STI" => return vec![self.firmware_id.clone()],
@@ -1053,6 +1206,10 @@ impl Sim {
                     Some(33) => "HS CAN (ISO 15765, 500K/11B)".into(),
                     Some(34) => "HS CAN (ISO 15765, 500K/29B)".into(),
                     Some(36) => "HS CAN (ISO 15765, 250K/29B)".into(),
+                    Some(31) => "HS CAN (ISO 11898, 500K/11B)".into(),
+                    Some(32) => "HS CAN (ISO 11898, 500K/29B)".into(),
+                    Some(51) => "MS CAN (ISO 11898, 125K/11B)".into(),
+                    Some(52) => "MS CAN (ISO 11898, 125K/29B)".into(),
                     Some(other) => format!("PRESET {other}"),
                     None => "AUTO".into(),
                 }]
@@ -1091,7 +1248,10 @@ impl Sim {
                 }
                 if let Some(number) = compact.strip_prefix("STP") {
                     return match number.parse::<u8>() {
-                        Ok(preset) if [33, 34, 35, 36, 53].contains(&preset) => {
+                        Ok(preset)
+                            if [33, 34, 35, 36, 53].contains(&preset)
+                                || RAW_PRESETS.contains(&preset) =>
+                        {
                             self.protocol = Some(preset);
                             self.stored_protocol = Some(preset);
                             ok()
@@ -1124,6 +1284,40 @@ impl Sim {
                         }
                         None => unknown(),
                     };
+                }
+                if let Some(rest) = compact.strip_prefix("STFPA") {
+                    return match byte_pattern_pair(rest) {
+                        Some(_) if self.pass_filters.len() >= self.pass_filter_room => {
+                            vec!["OUT OF MEMORY".into()]
+                        }
+                        Some(filter) => {
+                            self.pass_filters.push(filter);
+                            ok()
+                        }
+                        None => unknown(),
+                    };
+                }
+                if let Some(count) = compact.strip_prefix("STM") {
+                    // "Any decimal number between 1 and 32,767."
+                    return match count.parse::<u16>() {
+                        Ok(count) if (1..=32_767).contains(&count) => self.monitor(Some(count)),
+                        _ => unknown(),
+                    };
+                }
+                for (name, mask) in [("ATCM", true), ("ATCF", false)] {
+                    if let Some(digits) = compact.strip_prefix(name) {
+                        return match (digits.len(), u32::from_str_radix(digits, 16)) {
+                            (3 | 8, Ok(value)) => {
+                                if mask {
+                                    self.hardware_mask = Some(value);
+                                } else {
+                                    self.hardware_pattern = Some(value);
+                                }
+                                ok()
+                            }
+                            _ => unknown(),
+                        };
+                    }
                 }
                 if let Some(rest) = compact.strip_prefix("STCFCPA") {
                     return match identifier_pair(rest) {
@@ -1195,6 +1389,129 @@ impl Sim {
             .iter()
             .find(|(pair_extended, _, rx)| *pair_extended == extended && *rx == response_id)
             .map(|(_, tx, _)| *tx)
+    }
+
+    /// `STM`: monitors the bus with the filters as they are, until `count` frames have
+    /// been printed if a count is given, and otherwise until a character stops it.
+    fn monitor(&mut self, count: Option<u16>) -> Vec<String> {
+        if !self
+            .protocol
+            .is_some_and(|preset| RAW_PRESETS.contains(&preset))
+        {
+            return vec!["?".into()];
+        }
+        let started = self.clock;
+        if let Some(after) = self.restart_in_request.take() {
+            self.restart_due = Some(started + after);
+        }
+        let mut traffic = self.traffic.clone();
+        traffic.sort_by_key(|frame| frame.at);
+        let mut output: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+        let mut acknowledgements = VecDeque::new();
+        // When the serial line has carried away everything printed so far.
+        let mut line_free = started;
+        let mut printed = 0;
+        let mut ended = None;
+        let mut ends_batch = false;
+        for frame in &traffic {
+            let arrives = started + frame.at;
+            if self.monitor_mode == 1 {
+                acknowledgements.push_back(arrives);
+            }
+            if !self.passes(frame) {
+                continue;
+            }
+            let mut line = self.raw_frame_line(frame);
+            if frame.damaged {
+                line.push_str(if self.spaces {
+                    " <RX ERROR"
+                } else {
+                    "<RX ERROR"
+                });
+            }
+            line.push('\r');
+            // What is still waiting for the serial line when this frame arrives.
+            let waiting = line_free.saturating_duration_since(arrives).as_nanos()
+                / STREAM_BYTE_TIME.as_nanos();
+            let at = arrives.max(line_free);
+            if waiting as usize + line.len() > self.monitor_buffer {
+                output.push_back((at, b"BUFFER FULL\r".to_vec()));
+                if self.buffer_full_ends_monitoring {
+                    ends_batch = self.ends_a_batch("BUFFER FULL");
+                    ended = Some(at);
+                    break;
+                }
+                line_free = arrives;
+                continue;
+            }
+            line_free = at + STREAM_BYTE_TIME * line.len() as u32;
+            output.push_back((line_free, line.into_bytes()));
+            printed += 1;
+            if count.is_some_and(|count| printed == usize::from(count)) {
+                ended = Some(line_free);
+                break;
+            }
+        }
+        // The empty line that ends the answer, when the adapter ends by itself.
+        output.extend(ended.map(|at| (at, b"\r".to_vec())));
+        self.listening = Some(Listening {
+            command: String::new(),
+            output,
+            transmissions: VecDeque::new(),
+            singles: Vec::new(),
+            endless: ended.is_none(),
+            ends_batch,
+            monitoring: true,
+            acknowledgements,
+        });
+        Vec::new()
+    }
+
+    /// Whether a frame on the bus reaches the serial port of a monitoring adapter: it
+    /// has to pass the CAN hardware filter, which compares the identifier, and then one
+    /// of the pass filters, which compare the first bytes of the frame.
+    fn passes(&self, frame: &Traffic) -> bool {
+        if self.ignore_filters {
+            return true;
+        }
+        let (Some(mask), Some(pattern)) = (self.hardware_mask, self.hardware_pattern) else {
+            return false;
+        };
+        if frame.id & mask != pattern & mask {
+            return false;
+        }
+        let mut bytes = if frame.extended {
+            frame.id.to_be_bytes().to_vec()
+        } else {
+            (frame.id as u16).to_be_bytes().to_vec()
+        };
+        bytes.extend_from_slice(&frame.data);
+        self.pass_filters.iter().any(|(pattern, mask)| {
+            bytes.len() >= pattern.len()
+                && (0..pattern.len()).all(|at| bytes[at] & mask[at] == pattern[at] & mask[at])
+        })
+    }
+
+    /// A frame as a monitoring adapter prints it with the current settings: the
+    /// identifier and the length digit if headers are on, then every data byte.
+    fn raw_frame_line(&self, frame: &Traffic) -> String {
+        let mut fields: Vec<String> = Vec::new();
+        if self.headers && frame.extended {
+            fields.extend(
+                frame
+                    .id
+                    .to_be_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02X}")),
+            );
+        } else if self.headers {
+            fields.push(format!("{:03X}", frame.id));
+        }
+        if self.headers && self.length_digit {
+            fields.push(format!("{:X}", frame.data.len()));
+        }
+        fields.extend(frame.data.iter().map(|byte| format!("{byte:02X}")));
+        fields.join(if self.spaces { " " } else { "" })
     }
 
     /// What the adapter answers to a request for `data` when it has no protocol or no
@@ -1461,6 +1778,8 @@ impl Sim {
                     singles: Vec::new(),
                     endless: end.is_none(),
                     ends_batch: self.ends_a_batch(message),
+                    monitoring: false,
+                    acknowledgements: VecDeque::new(),
                 });
                 self.transmit_due(self.clock);
                 return Vec::new();
@@ -1660,6 +1979,8 @@ impl Sim {
             singles,
             endless: end.is_none(),
             ends_batch,
+            monitoring: false,
+            acknowledgements: VecDeque::new(),
         });
         self.transmit_due(self.clock);
         Vec::new()
@@ -2797,5 +3118,384 @@ mod tests {
         // Echo is back on, as after any restart.
         assert_eq!(run(&mut link, "ATI").0, ["ATI", "ELM327 v1.4b"]);
         assert!(transmitted(&link).is_empty());
+    }
+
+    // ---- monitoring
+
+    /// An adapter as the driver leaves it after initialisation (batched commands on,
+    /// echo off, headers and the length digit on, spaces off), on the 29-bit 500 kbps
+    /// ISO 11898 preset with the hardware filter open and one pass filter.
+    fn monitor() -> SimLink {
+        let mut link = SimLink::new(Sim::new());
+        link.0.borrow_mut().read_chunk = 512;
+        for line in ["STBC 1", "ATE0", "ATS0", "ATH1", "ATD1"] {
+            run(&mut link, line);
+        }
+        for line in [
+            "STP 32|ATSS",
+            "STCMM 0|ATSS",
+            "ATCM 00000000|ATSS",
+            "ATCF 00000000|ATSS",
+            "STFAC|ATSS",
+            "STFPA 01200021, 1FFFFFFF|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), "OK\r\r|OK\r\r>", "{line}");
+        }
+        link
+    }
+
+    /// What can be read in the next `milliseconds`, which pass.
+    fn within(link: &mut SimLink, milliseconds: u64) -> String {
+        let until = link.now() + ms(milliseconds);
+        let mut read = Vec::new();
+        let mut chunk = [0u8; 512];
+        while link.now() < until {
+            let count = link.read(&mut chunk, until - link.now()).unwrap();
+            read.extend_from_slice(&chunk[..count]);
+        }
+        String::from_utf8(read).unwrap()
+    }
+
+    const HEARD: u32 = 0x0120_0021;
+
+    #[test]
+    fn the_iso_11898_presets_and_the_setup_lines_are_accepted_as_the_real_adapter_did() {
+        let mut link = SimLink::new(Sim::new());
+        for line in ["STBC 1", "ATE0"] {
+            run(&mut link, line);
+        }
+        for (preset, name) in [
+            (32, "HS CAN (ISO 11898, 500K/29B)"),
+            (31, "HS CAN (ISO 11898, 500K/11B)"),
+            (51, "MS CAN (ISO 11898, 125K/11B)"),
+            (52, "MS CAN (ISO 11898, 125K/29B)"),
+        ] {
+            let selected = bytes(&mut link, &format!("STP {preset}|ATSS"));
+            assert_eq!(selected, "OK\r\r|OK\r\r>");
+            assert_eq!(
+                bytes(&mut link, "STPRS|ATSS"),
+                format!("{name}\r\r|OK\r\r>")
+            );
+            assert_eq!(link.0.borrow().stored_protocol, Some(preset));
+        }
+        for line in [
+            "STPC|ATSS",
+            "STCMM 0|ATSS",
+            "ATCM 00000000|ATSS",
+            "ATCF 00000000|ATSS",
+            "STFAC|ATSS",
+            "STFPA 01200021, 1FFFFFFF|ATSS",
+            "STFPA 00000000, 00000000|ATSS",
+            "ATCM 000|ATSS",
+            "ATCF 000|ATSS",
+            "STFPA 7E8, 7FF|ATSS",
+            "ATCRA|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), "OK\r\r|OK\r\r>", "{line}");
+        }
+        for line in [
+            "STCMM 3|ATSS",
+            "ATCM 00|ATSS",
+            "ATCF 0000|ATSS",
+            "STFPA 7E8|ATSS",
+            "STFPA 7E8, 7|ATSS",
+            "STM 0|ATSS",
+            "STM 32768|ATSS",
+            "STMA|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), "?\r\r>", "{line}");
+        }
+    }
+
+    #[test]
+    fn monitoring_with_no_bus_waits_in_silence_and_a_space_stops_it_and_the_line_goes_on() {
+        for line in ["STM|ATSS\r", "STM 1|ATSS\r"] {
+            let mut link = monitor();
+            link.write_all(line.as_bytes()).unwrap();
+            assert_eq!(within(&mut link, 2000), "");
+            link.write_all(b" ").unwrap();
+            assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+            // A second space, at the idle prompt, does nothing.
+            link.write_all(b" ").unwrap();
+            assert_eq!(within(&mut link, 1000), "");
+            assert_eq!(bytes(&mut link, "ATSS|ATSS"), "OK\r\r|OK\r\r>");
+            assert_eq!(link.0.borrow().interrupted, 1);
+            assert_eq!(link.0.borrow().acknowledged, 0);
+        }
+    }
+
+    #[test]
+    fn a_line_feed_does_not_stop_monitoring_and_a_carriage_return_does_without_repeating() {
+        let mut link = monitor();
+        link.write_all(b"STM|ATSS\r").unwrap();
+        pass(&link, 1000);
+        link.write_all(b"\n").unwrap();
+        assert_eq!(within(&mut link, 1000), "");
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+
+        link.write_all(b"STM|ATSS\r").unwrap();
+        pass(&link, 1000);
+        link.write_all(b"\r").unwrap();
+        assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+        // The carriage return was discarded: monitoring did not start again.
+        assert_eq!(within(&mut link, 3000), "");
+        link.write_all(b" ").unwrap();
+        assert_eq!(within(&mut link, 1000), "");
+        assert_eq!(link.0.borrow().interrupted, 2);
+    }
+
+    #[test]
+    fn a_restarted_adapter_refuses_the_monitoring_lines_whole() {
+        let mut link = monitor();
+        run(&mut link, "ATWS");
+        for line in [
+            "STM|ATSS",
+            "STM 5|ATSS",
+            "STFPA 01200021, 1FFFFFFF|ATSS",
+            "STCMM 0|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), format!("{line}\r?\r\r>"));
+        }
+        assert!(link.0.borrow().listening.is_none());
+    }
+
+    #[test]
+    fn frames_that_pass_the_filters_are_printed_as_they_arrive_until_the_count_is_reached() {
+        let mut link = monitor();
+        link.0.borrow_mut().traffic = vec![
+            Traffic::extended(10, HEARD, &[0x11, 0x22]),
+            Traffic::extended(20, 0x0120_0022, &[0x33]),
+            Traffic::extended(30, HEARD, &[]),
+            Traffic::extended(40, HEARD, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            Traffic::extended(50, HEARD, &[0x99]),
+        ];
+        link.write_all(b"STM 3|ATSS\r").unwrap();
+        assert_eq!(within(&mut link, 15), "0120002121122\r");
+        assert_eq!(within(&mut link, 20), "012000210\r");
+        // The third frame ends the answer, and the line goes on.
+        assert_eq!(read_raw(&mut link), "0120002180102030405060708\r\r|OK\r\r>");
+        assert_eq!(within(&mut link, 100), "");
+        assert_eq!(link.0.borrow().interrupted, 0);
+        assert!(link.0.borrow().transmitted.is_empty());
+
+        // Without a count it goes on until it is stopped.
+        link.write_all(b"STM|ATSS\r").unwrap();
+        let heard = within(&mut link, 100);
+        assert_eq!(heard.matches('\r').count(), 4, "{heard:?}");
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+    }
+
+    #[test]
+    fn a_frame_line_follows_the_settings_for_headers_the_length_digit_and_spaces() {
+        let mut link = monitor();
+        link.0.borrow_mut().traffic = vec![Traffic::extended(1, HEARD, &[0xAA, 0xBB])];
+        for (settings, line) in [
+            (&["ATS1"][..], "01 20 00 21 2 AA BB\r"),
+            (&["ATD0"], "01 20 00 21 AA BB\r"),
+            (&["ATH0"], "AA BB\r"),
+            (&["ATS0", "ATH1", "ATD1"], "012000212AABB\r"),
+        ] {
+            for setting in settings {
+                run(&mut link, setting);
+            }
+            link.write_all(b"STM 1|ATSS\r").unwrap();
+            assert_eq!(read_raw(&mut link), format!("{line}\r|OK\r\r>"));
+        }
+    }
+
+    #[test]
+    fn nothing_passes_until_the_hardware_filter_is_opened_and_a_pass_filter_is_added() {
+        let mut link = SimLink::new(Sim::new());
+        link.0.borrow_mut().traffic = vec![Traffic::extended(1, HEARD, &[0xAA])];
+        for line in ["STBC 1", "ATE0", "ATS0", "ATH1", "ATD1"] {
+            run(&mut link, line);
+        }
+        let heard = |link: &mut SimLink| {
+            link.write_all(b"STM|ATSS\r").unwrap();
+            let heard = within(link, 10);
+            link.write_all(b" ").unwrap();
+            assert_eq!(read_raw(link), "STOPPED\r\r|OK\r\r>");
+            heard
+        };
+        run(&mut link, "STP 32|ATSS");
+        assert_eq!(heard(&mut link), "");
+        run(&mut link, "STFPA 01200021, 1FFFFFFF|ATSS");
+        assert_eq!(heard(&mut link), "");
+        run(&mut link, "ATCM 00000000|ATSS");
+        assert_eq!(heard(&mut link), "");
+        run(&mut link, "ATCF 00000000|ATSS");
+        assert_eq!(heard(&mut link), "012000211AA\r");
+        // A hardware filter that compares bits lets through only what fits.
+        run(&mut link, "ATCM 1FFFFFFF|ATSS");
+        assert_eq!(heard(&mut link), "");
+        run(&mut link, "ATCF 01200021|ATSS");
+        assert_eq!(heard(&mut link), "012000211AA\r");
+        // Clearing the filters and resetting the hardware filter each close it again.
+        run(&mut link, "STFAC|ATSS");
+        assert_eq!(heard(&mut link), "");
+        run(&mut link, "STFPA 01200021, 1FFFFFFF|ATSS");
+        run(&mut link, "ATCRA|ATSS");
+        assert_eq!(heard(&mut link), "");
+        // Monitoring is modelled on the ISO 11898 presets only.
+        run(&mut link, "STP 33|ATSS");
+        assert_eq!(bytes(&mut link, "STM|ATSS"), "?\r\r>");
+    }
+
+    #[test]
+    fn a_pass_filter_is_compared_with_the_bytes_of_a_frame_of_either_identifier_length() {
+        // An eight digit filter for 01200021 also matches the 11-bit identifier 120 when
+        // the data starts 00 21, and a three digit one for 7E8 matches 07E8xxxx.
+        let mut link = monitor();
+        run(&mut link, "STFPA 7E8, 7FF|ATSS");
+        link.0.borrow_mut().traffic = vec![
+            Traffic::standard(1, 0x120, &[0x00, 0x21, 0xFF]),
+            Traffic::standard(2, 0x120, &[0x00, 0x22, 0xFF]),
+            Traffic::standard(3, 0x120, &[0x00]),
+            Traffic::standard(4, 0x7E8, &[]),
+            Traffic::extended(5, 0x07E8_1234, &[0x55]),
+            Traffic::extended(6, 0x07E9_1234, &[0x55]),
+        ];
+        link.write_all(b"STM|ATSS\r").unwrap();
+        assert_eq!(within(&mut link, 10), "12030021FF\r7E80\r07E81234155\r");
+    }
+
+    #[test]
+    fn the_adapter_acknowledges_frames_only_in_the_monitoring_mode_that_says_so() {
+        for (mode, acknowledged) in [(0, 0), (1, 2), (2, 0)] {
+            let mut link = monitor();
+            link.0.borrow_mut().traffic = vec![
+                Traffic::extended(10, HEARD, &[1]),
+                // Acknowledged like any frame, though no filter passes it.
+                Traffic::extended(20, 0x0000_0001, &[2]),
+                Traffic::extended(900, HEARD, &[3]),
+            ];
+            run(&mut link, &format!("STCMM {mode}|ATSS"));
+            link.write_all(b"STM|ATSS\r").unwrap();
+            assert_eq!(within(&mut link, 100), "01200021101\r");
+            link.write_all(b" ").unwrap();
+            read_raw(&mut link);
+            assert_eq!(link.0.borrow().acknowledged, acknowledged, "mode {mode}");
+        }
+        // The mode after a reset is a programmable default.
+        let mut link = monitor();
+        link.0.borrow_mut().default_monitor_mode = 1;
+        link.0.borrow_mut().traffic = vec![Traffic::extended(10, HEARD, &[1])];
+        for line in ["ATWS", "STBC 1", "ATE0", "STP 32|ATSS"] {
+            run(&mut link, line);
+        }
+        link.write_all(b"STM|ATSS\r").unwrap();
+        within(&mut link, 100);
+        assert_eq!(link.0.borrow().acknowledged, 1);
+    }
+
+    #[test]
+    fn frames_faster_than_the_serial_line_fill_the_buffer() {
+        // A line of 26 characters takes 2.3 ms at 115200 baud. Frames 0.1 ms apart pile
+        // up, and a buffer of 100 bytes overflows at the fifth.
+        let burst: Vec<Traffic> = (0..50)
+            .map(|index| Traffic {
+                at: Duration::from_micros(1000 + index * 100),
+                ..Traffic::extended(0, HEARD, &[index as u8; 8])
+            })
+            .collect();
+        let mut link = monitor();
+        link.0.borrow_mut().monitor_buffer = 100;
+        link.0.borrow_mut().traffic = burst.clone();
+        link.write_all(b"STM|ATSS\r").unwrap();
+        let reply = read_raw(&mut link);
+        assert!(reply.ends_with("\rBUFFER FULL\r\r>"), "{reply:?}");
+        assert_eq!(reply.matches("01200021").count(), 4);
+
+        // An adapter that goes on with its line after an error message.
+        let mut link = monitor();
+        link.0.borrow_mut().monitor_buffer = 100;
+        link.0.borrow_mut().errors_end_a_batch = false;
+        link.0.borrow_mut().traffic = burst.clone();
+        link.write_all(b"STM|ATSS\r").unwrap();
+        assert!(read_raw(&mut link).ends_with("\rBUFFER FULL\r\r|OK\r\r>"));
+
+        // One that goes on monitoring after the message.
+        let mut link = monitor();
+        link.0.borrow_mut().monitor_buffer = 100;
+        link.0.borrow_mut().buffer_full_ends_monitoring = false;
+        link.0.borrow_mut().traffic = burst.clone();
+        link.write_all(b"STM|ATSS\r").unwrap();
+        let heard = within(&mut link, 500);
+        assert!(heard.contains("\rBUFFER FULL\r0120002"), "{heard:?}");
+        assert!(!heard.contains('>'));
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+
+        // The same frames far enough apart all fit.
+        let mut link = monitor();
+        link.0.borrow_mut().monitor_buffer = 100;
+        link.0.borrow_mut().traffic = (0..50)
+            .map(|index| Traffic::extended(index * 3, HEARD, &[index as u8; 8]))
+            .collect();
+        link.write_all(b"STM 50|ATSS\r").unwrap();
+        let reply = read_raw(&mut link);
+        assert_eq!(reply.matches("01200021").count(), 50);
+        assert!(!reply.contains("BUFFER FULL"));
+    }
+
+    #[test]
+    fn a_damaged_frame_is_marked_and_a_filter_too_many_is_out_of_memory() {
+        let mut link = monitor();
+        link.0.borrow_mut().traffic = vec![
+            Traffic::extended(1, HEARD, &[1]),
+            Traffic {
+                damaged: true,
+                ..Traffic::extended(2, HEARD, &[2])
+            },
+            Traffic::extended(3, HEARD, &[3]),
+        ];
+        link.write_all(b"STM|ATSS\r").unwrap();
+        assert_eq!(
+            within(&mut link, 10),
+            "01200021101\r01200021102<RX ERROR\r01200021103\r"
+        );
+        link.write_all(b" ").unwrap();
+        read_raw(&mut link);
+
+        // Sixteen filters fit, as on the real adapter, and a setting makes fewer fit.
+        run(&mut link, "STFAC|ATSS");
+        for index in 0..16 {
+            let line = format!("STFPA 012000{:02X}, 1FFFFFFF|ATSS", 0x20 + index);
+            assert_eq!(bytes(&mut link, &line), "OK\r\r|OK\r\r>");
+        }
+        let line = "STFPA 01200030, 1FFFFFFF|ATSS";
+        assert_eq!(bytes(&mut link, line), "OUT OF MEMORY\r\r>");
+        run(&mut link, "STFAC|ATSS");
+        link.0.borrow_mut().pass_filter_room = 2;
+        assert_eq!(bytes(&mut link, line), "OK\r\r|OK\r\r>");
+        assert_eq!(bytes(&mut link, line), "OK\r\r|OK\r\r>");
+        assert_eq!(bytes(&mut link, line), "OUT OF MEMORY\r\r>");
+    }
+
+    #[test]
+    fn a_stopped_adapter_can_be_made_to_drop_the_rest_of_its_line_and_a_restart_ends_monitoring() {
+        let mut link = monitor();
+        link.0.borrow_mut().stopping_ends_the_batch = true;
+        link.write_all(b"STM|ATSS\r").unwrap();
+        pass(&link, 10);
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_raw(&mut link), "STOPPED\r\r>");
+
+        let mut link = monitor();
+        link.0.borrow_mut().traffic = vec![
+            Traffic::extended(10, HEARD, &[1]),
+            Traffic::extended(200, HEARD, &[2]),
+        ];
+        link.0.borrow_mut().restart_in_request = Some(ms(100));
+        link.write_all(b"STM|ATSS\r").unwrap();
+        assert_eq!(
+            read_raw(&mut link),
+            "01200021101\r\r\rLV RESET\r\rELM327 v1.4b\r\r>"
+        );
+        assert_eq!(within(&mut link, 500), "");
+        // It is back on its defaults: echo on, batched commands off.
+        assert_eq!(bytes(&mut link, "STM|ATSS"), "STM|ATSS\r?\r\r>");
     }
 }

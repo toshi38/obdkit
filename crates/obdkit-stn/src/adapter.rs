@@ -7,6 +7,7 @@ use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
 use crate::powersave;
+use crate::raw::{capture, Capture, Listen, ListenLimits};
 #[cfg(feature = "serial")]
 use crate::recording::RecordingLink;
 use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
@@ -811,6 +812,145 @@ impl Adapter {
             return Err(unexpected(&command, &lines));
         }
         reassemble(answer)
+    }
+
+    /// Listens on a raw CAN preset without transmitting and without acknowledging, and
+    /// returns the frames whose identifiers the filters of `listen` accept.
+    ///
+    /// The adapter is put in its receive-only monitoring mode (`STCMM 0`, then `STM`) on
+    /// the preset of `listen`, with its pass filters set to the filters of `listen`. It
+    /// is told to stop after `limits` frames, and the host stops it when the time of
+    /// `limits` has passed, counted from the moment it was told to listen. Nothing is
+    /// sent on the bus: the call takes no identifier to send to and no data.
+    ///
+    /// The frames are returned only when the adapter has left monitoring and has
+    /// answered every line that undoes the setup, each with the `OK` that an adapter
+    /// which restarted cannot print. A bus on which no frame passed the filters in the
+    /// time allowed is a capture with no frames. Everything else is an error, and no
+    /// frames are returned with it:
+    ///
+    /// - [`Fault::BufferFull`]: the adapter lost frames because the serial line could
+    ///   not carry them away fast enough. Use narrower filters.
+    /// - [`Fault::RxError`]: the adapter could not read what is on the bus, which is the
+    ///   sign of a bus at another bit rate than the preset's.
+    /// - [`Fault::OutOfMemory`]: the adapter has no room for the filters.
+    /// - [`Error::Reassembly`]: a line that is not a whole frame.
+    /// - [`Error::UnexpectedReply`]: a frame that no filter of the call accepts, a frame
+    ///   whose identifier is not as long as the preset's, more frames than were asked
+    ///   for, or an end of the adapter's output that is not the end the call must have
+    ///   had: no `STOPPED` after the host stopped the adapter, or `STOPPED` without the
+    ///   `OK` that follows it.
+    /// - [`Error::Timeout`]: no prompt within two seconds of the stop.
+    /// - [`Error::AdapterReset`]: the adapter restarted, at any point.
+    ///
+    /// Afterwards the adapter is as it was: its filters are cleared, the protocol is
+    /// closed and the ISO 15765 protocol that was selected before is selected again, so
+    /// the next [`Adapter::can_request`] sets its target up afresh and behaves as before.
+    /// If no protocol was selected before, none is selected after, and the adapter keeps
+    /// the raw preset as its stored one until a protocol is selected.
+    ///
+    /// If the adapter does not confirm every line that undoes the setup, the driver does
+    /// not know which preset and filters it has. Every later call then returns
+    /// [`Error::AdapterReset`] without writing anything, until
+    /// [`Adapter::reinitialise`] has succeeded and a protocol has been selected again.
+    pub fn listen(&mut self, listen: &Listen, limits: ListenLimits) -> Result<Capture> {
+        if !self.ready {
+            return Err(Error::AdapterReset);
+        }
+        // No request may go out on the raw preset: until the protocol that was selected
+        // has been selected again, none is.
+        let selected = self.protocol.take();
+        self.configured = None;
+        let heard = self.monitor(listen, limits);
+        if !self.ready {
+            // The adapter restarted. Nothing more is written to it.
+            return heard;
+        }
+        match self.leave_monitoring(selected) {
+            Ok(()) => {
+                self.protocol = selected;
+                heard
+            }
+            Err(left) => {
+                self.ready = false;
+                Err(match (heard, left) {
+                    (_, Error::AdapterReset) => Error::AdapterReset,
+                    (Err(first), _) => first,
+                    (Ok(_), left) => left,
+                })
+            }
+        }
+    }
+
+    /// Sets the adapter up for `listen`, has it monitor, and reads what it printed.
+    fn monitor(&mut self, listen: &Listen, limits: ListenLimits) -> Result<Capture> {
+        self.prepare()?;
+        let before = self.channel.resynchronisations();
+        // An earlier request may have opened the bus, which makes the adapter a node
+        // that acknowledges frames.
+        self.expect_ok("STPC")?;
+        self.expect_ok(&format!("STP {}", listen.protocol().preset()))?;
+        // Receive only, no acknowledgements. It is the adapter's default, and the default
+        // is programmable.
+        self.expect_ok("STCMM 0")?;
+        // The hardware filter compares no bit, so that the pass filters alone select.
+        let open = listen.protocol().id_bits().format_id(0);
+        self.expect_ok(&format!("ATCM {open}"))?;
+        self.expect_ok(&format!("ATCF {open}"))?;
+        self.expect_ok("STFAC")?;
+        for filter in listen.filters() {
+            self.expect_ok(&filter.command())?;
+        }
+        if self.channel.resynchronisations() != before {
+            return Err(Error::UnexpectedReply {
+                command: "setup for listening".into(),
+                reply: "the adapter would not stay idle while being set up".into(),
+            });
+        }
+        let command = format!("STM {}", limits.frames());
+        let monitored = self.channel.monitor(&command, limits.time());
+        let monitored = self.note_restart(monitored)?;
+        // What the adapter itself says went wrong comes before anything read from the
+        // other lines. `STOPPED` is how a capture ends when the host stops it.
+        let fault_in = |(_, line): &(Duration, String)| {
+            fault_on(line).filter(|fault| *fault != Fault::Stopped)
+        };
+        if let Some(fault) = monitored.lines.iter().find_map(fault_in) {
+            return Err(self.fault(&command, fault));
+        }
+        capture(
+            listen,
+            limits,
+            &command,
+            &monitored.lines,
+            monitored.stopped_by_host,
+        )
+    }
+
+    /// Undoes the setup for listening: clears the pass filters, gives the hardware
+    /// filter back to the protocol, closes the protocol and selects `selected` again if
+    /// there is one. `STP` stores its preset in the adapter, so this is also what keeps
+    /// a raw preset from being the one a later restart comes back on.
+    ///
+    /// The lines count only if the adapter stayed idle from the first to the last: a
+    /// resynchronisation between them means something arrived that was not asked for,
+    /// and the lines before it do not count as done.
+    fn leave_monitoring(&mut self, selected: Option<Protocol>) -> Result<()> {
+        self.prepare()?;
+        let before = self.channel.resynchronisations();
+        self.expect_ok("STFAC")?;
+        self.expect_ok("ATCRA")?;
+        self.expect_ok("STPC")?;
+        if let Some(protocol) = selected {
+            self.expect_ok(&format!("STP {}", protocol.preset()))?;
+        }
+        if self.channel.resynchronisations() != before {
+            return Err(Error::UnexpectedReply {
+                command: "leaving the setup for listening".into(),
+                reply: "the adapter would not stay idle while the setup was undone".into(),
+            });
+        }
+        Ok(())
     }
 
     /// How long the adapter is waited for during `request`. While it transmits a long

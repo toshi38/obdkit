@@ -2,7 +2,7 @@
 
 A Rust library that drives an OBDLink / STN adapter over its serial port: initialise it,
 identify it, select a CAN protocol, send a read-only diagnostic request and get the complete
-answers back.
+answers back. It can also listen on a CAN bus without transmitting anything.
 
 ## Quick start
 
@@ -29,6 +29,17 @@ adapter.set_protocol(Protocol::HsCan500Kbps)?;
 
 let engine = CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap())?;
 let answers = adapter.can_request(&engine, &ReadRequest::new(&[0x22, 0xF1, 0x90])?)?;
+```
+
+Listening takes what to listen for and when to stop, and returns the frames it heard:
+
+```rust
+use obdkit_stn::{CanId, IdFilter, Listen, ListenLimits, RawProtocol};
+use std::time::Duration;
+
+let unit = IdFilter::exactly(CanId::extended(0x01200021).unwrap());
+let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &[unit])?;
+let capture = adapter.listen(&listen, ListenLimits::new(2000, Duration::from_secs(5))?)?;
 ```
 
 On a bus with 29-bit identifiers, select a 29-bit protocol and build the target from 29-bit
@@ -93,6 +104,25 @@ let everyone = CanTarget::obd_functional_29bit();
     target on a 29-bit protocol, or the reverse, is refused before a byte is written to
     the adapter. This check in the driver is the only guard: the adapter itself answers
     `OK` to an 11-bit header on a 29-bit preset and to a 29-bit header on an 11-bit one.
+
+**Listening sends nothing.** `Adapter::listen` is the one other thing the adapter can be
+asked to do on a bus, and it transmits nothing there: no frame, no acknowledgement and no
+flow control frame. See "Listening on a raw preset". What it does not widen:
+
+- It takes no identifier to send to and no data. The values a caller chooses that reach
+  the adapter are one of four preset numbers, patterns and masks that are identifiers by
+  construction, and a count of frames from 1 to 32767.
+- A raw preset is a `RawProtocol`, not a `Protocol`. `can_request` runs only with a
+  `Protocol` selected, and while the adapter is on a raw preset none is, so no request
+  can go out on one.
+- Every line it writes has the terminator, like every other line. The one thing it
+  writes that is not a line is the single space that stops the adapter, which is the
+  same space that starts a resynchronisation.
+- The adapter does not acknowledge frames while it monitors in the mode the driver
+  sets (`STCMM 0`). That is the manual's statement. On a bus it has not been seen
+  (#111): until it has, listen only at the bit rate the bus is known to use, since the
+  manual does not say whether an adapter in this mode can put an error flag on a bus
+  whose frames it cannot decode.
 
 The serial link and the command channel are private to the crate, so code using the crate
 cannot send the adapter bytes or commands of its own. The guarantee covers this crate's
@@ -174,6 +204,7 @@ other units on it.
 | `adapter` | Typed operations and the per-target adapter setup. |
 | `isotp` | Parses the frame lines the adapter prints and reassembles multi-frame messages. |
 | `request` | The read-only request type. |
+| `raw` | What to listen for on a raw CAN preset, for how long, and the frames that were heard. |
 | `error` | Errors, including every fault message in the adapter manual. |
 | `powersave` (private) | Reads the adapter's PowerSave summary and says whether it can fall asleep by itself. |
 | `recording` | Recordings of the bytes exchanged with an adapter: making one, scrubbing it for publication and, in tests, replaying it. |
@@ -552,6 +583,152 @@ adapter off the vehicle's buses (#97), and what the adapter does on a real suppl
 (#98).
 An exchange or a quiet time between the reset and `STBC 1` is proposed in #105.
 
+**Listening on a raw preset.** `Adapter::listen` puts the adapter in its monitoring mode
+on an ISO 11898 preset, where frames are printed as they are on the bus and nothing is
+treated as ISO 15765, and returns the frames whose identifiers the caller asked for. It
+is the receive half of raw CAN (#12). There is no raw transmit (#11).
+
+*The presets.* The manual's `STP` table has four ISO 11898 presets, and `RawProtocol`
+is those four. The real adapter accepted each and names them as follows:
+
+| `RawProtocol` | Preset | The adapter's name for it |
+| ------------- | ------ | ------------------------- |
+| `HsCan500Kbps11Bit` | `STP 31` | `HS CAN (ISO 11898, 500K/11B)` |
+| `HsCan500Kbps29Bit` | `STP 32` | `HS CAN (ISO 11898, 500K/29B)` |
+| `MsCan125Kbps11Bit` | `STP 51` | `MS CAN (ISO 11898, 125K/11B)` |
+| `MsCan125Kbps29Bit` | `STP 52` | `MS CAN (ISO 11898, 125K/29B)` |
+
+The manual says every CAN preset receives frames of both identifier lengths, and that
+the length a preset names is the one it transmits with. For listening the length is the
+one the filters of the call have, and the only one a returned frame can have.
+
+*Entering.* Each of these is one line with the terminator, answered `OK`:
+
+| Line | What it is for |
+| ---- | -------------- |
+| `STPC` | Closes the protocol. An earlier request opens the bus, which makes the adapter a node that acknowledges frames. |
+| `STP 32` (or 31, 51, 52) | Selects the raw preset. Selecting does not open the bus. |
+| `STCMM 0` | Monitoring mode "receive only, no CAN ACKs". It is the default, and the default is a programmable parameter, so it is set. |
+| `ATCM 00000000` (`ATCM 000` for 11-bit identifiers) | CAN hardware filter mask: no bit is compared. |
+| `ATCF 00000000` (`ATCF 000`) | CAN hardware filter pattern. With the mask, the hardware filter passes every frame, and the pass filters select. The manual does not say what the hardware filter of an ISO 11898 preset is by default. |
+| `STFAC` | Clears every filter. |
+| `STFPA 01200021, 1FFFFFFF`, one line for each filter | Adds a pass filter: pattern and mask, eight digits each for 29-bit identifiers and three for 11-bit ones. |
+| `STM 2000` | Monitors "using current filters", for at most that many frames. |
+
+- `STM`, not `STMA`: the manual says that `STMA` treats CAN frames as ISO 15765 and
+  replaces the filters while it runs, and that `STM` uses the filters as they are.
+- `STM` always has a count (1 to 32767, the range the manual gives), so the adapter
+  leaves monitoring by itself in the end even if the host never stops it.
+- `STPO` is not sent. The real adapter starts monitoring on a closed protocol.
+- If the adapter had to be resynchronised between the first of these lines and the
+  monitoring line, or is not idle when that line is about to be written, the adapter is
+  not told to monitor and the call fails.
+
+*Stopping.* The call ends in one of three ways:
+
+1. The adapter has counted the frames asked for. It leaves monitoring by itself and
+   nothing is written.
+2. The time is up first, counted from the moment the monitoring line was written. The
+   host writes exactly one space and waits at most two seconds for the prompt.
+3. A fault message or a restart (below).
+
+Why a space, and never a carriage return: measured on the real adapter, a space stops
+monitoring and does nothing at an idle prompt, where the adapter is if it reached its
+count at the moment the host gave up. A carriage return stops monitoring too, but at an
+idle prompt it repeats the last line, which is the monitoring line. A line feed does not
+stop monitoring.
+
+*What the adapter prints, and what counts.* A stopped adapter prints `STOPPED` and goes
+on with its line, so the reply to the monitoring line ends with the `OK` of the
+terminator in both cases: `STOPPED\r\r|OK\r\r>` when stopped (recorded), and the frame
+lines, an empty line and `|OK` when the count is reached (the manual's form for a
+request in a batch, not seen). That `OK` is required. `STOPPED` without it is
+`Error::UnexpectedReply`, not a capture. So is the `OK` without `STOPPED` when the host
+stopped the adapter before the count, `STOPPED` when the host stopped nothing, an
+adapter that ends by itself before the count, and more frames than the count.
+
+*Frame lines.* A frame is one line: the identifier (three hex digits or eight), one
+digit with the data length code, and that many data bytes, with nothing between them,
+as under "Frame lines carry their own length", except that a raw frame can have no
+data, so the digit is 0 to 8. `0120002180011223344556677` is identifier `01200021`,
+length 8 and eight data bytes. Every line is read with the identifier length of the
+call. The adapter compares a filter with the first bytes of a frame, so it can let
+through a frame of the other identifier length whose bytes fit (an eight digit filter
+for `01200021` matches the 11-bit identifier `120` when its data starts `00 21`). The
+host checks every frame again: a frame with an identifier of the other length, and a
+frame that no filter of the call accepts, are `Error::UnexpectedReply` for the whole
+call. Nothing is passed over. On a bus with identifiers of both lengths this makes a
+filter with an all-zero mask unusable, if the adapter behaves as the manual reads
+(#113). A line that is not a whole frame is `Error::Reassembly`.
+None of this has been seen from an adapter: see Status.
+
+*Times.* The adapter prints no time. Each frame carries the time at which the host had
+read its line, counted from the moment the monitoring line was written. That is later
+than the frame by the serial and USB delays, and frames read in one burst get the same
+time.
+
+*Limits.* One to eight filters in a call (the real adapter took sixteen), each a
+pattern and a mask over the identifier only. `IdFilter::everything` has an all-zero
+mask and passes every identifier of its length. 1 to 32767 frames, and 1 ms to 10
+minutes. There is no call that listens without both limits.
+
+*Overflow.* At 115200 baud the serial line carries 11520 characters a second, which is
+about 440 29-bit frames of eight bytes or 550 11-bit ones (computed, not measured). A
+busy bus carries more, so a wide filter overflows the adapter's buffer. `BUFFER FULL`
+anywhere in the output is `Error::Fault` with `Fault::BufferFull`, and no frames are
+returned: a capture with a hole in an unknown place is not evidence of what was on the
+bus. `<RX ERROR` is `Fault::RxError`, the sign of a bus at another bit rate, and
+`OUT OF MEMORY` in answer to a filter is `Fault::OutOfMemory`. After a fault message
+the host does not go on listening for the rest of the time: if the adapter has not
+ended by itself 200 ms later, it is stopped.
+
+*Leaving.* After the monitoring line has ended, however it ended, unless the adapter
+restarted:
+
+| Line | What it is for |
+| ---- | -------------- |
+| `STFAC` | Clears the pass filters. |
+| `ATCRA` | Gives the CAN hardware filter back to the protocol. |
+| `STPC` | Closes the protocol. |
+| `STP nn` | Only if an ISO 15765 protocol was selected before the call: selects it again. |
+
+- The frames are returned only after every one of these lines has been answered `OK`
+  with the `OK` of the terminator after it, and without a resynchronisation between
+  them. That is the proof that the adapter did not restart while it monitored.
+- The target setup of the read path is forgotten, so the next `can_request` sets its
+  target up afresh, filters included, and behaves as it does on an adapter that has
+  never listened.
+- If no protocol was selected before, none is selected after, and `can_request`
+  refuses until `set_protocol` is called.
+- If a line of leaving is not confirmed, the driver does not know which preset and
+  filters the adapter has. It then refuses every call with `Error::AdapterReset`,
+  writing nothing, until `Adapter::reinitialise` has succeeded, after which the
+  protocol has to be selected again. So no request can go out on a raw preset or on
+  filters left over from listening. The error of the call itself is the first thing
+  that went wrong, or `Error::AdapterReset` if the adapter turned out to have
+  restarted.
+
+*The stored preset.* `STP` stores its preset in the adapter. While the adapter listens,
+and afterwards if no protocol was selected before the call, the stored preset is a raw
+one. An adapter that restarts comes back on its stored preset, and what the two ends of
+`STBC 1` that are hex digits would put on the bus from there is one frame on that
+preset (#97). A caller that wants an ISO 15765 preset stored selects a protocol before
+it listens.
+
+*A program that dies while the adapter monitors* leaves it monitoring until it has
+counted its frames. The next `Adapter::open` finds it so and stops it, as described
+under "Resynchronising".
+
+*The tests.* `src/listen_tests.rs` runs the driver against the simulated adapter: every
+way of ending, every refusal and fault, a restart between any two lines, while the
+adapter monitors and as it is stopped, and after each of them a request that has to
+behave as on an adapter that never listened. The session of the restart sweep
+(`src/driver_tests.rs`) listens too, so a restart is placed at every byte of every line
+of listening, and the tour and the random sessions of `src/api_guarantees.rs` check
+every end of every one of those lines against the model of a restarted adapter. The
+simulated adapter's side of monitoring has tests of its own in `src/sim.rs`, written
+from the manual and the measurements.
+
 **Resynchronising.** A character arriving while a command runs interrupts it. Before the
 first command, after a timeout, and whenever input arrives unprompted (including bytes that
 follow a prompt in the same read), the channel waits for the line to go quiet, sends a
@@ -756,6 +933,11 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
     default settings.
   - A second initialisation in the same session: the warm reset banner, echo back on
     after it, and the protocol preset still selected (`reset`).
+  - Listening with nothing to hear (`listen`): the setup for two filters on the raw
+    preset 32, `STM 100`, no output for the second allowed, the space, the reply
+    `STOPPED\r\r|OK\r\r>` about 7 ms later, the four lines of leaving with preset 33
+    selected again, and then the setup for the OBD functional target and a request
+    ending in the CAN error as before.
 
   All of it is the adapter talking to the driver with no bus: every command was accepted
   and every request, sent with `STPX` and the terminator, ended in `CAN ERROR` followed
@@ -776,6 +958,24 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
   recorded read returned, still replays. The real adapter took about 15 ms to answer a command over USB, 80 ms to
   print its banner after `ATWS` and 30 ms to report the CAN error. The simulated one
   answers at once unless a test says otherwise.
+- The lines of listening, typed by hand with the terminator and with nothing on the
+  plug (#12 has the tables):
+  - `STP 31`, `STP 32`, `STP 51` and `STP 52` are answered `OK`, and `STPRS` names them
+    as in the table under "Listening on a raw preset".
+  - `STCMM 0`, `ATCM` and `ATCF` with eight and with three zeros, `ATCRA` with no
+    parameter, and `STFPA` with eight and three digit values and with an all-zero mask
+    of eight digits are answered `OK`. Sixteen pass filters in a row were accepted.
+  - `STM` and `STM 1` start monitoring on a closed protocol, with no `STPO`, and print
+    nothing while there is no bus. One space stops it: `STOPPED\r\r|OK\r\r>`, starting
+    14 ms after the space. A line feed does not stop it. A carriage return stops it,
+    and is discarded. A space at the idle prompt afterwards prints nothing.
+  - After monitoring the error counters read `T:00 R:00` (`ATCS`), and after the lines
+    of leaving and `STP 33` a request ends in `CAN ERROR` as before.
+  - A restarted adapter (after `ATWS`) echoes `STM|ATSS`, `STM 5|ATSS`,
+    `STFPA 01200021, 1FFFFFFF|ATSS` and `STCMM 0|ATSS` and answers each `?`. In 401
+    trials with `STM|ATSS` written 600 to 1000 ms after `ATZ`, the line was dropped
+    whole 267 times and refused whole 134 times, and the adapter was never left
+    monitoring. No trial hit a partial read.
 - The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
   `STP 36` with the protocol descriptions quoted under "29-bit identifiers", and on preset
   34 `ATSH 18DA10F1`, `ATSH 18DB33F1`, `STFAC`, `STFFCA 18DAF110, 1FFFFFFF`,
@@ -877,6 +1077,41 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   identifiers, and that the digit equals the number of bytes printed, is from the manual
   and has not been seen on a bus. See the paragraph above. If the format differs, every
   answer is an error, not wrong data.
+- Everything about frames arriving while the adapter listens. No frame line has been
+  seen, so all of the following is the manual, read by the driver and by the simulated
+  adapter alike (#111):
+  - The format of a frame line on an ISO 11898 preset with headers on, the length digit
+    on, spaces off and CAN formatting on: the identifier, one length digit from 0 to 8
+    and every data byte. How a remote frame is printed is not in the manual and not
+    modelled. If the format differs, every capture with a frame in it is an error.
+  - What `STM n` counts (the simulated adapter counts the frames it prints), and what
+    the end of the reply looks like when the count is reached (an empty line, then
+    `|OK`, as the manual shows for a request in a batch).
+  - `BUFFER FULL`: when it is printed, on a line of its own, and whether monitoring
+    ends there. The simulated adapter has a buffer size and a serial rate and can do
+    either, with or without the rest of the line, and the driver reports the fault in
+    each case.
+  - `<RX ERROR`: printed after a damaged frame on the same line, with monitoring going
+    on, is the simulated adapter's choice.
+  - The CAN hardware filter and the pass filters on a bus: that an all-zero hardware
+    mask passes frames of both identifier lengths, which frames a pass filter lets
+    through, and that a frame of the other identifier length whose bytes fit passes.
+    In the simulated adapter nothing passes on an ISO 11898 preset until `ATCM` and
+    `ATCF` have both been given, which is its own choice.
+  - That monitoring in mode 0 is silent on a live bus: no acknowledgement and no error
+    flag, at the right bit rate and at a wrong one. The simulated adapter counts the
+    frames it acknowledges, by the mode set with `STCMM`, and the tests require none.
+  - That every frame of a multi-frame exchange between two other nodes is printed.
+  - `OUT OF MEMORY` in answer to a pass filter. The real adapter took sixteen with an
+    empty buffer.
+  - A restart at every byte of every line of listening, between any two of them, while
+    the adapter monitors and as the space that stops it arrives: the simulated adapter
+    only. The sweep of `STM|ATSS` on the real adapter is in the list above.
+  - The count reached at the moment the host stops the adapter, so that the space
+    arrives at an idle prompt: the simulated adapter only. The real adapter ignored a
+    space at an idle prompt.
+  - A carriage return that arrives when the count has just been reached. The driver
+    never writes one to stop the adapter.
 - Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next
   to other lines, and flow control frames from a control unit are errors. Whether a real
   adapter ever prints any of these has not been seen.
@@ -993,8 +1228,11 @@ preset stored, and a serial rate that differs between the two ends.
 Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing with the
 tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on
 medium speed CAN, extended addressing, requests longer than one frame other than service
-22 with several identifiers, long requests to a functional address, raw CAN, K-line and
-J1850 protocols, bus monitoring, and changing the adapter's baud rate.
+22 with several identifiers, long requests to a functional address, sending raw CAN
+frames (#11), listening at bit rates other than 500 kbps on the high speed pins and 125
+kbps on the medium speed pins, listening on single wire CAN, filters that reach into
+the data bytes and remote frames (#114), K-line and J1850 protocols, and changing the
+adapter's baud rate.
 
 The serial link is tested over a pseudo-terminal, not a real serial port. Opening the
 adapter with a recording (`Adapter::open_recording`) has run on the real adapter, which is
@@ -1063,7 +1301,9 @@ serial numbers and names. So:
   be one, is refused, whatever it answers and wherever it stands. In answer to a request
   only the adapter's own messages, such as `CAN ERROR` or `NO DATA`, pass.
   How a frame can be scrubbed is to be settled once a vehicle or a bench bus has been
-  recorded (#81).
+  recorded (#81). The same holds for the line that makes the adapter monitor (`STM`
+  with a count): a recording in which the adapter heard nothing passes, and one with a
+  frame in it is refused.
 - It fails closed. An unknown command, a reply line of an unknown kind, a frame, bytes
   that are not text, six characters of a replaced value anywhere else in what was read or
   written (forwards, backwards or as hex, with everything but letters and digits taken

@@ -47,6 +47,16 @@
 //! adapter's error messages, since the adapter ends a batch at an error. Anything else is
 //! an error here, and the next command is preceded by a resynchronisation.
 //!
+//! # Monitoring
+//!
+//! One line is not answered and done with: the one that starts the adapter monitoring a
+//! bus. The adapter then prints a line for each frame until it has counted as many as
+//! the line asked for, or until a character stops it. `Channel::monitor` writes the
+//! line, reads for a set time, and then stops the adapter with the same single space
+//! that starts a resynchronisation, which an adapter back at its prompt ignores. A
+//! stopped adapter prints `STOPPED` and goes on with the line, so the reply still has to
+//! end with the `OK` of the terminator.
+//!
 //! # Restarts
 //!
 //! Restarts are caught four ways. Once initialisation has turned echo off, every byte
@@ -88,6 +98,8 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const IDENTIFY_ATTEMPTS: usize = 3;
 const READ_SLICE: Duration = Duration::from_millis(50);
+/// How long the prompt is waited for once a monitoring adapter has been told to stop.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 const DRAIN_SLICE: Duration = Duration::from_millis(1);
 /// What a restarted adapter prints unprompted.
 const RESTART_MARKERS: [&[u8]; 2] = [b"LV RESET", b"ELM327"];
@@ -141,6 +153,17 @@ impl Reply {
         let answers: Vec<String> = self.answers.iter().map(|lines| lines.join(" | ")).collect();
         answers.join(" || ")
     }
+}
+
+/// What the adapter printed while it monitored a bus, up to the prompt.
+#[derive(Debug)]
+pub(crate) struct Monitored {
+    /// The lines, each with the time at which it had been read, counted from the write
+    /// of the line that started the monitoring. The `OK` of the terminator is not among
+    /// them.
+    pub(crate) lines: Vec<(Duration, String)>,
+    /// Whether the host wrote the character that stops the adapter.
+    pub(crate) stopped_by_host: bool,
 }
 
 /// The command/reply channel to an adapter.
@@ -238,6 +261,157 @@ impl Channel {
             });
         }
         self.send(command, patience.into())
+    }
+
+    /// Writes the command that starts the adapter monitoring a bus, reads what it prints
+    /// for `listen_for`, stops it and returns the lines.
+    ///
+    /// The adapter may end by itself before that, when it has counted the frames the
+    /// command asked for or has printed an error message. Otherwise the host writes one
+    /// space when the time is up, which stops a monitoring adapter and is ignored by one
+    /// that is back at its prompt, and waits two seconds at most for the prompt. A fault
+    /// message among the lines brings the stop forward: an adapter that goes on printing
+    /// after it is not listened to for the rest of the time.
+    ///
+    /// The lines are returned only if the reply ends with the `OK` of the terminator,
+    /// whether the adapter ended by itself or was stopped, or if it holds one of the
+    /// adapter's error messages other than `STOPPED` and no terminator at all. A stopped
+    /// adapter goes on with its line, so `STOPPED` without that `OK` is an error. Fault
+    /// messages are returned as lines like any other.
+    ///
+    /// Like [`Channel::command_if_idle`], it refuses to write if the line turns out not
+    /// to be idle: the filters the adapter monitors with were set before that.
+    pub(crate) fn monitor(&mut self, command: &str, listen_for: Duration) -> Result<Monitored> {
+        self.check(command)?;
+        if !self.shaped {
+            return Err(Error::InvalidCommand(format!(
+                "`{command}` is not written before batched commands are on"
+            )));
+        }
+        if self.prepare()? {
+            return Err(Error::UnexpectedReply {
+                command: command.into(),
+                reply: "the adapter was not idle, so it was not told to monitor".into(),
+            });
+        }
+        // Until the reply has been accepted, the next command resynchronises first.
+        self.in_sync = false;
+        let line = self.line_for(command);
+        self.write_line(&line)?;
+        let read = self.read_monitoring(command, listen_for);
+        self.check_restart()?;
+        let (mut lines, stopped_by_host) = read?;
+        // Echo was off. An adapter that echoes the line, or the end of it, has lost its
+        // settings. No frame and no message of the adapter's ends in the last characters
+        // of a line.
+        if let Some((_, first)) = lines.first() {
+            if self.echo_off && line.ends_with(first.as_str()) {
+                self.restart_seen = true;
+                return Err(Error::AdapterReset);
+            }
+        }
+        let terminator = format!("{SEPARATOR}OK");
+        let terminated = lines.last().is_some_and(|(_, last)| *last == terminator);
+        if terminated {
+            lines.pop();
+        }
+        let stray_separator = lines.iter().any(|(_, text)| text.contains(SEPARATOR));
+        let ended_at_an_error = !terminated
+            && lines.iter().any(|(_, text)| {
+                ends_a_batch(text) && Fault::from_line(text) != Some(Fault::Stopped)
+            });
+        if stray_separator || !(terminated || ended_at_an_error) {
+            let printed: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+            return Err(Error::UnexpectedReply {
+                command: command.into(),
+                reply: format!(
+                    "{} lines ending `{}`, which does not end with the `OK` of \
+                     `{NO_OPERATION}`: the adapter did not go on with its line after \
+                     monitoring",
+                    printed.len(),
+                    printed.last().copied().unwrap_or("")
+                ),
+            });
+        }
+        // Anything that came after the prompt was not asked for: resynchronise next time.
+        self.in_sync = !self.trailing_input;
+        Ok(Monitored {
+            lines,
+            stopped_by_host,
+        })
+    }
+
+    /// Reads the lines of a monitoring adapter up to its prompt, stopping the adapter
+    /// when `listen_for` has passed. Returns the lines, each with the time it was
+    /// complete, and whether the adapter was stopped.
+    fn read_monitoring(
+        &mut self,
+        command: &str,
+        listen_for: Duration,
+    ) -> Result<(Vec<(Duration, String)>, bool)> {
+        let started = self.link.now();
+        let mut stop_at = started + listen_for;
+        let mut stopped_at = None;
+        let mut lines: Vec<(Duration, String)> = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        let mut received = 0;
+        self.trailing_input = false;
+        loop {
+            let now = self.link.now();
+            let deadline = match stopped_at {
+                Some(stopped) => stopped + STOP_WAIT,
+                None if now >= stop_at => {
+                    self.interrupt()?;
+                    stopped_at = Some(now);
+                    now + STOP_WAIT
+                }
+                None => stop_at,
+            };
+            if now >= deadline {
+                return Err(Error::Timeout {
+                    command: command.into(),
+                });
+            }
+            let chunk = self.pull((deadline - now).min(READ_SLICE))?;
+            // An adapter that has restarted is not written to, not even to stop it.
+            self.check_restart()?;
+            let at = self.link.now() - started;
+            received += chunk.len();
+            for (index, &byte) in chunk.iter().enumerate() {
+                match byte {
+                    // The prompt stands at the start of a line.
+                    b'>' if current.is_empty() => {
+                        self.trailing_input = index + 1 < chunk.len();
+                        return Ok((lines, stopped_at.is_some()));
+                    }
+                    b'\r' | b'\n' => {
+                        let text = printable(&std::mem::take(&mut current));
+                        let text = text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if stopped_at.is_none()
+                            && ends_a_batch(text)
+                            && Fault::from_line(text) != Some(Fault::Stopped)
+                        {
+                            // The adapter has said that something went wrong. If it
+                            // does not end by itself, it is stopped shortly.
+                            stop_at = stop_at.min(self.link.now() + QUIET);
+                        }
+                        lines.push((at, text.to_owned()));
+                    }
+                    // NUL bytes carry nothing.
+                    0 => {}
+                    other => current.push(other),
+                }
+            }
+            if received > MAX_REPLY_BYTES {
+                return Err(Error::UnexpectedReply {
+                    command: command.into(),
+                    reply: format!("more than {MAX_REPLY_BYTES} bytes without a prompt"),
+                });
+            }
+        }
     }
 
     /// Refuses a command that could not be written as a line, before anything is done
@@ -1697,5 +1871,274 @@ mod tests {
         ));
         assert!(link.now() - started < Duration::from_secs(5));
         assert!(log(&link).is_empty());
+    }
+
+    // ---- monitoring
+
+    /// A channel to an adapter set up to monitor the 29-bit identifier 01200021 on the
+    /// 500 kbps ISO 11898 preset, with `traffic` on the bus.
+    fn monitoring_channel(
+        traffic: Vec<crate::sim::Traffic>,
+        prepare: impl FnOnce(&mut Sim),
+    ) -> (SimLink, Channel) {
+        let mut sim = Sim::new();
+        sim.read_chunk = 512;
+        sim.traffic = traffic;
+        prepare(&mut sim);
+        let (link, mut channel) = channel(sim);
+        for command in [
+            "ATS0",
+            "ATH1",
+            "ATD1",
+            "STP 32",
+            "ATCM 00000000",
+            "ATCF 00000000",
+            "STFAC",
+            "STFPA 01200021, 1FFFFFFF",
+        ] {
+            assert_eq!(channel.command(command, SECOND).unwrap(), ["OK"]);
+        }
+        link.0.borrow_mut().log.clear();
+        (link, channel)
+    }
+
+    fn heard(milliseconds: u64, data: &[u8]) -> crate::sim::Traffic {
+        crate::sim::Traffic::extended(milliseconds, 0x0120_0021, data)
+    }
+
+    fn texts(monitored: &Monitored) -> Vec<&str> {
+        monitored
+            .lines
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn monitoring_returns_the_lines_with_their_times_and_whether_the_host_stopped_it() {
+        let traffic = vec![heard(10, &[1]), heard(40, &[2, 3]), heard(70, &[])];
+        // The adapter ends by itself at the count.
+        let (link, mut channel) = monitoring_channel(traffic.clone(), |_| {});
+        let before = written(&link);
+        let monitored = channel.monitor("STM 2", SECOND).unwrap();
+        assert_eq!(texts(&monitored), ["01200021101", "0120002120203"]);
+        assert!(!monitored.stopped_by_host);
+        let times: Vec<Duration> = monitored.lines.iter().map(|(at, _)| *at).collect();
+        assert!(times[0] >= Duration::from_millis(10) && times[0] < Duration::from_millis(20));
+        assert!(times[1] >= Duration::from_millis(40) && times[1] < Duration::from_millis(50));
+        let all = String::from_utf8(link.0.borrow().written[before..].to_vec()).unwrap();
+        assert_eq!(all, "STM 2|ATSS\r");
+        // The reply was the line's own: no resynchronisation follows.
+        let resynchronisations = channel.resynchronisations();
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.resynchronisations(), resynchronisations);
+
+        // The host stops it when the time is up, with one space.
+        let (link, mut channel) = monitoring_channel(traffic, |_| {});
+        let before = written(&link);
+        let started = link.now();
+        let monitored = channel
+            .monitor("STM 100", Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(
+            texts(&monitored),
+            ["01200021101", "0120002120203", "STOPPED"]
+        );
+        assert!(monitored.stopped_by_host);
+        let all = String::from_utf8(link.0.borrow().written[before..].to_vec()).unwrap();
+        assert_eq!(all, "STM 100|ATSS\r ");
+        // The time to listen, after a millisecond spent checking that the line was idle.
+        assert_eq!(link.now() - started, Duration::from_millis(51));
+        assert_eq!(link.0.borrow().interrupted, 1);
+        let resynchronisations = channel.resynchronisations();
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.resynchronisations(), resynchronisations);
+    }
+
+    #[test]
+    fn a_stopped_adapter_must_go_on_with_its_line_for_the_lines_to_count() {
+        for reply in [
+            &b"STOPPED\r\r>"[..],
+            b"01200021101\rSTOPPED\r\r>",
+            b">",
+            b"\r\r>",
+            b"01200021101\r\r>",
+            b"STOPPED\r\r|FINE\r\r>",
+            b"STOPPED\r\r|OK\r\r|OK\r\r>",
+            b"STOPPED|OK\r\r>",
+            b"STOPPED\r\r|\rOK\r\r>",
+            b"01200021|01\rSTOPPED\r\r|OK\r\r>",
+        ] {
+            let name = String::from_utf8_lossy(reply).into_owned();
+            let (link, mut channel) = monitoring_channel(Vec::new(), |sim| {
+                sim.stop_reply = Some(reply.to_vec());
+            });
+            match channel.monitor("STM 100", Duration::from_millis(20)) {
+                Err(Error::UnexpectedReply { command, reply }) => {
+                    assert_eq!(command, "STM 100");
+                    assert!(
+                        reply.contains("does not end with the `OK` of `ATSS`"),
+                        "{reply}"
+                    );
+                }
+                other => panic!("{name:?}: {other:?}"),
+            }
+            // The next command starts with a resynchronisation.
+            let before = channel.resynchronisations();
+            assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+            assert_eq!(channel.resynchronisations(), before + 1, "{name:?}");
+            assert_eq!(log(&link), ["STM 100", " ATI", "ATRV"], "{name:?}");
+        }
+        // An error message of the adapter's, other than `STOPPED`, explains a missing
+        // `OK`: the lines are returned for the caller to report the fault.
+        for reply in [
+            &b"01200021101\rBUFFER FULL\r\r>"[..],
+            b"01200021101<RX ERROR\r\r>",
+            b"?\r\r>",
+        ] {
+            let (_, mut channel) = monitoring_channel(Vec::new(), |sim| {
+                sim.stop_reply = Some(reply.to_vec());
+            });
+            let monitored = channel
+                .monitor("STM 100", Duration::from_millis(20))
+                .unwrap();
+            assert!(texts(&monitored).iter().any(|line| ends_a_batch(line)));
+        }
+    }
+
+    #[test]
+    fn a_fault_message_while_monitoring_brings_the_stop_forward() {
+        let damaged = crate::sim::Traffic {
+            damaged: true,
+            ..heard(30, &[2])
+        };
+        let (link, mut channel) =
+            monitoring_channel(vec![heard(10, &[1]), damaged, heard(500, &[3])], |_| {});
+        let started = link.now();
+        let monitored = channel
+            .monitor("STM 100", Duration::from_secs(600))
+            .unwrap();
+        assert_eq!(
+            texts(&monitored),
+            ["01200021101", "01200021102<RX ERROR", "STOPPED"]
+        );
+        assert!(monitored.stopped_by_host);
+        assert!(link.now() - started < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_restart_while_monitoring_is_a_restart_and_nothing_is_written_after_it() {
+        // An echo of the line, or of the end of it: the adapter had restarted before.
+        let line = "STM 100|ATSS";
+        for from in 0..line.len() {
+            let (link, mut channel) = monitoring_channel(Vec::new(), |_| {});
+            let mut reply = line.as_bytes()[from..].to_vec();
+            reply.extend_from_slice(b"\r?\r\r>");
+            link.0.borrow_mut().lose_next_command_and_print = Some(reply);
+            assert!(
+                matches!(
+                    channel.monitor("STM 100", Duration::from_millis(20)),
+                    Err(Error::AdapterReset)
+                ),
+                "{:?}",
+                &line[from..]
+            );
+            let before = written(&link);
+            assert!(matches!(
+                channel.command("ATRV", SECOND),
+                Err(Error::AdapterReset)
+            ));
+            assert_eq!(written(&link), before);
+        }
+        // A banner in the middle of the frames, with and without a prompt after it.
+        for banner in [
+            &b"01200021101\r\r\rLV RESET\r\rELM327 v1.4b\r\r>"[..],
+            b"01200021101\r\r\rELM327 v1.4b\r\r>",
+            b"01200021101\rLV RESET\r",
+        ] {
+            let (link, mut channel) = monitoring_channel(Vec::new(), |_| {});
+            link.0.borrow_mut().lose_next_command_and_print = Some(banner.to_vec());
+            let before = written(&link);
+            assert!(matches!(
+                channel.monitor("STM 100", Duration::from_millis(20)),
+                Err(Error::AdapterReset)
+            ));
+            // The line, and no space to stop an adapter that has restarted.
+            let all = String::from_utf8(link.0.borrow().written[before..].to_vec()).unwrap();
+            assert_eq!(all, "STM 100|ATSS\r");
+        }
+    }
+
+    #[test]
+    fn monitoring_is_not_started_on_a_line_that_is_not_idle_or_before_batching_is_on() {
+        let (link, mut channel) = monitoring_channel(Vec::new(), |_| {});
+        link.0.borrow_mut().inject(b"STRAY\r\r>");
+        assert!(matches!(
+            channel.monitor("STM 100", Duration::from_millis(20)),
+            Err(Error::UnexpectedReply { .. })
+        ));
+        assert_eq!(link.0.borrow().count("STM"), 0);
+        // The line is idle again, so the next attempt goes through.
+        let monitored = channel
+            .monitor("STM 100", Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(texts(&monitored), ["STOPPED"]);
+
+        for bad in ["", " ", "STM 1|ATSS", "STM\r"] {
+            let before = written(&link);
+            assert!(matches!(
+                channel.monitor(bad, Duration::from_millis(20)),
+                Err(Error::InvalidCommand(_))
+            ));
+            assert_eq!(written(&link), before);
+        }
+        let link = SimLink::new(Sim::new());
+        let mut unshaped = Channel::new(Box::new(link.clone()));
+        unshaped.begin_initialisation().unwrap();
+        let before = written(&link);
+        for command in ["STM 100", "ATI"] {
+            assert!(matches!(
+                unshaped.monitor(command, Duration::from_millis(20)),
+                Err(Error::InvalidCommand(_))
+            ));
+        }
+        assert_eq!(written(&link), before);
+    }
+
+    #[test]
+    fn monitoring_is_bounded_in_time_and_size() {
+        // No prompt within two seconds of the stop.
+        let (link, mut channel) = monitoring_channel(Vec::new(), |sim| {
+            sim.stop_reply = Some(Vec::new());
+        });
+        let started = link.now();
+        assert!(matches!(
+            channel.monitor("STM 100", Duration::from_millis(300)),
+            Err(Error::Timeout { .. })
+        ));
+        assert_eq!(link.now() - started, Duration::from_millis(2301));
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        // An adapter that streams without a prompt and without an end of line.
+        let (_, mut channel) = monitoring_channel(Vec::new(), |sim| {
+            sim.flood_on = Some("STM100".into());
+        });
+        assert!(matches!(
+            channel.monitor("STM 100", Duration::from_secs(600)),
+            Err(Error::UnexpectedReply { .. })
+        ));
+    }
+
+    #[test]
+    fn input_after_the_prompt_of_a_monitoring_reply_forces_a_resynchronisation() {
+        let (_, mut channel) = monitoring_channel(Vec::new(), |sim| {
+            sim.stop_reply = Some(b"STOPPED\r\r|OK\r\r>HELLO\r\r>".to_vec());
+        });
+        let monitored = channel
+            .monitor("STM 100", Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(texts(&monitored), ["STOPPED"]);
+        let before = channel.resynchronisations();
+        assert_eq!(channel.command("ATRV", SECOND).unwrap(), ["12.6V"]);
+        assert_eq!(channel.resynchronisations(), before + 1);
     }
 }

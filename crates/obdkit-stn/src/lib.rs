@@ -10,6 +10,11 @@
 //! frame (up to 7 bytes), except UDS read data by identifier with 4 to 32 identifiers, which
 //! the adapter segments and which goes to one control unit only.
 //!
+//! The one other thing an [`Adapter`] does on a bus is listen: [`Adapter::listen`] puts
+//! the adapter in its receive-only monitoring mode on a raw CAN preset and returns the
+//! frames whose identifiers the caller asked for. It sends nothing on the bus and takes
+//! nothing that could be sent.
+//!
 //! Inside:
 //!
 //! - `link`: a byte pipe to the adapter, a serial port in real use. Private.
@@ -20,6 +25,7 @@
 //!   control frames and segments long requests; the host only puts the frames back
 //!   together.
 //! - [`request`]: the read-only request type.
+//! - [`raw`]: what to listen for on a raw CAN preset, for how long, and what was heard.
 //! - [`recording`]: recordings of the bytes exchanged with an adapter. Opening an adapter
 //!   can make one, the scrubber makes it fit to publish, and tests in this crate replay it.
 //!
@@ -54,15 +60,19 @@ pub mod error;
 pub mod isotp;
 mod link;
 mod powersave;
+pub mod raw;
 pub mod recording;
 pub mod request;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use error::{Error, Fault};
 pub use isotp::{CanFrame, IdBits, Message};
+pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};
 pub use request::ReadRequest;
 
 #[cfg(test)]
 mod driver_tests;
+#[cfg(test)]
+mod listen_tests;
 #[cfg(test)]
 mod sim;

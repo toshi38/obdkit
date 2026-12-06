@@ -18,7 +18,11 @@
 //! to a request or anywhere else, is refused: how frames can be scrubbed is to be
 //! settled once a vehicle or a bench bus has been recorded
 //! (<https://github.com/toshi38/obdkit/issues/81>). In answer to a request only the
-//! adapter's own messages, such as `CAN ERROR` or `NO DATA`, pass.
+//! adapter's own messages, such as `CAN ERROR` or `NO DATA`, pass. The same goes for the
+//! line that makes the adapter monitor a bus (`STM` with a count): a recording of a
+//! quiet bus, where the adapter printed `STOPPED` and nothing else, passes, and one with
+//! a frame in it is refused. The single space that stops a monitoring adapter is the
+//! same space that starts a resynchronisation, and is not a line.
 //!
 //! A command or a reply line of any other kind makes the scrubber refuse: nothing is
 //! written. It also refuses if any six characters of a replaced value, read either way
@@ -163,7 +167,8 @@ enum Reply {
     ProtocolName,
     /// The lines of the PowerSave configuration summary.
     PowerSave,
-    /// A request to the bus: frames, which are refused, or the adapter's messages.
+    /// A request to the bus, or monitoring it: frames, which are refused, or the
+    /// adapter's messages.
     Request,
 }
 
@@ -483,7 +488,7 @@ fn reply_to(command: &str) -> Option<Reply> {
         "ATRV" => Reply::Voltage,
         "STPRS" => Reply::ProtocolName,
         "STSLCS" => Reply::PowerSave,
-        "STPC" | "STFAC" | "STCFCPC" => Reply::Ok,
+        "STPC" | "STFAC" | "STCFCPC" | "STCMM 0" | "ATCRA" => Reply::Ok,
         _ if ["ATE", "ATL", "ATS", "ATH", "ATD", "ATCAF", "ATCFC"]
             .iter()
             .any(|name| switch(name, '1'))
@@ -498,12 +503,22 @@ fn reply_to(command: &str) -> Option<Reply> {
                 .strip_prefix("STCAF ")
                 .is_some_and(|rest| number(rest, 1))
             || command.strip_prefix("ATSH ").is_some_and(hex)
+            || command.strip_prefix("ATCM ").is_some_and(hex)
+            || command.strip_prefix("ATCF ").is_some_and(hex)
+            || command.strip_prefix("STFPA ").is_some_and(pair)
             || command.strip_prefix("STFFCA ").is_some_and(pair)
             || command.strip_prefix("STCFCPA ").is_some_and(pair) =>
         {
             Reply::Ok
         }
         _ if command.strip_prefix("STPX ").is_some_and(message) => Reply::Request,
+        // Monitoring, for a number of frames.
+        _ if command
+            .strip_prefix("STM ")
+            .is_some_and(|rest| number(rest, 5)) =>
+        {
+            Reply::Request
+        }
         _ => return None,
     })
 }
