@@ -9,6 +9,7 @@ use obdkit_stn::{
     Responders,
 };
 use std::collections::HashSet;
+use std::path::Path;
 
 const READ_ONLY: [u8; 17] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
@@ -558,6 +559,47 @@ fn the_adapter_module_exposes_exactly_these_functions() {
     );
 }
 
+/// Every `.rs` file under `directory`, with its path below it and its text.
+fn source_files(directory: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, directory: &Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(directory).expect("a source directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let name: Vec<_> = path
+                    .strip_prefix(root)
+                    .expect("a path under the root")
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect();
+                let text = std::fs::read_to_string(&path).expect("a source file");
+                found.push((name.join("/"), text));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(directory, directory, &mut found);
+    found.sort();
+    found
+}
+
+/// `source` up to the module of tests at its end, if it has one: a `mod tests` that is
+/// not inside another module and is compiled only for tests.
+fn without_test_module(source: &str) -> &str {
+    let Some(module) = source.find("\nmod tests {\n") else {
+        return source;
+    };
+    let before = &source[..module];
+    let attribute = before.rfind('\n').map_or(0, |at| at + 1);
+    let condition = &before[attribute..];
+    assert!(
+        condition == "#[cfg(test)]" || condition.starts_with("#[cfg(all(test, "),
+        "a module named tests that is compiled outside tests: {condition}"
+    );
+    &source[..attribute]
+}
+
 #[test]
 fn every_line_is_written_in_one_place_that_checks_its_shape_first() {
     // The channel writes to the link twice: a line, and the single space that starts a
@@ -580,18 +622,54 @@ fn every_line_is_written_in_one_place_that_checks_its_shape_first() {
     assert!(channel.contains("const SEPARATOR: char = '|';"));
     assert!(channel.contains("const UNSHAPED_LINES: [&str; 3] = [\"ATI\", \"ATWS\", BATCHING_ON];"));
     assert!(channel.contains("pub(crate) const BATCHING_ON: &str = \"STBC 1\";"));
-    // Nothing else in the crate writes to a link that reaches an adapter: the adapter
-    // module goes through the channel, and only the recorder passes writes on.
-    for (name, source) in [
-        ("adapter.rs", include_str!("../src/adapter.rs")),
-        ("powersave.rs", include_str!("../src/powersave.rs")),
-        ("request.rs", include_str!("../src/request.rs")),
-        ("isotp.rs", include_str!("../src/isotp.rs")),
-        ("scrub.rs", include_str!("../src/recording/scrub.rs")),
-        ("format.rs", include_str!("../src/recording/format.rs")),
+    // Nothing else in the crate writes to a link. Every source file is read, so a file
+    // added later is covered too. Calls are counted in what is compiled outside tests.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = source_files(&root);
+    let source = |name: &str| -> &str {
+        let found = sources.iter().find(|(file, _)| file == name);
+        &found.unwrap_or_else(|| panic!("{name} was not read")).1
+    };
+    for name in [
+        "adapter.rs",
+        "bin/obdkit-adapter.rs",
+        "recording/replay.rs",
+        "recording/scenarios.rs",
     ] {
-        assert!(!source.contains("write_all"), "{name}");
+        source(name);
     }
+    for (name, text) in &sources {
+        let allowed = match name.as_str() {
+            // A line and the space of a resynchronisation, as counted above.
+            "channel.rs" => 2,
+            // The recorder hands the channel's writes on to the link it wraps, from the
+            // two branches of its own `Link::write_all`.
+            "recording/record.rs" => 2,
+            // The serial port itself, under the `Link` trait.
+            "link.rs" => 1,
+            // A file of tests, which writes to simulated adapters, if it is compiled
+            // for tests only.
+            _ if name.ends_with("_tests.rs") => {
+                let (parent, module) = match name.rsplit_once('/') {
+                    Some((directory, file)) => (format!("{directory}/mod.rs"), file),
+                    None => ("lib.rs".to_string(), name.as_str()),
+                };
+                let module = module.trim_end_matches(".rs");
+                assert!(
+                    source(&parent).contains(&format!("#[cfg(test)]\nmod {module};")),
+                    "{name} is not compiled for tests only"
+                );
+                continue;
+            }
+            _ => 0,
+        };
+        let calls = without_test_module(text).matches(".write_all(").count();
+        assert_eq!(calls, allowed, "{name}");
+    }
+    let recorder = without_test_module(source("recording/record.rs"));
+    assert_eq!(recorder.matches("self.inner.write_all(bytes)").count(), 2);
+    let serial = without_test_module(source("link.rs"));
+    assert_eq!(serial.matches("self.port.write_all(bytes)").count(), 1);
     // A request is composed in one place, as a message with its identifier.
     let adapter = include_str!("../src/adapter.rs");
     assert_eq!(
