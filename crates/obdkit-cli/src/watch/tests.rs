@@ -478,33 +478,64 @@ fn watch_refuses_when_the_session_log_is_off_or_the_port_is_taken() {
 }
 
 #[test]
-fn more_readers_than_the_limit_are_turned_away_and_come_back_when_one_leaves() {
+fn more_requests_at_once_than_the_limit_are_turned_away_until_one_is_done() {
     let directory = TempDir::new("crowd");
+    let server = Running::start(&directory.0);
+    // Connections that say nothing hold a place while their request is waited for.
+    let silent: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| server.connect()).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !server
+        .get("/")
+        .starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+    {
+        assert!(Instant::now() < deadline, "nobody was turned away");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(silent);
+    while !server.get("/").starts_with("HTTP/1.1 200 OK\r\n") {
+        assert!(Instant::now() < deadline, "no place came free");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn streams_left_open_cannot_keep_a_new_page_out() {
+    let directory = TempDir::new("streams");
     let server = Running::start(&directory.0);
     let request = format!(
         "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
         server.port
     );
-    let mut readers = Vec::new();
-    for _ in 0..MAX_CONNECTIONS {
+    let open = || {
         let mut stream = server.connect();
         stream.write_all(request.as_bytes()).unwrap();
         let mut seen = String::new();
         read_until(&mut stream, &mut seen, "event: reset");
-        readers.push(stream);
+        stream
+    };
+    // More idle streams than requests are served at once, and than streams are held.
+    let mut streams: Vec<TcpStream> = (0..MAX_CONNECTIONS + MAX_STREAMS).map(|_| open()).collect();
+    // The page and a stream of its own are still to be had.
+    assert!(server.get("/").starts_with("HTTP/1.1 200 OK\r\n"));
+    let mut newest = open();
+    // Every stream but the newest ones was told that it was replaced, and ended.
+    let held = streams.split_off(streams.len() - (MAX_STREAMS - 1));
+    for mut stream in streams {
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).unwrap();
+        assert!(rest.ends_with("event: replaced\ndata: {}\n\n"), "{rest}");
     }
-    let answer = server.get("/");
-    assert!(
-        answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
-        "{answer}"
-    );
-    // A reader that goes away is noticed, and its place is free again.
-    readers.clear();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !server.get("/").starts_with("HTTP/1.1 200 OK\r\n") {
-        assert!(Instant::now() < deadline, "no reader was let go");
-        std::thread::sleep(Duration::from_millis(200));
+    // The ones that are held go on.
+    directory.append("2026-01-01.jsonl", "{\"seq\":0}\n");
+    for stream in held.into_iter().chain([newest.try_clone().unwrap()]) {
+        let mut stream = stream;
+        let mut seen = String::new();
+        read_until(&mut stream, &mut seen, "\ndata: {\"seq\":0}\n\n");
+        assert!(!seen.contains("replaced"), "{seen}");
     }
+    let mut seen = String::new();
+    directory.append("2026-01-01.jsonl", "{\"seq\":1}\n");
+    read_until(&mut newest, &mut seen, "data: {\"seq\":1}\n\n");
 }
 
 // ---- the event stream
@@ -549,7 +580,9 @@ fn the_stream_follows_a_log_as_it_is_appended_to() {
         "{seen}"
     );
     assert!(
-        seen.contains("\"file\":null,\"voltage_max\":15.0,\"voltage_min\":12.0}"),
+        seen.contains(
+            "\"file\":null,\"skipped_bytes\":0,\"voltage_max\":15.0,\"voltage_min\":12.0}"
+        ),
         "{seen}"
     );
 
@@ -572,20 +605,21 @@ fn the_stream_follows_a_log_as_it_is_appended_to() {
         "\ndata: {\"event\":\"report\",\"seq\":1}\n\n",
     );
 
-    // A newer file takes over, from its start.
+    // The file of a later day is followed from its start, and nothing is forgotten.
     directory.append("2026-01-02.jsonl", "{\"seq\":2}\n");
     read_until(&mut stream, &mut seen, "\ndata: {\"seq\":2}\n\n");
-    let at = seen.rfind("event: reset").unwrap();
     assert!(
-        seen[at..].contains("\"file\":\"2026-01-02.jsonl\""),
+        seen.contains("event: newday\ndata: {\"file\":\"2026-01-02.jsonl\"}\n\n"),
         "{seen}"
     );
-    assert_eq!(seen.matches("event: reset").count(), 3, "{seen}");
-    // The older file is no longer followed.
-    directory.append("2026-01-01.jsonl", "{\"seq\":\"stale\"}\n");
+    assert_eq!(seen.matches("event: reset").count(), 2, "{seen}");
+    // A command that started the day before still writes to the file of that day,
+    // and what it writes is passed on.
+    directory.append("2026-01-01.jsonl", "{\"seq\":\"late\"}\n");
     directory.append("2026-01-02.jsonl", "{\"seq\":3}\n");
     read_until(&mut stream, &mut seen, "\ndata: {\"seq\":3}\n\n");
-    assert!(!seen.contains("stale"), "{seen}");
+    assert!(seen.contains("\ndata: {\"seq\":\"late\"}\n\n"), "{seen}");
+    assert_eq!(seen.matches("event: reset").count(), 2, "{seen}");
 
     // A second reader gets the newest file from its start.
     let mut second = server.connect();
@@ -602,6 +636,7 @@ fn the_stream_follows_a_log_as_it_is_appended_to() {
     read_until(&mut second, &mut again, "\ndata: {\"seq\":3}\n\n");
     assert!(again.contains("\ndata: {\"seq\":2}\n\n"));
     assert!(!again.contains("command-started"));
+    assert!(!again.contains("late"));
 }
 
 #[test]
@@ -671,11 +706,22 @@ fn hostile_text_in_a_log_reaches_the_stream_as_data_on_one_line() {
     );
 }
 
+fn reset(file: Option<&str>) -> Item {
+    Item::Reset {
+        file: file.map(str::to_owned),
+        skipped: 0,
+    }
+}
+
+fn line(text: &str) -> Item {
+    Item::Line(text.to_owned())
+}
+
 #[test]
 fn following_a_log_withholds_half_lines_drops_long_ones_and_starts_again_when_it_shrinks() {
     let directory = TempDir::new("tail");
     let mut tail = Tail::new(&directory.0);
-    assert_eq!(tail.poll(), [Item::Reset(None)]);
+    assert_eq!(tail.poll(), [reset(None)]);
     assert_eq!(tail.poll(), []);
     // Names that are not a log of a day are not followed.
     for name in [
@@ -688,43 +734,115 @@ fn following_a_log_withholds_half_lines_drops_long_ones_and_starts_again_when_it
         directory.append(name, "{\"other\":1}\n");
     }
     assert_eq!(tail.poll(), []);
+    // The first file appears where there was none: everything starts again.
     directory.append("2026-01-01.jsonl", "{\"a\":1}\n{\"b\"");
     assert_eq!(
         tail.poll(),
-        [
-            Item::Reset(Some("2026-01-01.jsonl".into())),
-            Item::Line("{\"a\":1}".into())
-        ]
+        [reset(Some("2026-01-01.jsonl")), line("{\"a\":1}")]
     );
     assert_eq!(tail.poll(), []);
     directory.append("2026-01-01.jsonl", ":2}\n");
-    assert_eq!(tail.poll(), [Item::Line("{\"b\":2}".into())]);
+    assert_eq!(tail.poll(), [line("{\"b\":2}")]);
 
-    // A line longer than the limit is dropped whole, once, however it arrives.
+    // A line longer than the limit is dropped whole, and said once, however it
+    // arrives.
     let long = format!("{{\"long\":\"{}", "x".repeat(MAX_LINE));
     directory.append("2026-01-01.jsonl", &long);
-    assert_eq!(tail.poll(), [Item::Unreadable]);
+    assert_eq!(tail.poll(), [Item::TooLong]);
     directory.append("2026-01-01.jsonl", "still the long line");
     assert_eq!(tail.poll(), []);
     directory.append("2026-01-01.jsonl", "\"}\n{\"c\":3}\n");
-    assert_eq!(tail.poll(), [Item::Line("{\"c\":3}".into())]);
+    assert_eq!(tail.poll(), [line("{\"c\":3}")]);
 
     // A file that is shorter than what was read of it is read from its start.
     std::fs::write(directory.0.join("2026-01-01.jsonl"), "{\"d\":4}\n").unwrap();
     assert_eq!(
         tail.poll(),
-        [
-            Item::Reset(Some("2026-01-01.jsonl".into())),
-            Item::Line("{\"d\":4}".into())
-        ]
+        [reset(Some("2026-01-01.jsonl")), line("{\"d\":4}")]
     );
     // A directory with the name of a log is not read.
     std::fs::create_dir(directory.0.join("2026-01-02.jsonl")).unwrap();
-    assert_eq!(tail.poll(), [Item::Reset(Some("2026-01-02.jsonl".into()))]);
+    assert_eq!(tail.poll(), [Item::NewDay("2026-01-02.jsonl".into())]);
     assert_eq!(tail.poll(), []);
     // The directory going away is no log.
     drop(directory);
-    assert_eq!(tail.poll(), [Item::Reset(None)]);
+    assert_eq!(tail.poll(), [reset(None)]);
+}
+
+#[test]
+fn a_later_day_is_followed_along_with_the_day_before_it() {
+    let directory = TempDir::new("days");
+    directory.append("2026-01-01.jsonl", "{\"day\":1}\n");
+    let mut tail = Tail::new(&directory.0);
+    assert_eq!(
+        tail.poll(),
+        [reset(Some("2026-01-01.jsonl")), line("{\"day\":1}")]
+    );
+    directory.append("2026-01-02.jsonl", "{\"day\":2}\n");
+    directory.append("2026-01-01.jsonl", "{\"day\":1,\"late\":true}\n");
+    assert_eq!(
+        tail.poll(),
+        [
+            Item::NewDay("2026-01-02.jsonl".into()),
+            line("{\"day\":1,\"late\":true}"),
+            line("{\"day\":2}"),
+        ]
+    );
+    directory.append("2026-01-01.jsonl", "{\"later\":true}\n");
+    assert_eq!(tail.poll(), [line("{\"later\":true}")]);
+    // A third day: the first is let go.
+    directory.append("2026-01-03.jsonl", "{\"day\":3}\n");
+    directory.append("2026-01-01.jsonl", "{\"gone\":true}\n");
+    directory.append("2026-01-02.jsonl", "{\"day\":2,\"late\":true}\n");
+    assert_eq!(
+        tail.poll(),
+        [
+            Item::NewDay("2026-01-03.jsonl".into()),
+            line("{\"day\":2,\"late\":true}"),
+            line("{\"day\":3}"),
+        ]
+    );
+    // The newest file going away is not a later day: everything starts again.
+    std::fs::remove_file(directory.0.join("2026-01-03.jsonl")).unwrap();
+    assert_eq!(tail.poll()[0], reset(Some("2026-01-02.jsonl")));
+}
+
+#[test]
+fn only_the_end_of_a_long_log_is_sent_to_a_reader_that_connects() {
+    let directory = TempDir::new("long");
+    // Lines of about 1 KiB, a little more of them than the limit holds.
+    let filler = "x".repeat(1000);
+    let count = MAX_BACKLOG / 1024 + 100;
+    let mut log = String::new();
+    for at in 0..count {
+        log.push_str(&format!("{{\"n\":\"{at:08}\",\"fill\":\"{filler}\"}}\n"));
+    }
+    let length = log.len() as u64;
+    directory.append("2026-01-01.jsonl", &log);
+    let mut tail = Tail::new(&directory.0);
+    let items = tail.poll();
+    assert_eq!(
+        items[0],
+        Item::Reset {
+            file: Some("2026-01-01.jsonl".into()),
+            skipped: length - MAX_BACKLOG
+        }
+    );
+    // Whole lines only, the last of them the last of the log, and nothing said to
+    // be unreadable: the line that was entered part way is left out.
+    assert!(items[1..].iter().all(|item| matches!(item, Item::Line(_))));
+    let lines = items.len() as u64 - 1;
+    assert!(lines < count && lines >= MAX_BACKLOG / 1100, "{lines}");
+    let Some(Item::Line(last)) = items.last() else {
+        panic!("no line");
+    };
+    assert!(
+        last.contains(&format!("\"n\":\"{:08}\"", count - 1)),
+        "{}",
+        &last[..40]
+    );
+    directory.append("2026-01-01.jsonl", "{\"after\":true}\n");
+    assert_eq!(tail.poll(), [line("{\"after\":true}")]);
 }
 
 // ---- the page itself
@@ -797,15 +915,18 @@ fn the_script_puts_text_from_the_log_on_the_page_only_as_text() {
     ] {
         assert!(!SCRIPT.contains(sink), "the script uses `{sink}`");
     }
-    // The one connection it makes is to the event stream of this server.
+    // The one kind of connection it makes is to the event stream of this server.
     assert_eq!(SCRIPT.matches("new EventSource(").count(), 1);
+    assert_eq!(SCRIPT.matches("EventSource").count(), 1);
     assert!(SCRIPT.contains("new EventSource(\"/events\")"));
     // A timer is given a function, never text.
     for timer in ["setTimeout(", "setInterval("] {
         for (at, _) in SCRIPT.match_indices(timer) {
             let argument = &SCRIPT[at + timer.len()..];
             assert!(
-                argument.starts_with("function") || argument.starts_with("refresh"),
+                ["function", "refresh", "connect"]
+                    .iter()
+                    .any(|given| argument.starts_with(given)),
                 "{timer}{}",
                 &argument[..20]
             );
@@ -850,4 +971,419 @@ fn the_voltage_thresholds_are_those_of_the_first_vehicle_procedure() {
     assert!(procedure.contains(&format!(
         "a voltage under {VOLTAGE_MIN:.1} V or over {VOLTAGE_MAX:.1} V"
     )));
+}
+
+// ---- the script, run
+
+/// Runs the page's script in node against a document that holds only text
+/// (`harness.js`), plays `steps` to it, and returns what the page then shows. `None`
+/// when node is not installed, which is said, and is an error where `CI` is set.
+fn page_after(steps: Json) -> Option<Json> {
+    use std::process::{Command, Stdio};
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/src/watch");
+    let started = Command::new("node")
+        .arg(format!("{directory}/harness.js"))
+        .arg(format!("{directory}/page.js"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut node = match started {
+        Ok(node) => node,
+        Err(error) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "node is needed to run the page's script: {error}"
+            );
+            eprintln!("SKIPPED: node is not installed, so the page's script was not run");
+            return None;
+        }
+    };
+    let scenarios = json!([{ "name": "page", "steps": steps }]);
+    node.stdin
+        .take()
+        .unwrap()
+        .write_all(scenarios.to_string().as_bytes())
+        .unwrap();
+    let output = node.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut results: Vec<Json> = serde_json::from_slice(&output.stdout).unwrap();
+    let result = results.pop().unwrap();
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+    Some(result["page"].clone())
+}
+
+fn hello(file: &str) -> Json {
+    json!({ "do": "event", "name": "reset", "data": json!({
+        "file": file, "directory": "local/sessions", "skipped_bytes": 0,
+        "voltage_min": VOLTAGE_MIN, "voltage_max": VOLTAGE_MAX,
+    }).to_string() })
+}
+
+/// One event of the log as the stream sends it.
+fn logged(run: &str, event: &str, fields: Json) -> Json {
+    let mut object = fields.as_object().cloned().unwrap_or_default();
+    object.insert("run".into(), json!(run));
+    object.insert("event".into(), json!(event));
+    object.insert("time".into(), json!("2026-01-01T12:00:00.000Z"));
+    json!({ "do": "message", "data": Json::Object(object).to_string() })
+}
+
+fn started(run: &str, command: &str) -> Json {
+    logged(
+        run,
+        "command-started",
+        json!({ "command": command, "arguments": [command, "--protocol", "hs-can-500"] }),
+    )
+}
+
+fn finished(run: &str, code: u8, stop: bool) -> Json {
+    logged(
+        run,
+        "command-finished",
+        json!({ "exit_code": code, "stop": stop, "error": format!("the error of {run}") }),
+    )
+}
+
+fn steps(parts: &[Json]) -> Json {
+    Json::Array(parts.to_vec())
+}
+
+#[test]
+fn a_command_with_no_end_in_the_log_does_not_hide_a_later_stop() {
+    let open = json!({ "do": "open" });
+    let mut played = vec![
+        open,
+        hello("2026-01-01.jsonl"),
+        // Killed: it never ends.
+        started("killed", "obd-pids"),
+        started("stopped", "obd-info"),
+        finished("stopped", 1, true),
+    ];
+    let Some(page) = page_after(steps(&played)) else {
+        return;
+    };
+    assert_eq!(
+        page["state"],
+        "STOPPED: the latest command ended with exit code 1"
+    );
+    assert_eq!(page["stateClass"], "state failed");
+    assert_eq!(page["stopShown"], true);
+    assert_eq!(
+        page["stopError"],
+        "obdkit obd-info --protocol hs-can-500\nerror: the error of stopped"
+    );
+    assert_eq!(page["title"], "STOPPED - obdkit watch");
+    // Newest first.
+    assert_eq!(page["commands"][0]["badge"], "STOPPED, EXIT 1");
+    assert_eq!(page["commands"][1]["badge"], "NO END LOGGED");
+    assert_eq!(
+        page["commands"][1]["title"],
+        "obdkit obd-pids --protocol hs-can-500"
+    );
+
+    // A command that starts after the stop is running, and the stop still stands.
+    played.push(started("after", "obd-codes"));
+    let page = page_after(steps(&played)).unwrap();
+    assert_eq!(
+        page["state"],
+        "RUNNING: obdkit obd-codes --protocol hs-can-500"
+    );
+    assert_eq!(page["stopShown"], true);
+    assert_eq!(page["title"], "STOPPED - RUNNING - obdkit watch");
+    // Quiet for a long time, it is still the one that could be running, and the
+    // page says how long.
+    played.push(json!({ "do": "advance", "by": 45_000 }));
+    let page = page_after(steps(&played)).unwrap();
+    assert!(
+        page["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("No event for 45 s."),
+        "{page}"
+    );
+    // Once it has ended without error, the stop is over.
+    played.push(finished("after", 0, false));
+    let page = page_after(steps(&played)).unwrap();
+    assert_eq!(
+        page["state"],
+        "IDLE: the latest command ended without error"
+    );
+    assert_eq!(page["stopShown"], false);
+    assert_eq!(page["commands"][0]["badge"], "ENDED, EXIT 0");
+    assert_eq!(page["commands"][2]["badge"], "NO END LOGGED");
+
+    // Only a killed command in the log: it is the one that started last, so the page
+    // says running, and that nothing has come for a while.
+    let page = page_after(steps(&[
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("killed", "obd-pids"),
+        json!({ "do": "advance", "by": 31_000 }),
+    ]))
+    .unwrap();
+    assert_eq!(
+        page["state"],
+        "RUNNING: obdkit obd-pids --protocol hs-can-500"
+    );
+    assert!(page["detail"]
+        .as_str()
+        .unwrap()
+        .contains("A command that was killed"));
+}
+
+#[test]
+fn a_run_named_like_a_part_of_every_object_is_a_run_like_any_other() {
+    let mut played = vec![json!({ "do": "open" }), hello("2026-01-01.jsonl")];
+    for run in ["__proto__", "constructor", "toString", "hasOwnProperty", ""] {
+        played.push(started(run, "adapter"));
+        played.push(finished(run, 0, false));
+    }
+    // Lines that truly are no event of a run.
+    for data in [
+        "{\"event\":\"report\"}",
+        "{\"run\":7}",
+        "[]",
+        "null",
+        "nonsense",
+    ] {
+        played.push(json!({ "do": "message", "data": data }));
+    }
+    let Some(page) = page_after(steps(&played)) else {
+        return;
+    };
+    let commands = page["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 5, "{page}");
+    for command in commands {
+        assert_eq!(command["badge"], "ENDED, EXIT 0");
+        assert_eq!(command["title"], "obdkit adapter --protocol hs-can-500");
+    }
+    assert_eq!(
+        page["state"],
+        "IDLE: the latest command ended without error"
+    );
+    assert!(
+        page["source"]
+            .as_str()
+            .unwrap()
+            .contains("Lines that could not be read and are not shown: 5."),
+        "{page}"
+    );
+}
+
+#[test]
+fn the_log_of_a_new_day_is_said_and_a_command_running_across_it_stays() {
+    let Some(page) = page_after(steps(&[
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("across", "obd-data"),
+        json!({ "do": "event", "name": "newday", "data": "{\"file\":\"2026-01-02.jsonl\"}" }),
+    ])) else {
+        return;
+    };
+    assert_eq!(
+        page["state"],
+        "RUNNING: obdkit obd-data --protocol hs-can-500"
+    );
+    assert_eq!(page["commands"].as_array().unwrap().len(), 1);
+    let source = page["source"].as_str().unwrap();
+    assert!(
+        source.starts_with("Session log: 2026-01-02.jsonl in local/sessions."),
+        "{source}"
+    );
+    assert!(
+        source.contains("The log of a new day (UTC) started at"),
+        "{source}"
+    );
+
+    // A command of the new day, and then the end of the one from the day before.
+    let page = page_after(steps(&[
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("across", "obd-data"),
+        json!({ "do": "event", "name": "newday", "data": "{\"file\":\"2026-01-02.jsonl\"}" }),
+        started("next", "obd-info"),
+        finished("next", 0, false),
+        finished("across", 1, true),
+    ]))
+    .unwrap();
+    assert_eq!(page["commands"].as_array().unwrap().len(), 2);
+    assert_eq!(page["commands"][1]["badge"], "STOPPED, EXIT 1");
+    assert_eq!(
+        page["state"],
+        "STOPPED: the latest command ended with exit code 1"
+    );
+    assert_eq!(page["stopShown"], true);
+
+    // A long log and lines that were too long are said as well.
+    let page = page_after(steps(&[
+        json!({ "do": "open" }),
+        json!({ "do": "event", "name": "reset", "data": json!({
+            "file": "2026-01-01.jsonl", "directory": "d", "skipped_bytes": 1234,
+        }).to_string() }),
+        json!({ "do": "event", "name": "unreadable", "data": "{\"too_long\":true}" }),
+        json!({ "do": "event", "name": "unreadable", "data": "{}" }),
+    ]))
+    .unwrap();
+    let source = page["source"].as_str().unwrap();
+    assert!(
+        source.contains("its first 1234 bytes are not shown"),
+        "{source}"
+    );
+    assert!(
+        source.contains("Lines that could not be read and are not shown: 1."),
+        "{source}"
+    );
+    assert!(
+        source.contains("Lines too long to show, a report among them perhaps: 1."),
+        "{source}"
+    );
+}
+
+#[test]
+fn hostile_text_in_an_event_is_on_the_page_as_text_with_what_hides_text_escaped() {
+    let hostile =
+        "<script>alert(1)</script><img src=x onerror=alert(2)>\u{202e}reversed\u{1b}[2J\u{200b}";
+    let shown =
+        "<script>alert(1)</script><img src=x onerror=alert(2)>\\u{202e}reversed\\u{1b}[2J\\u{200b}";
+    let Some(page) = page_after(steps(&[
+        json!({ "do": "open" }),
+        hello(hostile),
+        logged(
+            hostile,
+            "command-started",
+            json!({ "command": hostile, "arguments": [hostile] }),
+        ),
+        logged(
+            hostile,
+            "adapter",
+            json!({
+                "device": hostile, "firmware": hostile, "serial": hostile,
+                "voltage": hostile, "adapter_protocol": hostile,
+            }),
+        ),
+        logged(
+            hostile,
+            "protocol-selected",
+            json!({ "description": hostile, "announcement": [hostile] }),
+        ),
+        logged(
+            hostile,
+            "refusal",
+            json!({ "to": hostile, "request": hostile, "why": hostile }),
+        ),
+        logged(
+            hostile,
+            "request",
+            json!({
+                "to": hostile, "request": hostile,
+                "answers": [{ "from": hostile, "message": hostile }, hostile, null],
+            }),
+        ),
+        logged(
+            hostile,
+            "request",
+            json!({ "to": hostile, "request": hostile, "error": hostile }),
+        ),
+        logged(
+            hostile,
+            "framing-check",
+            json!({ "stage": hostile, "text": hostile }),
+        ),
+        logged(
+            hostile,
+            "report",
+            json!({ "text": format!("line one\n{hostile}") }),
+        ),
+        logged(hostile, hostile, json!({})),
+        logged(
+            hostile,
+            "command-finished",
+            json!({ "exit_code": hostile, "stop": true, "error": hostile }),
+        ),
+    ])) else {
+        return;
+    };
+    // The harness refuses anything set on an element but its text, its class and
+    // whether it is hidden, so the scenario having run at all says no markup was made.
+    let all = page.to_string();
+    for raw in ['\u{202e}', '\u{1b}', '\u{200b}'] {
+        assert!(!all.contains(raw), "{raw:?}");
+    }
+    let command = &page["commands"][0];
+    assert_eq!(command["title"], format!("obdkit {shown}"));
+    let text = command["text"].as_str().unwrap();
+    assert!(text.matches(shown).count() >= 12, "{text}");
+    // A report keeps its lines.
+    assert!(text.contains(&format!("line one\n{shown}")), "{text}");
+    assert!(page["facts"].as_str().unwrap().contains(shown));
+    assert!(page["stopError"].as_str().unwrap().contains(shown));
+    assert!(page["source"].as_str().unwrap().contains(shown));
+    // The voltage was no number, and is not shown as one.
+    assert!(page["facts"].as_str().unwrap().contains("not read"));
+}
+
+#[test]
+fn a_connection_that_is_refused_is_tried_again_and_a_page_that_was_replaced_is_not() {
+    let Some(page) = page_after(steps(&[
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("stopped", "obd-info"),
+        finished("stopped", 1, true),
+        json!({ "do": "error", "closed": true }),
+    ])) else {
+        return;
+    };
+    assert_eq!(page["state"], "NOT LIVE: no connection to obdkit watch");
+    assert!(page["detail"]
+        .as_str()
+        .unwrap()
+        .contains("The page tries again every few seconds."));
+    // What was shown stays, the stop among it.
+    assert_eq!(page["stopShown"], true);
+    assert_eq!(page["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(page["sources"], 1);
+    // Three seconds on there is a second connection, and with it the page is live.
+    let page = page_after(steps(&[
+        json!({ "do": "open" }),
+        json!({ "do": "error", "closed": true }),
+        json!({ "do": "advance", "by": 3000 }),
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+    ]))
+    .unwrap();
+    assert_eq!(page["sources"], 2);
+    assert_eq!(page["state"], "NO COMMAND YET");
+    // A connection the browser tries again by itself gets no second one.
+    let page = page_after(steps(&[
+        json!({ "do": "open" }),
+        json!({ "do": "error", "closed": false }),
+        json!({ "do": "advance", "by": 10_000 }),
+    ]))
+    .unwrap();
+    assert_eq!(page["sources"], 1);
+    assert_eq!(page["state"], "NOT LIVE: no connection to obdkit watch");
+
+    // Replaced by pages opened later: the stream is closed and not opened again.
+    let page = page_after(steps(&[
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        json!({ "do": "event", "name": "replaced", "data": "{}" }),
+        json!({ "do": "error", "closed": true }),
+        json!({ "do": "advance", "by": 10_000 }),
+    ]))
+    .unwrap();
+    assert_eq!(
+        page["state"],
+        "NOT LIVE: pages opened later took this page's place"
+    );
+    assert!(page["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Load this page again"));
+    assert_eq!((&page["sources"], &page["closed"]), (&json!(1), &json!(1)));
 }

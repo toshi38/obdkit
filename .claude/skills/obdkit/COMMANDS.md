@@ -51,11 +51,12 @@ Options:
 
 The proving read: `obd-data`, and `obd-codes` for stored and pending codes, first
 send `01 00` and say `framing check passed` or `framing check failed` on standard
-error. `framing check failed` is a stop condition.
+error. `framing check failed` is a stop condition, and the `stop:` line follows it.
 
 Exit codes: 0 everything asked for was read or is not supported, 1 something failed
 (standard error says what), 2 the arguments do not make a command and nothing was
-opened.
+opened. When the failure stops the procedure of `docs/first-vehicle.md`, the last line
+of standard error starts `stop:`. A failure without it is a finding.
 
 ## The operator page
 
@@ -71,12 +72,13 @@ standard output and standard error hold, masked the same way.
 
 ## obdkit-adapter
 
-Prints text, one line per call with how it ended. Exit 1 when any call failed. It
-writes no session log, so the operator page does not show it: tell the operator what
+Prints text, one line per call with how it ended. Exit 1 when any call failed or ended
+in a way that stops the procedure (`refused: ...`, `no answer; framing not proven`,
+`framing NOT proven`), with that line on standard error as well. It writes no session
+log, so the operator page does not show it: tell the operator what
 it printed.
 
 ```sh
-cargo run -q --bin obdkit-adapter -- info
 cargo run -q --bin obdkit-adapter -- probe
 cargo run -q --bin obdkit-adapter -- probe --record local/captures/first-vehicle-2.raw.rec
 cargo run -q --bin obdkit-adapter -- run unit --record local/captures/first-vehicle-3-unit.raw.rec
@@ -84,10 +86,10 @@ cargo run -q --bin obdkit-adapter -- run listen --record local/captures/first-ve
 cargo run -q --bin obdkit-adapter -- run raw-session --record local/captures/first-vehicle-5a.raw.rec
 ```
 
-- `info`: identity, supply voltage, selected protocol. Its output holds the adapter's
-  serial number in full: it is not for anything public.
-- `probe`: `01 00` on 500 kbit/s CAN with 11-bit identifiers. Ends in
-  `framing proven` or says why not.
+- `obdkit-adapter info` is left to the operator: it prints the adapter's serial number
+  in full. `obdkit adapter` reads the same three things and masks it.
+- `probe`: `01 00` on 500 kbit/s CAN with 11-bit identifiers. Its line ends in
+  `framing proven`, or says why not and the exit code is 1.
 - `run unit`, `run listen`, `run raw-session`: steps 3, 4 and 5a of
   `docs/first-vehicle.md`, which says what each writes and what proves it worked.
 - `--record FILE`: a raw recording. The name ends in `.raw.rec`, the file must not

@@ -200,10 +200,18 @@ fn enter_and_leave(adapter: &mut Adapter) -> Result<String, Error> {
             session.close()?;
             Ok("the bus was heard, and nothing was sent".to_string())
         }
-        Err(Error::RequestRefused(why)) => Ok(format!("refused: {why}")),
+        Err(Error::RequestRefused(why)) => Ok(format!("{REFUSED}{why}")),
         Err(other) => Err(other),
     }
 }
+
+/// How the outcome of a raw session that was refused starts.
+pub(crate) const REFUSED: &str = "refused: ";
+/// How the outcome of a proving request that nothing answered ends.
+pub(crate) const NOT_PROVEN: &str = "framing not proven";
+/// What the outcome of a proving request holds when it was answered, and by nothing
+/// that proves the framing.
+pub(crate) const ANSWERED_NOT_PROVEN: &str = "framing NOT proven";
 
 /// The scenario that transmits a raw frame runs only if the adapter reads less than
 /// this many volts on the battery pin of its OBD plug. With nothing on the plug the
@@ -269,12 +277,12 @@ fn ask(adapter: &mut Adapter, target: &CanTarget) -> Result<String, Error> {
     let supported_pids = ReadRequest::new(&[0x01, 0x00])?;
     let answers = adapter.can_request(target, &supported_pids)?;
     if answers.is_empty() {
-        return Ok("no answer; framing not proven".to_string());
+        return Ok(format!("no answer; {NOT_PROVEN}"));
     }
     let proof = if adapter.framing_proven_for(&supported_pids) {
-        "framing proven"
+        "framing proven".to_string()
     } else {
-        "framing NOT proven: no answer is a response to service 01 PID 00"
+        format!("{ANSWERED_NOT_PROVEN}: no answer is a response to service 01 PID 00")
     };
     let lines: Vec<String> = answers
         .iter()

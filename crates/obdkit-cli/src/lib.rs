@@ -61,23 +61,38 @@ pub fn run<D: Device>(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    match attempt(args, env, open, stdout, stderr) {
+    let mut stop = false;
+    match attempt(args, env, open, stdout, stderr, &mut stop) {
         Ok(()) => 0,
         Err(failure) => {
             // The message can quote the arguments, a file and the adapter. Nothing more
             // can be done if standard error is gone too.
             let _ = writeln!(stderr, "error: {}", report::escaped_lines(&failure.message));
+            if stop {
+                let _ = writeln!(stderr, "{STOP}");
+            }
             failure.exit_code()
         }
     }
 }
 
+/// The last line of standard error when a command ended in a way that stops the
+/// procedure of `docs/first-vehicle.md` ([`Failure::stops_the_procedure`]). Whoever
+/// reads the output, a person or a program, has one line to look for, whatever a hint
+/// in the error says.
+pub const STOP: &str = "stop: on a vehicle this stops the procedure of \
+    docs/first-vehicle.md. Nothing after it is tried, and the command is not run \
+    again, with these settings or others.";
+
+/// Runs the tool up to its error message. `stop` is set when the command failed in a
+/// way that stops the procedure of `docs/first-vehicle.md`.
 fn attempt<D: Device>(
     args: impl IntoIterator<Item = OsString>,
     env: &Env,
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    stop: &mut bool,
 ) -> Result<(), Failure> {
     let args: Vec<OsString> = args.into_iter().collect();
     let invocation: Invocation = args::parse(args.iter().cloned())?;
@@ -103,8 +118,11 @@ fn attempt<D: Device>(
     );
     let outcome = notes(&privacy, printed, stderr).and(outcome);
     match &outcome {
-        Ok(()) => session.finished(0, None),
-        Err(failure) => session.finished(failure.exit_code(), Some(failure)),
+        Ok(()) => session.finished(0, None, false),
+        Err(failure) => {
+            *stop = failure.stops_the_procedure(session.proving_read_unproven());
+            session.finished(failure.exit_code(), Some(failure), *stop);
+        }
     }
     say_log_problem(&session, stderr);
     outcome

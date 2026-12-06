@@ -62,7 +62,8 @@ done
 
 # play NAME SCENARIO [OPTION...]: runs the scenario. It may end with a failed call only
 # if every failure is the adapter's CAN error, which is what an adapter with no bus
-# answers a request with. Anything else stops the script. What the calls printed is not
+# answers a request with, or a raw session refused because nothing was heard, which is
+# how entering one ends with no bus. Anything else stops the script. What the calls printed is not
 # shown: `info` prints the serial number.
 play() {
     name=$1
@@ -72,7 +73,8 @@ play() {
     status=0
     "$tool" run "$scenario" "$@" >"$out" || status=$?
     unexpected=$(grep -F ': error: ' "$out" | grep -vF "$can_error" || true)
-    if [ -n "$unexpected" ] || { [ "$status" -ne 0 ] && ! grep -qF ': error: ' "$out"; }; then
+    if [ -n "$unexpected" ] ||
+        { [ "$status" -ne 0 ] && ! grep -qF -e ': error: ' -e ': refused: ' "$out"; }; then
         rm -f "$out"
         echo "record-fixtures: $name did not end as an adapter with no bus does" >&2
         if [ -n "$unexpected" ]; then

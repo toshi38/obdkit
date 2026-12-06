@@ -289,7 +289,7 @@ operator page shows it live, and it is the record of a session afterwards.
 
 | `event` | When | Fields |
 | ------- | ---- | ------ |
-| `command-started` | The arguments have parsed | `command`, `arguments` (as given), `identifiers_shown` |
+| `command-started` | The arguments have parsed | `command`, `arguments` (as given, but for the value of `--port`, below), `identifiers_shown` |
 | `adapter` | `adapter` has read the adapter | `device`, `firmware`, `serial`, `voltage`, `adapter_protocol` |
 | `protocol-selected` | The adapter has accepted the protocol | `protocol`, `description`, `announcement` (the two `obdkit:` lines of standard error), `timeout_ms` |
 | `request` | A request has ended | `to`, `answers_from`, `request`, then `answers` (each with `from` and `message`; empty when nothing answered) or `error`, and `framing_proven` |
@@ -304,12 +304,9 @@ Every event also has `v` (the format, 1), `run` (one value per invocation), `seq
 - `framing_proven` is what the driver says after the request: whether an answer has
   shown the framing for a request like this one (`Adapter::framing_proven_for`). The
   proving read is an ordinary `request` event for `01 00`.
-- `stop` is true when the command ended before its reads were made: the port, an
-  adapter restart, a CAN error, a timeout, an unproven framing, another driver error,
-  an answer that could not be used for the whole command, or nobody answering. On a
-  vehicle that stops the procedure of `docs/first-vehicle.md`. It is false for a
-  report with failed reads in it, a file that was refused and output that could not
-  be written.
+- `stop` is true when the command failed in a way that stops the procedure of
+  `docs/first-vehicle.md` on a vehicle ("Errors and exit codes"). Standard error then
+  ends in the `stop:` line, with or without a log.
 - Not in the log: a command line that does not parse (exit code 2) and `--help`,
   which run nothing, and `watch`. A command that is killed writes no
   `command-finished` (#134).
@@ -318,8 +315,13 @@ Every event also has `v` (the format, 1), `run` (one value per invocation), `seq
 **The log holds what standard output and standard error hold under the same
 options, and nothing else of what was read.** Identifiers are masked in it unless
 `--show-identifiers` is given, by the same functions ("Privacy"): the serial number of
-the adapter, the serial number in a `--port` path among the arguments, every answer
-(masked as a message is wherever it is printed), every error. Text is written as it is
+the adapter, every answer (masked as a message is wherever it is printed), every
+error. The value of `--port` among the arguments is masked more than an error on
+standard error masks it: what follows `usbserial-`, and for any other name the whole
+name of the device with its directory kept, because a device name can hold the
+adapter's serial number in other forms (a `by-id` name on Linux) and standard output
+never shows the port of a command that succeeds. A definitions file and the directory
+of the log are written as given, as standard error quotes them. Text is written as it is
 on standard error, with the characters listed under "Values from a definitions file"
 as escapes; the `json` of a report is the report's JSON, and the file as a whole is
 written with those characters as JSON escapes. There is no second, unmasked copy for
@@ -344,11 +346,17 @@ Logging changes nothing else about a command:
 - No log is written where git would track it. A place inside a git work tree that
   git does not ignore is treated like a log that cannot be written: nothing is
   created there, and the note says to keep the log under `local/`. git is asked
-  (`git check-ignore`), and if it cannot be run, no log is written. A place outside
-  any work tree is accepted.
+  (`git rev-parse` and `git check-ignore`, without the `GIT_` variables that name a
+  repository). A place counts as outside a work tree only when git says that there is
+  no repository. If git cannot be run, or fails in any other way (a repository it does
+  not trust or cannot read), no log is written.
 - The default place is `local/sessions` from the current directory, which is ignored
   in a checkout when the tool is run from its root, as the examples here are.
-- The file is made readable by its owner only. Each event is appended with one write
+- The directory is made for its owner only (mode 0700) and so is the file (0600); a
+  file that is there and readable by others is closed to them before it is written
+  to. The file is opened without following a link and without waiting, and what was
+  opened must be a regular file of this user: a link, a named pipe, a directory or
+  somebody else's file in its place is a log that cannot be written. Each event is appended with one write
   to a file opened for appending, so two commands that run at once do not cut each
   other's lines; their events are told apart by `run`.
 
@@ -394,16 +402,31 @@ How it is served:
   cannot read the log through a browser. A request that names another origin
   (`Origin`, `Sec-Fetch-Site`) is refused, and no answer has a header that lets
   another origin read it.
-- `/events` sends the newest log file from its start and then each line added to it,
-  as server-sent events. Each line is parsed and written again before it is sent; a
-  line that is not a JSON object is counted and not passed on.
+- `/events` sends the newest log file and then each line added to it, as server-sent
+  events. Of a file longer than 8 MiB only the end is sent, and the page says how
+  much is left out. Each line is parsed and written again before it is sent; a line
+  that is not a JSON object, and a line longer than 1 MiB (a very long report), is
+  counted, said on the page and not passed on.
+- When the file of a later day appears, the page is told, keeps what it shows, and
+  gets the lines of both files from then on: a command that started the day before
+  still writes to that day's file. A page loaded afterwards gets the newest file
+  only.
+- At most 16 requests are read at once and at most 8 event streams are held. One
+  stream more ends the oldest, which is told so and does not come back by itself, so
+  streams left open by something else on the computer cannot keep the operator's
+  page out. A page whose connection was refused or lost tries again every few
+  seconds.
+- Only the command that started last is shown as running. An earlier one without an
+  end in the log is marked `NO END LOGGED`, and the stop of the command that ended
+  last stays on the page until another command has ended.
 - The page loads nothing from anywhere else and works with no network. Its script
   puts text from the log on the page only as text, never as markup, after writing
   the characters the command line escapes as escapes. Every answer carries a
   Content-Security-Policy that allows scripts and styles from the server itself and
   nothing inline.
-- The responder is written on the standard library's `TcpListener`. The tool gains no
-  dependency for it.
+- The responder is written on the standard library's `TcpListener`. The page adds no
+  dependency. The session log adds `libc`, which the driver's serial port already
+  brings in, for the two flags its file is opened with.
 
 ## Driving the tool with an agent
 
@@ -493,7 +516,7 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 - A failure of the adapter or the bus ends the command with nothing on standard output,
   also when some requests had already been answered, except for `values`, which prints
   what it read with the failure in place (see above). Four have their own wording: the
-  adapter restarted (run the command again), a CAN error (no bus connected or powered,
+  adapter restarted, a CAN error (no bus connected or powered,
   or the wrong protocol), a timeout of the adapter itself (port, baud rate), and a
   framing that the proving read did not prove ("The proving read").
 - Every line of an error is written with the characters listed under "Values from a
@@ -507,6 +530,27 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 - When some reads fail and others do not (one control unit of several, one identifier,
   one value), the whole report is printed, each failure in its place, and the command ends
   with exit code 1 and `error: N of M reads failed`.
+
+**The `stop:` line.** When a command fails in a way that stops the procedure of
+`docs/first-vehicle.md` on a vehicle, the last line of standard error is
+
+```text
+stop: on a vehicle this stops the procedure of docs/first-vehicle.md. Nothing after it is tried, and the command is not run again, with these settings or others.
+```
+
+- It is written for: a port that cannot be opened, an adapter restart, a CAN error, a
+  timeout of the adapter, a framing the proving read did not prove, any other error
+  of the driver (`bad response framing` among them), and any failure of a command
+  whose `01 00` was carried and not answered as service 01 PID 00. For `obd-pids`
+  that request is the proving read, so nobody answering it stops.
+- It is not written for what the procedure calls findings: a control unit that does
+  not support a service or answers with an error, a request nobody answers once the
+  framing is proven or that needs no proof (`obd-info`, permanent trouble codes), a
+  report with failed reads, a definitions file that was refused, arguments that do
+  not parse.
+- The hints in the messages for a restart and a timeout (run it again, check
+  `--port` and `--baud`) are worded for an adapter with no vehicle on it and say that
+  on a vehicle the procedure stops. The line is the same whatever the hint says.
 
 What is not supported is printed as such and is not a failed read:
 
@@ -581,10 +625,11 @@ voltage and the protocol description, with the note about masked identifiers on 
 error, and exits with 0. `obd-pids` and `obd-info` write the two `obdkit:` lines and then
 `error: CAN error on ...`, with nothing on standard output and exit code 1.
 
-The operator page has been looked at in one browser. Its script has no test that runs
-it: the tests hold its text against a list of what it must not use, and hold the
-event stream it reads. What a browser does with the page under other settings has not
-been checked (#130).
+The operator page has been looked at in one browser. Its script is run by the tests
+in node, against a document that holds only text, and not in a browser: what a
+browser does with the page under other settings has not been checked (#130). The
+`stop:` line, the stricter opening of the log file and the day change have only run
+in tests.
 
 Not supported: discovering control units, reading repeatedly, freeze frame
 data, the other sub-functions of UDS service 19, KWP2000 commands outside a definitions
@@ -606,14 +651,23 @@ The session log is tested against the scripted adapter: every kind of event and 
 order, that the report in the log is standard output to the letter, masking with and
 without `--show-identifiers`, escaping of hostile text, that a command says, sends and
 asks the adapter the same with and without the log, a log that cannot be opened, a log
-that fails part way, a place git would track, and two invocations appending at once.
+that fails part way, a place git would track or cannot speak for, a link, a pipe and a
+readable file where the log should be, the masked name of a serial device, which
+failures stop the procedure and which are findings, and two invocations appending at
+once.
 
 The operator page is tested without a browser: which request gets which answer (paths,
 methods, `Host`, other origins, requests that are not well formed, too long or never
 finished), that no address but the loopback address is bound, the event stream from a
 log as it is appended to, hostile text in a log reaching the stream as data on one
-line, and the page's own text: no asset from elsewhere, nothing inline, no function
-that turns text into markup, and the same characters escaped as on the command line.
+line, the limits on requests and streams, the day change, the end of a long log, and
+the page's own text: no asset from elsewhere, nothing inline, no function that turns
+text into markup, and the same characters escaped as on the command line. The page's
+script is run in node (`src/watch/harness.js`) against a document on which anything
+but text, a class and a hidden flag is an error: a command with no end in the log, a
+stop that stays, run names such as `__proto__`, the day change, hostile text, and a
+connection that is refused. Without node those tests say that they were skipped; in
+CI, where `CI` is set, they fail instead.
 
 The tool reaches a vehicle only through `obdkit_diag::Transport`, which takes a driver
 `ReadRequest`, so the driver's list of read-only services already rules out every service

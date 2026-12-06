@@ -1459,7 +1459,7 @@ fn a_port_that_cannot_be_opened_is_an_error_and_nothing_is_announced() {
     assert!(stdout.is_empty());
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
-        "error: no such device\n"
+        format!("error: no such device\n{}\n", crate::STOP)
     );
 }
 

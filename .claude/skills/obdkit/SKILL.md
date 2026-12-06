@@ -23,7 +23,9 @@ the first command.
 2. **Stop means stop.** When a stop condition is met, run nothing more that opens the
    adapter, tell the operator what stopped in the tool's own words, and wait for them.
    A stopped step is never run again, never with another protocol, timeout or baud
-   rate, and after a framing failure never on another vehicle.
+   rate, and after a framing failure never on another vehicle. A hint inside an error
+   (run it again, check an option, replug) never overrides this rule: on a vehicle it
+   is the operator's to act on.
 3. **A refusal is an answer.** Report it. Another command, other identifiers or an
    edited definitions file that would get the same thing past the tool is a way
    around, and is not taken.
@@ -54,36 +56,52 @@ the first command.
 ## The order on a vehicle
 
 A step is run only after the one before ended as described on this vehicle and the
-operator has said to go on. Another vehicle starts at step 0.
+operator has said to go on. Another vehicle starts at step 0. Every `obdkit` command
+of these steps takes `--protocol hs-can-500`: the procedure is for that bus only.
 
-- **Step 0.** Ask the operator to confirm its conditions (stationary, ignition on and
-  engine off, nothing else on the connector, the battery, the protocol from a public
-  source). You cannot check them.
-- **Step 1, the adapter alone.** `obdkit-adapter info`, then `obdkit adapter --json`,
-  which puts the adapter on the operator page. Stop: any error, a voltage under
-  12.0 V or over 15.0 V, a firmware other than the one in `docs/driver.md`, "Status".
+- **Step 0, before plugging in.** Ask the operator to confirm its conditions
+  (stationary, ignition on and engine off, nothing else on the connector, the
+  battery, the protocol from a public source). You cannot check them. Tell them the
+  way to stop at any moment: pull the adapter out of the diagnostic connector. With
+  nothing on the adapter's plug, run `obdkit-adapter probe` once: here, and only
+  here, it ends in a CAN error and exit 1, and that is the expected end.
+- **Step 1, the adapter alone.** `obdkit adapter --json`, first with nothing on the
+  plug (the identity and a `voltage` of 0.0 V), then plugged into the vehicle. Stop: any error,
+  plugged in a voltage under 12.0 V or over 15.0 V, a firmware other than the one in
+  `docs/driver.md`, "Status".
 - **Step 2, the proving request.** `obdkit-adapter probe` with `--record`. Go on only
-  when it prints `framing proven`. Stop: anything else. For
-  `no answer; framing not proven` and `framing NOT proven` the driver has to change
-  first: the operator reports it, and the adapter stays off every vehicle.
+  when the line for the request ends in `framing proven` and the exit code is 0.
+  Stop: anything else. After `no answer; framing not proven` or `framing NOT proven`
+  the driver has to change first: the operator reports it, and the adapter stays off
+  every vehicle.
 - **Step 3, ordinary reads.** `obd-pids`, `obd-info`, `obd-codes`, `obd-data`, then
-  `obdkit-adapter run unit`, in that order. Stop: "Reading a result" below.
-- **Steps 4 and 5a.** `obdkit-adapter run listen` and `run raw-session`, each only
-  when the operator asks for it. Stop: any error.
+  `obdkit-adapter run unit`, whose request must end in `framing proven`, in that
+  order. Stop: "Reading a result" below.
+- **Step 4, listening.** Only when the operator asks. `obdkit-adapter run listen` must
+  print `ended by the frame limit` or `by the time limit` and then `framing proven`.
+  Stop: anything else.
+- **Step 5a, a raw session that sends nothing.** Only when the operator asks.
+  `obdkit-adapter run raw-session` must print
+  `the bus was heard, and nothing was sent` and then `framing proven`. Stop: anything
+  else, `refused` among it.
 
 With nothing on the adapter's plug, every request ends in a CAN error. That is
 expected, and rule 2 still holds: report it once.
 
 ## Reading a result
 
+- **A last line on standard error that starts `stop:`** is a stop condition, whatever
+  the exit code and whatever the error suggests. The tool writes it for the port, an
+  adapter restart, a CAN error, a timeout, an unproven framing, any other driver
+  error, and a `01 00` that was not answered as service 01.
 - **Exit 0:** the report on standard output is complete.
-- **Exit 1 with a report on standard output:** some reads failed, each with its
-  `error` in its place. These are findings. A `stopped` field is a stop condition.
-- **Exit 1 with nothing on standard output:** the command ended before its reads.
-  **Stop condition.** Standard error says why.
+- **Exit 1 without that line:** findings, each `error` in its place or the one error
+  on standard error (a control unit that does not support a service, a kind of
+  trouble code nobody answers, a value that does not decode). Tell the operator and
+  go on only when they say so.
 - **Exit 2:** the arguments were wrong and nothing was opened. Correct them from
   COMMANDS.md.
-- **`obdkit-adapter`, exit 1:** a call failed. Stop condition.
+- **`obdkit-adapter`:** exit 1, or the step's line missing, is a stop condition.
 - **`note: no session log` on standard error:** tell the operator that the page does
   not show this command.
 

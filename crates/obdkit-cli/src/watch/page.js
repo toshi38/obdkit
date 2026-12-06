@@ -20,12 +20,18 @@
       directory: "",
       voltageMin: null,
       voltageMax: null,
-      runs: {},
+      // Keyed by the `run` of the log, which is any text at all: a Map has no key
+      // that means something else.
+      runs: new Map(),
       order: [],
+      lastFinished: null,
       adapter: null,
       proven: null,
       step3: {},
-      unreadable: 0
+      unreadable: 0,
+      tooLong: 0,
+      skipped: 0,
+      newDay: null
     };
   }
 
@@ -78,8 +84,8 @@
   }
 
   function run(event) {
-    var id = visible(event.run);
-    var known = model.runs[id];
+    var id = event.run;
+    var known = model.runs.get(id);
     if (known) {
       return known;
     }
@@ -109,12 +115,21 @@
       proven: null,
       lastEvent: Date.now()
     };
-    model.runs[id] = known;
+    // Only the command that started last can be running. One before it that has no
+    // end in the log was killed, or its end is still to come.
+    model.order.forEach(function (other) {
+      var before = model.runs.get(other);
+      if (!before.finished) {
+        before.badge.className = "badge failed";
+        before.badge.textContent = "NO END LOGGED";
+      }
+    });
+    model.runs.set(id, known);
     model.order.push(id);
     if (model.order.length > MAX_RUNS) {
-      var oldest = model.runs[model.order.shift()];
+      var oldest = model.runs.get(model.order.shift());
       commands.removeChild(oldest.article);
-      delete model.runs[oldest.id];
+      model.runs.delete(oldest.id);
     }
     return known;
   }
@@ -136,7 +151,8 @@
   }
 
   function take(event) {
-    if (event === null || typeof event !== "object" || Array.isArray(event)) {
+    if (event === null || typeof event !== "object" || Array.isArray(event) ||
+        typeof event.run !== "string") {
       model.unreadable += 1;
       return;
     }
@@ -200,6 +216,7 @@
           stop: event.stop === true,
           time: event.time
         };
+        model.lastFinished = target;
         if (code === 0) {
           target.badge.className = "badge ok";
           target.badge.textContent = "ENDED, EXIT 0";
@@ -251,26 +268,29 @@
   }
 
   function latest() {
-    return model.order.length ? model.runs[model.order[model.order.length - 1]] : null;
+    return model.order.length ? model.runs.get(model.order[model.order.length - 1]) : null;
   }
 
   function summary(live) {
     var state = byId("state");
     var detail = byId("state-detail");
     var stop = byId("stop");
-    var current = latest();
-    var running = null;
-    model.order.forEach(function (id) {
-      if (!model.runs[id].finished) {
-        running = model.runs[id];
-      }
-    });
-    stop.hidden = true;
+    // The command that started last, which alone can be running, and the one that
+    // ended last, whose end is what stands until another command ends.
+    var started = latest();
+    var running = started && !started.finished ? started : null;
+    var ended = model.lastFinished;
     var title = "obdkit watch";
-    if (!live) {
+    if (replaced) {
+      state.className = "state lost";
+      state.textContent = "NOT LIVE: pages opened later took this page's place";
+      detail.textContent = "What is below is as it was then. Load this page again to watch here.";
+      title = "NOT LIVE - " + title;
+    } else if (!live) {
       state.className = "state lost";
       state.textContent = "NOT LIVE: no connection to obdkit watch";
-      detail.textContent = "What is below is as it was when the connection ended. Start `obdkit watch` again; the page reconnects by itself.";
+      detail.textContent = "What is below is as it was when the connection ended. " +
+        "Start `obdkit watch` again if it is not running. The page tries again every few seconds.";
       title = "NOT LIVE - " + title;
     } else if (running) {
       var quiet = seconds(running.lastEvent);
@@ -280,26 +300,31 @@
         ? "No event for " + quiet + " s. A command that was killed writes no end to the log."
         : "";
       title = "RUNNING - " + title;
-    } else if (!current) {
+    } else if (!ended) {
       state.className = "state idle";
       state.textContent = "NO COMMAND YET";
       detail.textContent = model.file === null
         ? "There is no session log yet. It appears with the first obdkit command that keeps one."
         : "";
-    } else if (current.finished.code === 0) {
+    } else if (ended.finished.code === 0) {
       state.className = "state ok";
       state.textContent = "IDLE: the latest command ended without error";
-      detail.textContent = current.line + ", ended " + clock(current.finished.time);
+      detail.textContent = ended.line + ", ended " + clock(ended.finished.time);
     } else {
       state.className = "state failed";
-      state.textContent = (current.finished.stop ? "STOPPED" : "FAILED") + ": the latest command ended with exit code " + visible(current.finished.code);
-      detail.textContent = current.line + ", ended " + clock(current.finished.time);
-      title = (current.finished.stop ? "STOPPED" : "FAILED") + " - " + title;
-      if (current.finished.stop) {
-        stop.hidden = false;
-        byId("stop-error").textContent = "error: " + current.finished.error;
+      state.textContent = (ended.finished.stop ? "STOPPED" : "FAILED") + ": the latest command ended with exit code " + visible(ended.finished.code);
+      detail.textContent = ended.line + ", ended " + clock(ended.finished.time);
+      title = (ended.finished.stop ? "STOPPED" : "FAILED") + " - " + title;
+    }
+    // A stop stands whatever else is shown, until a later command has ended.
+    stop.hidden = !(ended && ended.finished.stop);
+    if (!stop.hidden) {
+      byId("stop-error").textContent = ended.line + "\nerror: " + ended.finished.error;
+      if (title.indexOf("STOPPED") !== 0) {
+        title = "STOPPED - " + title;
       }
     }
+    var current = started;
     document.title = title;
     byId("no-commands").hidden = model.order.length > 0;
 
@@ -342,12 +367,19 @@
     steps.appendChild(element("li", "", "Steps 4 and 5, listening and the raw read: run with `obdkit-adapter`, which writes no log."));
 
     byId("source").textContent = (model.file === null
-      ? "No session log yet in " + model.directory
-      : "Session log: " + model.file + " in " + model.directory) +
-      ". Lines of it that could not be read and are not shown: " + model.unreadable + ".";
+      ? "No session log yet in " + model.directory + "."
+      : "Session log: " + model.file + " in " + model.directory + ".") +
+      (model.newDay ? " The log of a new day (UTC) started at " + clock(model.newDay) +
+        ". The commands of the day before stay here until the page is loaded again." : "") +
+      (model.skipped ? " The log is long: its first " + model.skipped +
+        " bytes are not shown." : "") +
+      " Lines that could not be read and are not shown: " + model.unreadable + "." +
+      (model.tooLong ? " Lines too long to show, a report among them perhaps: " +
+        model.tooLong + "." : "");
   }
 
   var live = false;
+  var replaced = false;
 
   function reset(data) {
     model = fresh();
@@ -357,6 +389,7 @@
     model.directory = visible(hello.directory);
     model.voltageMin = typeof hello.voltage_min === "number" ? hello.voltage_min : null;
     model.voltageMax = typeof hello.voltage_max === "number" ? hello.voltage_max : null;
+    model.skipped = typeof hello.skipped_bytes === "number" ? hello.skipped_bytes : 0;
   }
 
   function parsed(text) {
@@ -386,28 +419,54 @@
     }
   }
 
-  var source = new EventSource("/events");
-  source.onopen = function () {
-    live = true;
-    refresh();
-  };
-  source.onerror = function () {
-    live = false;
-    refresh();
-  };
-  source.addEventListener("reset", function (message) {
-    live = true;
-    reset(parsed(message.data));
-    refresh();
-  });
-  source.addEventListener("unreadable", function () {
-    model.unreadable += 1;
-    refresh();
-  });
-  source.onmessage = function (message) {
-    live = true;
-    take(parsed(message.data));
-    refresh();
-  };
+  function connect() {
+    var source = new EventSource("/events");
+    source.onopen = function () {
+      live = true;
+      refresh();
+    };
+    source.onerror = function () {
+      live = false;
+      refresh();
+      // A connection that was refused is not tried again by the browser.
+      if (source.readyState === 2 && !replaced) {
+        setTimeout(connect, 3000);
+      }
+    };
+    source.addEventListener("reset", function (message) {
+      live = true;
+      reset(parsed(message.data));
+      refresh();
+    });
+    source.addEventListener("newday", function (message) {
+      var day = parsed(message.data);
+      if (day !== null && typeof day === "object" && typeof day.file === "string") {
+        model.file = visible(day.file);
+        model.newDay = new Date().toISOString();
+      }
+      refresh();
+    });
+    source.addEventListener("unreadable", function (message) {
+      var why = parsed(message.data);
+      if (why !== null && typeof why === "object" && why.too_long === true) {
+        model.tooLong += 1;
+      } else {
+        model.unreadable += 1;
+      }
+      refresh();
+    });
+    source.addEventListener("replaced", function () {
+      replaced = true;
+      live = false;
+      source.close();
+      refresh();
+    });
+    source.onmessage = function (message) {
+      live = true;
+      take(parsed(message.data));
+      refresh();
+    };
+  }
+  connect();
   setInterval(refresh, 1000);
 })();

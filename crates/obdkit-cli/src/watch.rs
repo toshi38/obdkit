@@ -8,7 +8,7 @@
 //! | ---- | ---- |
 //! | `/` | The page |
 //! | `/watch.css`, `/watch.js` | Its style and its script, both part of this program |
-//! | `/events` | The newest log file from its start, and then every line added to it, as server-sent events |
+//! | `/events` | The newest log file (its last 8 MiB, if it is longer), and then every line added to it, as server-sent events |
 //!
 //! The responder is small and strict on purpose. It answers `GET` and nothing else,
 //! reads a request of at most [`MAX_HEAD`] bytes with no body, never makes a file
@@ -21,11 +21,12 @@ use crate::failure::{Failure, Kind};
 use crate::report;
 use crate::session::{Place, SUFFIX};
 use serde_json::{json, Value as Json};
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("watch/page.html");
@@ -43,8 +44,12 @@ pub const MAX_HEAD: usize = 8 * 1024;
 const REQUEST_TIME: Duration = Duration::from_secs(5);
 /// How long a write may take before the reader is given up.
 const WRITE_TIME: Duration = Duration::from_secs(5);
-/// How many connections are served at once. A page holds one for its events.
+/// How many requests are read and answered at once, event streams aside.
 const MAX_CONNECTIONS: usize = 16;
+/// How many event streams are held at once. A page holds one. One more makes the
+/// oldest end, so that streams left open by something else on this computer cannot
+/// keep the operator's page out.
+const MAX_STREAMS: usize = 8;
 /// How often the log is looked at for more.
 const POLL: Duration = Duration::from_millis(200);
 /// How long the event stream stays quiet before a comment line is sent, which shows a
@@ -54,6 +59,9 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 const MAX_LINE: usize = 1024 * 1024;
 /// How much of a log is read in one look, in bytes.
 const MAX_READ: u64 = 16 * 1024 * 1024;
+/// How much of a log that is already there is sent to a reader that connects, in
+/// bytes: its end. What comes before is left out, and the reader is told how much.
+const MAX_BACKLOG: u64 = 8 * 1024 * 1024;
 
 /// What every answer says about how it may be used: scripts and styles only from this
 /// server, connections only to it, no frames, no forms, nothing from anywhere else.
@@ -133,6 +141,7 @@ impl Server {
             port: self.port,
             stop,
             connections: AtomicUsize::new(0),
+            streams: Mutex::new(VecDeque::new()),
         });
         // Accepting must not block, so that `stop` is seen.
         if self.listener.set_nonblocking(true).is_err() {
@@ -165,7 +174,10 @@ struct Shared {
     directory: PathBuf,
     port: u16,
     stop: Arc<AtomicBool>,
+    /// The connections whose request is being read or answered.
     connections: AtomicUsize,
+    /// The event streams, oldest first, each with the flag that ends it.
+    streams: Mutex<VecDeque<Arc<AtomicBool>>>,
 }
 
 /// Sets what every connection has: blocking reads and writes that give up in time.
@@ -184,7 +196,30 @@ fn connection(stream: &TcpStream, shared: &Shared) -> std::io::Result<()> {
         Err(Unread::Gone) => return Ok(()),
     };
     if let Response::Events = response {
-        return events(stream, shared);
+        // A stream is counted among the streams, not among the requests.
+        shared.connections.fetch_sub(1, Ordering::SeqCst);
+        let flag = Arc::new(AtomicBool::new(false));
+        let replaced = {
+            let mut streams = shared
+                .streams
+                .lock()
+                .unwrap_or_else(|held| held.into_inner());
+            streams.push_back(Arc::clone(&flag));
+            (streams.len() > MAX_STREAMS)
+                .then(|| streams.pop_front())
+                .flatten()
+        };
+        if let Some(oldest) = replaced {
+            oldest.store(true, Ordering::Relaxed);
+        }
+        let ended = events(stream, shared, &flag);
+        shared
+            .streams
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .retain(|other| !Arc::ptr_eq(other, &flag));
+        shared.connections.fetch_add(1, Ordering::SeqCst);
+        return ended;
     }
     response.write(stream)?;
     finish(stream)
@@ -405,9 +440,10 @@ fn is_this_server(host: &str, port: u16) -> bool {
         .any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
 }
 
-/// Sends the newest log file from its start and then what is added to it, until the
-/// reader goes away or the server stops.
-fn events(mut stream: &TcpStream, shared: &Shared) -> std::io::Result<()> {
+/// Sends the newest log file (its end, if it is long) and then what is added to it,
+/// until the reader goes away, the server stops, or `replaced` is set because newer
+/// streams took this one's place.
+fn events(mut stream: &TcpStream, shared: &Shared, replaced: &AtomicBool) -> std::io::Result<()> {
     Response::Events.write(stream)?;
     // Waiting for the reader to say something is the pause between two looks at the
     // log. A reader has nothing more to say: if it does, or has gone, this ends.
@@ -415,25 +451,38 @@ fn events(mut stream: &TcpStream, shared: &Shared) -> std::io::Result<()> {
     let mut tail = Tail::new(&shared.directory);
     let mut quiet = Instant::now();
     while !shared.stop.load(Ordering::Relaxed) {
+        if replaced.load(Ordering::Relaxed) {
+            // Said, so that the page does not come straight back and take the place
+            // of another.
+            return stream.write_all(b"event: replaced\ndata: {}\n\n");
+        }
         let mut out = String::new();
         for item in tail.poll() {
-            match item {
-                Item::Reset(file) => {
-                    let hello = json!({
+            let (event, data) = match item {
+                Item::Reset { file, skipped } => (
+                    "reset",
+                    json!({
                         "file": file,
+                        "skipped_bytes": skipped,
                         "directory": shared.directory.display().to_string(),
                         "voltage_min": VOLTAGE_MIN,
                         "voltage_max": VOLTAGE_MAX,
-                    });
-                    out.push_str("event: reset\ndata: ");
-                    out.push_str(&report::json_line(&hello).unwrap_or_else(|_| "{}".into()));
-                }
+                    }),
+                ),
+                Item::NewDay(file) => ("newday", json!({ "file": file })),
                 Item::Line(line) => {
                     out.push_str("data: ");
                     out.push_str(&line);
+                    out.push_str("\n\n");
+                    continue;
                 }
-                Item::Unreadable => out.push_str("event: unreadable\ndata: {}"),
-            }
+                Item::Unreadable => ("unreadable", json!({})),
+                Item::TooLong => ("unreadable", json!({ "too_long": true })),
+            };
+            out.push_str("event: ");
+            out.push_str(event);
+            out.push_str("\ndata: ");
+            out.push_str(&report::json_line(&data).unwrap_or_else(|_| "{}".into()));
             out.push_str("\n\n");
         }
         if out.is_empty() && quiet.elapsed() >= KEEPALIVE {
@@ -458,78 +507,64 @@ fn events(mut stream: &TcpStream, shared: &Shared) -> std::io::Result<()> {
 /// What following the log gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
-    /// What follows is the file of this name from its start, or there is no file.
-    /// Everything before it is to be forgotten.
-    Reset(Option<String>),
+    /// What follows is the file of this name, or there is no file. Everything before
+    /// it is to be forgotten. `skipped` bytes at the start of the file are left out,
+    /// because it is longer than [`MAX_BACKLOG`].
+    Reset { file: Option<String>, skipped: u64 },
+    /// A file of a later day has appeared, and what follows is read from it and from
+    /// the file before it, which a command that started the day before still writes
+    /// to. Nothing is to be forgotten.
+    NewDay(String),
     /// One event, as JSON on one line.
     Line(String),
     /// A line that is not an event of the log. Nothing of it is passed on.
     Unreadable,
+    /// A line longer than [`MAX_LINE`]. Nothing of it is passed on.
+    TooLong,
 }
 
-/// Follows the newest log file of a directory.
-struct Tail {
-    directory: PathBuf,
-    started: bool,
-    file: Option<String>,
+/// One log file as far as it has been read.
+struct Follow {
+    name: String,
     offset: u64,
     /// The bytes after the last line break.
     partial: Vec<u8>,
-    /// The line being read is longer than [`MAX_LINE`], and is dropped up to its end.
+    /// What is being read is dropped up to the next line break: the rest of a line
+    /// longer than [`MAX_LINE`], or of the line a long file was entered in.
     dropping: bool,
 }
 
-impl Tail {
-    fn new(directory: &Path) -> Tail {
-        Tail {
-            directory: directory.to_owned(),
-            started: false,
-            file: None,
+impl Follow {
+    fn from_start(name: String) -> Follow {
+        Follow {
+            name,
             offset: 0,
             partial: Vec::new(),
             dropping: false,
         }
     }
 
-    fn restart(&mut self, file: Option<String>) -> Item {
-        self.started = true;
-        self.file = file.clone();
-        self.offset = 0;
-        self.partial.clear();
-        self.dropping = false;
-        Item::Reset(file)
-    }
-
-    /// What has come since the last call.
-    fn poll(&mut self) -> Vec<Item> {
-        let mut items = Vec::new();
-        let newest = newest(&self.directory);
-        if !self.started || newest != self.file {
-            items.push(self.restart(newest));
-        }
-        let Some(name) = self.file.clone() else {
-            return items;
-        };
-        let path = self.directory.join(&name);
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            return items;
+    /// Reads what has been added to the file in `directory`. `false` when the file is
+    /// shorter than what was read of it, so it is another file by now.
+    fn read(&mut self, directory: &Path, items: &mut Vec<Item>) -> bool {
+        let Ok(mut file) = std::fs::File::open(directory.join(&self.name)) else {
+            return true;
         };
         let Ok(metadata) = file.metadata() else {
-            return items;
+            return true;
         };
         if !metadata.is_file() {
-            return items;
+            return true;
         }
         if metadata.len() < self.offset {
-            // The file is shorter than what was read of it: it is another file now.
-            items.push(self.restart(Some(name)));
+            return false;
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return items;
+            return true;
         }
         let mut bytes = Vec::new();
         if file.take(MAX_READ).read_to_end(&mut bytes).is_err() {
-            return items;
+            return true;
         }
         self.offset += bytes.len() as u64;
         for byte in bytes {
@@ -541,7 +576,7 @@ impl Tail {
                 if self.partial.len() > MAX_LINE {
                     self.partial.clear();
                     self.dropping = true;
-                    items.push(Item::Unreadable);
+                    items.push(Item::TooLong);
                 }
                 continue;
             }
@@ -554,6 +589,80 @@ impl Tail {
                 Some(line) => Item::Line(line),
                 None => Item::Unreadable,
             });
+        }
+        true
+    }
+}
+
+/// Follows the newest log file of a directory, and the one before it once a newer one
+/// has appeared while following.
+struct Tail {
+    directory: PathBuf,
+    started: bool,
+    current: Option<Follow>,
+    previous: Option<Follow>,
+}
+
+impl Tail {
+    fn new(directory: &Path) -> Tail {
+        Tail {
+            directory: directory.to_owned(),
+            started: false,
+            current: None,
+            previous: None,
+        }
+    }
+
+    /// Starts again with `file` and nothing else. With `whole`, from its start;
+    /// otherwise from where its last [`MAX_BACKLOG`] bytes begin.
+    fn restart(&mut self, file: Option<String>, whole: bool) -> Item {
+        self.started = true;
+        self.previous = None;
+        self.current = file.clone().map(Follow::from_start);
+        let mut skipped = 0;
+        if let (Some(follow), false) = (&mut self.current, whole) {
+            let length = std::fs::metadata(self.directory.join(&follow.name))
+                .map_or(0, |metadata| metadata.len());
+            if length > MAX_BACKLOG {
+                skipped = length - MAX_BACKLOG;
+                follow.offset = skipped;
+                // The line that is entered part way is not one.
+                follow.dropping = true;
+            }
+        }
+        Item::Reset { file, skipped }
+    }
+
+    /// What has come since the last call.
+    fn poll(&mut self) -> Vec<Item> {
+        let mut items = Vec::new();
+        let newest = newest(&self.directory);
+        let following = self.current.as_ref().map(|follow| follow.name.clone());
+        if !self.started {
+            items.push(self.restart(newest, false));
+        } else if newest != following {
+            match (self.current.take(), newest) {
+                (Some(before), Some(newest)) if newest > before.name => {
+                    self.previous = Some(before);
+                    self.current = Some(Follow::from_start(newest.clone()));
+                    items.push(Item::NewDay(newest));
+                }
+                (_, newest) => items.push(self.restart(newest, true)),
+            }
+        }
+        if let Some(previous) = &mut self.previous {
+            if !previous.read(&self.directory, &mut items) {
+                self.previous = None;
+            }
+        }
+        if let Some(current) = &mut self.current {
+            if !current.read(&self.directory, &mut items) {
+                let name = current.name.clone();
+                items.push(self.restart(Some(name), true));
+                if let Some(current) = &mut self.current {
+                    current.read(&self.directory, &mut items);
+                }
+            }
         }
         items
     }

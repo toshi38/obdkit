@@ -86,6 +86,11 @@
     hold, masked by a `Privacy` of its own, and nothing unmasked. It asks the adapter
     nothing, never fails a command, and is not written where git would track it. Keep
     all four.
+  - A command that fails in a way that stops the procedure of `docs/first-vehicle.md`
+    ends standard error with the `stop:` line and has `stop` in the log
+    (`Failure::stops_the_procedure`). Keep that rule, the procedure's step 3 and the
+    skill in step, and keep hints in error messages from saying what the procedure
+    forbids on a vehicle.
   - `obdkit watch` (`src/watch.rs`) serves the operator page on 127.0.0.1 only, reads
     the session log and nothing else, and never opens the adapter. Its responder
     answers `GET` on four fixed paths under a loopback `Host`, and the page's script

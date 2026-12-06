@@ -18,14 +18,14 @@
 //!   for the rest of the command, and the reason is kept for standard error, once.
 
 use crate::commands::responders;
-use crate::device::{describe_protocol, hex, protocol_name, Device};
+use crate::device::{describe_protocol, hex, protocol_name, Device, PROVING_REQUEST};
 use crate::failure::{Failure, Kind};
 use crate::privacy::Privacy;
 use crate::report::{self, escaped, escaped_lines, Body, Report};
 use obdkit_diag::Transport;
 use obdkit_stn::{CanTarget, IdBits, Identity, Message, Protocol, ReadRequest};
 use serde_json::{json, Map, Value as Json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,6 +110,9 @@ pub struct Session {
     writer: RefCell<Option<Writer>>,
     /// Why the log is not written, until it has been said.
     problem: RefCell<Option<String>>,
+    /// A request `01 00` was carried and its answer did not prove the framing. Kept
+    /// whether or not a log is written.
+    proving_read_unproven: Cell<bool>,
 }
 
 struct Writer {
@@ -129,6 +132,7 @@ impl Session {
             privacy: Privacy::new(false),
             writer: RefCell::new(None),
             problem: RefCell::new(None),
+            proving_read_unproven: Cell::new(false),
         }
     }
 
@@ -155,12 +159,20 @@ impl Session {
             privacy: Privacy::new(show_identifiers),
             writer: RefCell::new(Some(Writer::new(sink, SystemTime::now()))),
             problem: RefCell::new(None),
+            proving_read_unproven: Cell::new(false),
         }
     }
 
     /// Why the log is not written, the first time this is asked after it stopped.
     pub fn take_problem(&self) -> Option<String> {
         self.problem.borrow_mut().take()
+    }
+
+    /// Whether a request `01 00` of this command ended without an error and without
+    /// proving the framing: nothing answered it, or what answered was not a response
+    /// to service 01 PID 00.
+    pub fn proving_read_unproven(&self) -> bool {
+        self.proving_read_unproven.get()
     }
 
     /// `device` with every request it carries, and how it ended, put in the log.
@@ -172,11 +184,23 @@ impl Session {
     }
 
     /// The command has parsed and is about to run. `arguments` are the arguments as
-    /// given; a serial number in a device path is masked like everywhere else.
+    /// given, but for the value of `--port`: the name of a serial device can hold the
+    /// adapter's serial number in more forms than `usbserial-` (a `by-id` name on
+    /// Linux), and standard output never shows it, so unless identifiers are shown the
+    /// name of the device is masked whole and its directory is kept.
     pub fn command_started(&self, command: &str, arguments: &[OsString]) {
+        let mut after_port = false;
         let arguments: Vec<String> = arguments
             .iter()
-            .map(|argument| escaped(&self.privacy.port(&argument.to_string_lossy())))
+            .map(|argument| {
+                let argument = argument.to_string_lossy();
+                let shown = if std::mem::replace(&mut after_port, argument == "--port") {
+                    self.device_path(&argument)
+                } else {
+                    self.privacy.port(&argument)
+                };
+                escaped(&shown)
+            })
             .collect();
         self.emit(
             "command-started",
@@ -186,6 +210,22 @@ impl Session {
                 "identifiers_shown": self.privacy.shows_identifiers(),
             }),
         );
+    }
+
+    /// The path of a serial device as the log holds it: the part after `usbserial-`
+    /// masked where there is one, and otherwise the whole name of the device.
+    fn device_path(&self, path: &str) -> String {
+        let masked = self.privacy.port(path);
+        if masked != path || self.privacy.shows_identifiers() {
+            return masked;
+        }
+        match path.rfind('/') {
+            Some(at) => {
+                let (directory, name) = path.split_at(at + 1);
+                format!("{directory}{}", self.privacy.serial(name))
+            }
+            None => self.privacy.serial(path),
+        }
     }
 
     /// The adapter was told to use `protocol`, and accepted it. `announcement` is what
@@ -258,18 +298,16 @@ impl Session {
         );
     }
 
-    /// The command ended with `code`, and with `failure` if it did not succeed.
-    pub fn finished(&self, code: u8, failure: Option<&Failure>) {
+    /// The command ended with `code`, and with `failure` if it did not succeed. `stop`
+    /// is [`Failure::stops_the_procedure`].
+    pub fn finished(&self, code: u8, failure: Option<&Failure>, stop: bool) {
         let mut fields = Map::new();
         fields.insert("exit_code".into(), json!(code));
         if let Some(failure) = failure {
             fields.insert("error".into(), json!(escaped_lines(&failure.message)));
             fields.insert("kind".into(), json!(kind_name(failure.kind)));
         }
-        fields.insert(
-            "stop".into(),
-            json!(failure.is_some_and(|failure| stops(failure.kind))),
-        );
+        fields.insert("stop".into(), json!(stop));
         self.emit("command-finished", Json::Object(fields));
     }
 
@@ -280,6 +318,9 @@ impl Session {
         result: &obdkit_stn::error::Result<Vec<Message>>,
         proven: bool,
     ) {
+        if request.bytes() == PROVING_REQUEST && result.is_ok() && !proven {
+            self.proving_read_unproven.set(true);
+        }
         if self.writer.borrow().is_none() {
             return;
         }
@@ -448,44 +489,89 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// Whether a failure of this kind ended the command before its reads were made: the
-/// adapter, the bus, the framing, or nothing answering. On a vehicle that stops the
-/// procedure of `docs/first-vehicle.md`. A report with some failed reads in it, a file
-/// that was refused and output that could not be written do not.
-fn stops(kind: Kind) -> bool {
-    match kind {
-        Kind::Port
-        | Kind::AdapterRestart
-        | Kind::CanError
-        | Kind::Timeout
-        | Kind::FramingUnproven
-        | Kind::Driver
-        | Kind::Answer
-        | Kind::NoAnswer => true,
-        Kind::Usage | Kind::Input | Kind::Partial | Kind::Output => false,
-    }
-}
-
 /// Opens the log file of `date` in `directory` for appending, making the directory if
-/// it is not there. Refuses a place inside a git work tree that git does not ignore.
+/// it is not there. Refuses a place inside a git work tree that git does not ignore,
+/// and a file that is not a regular file of this user.
 fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
     let directory = std::path::absolute(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
-    let file = directory.join(format!("{date}{SUFFIX}"));
-    ignored_by_git(&file)?;
-    std::fs::create_dir_all(&directory)
+    let path = directory.join(format!("{date}{SUFFIX}"));
+    ignored_by_git(&path)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // The log can hold identifiers in full, with --show-identifiers.
+        builder.mode(0o700);
+    }
+    builder
+        .create(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
+    let refused = |why: String| format!("{}: {why}", path.display());
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // The log can hold identifiers in full, with --show-identifiers.
-        options.mode(0o600);
+        // A link is not followed to wherever it leads, and a pipe with no reader is
+        // an error here, where it would otherwise hold the command up for ever.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    options
-        .open(&file)
-        .map_err(|error| format!("{}: {error}", file.display()))
+    let file = options
+        .open(&path)
+        .map_err(|error| refused(error.to_string()))?;
+    // Asked of what was opened, not of the name, which may be something else by now.
+    let metadata = file
+        .metadata()
+        .map_err(|error| refused(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(refused("not a regular file".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Only the owner of a file may change its mode, so this also refuses a file
+        // that belongs to somebody else, and it closes a file that was left readable
+        // by others.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                refused(format!(
+                    "its mode cannot be set, so it is not a file of this user: {error}"
+                ))
+            })?;
+    }
+    Ok(file)
+}
+
+/// What git said when asked whether a directory is inside a work tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkTree {
+    Inside,
+    Outside,
+    /// git failed in a way that does not say: a repository it does not trust or cannot
+    /// read, for example.
+    Unknown,
+}
+
+/// Reads the answer of `git rev-parse --is-inside-work-tree`. Only git saying that
+/// there is no repository counts as outside one. Every other failure says nothing.
+fn work_tree(succeeded: bool, stdout: &str, stderr: &str) -> WorkTree {
+    match (succeeded, stdout.trim()) {
+        (true, "true") => WorkTree::Inside,
+        // Inside the `.git` directory of a repository: nothing there is tracked.
+        (true, "false") => WorkTree::Outside,
+        (false, _)
+            if stderr
+                .trim_start()
+                .starts_with("fatal: not a git repository") =>
+        {
+            WorkTree::Outside
+        }
+        _ => WorkTree::Unknown,
+    }
 }
 
 /// Refuses `file`, which need not exist, if it is inside a git work tree and git does
@@ -502,7 +588,22 @@ fn ignored_by_git(file: &Path) -> Result<(), String> {
     }
     let directory = existing.unwrap_or(Path::new("/"));
     let git = |args: &[&std::ffi::OsStr]| {
-        Command::new("git")
+        let mut command = Command::new("git");
+        // The repository is found from the directory, not from what the environment
+        // names, and git's words are read in the language they are compared in.
+        for variable in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_NAMESPACE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        ] {
+            command.env_remove(variable);
+        }
+        command
+            .env("LC_ALL", "C")
             .arg("-C")
             .arg(directory)
             .args(args)
@@ -514,9 +615,22 @@ fn ignored_by_git(file: &Path) -> Result<(), String> {
                 )
             })
     };
+    let cannot_say = |stderr: &[u8]| {
+        format!(
+            "git could not say whether {} is ignored: {}",
+            file.display(),
+            String::from_utf8_lossy(stderr).trim()
+        )
+    };
     let inside = git(&["rev-parse".as_ref(), "--is-inside-work-tree".as_ref()])?;
-    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return Ok(());
+    match work_tree(
+        inside.status.success(),
+        &String::from_utf8_lossy(&inside.stdout),
+        &String::from_utf8_lossy(&inside.stderr),
+    ) {
+        WorkTree::Outside => return Ok(()),
+        WorkTree::Unknown => return Err(cannot_say(&inside.stderr)),
+        WorkTree::Inside => {}
     }
     let ignored = git(&[
         "check-ignore".as_ref(),
@@ -531,11 +645,7 @@ fn ignored_by_git(file: &Path) -> Result<(), String> {
              under local/",
             file.display()
         )),
-        _ => Err(format!(
-            "git could not say whether {} is ignored: {}",
-            file.display(),
-            String::from_utf8_lossy(&ignored.stderr).trim()
-        )),
+        _ => Err(cannot_say(&ignored.stderr)),
     }
 }
 
@@ -637,23 +747,51 @@ mod tests {
 
     #[test]
     fn every_kind_of_failure_has_a_name_and_only_some_stop() {
+        // The name, whether it stops by itself, and whether it stops when the
+        // command's `01 00` did not prove the framing.
         let all = [
-            (Kind::Usage, "usage", false),
-            (Kind::Input, "input", false),
-            (Kind::Port, "port", true),
-            (Kind::AdapterRestart, "adapter-restart", true),
-            (Kind::CanError, "can-error", true),
-            (Kind::Timeout, "timeout", true),
-            (Kind::FramingUnproven, "framing-unproven", true),
-            (Kind::Driver, "driver", true),
-            (Kind::Answer, "answer", true),
-            (Kind::NoAnswer, "no-answer", true),
-            (Kind::Partial, "partial", false),
-            (Kind::Output, "output", false),
+            (Kind::Usage, "usage", false, false),
+            (Kind::Input, "input", false, false),
+            (Kind::Port, "port", true, true),
+            (Kind::AdapterRestart, "adapter-restart", true, true),
+            (Kind::CanError, "can-error", true, true),
+            (Kind::Timeout, "timeout", true, true),
+            (Kind::FramingUnproven, "framing-unproven", true, true),
+            (Kind::Driver, "driver", true, true),
+            (Kind::Answer, "answer", false, true),
+            (Kind::NoAnswer, "no-answer", false, true),
+            (Kind::Partial, "partial", false, true),
+            (Kind::Output, "output", false, false),
         ];
-        for (kind, name, stop) in all {
+        for (kind, name, alone, unproven) in all {
             assert_eq!(kind_name(kind), name);
-            assert_eq!(stops(kind), stop, "{name}");
+            let failure = Failure::new(kind, "x");
+            assert_eq!(failure.stops_the_procedure(false), alone, "{name}");
+            assert_eq!(failure.stops_the_procedure(true), unproven, "{name}");
         }
+    }
+
+    #[test]
+    fn only_git_saying_there_is_no_repository_counts_as_outside_one() {
+        assert_eq!(work_tree(true, "true\n", ""), WorkTree::Inside);
+        assert_eq!(work_tree(true, "false\n", ""), WorkTree::Outside);
+        assert_eq!(
+            work_tree(
+                false,
+                "",
+                "fatal: not a git repository (or any of the parent directories): .git\n"
+            ),
+            WorkTree::Outside
+        );
+        for stderr in [
+            "fatal: detected dubious ownership in repository at '/x'\n",
+            "fatal: invalid gitfile format: /x/.git\n",
+            "fatal: unable to access '/x/.git/config': Permission denied\n",
+            "error: something\nfatal: not a git repository\n",
+            "",
+        ] {
+            assert_eq!(work_tree(false, "", stderr), WorkTree::Unknown, "{stderr}");
+        }
+        assert_eq!(work_tree(true, "", ""), WorkTree::Unknown);
     }
 }

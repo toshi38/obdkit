@@ -609,6 +609,62 @@ fn a_command_says_sends_and_asks_the_same_with_and_without_the_log() {
             Box::new(|| Fake::new().fails(functional(), &[0x01, 0x00], can_error(&[0x01, 0x00]))),
         ),
         (
+            with(&["obd-codes"], &HS),
+            Box::new(|| {
+                Fake::new()
+                    .fails(functional(), &[0x03], unproven())
+                    .on(
+                        functional(),
+                        &[0x01, 0x00],
+                        &[(0x7E8, &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13])],
+                    )
+                    .on(functional(), &[0x03], &[(0x7E8, &[0x43, 0x00])])
+                    .on(functional(), &[0x07], &[(0x7E8, &[0x47, 0x00])])
+                    .on(functional(), &[0x0A], &[])
+            }),
+        ),
+        (
+            with(&with(&["uds-data", "F190", "F187", "--json"], &ENGINE), &HS),
+            Box::new(|| {
+                Fake::new()
+                    .on(
+                        engine(),
+                        &[0x22, 0xF1, 0x90],
+                        &[(0x7E8, &message(&[0x62, 0xF1, 0x90], FAKE_VIN, 0))],
+                    )
+                    .on(
+                        engine(),
+                        &[0x22, 0xF1, 0x87],
+                        &[(0x7E8, &[0x7F, 0x22, 0x31])],
+                    )
+            }),
+        ),
+        (
+            with(&with(&["uds-dtcs"], &ENGINE), &HS),
+            Box::new(|| {
+                Fake::new().on(
+                    engine(),
+                    &[0x19, 0x02, 0xFF],
+                    &[(
+                        0x7E8,
+                        &[
+                            0x59, 0x02, 0x2F, 0x01, 0x33, 0x00, 0x2F, 0x04, 0x20, 0x11, 0x08,
+                        ],
+                    )],
+                )
+            }),
+        ),
+        (
+            with(&with(&["uds-dtcs"], &ENGINE), &HS),
+            Box::new(|| {
+                Fake::new().fails(
+                    engine(),
+                    &[0x19, 0x02, 0xFF],
+                    obdkit_stn::Error::AdapterReset,
+                )
+            }),
+        ),
+        (
             with(
                 &["values", file.path(), "PACK_VOLTAGE", "CHARGE_STATE"],
                 &HS,
@@ -680,20 +736,6 @@ fn the_log_can_be_turned_off_and_put_elsewhere() {
     );
     assert_eq!(outcome.code, 0);
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn the_log_file_can_only_be_read_by_its_owner() {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = TempDir::new("mode");
-    obdkit_in(&["adapter"], Fake::new(), &directory.env());
-    let file = std::fs::read_dir(directory.path().join("sessions"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 }
 
 #[test]
@@ -795,7 +837,7 @@ fn a_log_that_fails_part_way_is_given_up_and_said_once() {
         let request = ReadRequest::new(&[0x22, 0xF1, low]).unwrap();
         assert_eq!(device.request(&engine(), &request).unwrap().len(), 1);
     }
-    session.finished(0, None);
+    session.finished(0, None, false);
     let problem = session.take_problem().expect("the failure is kept");
     assert!(problem.contains("could not be written"), "{problem}");
     assert!(problem.contains("the disk is full"), "{problem}");
@@ -905,5 +947,320 @@ fn two_invocations_at_once_append_whole_lines() {
         for (at, event) in events.iter().enumerate() {
             assert_eq!(event["seq"], at);
         }
+    }
+}
+
+// ---- what stops the procedure
+
+/// Runs `words` with and without the log and returns the last event of the log, after
+/// checking that standard error ends in the stop line exactly when the log says
+/// `stop`, either way.
+fn finished(name: &str, words: &[&str], script: impl Fn() -> Fake) -> (Outcome, Json) {
+    let directory = TempDir::new(name);
+    let logged = obdkit_in(words, script(), &directory.env());
+    let plain = obdkit(words, script());
+    assert_eq!(logged.stderr, plain.stderr);
+    let last = directory.events().pop().unwrap();
+    assert_eq!(last["event"], "command-finished");
+    let stop_line = format!("\n{}\n", crate::STOP);
+    assert_eq!(
+        logged.stderr.ends_with(&stop_line),
+        last["stop"] == true,
+        "{}",
+        logged.stderr
+    );
+    assert_eq!(
+        logged.stderr.matches("\nstop: ").count(),
+        usize::from(last["stop"] == true)
+    );
+    (logged, last)
+}
+
+#[test]
+fn what_the_procedure_calls_a_finding_does_not_stop_and_what_it_stops_on_does() {
+    let proof: &[(u32, &[u8])] = &[(0x7E8, &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13])];
+
+    // Findings: exit code 1, and no stop.
+    // Nobody answers the list of information types. Service 09 needs no proof.
+    let (outcome, last) = finished("stop-info", &with(&["obd-info"], &HS), || {
+        Fake::new().on(functional(), &[0x09, 0x00], &[])
+    });
+    assert_eq!((outcome.code, outcome.stdout.as_str()), (1, ""));
+    assert_eq!(
+        (&last["kind"], &last["stop"]),
+        (&json!("no-answer"), &json!(false))
+    );
+    // A kind of trouble code nobody answers.
+    let (outcome, last) = finished(
+        "stop-codes",
+        &with(&["obd-codes", "permanent"], &HS),
+        || Fake::new().on(functional(), &[0x0A], &[]),
+    );
+    assert_eq!(outcome.code, 1);
+    assert_eq!(last["stop"], false);
+    // The framing is proven and then nobody answers the PID.
+    let (outcome, last) = finished("stop-data", &with(&["obd-data", "0C"], &HS), || {
+        Fake::new()
+            .fails(functional(), &[0x01, 0x0C], unproven())
+            .on(functional(), &[0x01, 0x00], proof)
+            .on(functional(), &[0x01, 0x0C], &[])
+    });
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        (&last["kind"], &last["stop"]),
+        (&json!("no-answer"), &json!(false))
+    );
+    // A control unit that does not support the service.
+    let (outcome, last) = finished(
+        "stop-unsupported",
+        &with(&with(&["uds-data", "F187"], &ENGINE), &HS),
+        || {
+            Fake::new().on(
+                engine(),
+                &[0x22, 0xF1, 0x87],
+                &[(0x7E8, &[0x7F, 0x22, 0x11])],
+            )
+        },
+    );
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        (&last["kind"], &last["stop"]),
+        (&json!("partial"), &json!(false))
+    );
+
+    // Stops. `01 00` of obd-pids is the proving read: unanswered, it stops.
+    let (outcome, last) = finished("stop-pids", &with(&["obd-pids"], &HS), || {
+        Fake::new().on(functional(), &[0x01, 0x00], &[])
+    });
+    assert_eq!((outcome.code, outcome.stdout.as_str()), (1, ""));
+    assert_eq!(
+        (&last["kind"], &last["stop"]),
+        (&json!("no-answer"), &json!(true))
+    );
+    // Answered, and not as service 01 PID 00.
+    let (outcome, last) = finished("stop-pids-other", &with(&["obd-pids"], &HS), || {
+        Fake::new().on(functional(), &[0x01, 0x00], &[(0x7E8, &[0x7F, 0x00, 0x11])])
+    });
+    assert_eq!(outcome.code, 1);
+    assert_eq!(last["stop"], true);
+    // A proving read that proves nothing, a CAN error, a restart, a timeout, another
+    // error of the driver.
+    let (_, last) = finished("stop-unproven", &with(&["obd-data", "0C"], &HS), || {
+        Fake::new()
+            .fails(functional(), &[0x01, 0x0C], unproven())
+            .on(functional(), &[0x01, 0x00], &[])
+            .fails(functional(), &[0x01, 0x0C], unproven())
+    });
+    assert_eq!(last["stop"], true);
+    type Make = fn() -> obdkit_stn::Error;
+    let errors: [(&str, Make); 4] = [
+        ("stop-can", || can_error(&[0x09, 0x00])),
+        ("stop-restart", || obdkit_stn::Error::AdapterReset),
+        ("stop-timeout", || obdkit_stn::Error::Timeout {
+            command: "STPX h:7DF, d:0900".into(),
+        }),
+        ("stop-framing", || {
+            obdkit_stn::Error::Reassembly("`7E8 21 00`: bad".into())
+        }),
+    ];
+    for (name, error) in errors {
+        let (outcome, last) = finished(name, &with(&["obd-info"], &HS), || {
+            Fake::new().fails(functional(), &[0x09, 0x00], error())
+        });
+        assert_eq!(outcome.code, 1, "{name}");
+        assert_eq!(last["stop"], true, "{name}");
+    }
+}
+
+// ---- more of what the log holds
+
+#[test]
+fn the_name_of_a_serial_device_is_masked_whole_when_it_is_not_a_usbserial_name() {
+    let by_id = "/dev/serial/by-id/usb-FTDI_OBDLink_EX_SERIAL99-if00-port0";
+    let directory = TempDir::new("by-id");
+    let outcome = obdkit_in(&["adapter", "--port", by_id], Fake::new(), &directory.env());
+    assert_eq!(outcome.code, 0);
+    assert_eq!(outcome.opened, Some((Some(by_id.to_owned()), 115_200)));
+    let text = directory.log_text().unwrap();
+    assert!(!text.contains("SERIAL99"), "{text}");
+    assert!(!text.contains("FTDI"), "{text}");
+    let events = directory.events();
+    assert_eq!(
+        events[0]["arguments"],
+        json!([
+            "adapter",
+            "--port",
+            format!(
+                "/dev/serial/by-id/{}",
+                "*".repeat(by_id.len() - "/dev/serial/by-id/".len())
+            )
+        ])
+    );
+    // A name with no directory, and one that says `usbserial-`.
+    for (port, shown) in [
+        ("ttyUSB0", "*******"),
+        ("/dev/cu.usbserial-SERIAL99", "/dev/cu.usbserial-********"),
+    ] {
+        let directory = TempDir::new("port-names");
+        obdkit_in(&["adapter", "--port", port], Fake::new(), &directory.env());
+        assert_eq!(directory.events()[0]["arguments"][2], shown, "{port}");
+    }
+    // Only the value of --port is a device: another argument is left as it is.
+    let directory = TempDir::new("port-other");
+    obdkit_in(
+        &with(&["values", "/nonexistent/by-id/SERIAL99", "X"], &HS),
+        Fake::new(),
+        &directory.env(),
+    );
+    assert_eq!(
+        directory.events()[0]["arguments"][1],
+        "/nonexistent/by-id/SERIAL99"
+    );
+    // In full when identifiers are shown.
+    let directory = TempDir::new("by-id-shown");
+    obdkit_in(
+        &["adapter", "--port", by_id, "--show-identifiers"],
+        Fake::new(),
+        &directory.env(),
+    );
+    assert_eq!(directory.events()[0]["arguments"][2], by_id);
+}
+
+#[test]
+fn a_request_other_than_01_00_can_prove_the_framing_and_the_log_says_so() {
+    let directory = TempDir::new("proven-info");
+    obdkit_in(
+        &with(&["obd-info"], &HS),
+        vehicle_information(),
+        &directory.env(),
+    );
+    let requests: Vec<Json> = directory
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == "request")
+        .collect();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|event| event["framing_proven"] == true));
+
+    // A negative response of three bytes that names the service proves it, a
+    // positive response to another identifier does not, and silence does not.
+    let directory = TempDir::new("proven-uds");
+    let fake = Fake::new()
+        .on(engine(), &[0x22, 0xF1, 0x87], &[])
+        .on(
+            engine(),
+            &[0x22, 0xF1, 0x88],
+            &[(0x7E8, &[0x62, 0x00, 0x88, 0x01])],
+        )
+        .on(
+            engine(),
+            &[0x22, 0xF1, 0x89],
+            &[(0x7E8, &[0x7F, 0x22, 0x31])],
+        )
+        .on(engine(), &[0x22, 0xF1, 0x8A], &[]);
+    let words = with(
+        &with(&["uds-data", "F187", "F188", "F189", "F18A"], &ENGINE),
+        &HS,
+    );
+    obdkit_in(&words, fake, &directory.env());
+    let proven: Vec<bool> = directory
+        .events()
+        .iter()
+        .filter(|event| event["event"] == "request")
+        .map(|event| event["framing_proven"] == true)
+        .collect();
+    assert_eq!(proven, [false, false, true, true]);
+}
+
+// ---- more of where the log may be written
+
+#[test]
+fn no_log_is_written_when_git_cannot_say_whether_the_place_is_tracked() {
+    let directory = TempDir::new("git-unsure");
+    // What stands where a repository's `.git` would be is not one git can read.
+    std::fs::write(directory.path().join(".git"), "nonsense\n").unwrap();
+    let outcome = obdkit_in(&["adapter"], Fake::new(), &directory.env());
+    assert_eq!(outcome.code, 0);
+    assert!(outcome.opened.is_some());
+    assert!(
+        outcome
+            .stderr
+            .contains("note: no session log: git could not say whether"),
+        "{}",
+        outcome.stderr
+    );
+    assert!(!directory.path().join("sessions").exists());
+}
+
+#[cfg(unix)]
+mod files {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn today(directory: &TempDir) -> PathBuf {
+        directory.path().join("sessions").join(format!(
+            "{}.jsonl",
+            crate::session::date(std::time::SystemTime::now())
+        ))
+    }
+
+    /// Runs `adapter` and checks that it was refused its log and carried on.
+    fn refused(directory: &TempDir, why: &str) {
+        let outcome = obdkit_in(&["adapter"], Fake::new(), &directory.env());
+        assert_eq!(outcome.code, 0);
+        assert!(outcome.stdout.starts_with("Device:"));
+        assert_eq!(outcome.stderr.matches("note: no session log: ").count(), 1);
+        assert!(outcome.stderr.contains(why), "{}", outcome.stderr);
+    }
+
+    #[test]
+    fn the_directory_is_made_for_its_owner_only_and_a_readable_file_is_closed() {
+        let directory = TempDir::new("modes");
+        obdkit_in(&["adapter"], Fake::new(), &directory.env());
+        assert_eq!(mode(&directory.path().join("sessions")), 0o700);
+        let file = today(&directory);
+        assert_eq!(mode(&file), 0o600);
+        // A file that somebody left readable is tightened before it is written to.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        obdkit_in(&["adapter"], Fake::new(), &directory.env());
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(directory.events().len(), 8);
+    }
+
+    #[test]
+    fn a_link_where_the_log_should_be_is_not_followed() {
+        let directory = TempDir::new("link");
+        std::fs::create_dir(directory.path().join("sessions")).unwrap();
+        let elsewhere = directory.path().join("elsewhere.txt");
+        std::fs::write(&elsewhere, "kept").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, today(&directory)).unwrap();
+        refused(&directory, ".jsonl: ");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
+        // A link that leads nowhere creates nothing either.
+        std::fs::remove_file(today(&directory)).unwrap();
+        let nowhere = directory.path().join("nowhere.txt");
+        std::os::unix::fs::symlink(&nowhere, today(&directory)).unwrap();
+        refused(&directory, ".jsonl: ");
+        assert!(!nowhere.exists());
+    }
+
+    #[test]
+    fn a_pipe_or_a_directory_where_the_log_should_be_does_not_hold_the_command_up() {
+        let directory = TempDir::new("pipe");
+        std::fs::create_dir(directory.path().join("sessions")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(today(&directory))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        // Nothing reads the pipe: opening it without the flag would wait for ever.
+        refused(&directory, ".jsonl: ");
+        std::fs::remove_file(today(&directory)).unwrap();
+        std::fs::create_dir(today(&directory)).unwrap();
+        refused(&directory, ".jsonl: ");
     }
 }

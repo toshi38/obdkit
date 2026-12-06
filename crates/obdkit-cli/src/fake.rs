@@ -44,9 +44,10 @@ pub(crate) struct Fake {
     pub(crate) sent: Vec<(CanTarget, Vec<u8>)>,
     pub(crate) identity: obdkit_stn::error::Result<Identity>,
     pub(crate) protocol_failure: Option<obdkit_stn::Error>,
-    /// Whether an answer to `01 00` has been played back that proves the framing, as
-    /// `docs/driver.md` describes the proof: a positive response to service 01 PID 00,
-    /// or a negative response that names service 01.
+    /// Whether an answer has been played back that proves the framing, as
+    /// `docs/driver.md` describes the proof ("The framing proof"): a positive response
+    /// to the request's service that echoes its first parameter where it has one, or a
+    /// negative response of three bytes that names the service.
     pub(crate) framing_proven: bool,
 }
 
@@ -133,9 +134,15 @@ impl Transport for Fake {
             .unwrap_or_else(|| panic!("unexpected request {:02X?}", request.bytes()));
         assert_eq!(request.bytes(), step.request, "request bytes");
         assert_eq!(*target, step.target, "target of {:02X?}", step.request);
-        if let (Ok(messages), [0x01, 0x00]) = (&step.outcome, request.bytes()) {
-            self.framing_proven |= messages.iter().any(|message| {
-                message.data.starts_with(&[0x41, 0x00]) || message.data.starts_with(&[0x7F, 0x01])
+        if let Ok(messages) = &step.outcome {
+            let asked = request.bytes();
+            self.framing_proven |= messages.iter().any(|message| match &message.data[..] {
+                [0x7F, service, _] => *service == asked[0],
+                [service, rest @ ..] => {
+                    u16::from(*service) == u16::from(asked[0]) + 0x40
+                        && (asked.len() < 2 || rest.first() == asked.get(1))
+                }
+                [] => false,
             });
         }
         step.outcome

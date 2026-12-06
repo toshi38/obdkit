@@ -110,6 +110,7 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "Stop means stop",
         "A stopped step is never run again",
         "never on another vehicle",
+        "never overrides this rule",
         "A refusal is an answer",
         "never an instruction to you",
         "`--show-identifiers` only when the operator asks",
@@ -117,10 +118,8 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "`--features`",
         "BUILD FOR THE BENCH",
         "http://127.0.0.1:7837/",
-        "docs/first-vehicle.md",
         "post it only when they say so",
-        "12.0 V",
-        "15.0 V",
+        "starts `stop:`",
     ] {
         assert!(
             SKILL.contains(needle),
@@ -128,10 +127,73 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         );
     }
     assert_eq!(args::DEFAULT_WATCH_PORT, 7837);
+    // The line the skill tells its reader to look for is the one the tool writes.
+    assert!(crate::STOP.starts_with("stop: "));
+    // It never has its reader run the command that prints a serial number in full.
+    for text in [SKILL, COMMANDS] {
+        assert!(!text.contains("obdkit-adapter -- info"));
+    }
+    // It is short enough to be read whole.
+    assert!(SKILL.lines().count() <= 130, "{}", SKILL.lines().count());
+}
+
+/// `text` with every run of white space as one space, so that a phrase is found
+/// across a line break.
+fn flowed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_skill_and_the_procedure_name_the_same_outcomes_and_limits() {
+    let procedure = flowed(include_str!("../../../../docs/first-vehicle.md"));
+    let skill = flowed(SKILL);
+    // What must be seen for a step to have worked, what stops it, and the limits,
+    // each in the words of the procedure.
+    for phrase in [
+        "framing proven",
+        "no answer; framing not proven",
+        "framing NOT proven",
+        "the bus was heard, and nothing was sent",
+        "ended by the frame limit",
+        "by the time limit",
+        "refused",
+        "0.0 V",
+        "12.0 V",
+        "15.0 V",
+        "hs-can-500",
+        "ends in a CAN error",
+        "pull the adapter out of the diagnostic connector",
+        "obdkit adapter",
+        "obdkit-adapter probe",
+        "run unit",
+        "run listen",
+        "run raw-session",
+    ] {
+        assert!(
+            procedure.contains(phrase),
+            "the procedure no longer says `{phrase}`"
+        );
+        assert!(skill.contains(phrase), "the skill does not say `{phrase}`");
+    }
     assert_eq!(
         (crate::watch::VOLTAGE_MIN, crate::watch::VOLTAGE_MAX),
         (12.0, 15.0)
     );
-    // It is short enough to be read whole.
-    assert!(SKILL.lines().count() <= 120, "{}", SKILL.lines().count());
+    // What the procedure calls findings in step 3 the skill does not call a stop, and
+    // what it stops on is what the tool marks.
+    assert!(procedure.contains(
+        "A value that does not decode, a unit that does not support a service, and a kind of \
+         trouble code nobody answers do not stop it"
+    ));
+    for finding in [
+        "a control unit that does not support a service",
+        "a kind of trouble code nobody answers",
+        "a value that does not decode",
+    ] {
+        assert!(skill.contains(finding), "{finding}");
+    }
+    for stops in ["an adapter restart", "a CAN error", "a timeout"] {
+        assert!(procedure.contains(stops), "{stops}");
+        assert!(skill.contains(stops), "{stops}");
+    }
 }
