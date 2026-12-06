@@ -14,9 +14,14 @@ const HS_29: Protocol = Protocol::HsCan500Kbps29Bit;
 
 // Building plans.
 
+/// The identifiers most tests read: the default ones without the software number, and
+/// the two a caller has to ask for, the serial number and the VIN.
+const WITH_PERSONAL: [u16; 5] = [0xF187, 0xF189, 0xF191, 0xF18C, 0xF190];
+
 fn options(sweep: Sweep) -> Options {
     Options {
         sweep,
+        identifiers: WITH_PERSONAL.to_vec(),
         ..Options::default()
     }
 }
@@ -69,6 +74,42 @@ fn left_out(plan: &Plan) -> Vec<(u32, Option<u32>)> {
 #[test]
 fn the_default_plan_for_11_bit_identifiers() {
     let plan = plan(HS, &Options::default());
+    assert_eq!(
+        probes(&plan),
+        [
+            (0x7DF, CanTarget::obd_functional(), vec![0x01, 0x00]),
+            (0x7E0, pair(0x7E0, 0x7E8), PROBE.to_vec()),
+            (0x7E1, pair(0x7E1, 0x7E9), PROBE.to_vec()),
+            (0x7E2, pair(0x7E2, 0x7EA), PROBE.to_vec()),
+            (0x7E3, pair(0x7E3, 0x7EB), PROBE.to_vec()),
+            (0x7E4, pair(0x7E4, 0x7EC), PROBE.to_vec()),
+            (0x7E5, pair(0x7E5, 0x7ED), PROBE.to_vec()),
+            (0x7E6, pair(0x7E6, 0x7EE), PROBE.to_vec()),
+            (0x7E7, pair(0x7E7, 0x7EF), PROBE.to_vec()),
+        ]
+    );
+    assert!(plan.not_probed().is_empty());
+    assert_eq!(plan.protocol(), HS);
+    assert_eq!(plan.pause(), Duration::from_millis(50));
+    // Part, software and hardware numbers. No serial number and no VIN.
+    assert_eq!(plan.identifiers(), [0xF187, 0xF188, 0xF189, 0xF191]);
+    assert_eq!(DEFAULT_IDENTIFIERS, [0xF187, 0xF188, 0xF189, 0xF191]);
+    assert!(plan.obd_information());
+    assert_eq!(plan.max_requests(), 9 + 4 + 8 * 4);
+    assert_eq!(plan.max_requests(), 45);
+    // As docs/diagnostics.md shows it.
+    let printed = plan.to_string();
+    assert!(printed.starts_with(
+        "Discovery on HsCan500Kbps, 50 ms between requests, at most 45 requests.\n\
+         Probes, in this order (9):\n    1  7DF -> 7E8 to 7EF  01 00\n    2  7E0 -> 7E8  22 F1 86\n"
+    ));
+    assert!(printed.contains("    9  7E7 -> 7EF  22 F1 86\nA probe is left out"));
+    assert!(printed.contains("Not probed (0):\n"));
+}
+
+#[test]
+fn the_whole_11_bit_range_is_swept_only_when_asked_for() {
+    let plan = plan(HS, &options(Sweep::AllRequests));
 
     let mut expected = vec![(0x7DF, CanTarget::obd_functional(), vec![0x01, 0x00])];
     // 700 to 7D6, then the legislated 7E0 to 7E7, then 7F0 to 7F7, each answered 8 above.
@@ -120,11 +161,11 @@ fn the_default_plan_for_11_bit_identifiers() {
         assert!(reason.contains(&expected), "{reason}");
     }
 
-    assert_eq!(plan.protocol(), HS);
-    assert_eq!(plan.pause(), Duration::from_millis(50));
-    assert_eq!(plan.identifiers(), [0xF187, 0xF189, 0xF191, 0xF18C, 0xF190]);
-    assert!(plan.obd_information());
     assert_eq!(plan.max_requests(), 232 + 4 + 231 * 5);
+    assert_eq!(ALL_REQUESTS, 0x700..=0x7F7);
+    // The same plan as the range written out.
+    let written_out = Plan::new(HS, &options(Sweep::Requests(0x700..=0x7F7))).unwrap();
+    assert_eq!(probes(&plan), probes(&written_out));
 }
 
 #[test]
@@ -162,7 +203,8 @@ fn the_default_plan_for_29_bit_identifiers() {
             NotProbedReason::Refused(obdkit_stn::Error::RequestRefused(_))
         ));
     }
-    assert_eq!(plan.max_requests(), 253 + 4 + 252 * 5);
+    assert_eq!(plan.max_requests(), 253 + 4 + 252 * 4);
+    assert_eq!(plan.max_requests(), 1265);
 }
 
 #[test]
@@ -281,7 +323,14 @@ fn every_protocol_gets_the_plan_for_its_identifier_length() {
         Protocol::MsCan125Kbps,
     ] {
         let plan = plan(protocol, &Options::default());
-        assert_eq!(plan.probes().count(), 232, "{protocol:?}");
+        assert_eq!(plan.probes().count(), 9, "{protocol:?}");
+        assert_eq!(
+            Plan::new(protocol, &options(Sweep::AllRequests))
+                .unwrap()
+                .probes()
+                .count(),
+            232
+        );
         assert_eq!(plan.protocol(), protocol);
     }
     for protocol in [Protocol::HsCan500Kbps29Bit, Protocol::HsCan250Kbps29Bit] {
@@ -297,6 +346,7 @@ fn every_protocol_gets_the_plan_for_its_identifier_length() {
 fn no_plan_transmits_where_a_control_unit_answers_or_shares_a_response_identifier() {
     let plans = [
         plan(HS, &Options::default()),
+        plan(HS, &options(Sweep::AllRequests)),
         plan(HS, &options(Sweep::Requests(0x700..=0x7FF))),
         plan(HS_29, &Options::default()),
         plan(HS_29, &options(Sweep::Addresses(0x00..=0xFF))),
@@ -412,6 +462,183 @@ fn options_that_make_no_plan_are_refused() {
         ),
         PlanError::NothingToProbe
     ));
+    // A sweep that is there and yields no probe is nothing to probe as well.
+    for sweep in [
+        Sweep::Requests(0x7E8..=0x7EF),
+        Sweep::Requests(0x7D7..=0x7DF),
+        Sweep::Requests(0x7F8..=0x7FF),
+    ] {
+        assert!(matches!(
+            refused(
+                HS,
+                Options {
+                    functional_probe: false,
+                    ..presence_only(sweep)
+                }
+            ),
+            PlanError::NothingToProbe
+        ));
+    }
+    assert!(matches!(
+        refused(
+            HS_29,
+            Options {
+                functional_probe: false,
+                ..presence_only(Sweep::Addresses(0xFE..=0xFF))
+            }
+        ),
+        PlanError::NothingToProbe
+    ));
+    assert!(matches!(
+        refused(HS_29, options(Sweep::AllRequests)),
+        PlanError::SweepForOtherProtocol
+    ));
+
+    assert!(matches!(
+        refused(
+            HS,
+            Options {
+                pause: Duration::ZERO,
+                ..Options::default()
+            }
+        ),
+        PlanError::ZeroPause
+    ));
+    assert!(Plan::new(
+        HS,
+        &Options {
+            pause: Duration::from_nanos(1),
+            ..Options::default()
+        }
+    )
+    .is_ok());
+}
+
+fn id(raw: u32) -> CanId {
+    if raw > 0x7FF {
+        CanId::extended(raw).unwrap()
+    } else {
+        CanId::new(raw).unwrap()
+    }
+}
+
+fn pairs(pairs: &[(u32, u32)]) -> Sweep {
+    Sweep::Pairs(
+        pairs
+            .iter()
+            .map(|(request, response)| (id(*request), id(*response)))
+            .collect(),
+    )
+}
+
+#[test]
+fn pairs_from_the_caller_are_probed_in_the_order_given() {
+    let plan = plan(
+        HS,
+        &presence_only(pairs(&[(0x744, 0x7AE), (0x712, 0x77A), (0x7E0, 0x7E8)])),
+    );
+    assert_eq!(
+        probes(&plan),
+        [
+            (0x7DF, CanTarget::obd_functional(), vec![0x01, 0x00]),
+            (0x744, pair(0x744, 0x7AE), PROBE.to_vec()),
+            (0x712, pair(0x712, 0x77A), PROBE.to_vec()),
+            (0x7E0, pair(0x7E0, 0x7E8), PROBE.to_vec()),
+        ]
+    );
+    assert!(plan.not_probed().is_empty());
+
+    // A pair the driver refuses is listed, not probed and not worked around.
+    let plan = Plan::new(
+        HS,
+        &presence_only(pairs(&[
+            (0x7E8, 0x7E0),
+            (0x712, 0x77A),
+            (0x7E1, 0x7EA),
+            (0x6F1, 0x612),
+            (0x720, 0x720),
+        ])),
+    )
+    .unwrap();
+    assert_eq!(
+        probes(&plan)[1..],
+        [(0x712, pair(0x712, 0x77A), PROBE.to_vec())]
+    );
+    assert_eq!(
+        left_out(&plan),
+        [
+            (0x7E8, Some(0x7E0)),
+            (0x7E1, Some(0x7EA)),
+            (0x6F1, Some(0x612)),
+            (0x720, Some(0x720)),
+        ]
+    );
+    for entry in plan.not_probed() {
+        assert!(matches!(
+            entry.reason,
+            NotProbedReason::Refused(obdkit_stn::Error::RequestRefused(_))
+        ));
+    }
+
+    let plan = Plan::new(
+        HS_29,
+        &presence_only(pairs(&[
+            (0x18DA_60F1, 0x18DA_F160),
+            (0x18DA_10F1, 0x18DA_F111),
+        ])),
+    )
+    .unwrap();
+    assert_eq!(
+        probes(&plan)[1..],
+        [(0x18DA_60F1, pair(0x18DA_60F1, 0x18DA_F160), PROBE.to_vec())]
+    );
+    assert_eq!(left_out(&plan), [(0x18DA_10F1, Some(0x18DA_F111))]);
+}
+
+#[test]
+fn pairs_that_make_no_plan_are_refused() {
+    let refused = |protocol, sweep| Plan::new(protocol, &presence_only(sweep)).unwrap_err();
+    assert!(matches!(refused(HS, pairs(&[])), PlanError::EmptySweep));
+    assert!(matches!(
+        refused(HS, pairs(&[(0x18DA_10F1, 0x18DA_F110)])),
+        PlanError::SweepForOtherProtocol
+    ));
+    assert!(matches!(
+        refused(HS_29, pairs(&[(0x7E0, 0x7E8)])),
+        PlanError::SweepForOtherProtocol
+    ));
+    assert!(matches!(
+        refused(HS, Sweep::Pairs(vec![(id(0x712), id(0x18DA_F110))])),
+        PlanError::SweepForOtherProtocol
+    ));
+    // Two probes that expect answers on one identifier could take each other's.
+    assert!(matches!(
+        refused(HS, pairs(&[(0x712, 0x77A), (0x744, 0x77A)])),
+        PlanError::RepeatedPairIdentifier(found) if found == id(0x77A)
+    ));
+    assert!(matches!(
+        refused(HS, pairs(&[(0x712, 0x77A), (0x713, 0x77B), (0x712, 0x77C)])),
+        PlanError::RepeatedPairIdentifier(found) if found == id(0x712)
+    ));
+    let many: Vec<(u32, u32)> = (0..257)
+        .map(|at| (0x18DA_00F1 | (at % 250) << 8, at))
+        .collect();
+    assert!(matches!(
+        refused(HS_29, pairs(&many)),
+        PlanError::TooManyPairs { given: 257 }
+    ));
+    // Nothing but refused pairs, and no functional probe.
+    assert!(matches!(
+        Plan::new(
+            HS,
+            &Options {
+                functional_probe: false,
+                ..presence_only(pairs(&[(0x7E8, 0x7E0)]))
+            }
+        )
+        .unwrap_err(),
+        PlanError::NothingToProbe
+    ));
 }
 
 #[test]
@@ -440,7 +667,16 @@ fn every_plan_error_describes_itself() {
             PlanError::ObdInformationWithoutFunctionalProbe,
             &["functional probe"],
         ),
-        (PlanError::NothingToProbe, &["no functional probe"]),
+        (PlanError::NothingToProbe, &["no probe"]),
+        (PlanError::ZeroPause, &["pause", "zero"]),
+        (
+            PlanError::TooManyPairs { given: 300 },
+            &["300", "limit of 256"],
+        ),
+        (
+            PlanError::RepeatedPairIdentifier(CanId::new(0x77A).unwrap()),
+            &["77A", "two pairs"],
+        ),
         (
             PlanError::Refused(obdkit_stn::Error::RequestRefused("nope".into())),
             &["refused", "nope"],
@@ -475,12 +711,14 @@ Probes, in this order (3):
     1  7DF -> 7E8 to 7EF  01 00
     2  7E0 -> 7E8  22 F1 86
     3  7E1 -> 7E9  22 F1 86
-A probe is left out when a control unit has been heard on its request identifier.
+A probe is left out when a control unit has been heard on its request identifier,
+or when the control unit it is for owes an answer or said it is busy.
 Not probed (2):
        7DE -> 7E6  request refused: 7E6 is an OBD request identifier (7E0 to 7E7), which \
 no control unit answers on
        7DF -> 7E7  request refused: 7DF is the functional address, not one control unit
-Then, if a control unit answered 01 00 positively, to 7DF:
+Then, if a control unit answered 01 00 positively and none owes an answer or said it is \
+busy, to 7DF:
        09 00
        09 02  if a control unit lists it in its answer to 09 00
        09 04  if a control unit lists it in its answer to 09 00
@@ -489,6 +727,13 @@ Then, to each control unit that answered 22 F1 86 positively or with code 31 or 
 as long as it goes on answering that way:
        22 F1 87  vehicle manufacturer spare part number
        22 F1 A2
+Frames the adapter may send by itself:
+       flow control on 7E0 to 7E7, after the first frame of a long answer from 7E8 to 7EF \
+to a request on 7DF
+       flow control on the request identifier of a probe, after the first frame of a long \
+answer from its response identifier
+       the next request once on 7DF, with flow control on 7E0 to 7E7, if the adapter \
+restarts unnoticed
 ";
     assert_eq!(plan.to_string(), expected);
 }
@@ -506,6 +751,26 @@ fn a_plan_prints_every_reason_and_leaves_out_what_it_does_not_do() {
     }
     assert!(!text.contains("Then"), "{text}");
 
+    // Without a functional probe there is no functional answer to draw flow control,
+    // and without a sweep no probe to draw it. The restart case is always there.
+    let text = plan(
+        HS,
+        &Options {
+            functional_probe: false,
+            ..presence_only(Sweep::Requests(0x7E0..=0x7E0))
+        },
+    )
+    .to_string();
+    assert!(
+        !text.contains("flow control on 7E0 to 7E7, after"),
+        "{text}"
+    );
+    assert!(text.contains("flow control on the request identifier of a probe"));
+    assert!(text.contains("the next request once on 7DF"));
+    let text = plan(HS, &presence_only(Sweep::None)).to_string();
+    assert!(text.contains("flow control on 7E0 to 7E7, after"), "{text}");
+    assert!(!text.contains("flow control on the request identifier of a probe"));
+
     let text = plan(HS_29, &options(Sweep::Addresses(0x10..=0x10))).to_string();
     for line in [
         "Discovery on HsCan500Kbps29Bit, 50 ms between requests, at most 11 requests.\n",
@@ -514,6 +779,13 @@ fn a_plan_prints_every_reason_and_leaves_out_what_it_does_not_do() {
         "to 18DB33F1:\n",
         "       22 F1 8C  ECU serial number\n",
         "       22 F1 90  vehicle identification number\n",
+        // Flow control can go to any address, the ones that are no target included.
+        "       flow control on 18DA tt F1, for any tt from 00 to FF (33, F1, FE and FF, \
+         which are no target, included), after the first frame of a long answer from \
+         18DA F1 tt to a request on 18DB33F1\n",
+        "       the next request once on 18DB33F1, with flow control on 18DA tt F1, for any \
+         tt from 00 to FF (33, F1, FE and FF, which are no target, included), if the \
+         adapter restarts unnoticed\n",
     ] {
         assert!(text.contains(line), "`{line}` missing from:\n{text}");
     }
@@ -536,6 +808,11 @@ fn the_identification_identifiers_have_their_standard_names() {
         Some("vehicle manufacturer ECU hardware number")
     );
     assert_eq!(identifier_name(ODX_FILE), Some("ODX file"));
+    assert_eq!(
+        identifier_name(SOFTWARE_NUMBER),
+        Some("vehicle manufacturer ECU software number")
+    );
+    assert_eq!(SOFTWARE_NUMBER, 0xF188);
     assert_eq!(
         identifier_name(PROBE_IDENTIFIER),
         Some("active diagnostic session")
@@ -884,12 +1161,22 @@ fn each_kind_of_answer_to_the_functional_probe_is_its_own_outcome() {
         probe_result(&report, 0x7DF),
         &answered(&[0x7E8, 0x7E9, 0x7EA, 0x7EB])
     );
-    // Their own pairs were probed and only the fifth unit answered there.
-    for response in [0x7E8, 0x7E9, 0x7EA, 0x7EB] {
+    // Their own pairs were probed and only the fifth unit answered there. The unit that
+    // owes an answer to the functional probe is not probed.
+    for response in [0x7E8, 0x7E9, 0x7EB] {
         let unit = unit(&report, response);
         assert!(matches!(unit.physical, Some(Outcome::NoAnswer)));
         assert_eq!(unit.request.raw(), response - 8);
     }
+    let owing = unit(&report, 0x7EA);
+    assert!(owing.physical.is_none());
+    assert_eq!(owing.request.raw(), 0x7E2);
+    assert_eq!(
+        probe_result(&report, 0x7E2),
+        &ProbeResult::NotAsked {
+            unit: CanId::new(0x7EA).unwrap()
+        }
+    );
     assert_eq!(
         positive(unit(&report, 0x7EC).physical.as_ref().unwrap()),
         [0x01]
@@ -950,7 +1237,13 @@ fn a_probe_is_withheld_when_a_unit_answers_on_its_request_identifier() {
 
 #[test]
 fn a_unit_found_with_29_bit_identifiers() {
-    let plan = plan(HS_29, &options(Sweep::Addresses(0x0F..=0x11)));
+    let plan = plan(
+        HS_29,
+        &Options {
+            sweep: Sweep::Addresses(0x0F..=0x11),
+            ..Options::default()
+        },
+    );
     let report = run(
         &plan,
         vec![ecu(0x18DA_10F1, 0x18DA_F110)
@@ -959,6 +1252,7 @@ fn a_unit_found_with_29_bit_identifiers() {
             .on(&[0x09, 0x02], &[&info(0x02, FAKE_VIN)])
             .on(&PROBE, &[&[0x62, 0xF1, 0x86, 0x01]])
             .on(&read(0xF187), &[&record(0xF187, FAKE_PART)])
+            .on(&read(0xF188), &[&record(0xF188, b"SW")])
             .on(&read(0xF189), &[&[0x7F, 0x22, 0x31]])],
     );
     assert_eq!(heard(&report), [0x18DA_F110]);
@@ -983,10 +1277,16 @@ fn a_unit_found_with_29_bit_identifiers() {
             .as_bytes(),
         FAKE_VIN
     );
-    // The third identifier is not answered, so the fourth and fifth are not asked for.
-    assert_eq!(engine.identifiers.len(), 3);
+    // The default identifiers, and neither the serial number nor the VIN.
+    let read_from_it: Vec<u16> = engine
+        .identifiers
+        .iter()
+        .map(|read| read.identifier)
+        .collect();
+    assert_eq!(read_from_it, [0xF187, 0xF188, 0xF189, 0xF191]);
     assert_eq!(positive(&engine.identifiers[0].outcome), FAKE_PART);
-    assert!(matches!(engine.identifiers[2].outcome, Outcome::NoAnswer));
+    assert!(matches!(engine.identifiers[3].outcome, Outcome::NoAnswer));
+    assert_eq!(report.vehicle_information, InformationPhase::Requested);
 
     assert_eq!(
         sent(&report),
@@ -998,6 +1298,7 @@ fn a_unit_found_with_29_bit_identifiers() {
             (0x18DB_33F1, vec![0x09, 0x00]),
             (0x18DB_33F1, vec![0x09, 0x02]),
             (0x18DA_10F1, read(0xF187)),
+            (0x18DA_10F1, read(0xF188)),
             (0x18DA_10F1, read(0xF189)),
             (0x18DA_10F1, read(0xF191)),
         ]
@@ -1418,9 +1719,9 @@ fn a_driver_error_stops_discovery_and_keeps_what_was_found() {
             let (outcome, events) = run_on(&plan, failing(at, error, ecus()));
             let stopped = outcome.unwrap_err();
             assert!(
-                matches!(&stopped.error, Error::Driver(inner) if inner.to_string() == text),
-                "request {at}: {}",
-                stopped.error
+                matches!(stopped.error().expose(), Error::Driver(inner) if inner.to_string() == text),
+                "request {at}: {:?}",
+                stopped.kind()
             );
             let report = &stopped.completed;
             // Nothing was sent after the failure, and the failed request is the last one.
@@ -1455,16 +1756,111 @@ fn a_driver_error_stops_discovery_and_keeps_what_was_found() {
                 message.contains(&format!("request {}", at + 1)),
                 "{message}"
             );
-            assert!(message.contains(&text), "{message}");
+            assert!(message.ends_with(&stopped.kind().to_string()), "{message}");
         }
     }
+}
+
+#[test]
+fn every_kind_of_failure_has_its_name() {
+    let kind = |error: obdkit_stn::Error| {
+        let plan = plan(HS, &presence_only(Sweep::None));
+        let (outcome, _) = run_on(&plan, failing(0, error, Vec::new()));
+        outcome.unwrap_err().kind()
+    };
+    let command = || "0100".to_string();
+    let cases = [
+        (
+            kind(obdkit_stn::Error::AdapterReset),
+            StopKind::AdapterReset,
+            "restarted",
+        ),
+        (
+            kind(obdkit_stn::Error::Fault {
+                command: command(),
+                fault: obdkit_stn::Fault::BusBusy,
+            }),
+            StopKind::Fault(obdkit_stn::Fault::BusBusy),
+            "bus busy",
+        ),
+        (
+            kind(obdkit_stn::Error::Timeout { command: command() }),
+            StopKind::Timeout,
+            "in time",
+        ),
+        (
+            kind(obdkit_stn::Error::Io(std::io::Error::other("gone"))),
+            StopKind::Io,
+            "serial link",
+        ),
+        (
+            kind(obdkit_stn::Error::UnexpectedReply {
+                command: command(),
+                reply: "x".into(),
+            }),
+            StopKind::UnexpectedReply,
+            "unexpected",
+        ),
+        (
+            kind(obdkit_stn::Error::Reassembly("x".into())),
+            StopKind::Reassembly,
+            "valid messages",
+        ),
+        (
+            kind(obdkit_stn::Error::RequestRefused("x".into())),
+            StopKind::RequestRefused,
+            "refused the request",
+        ),
+        (
+            kind(obdkit_stn::Error::InvalidCommand("x".into())),
+            StopKind::InvalidCommand,
+            "refused a command",
+        ),
+    ];
+    for (found, expected, text) in cases {
+        assert_eq!(found, expected);
+        assert!(found.to_string().contains(text), "{found}");
+    }
+    assert!(StopKind::OutsideTarget
+        .to_string()
+        .contains("outside the target"));
+    assert!(StopKind::Refused.to_string().contains("before it was sent"));
+    let refused = Stopped {
+        error: Private(Error::Refused("no".into())),
+        completed: Box::new(run(&plan(HS, &presence_only(Sweep::None)), Vec::new())),
+    };
+    assert_eq!(refused.kind(), StopKind::Refused);
+
+    // Errors about an answer that is not from outside the target have a kind of their
+    // own, never another's.
+    let completed = || Box::new(run(&plan(HS, &presence_only(Sweep::None)), Vec::new()));
+    for error in [
+        Error::BadAnswer {
+            service: 0x22,
+            fault: AnswerFault::OtherService,
+            response: Vec::new(),
+        },
+        Error::NoAnswer { service: 0x22 },
+        Error::PendingWithoutAnswer { service: 0x22 },
+        Error::Negative {
+            service: 0x22,
+            code: NegativeResponseCode::BusyRepeatRequest,
+        },
+    ] {
+        let stopped = Stopped {
+            error: Private(error),
+            completed: completed(),
+        };
+        assert_eq!(stopped.kind(), StopKind::Answer);
+    }
+    assert!(StopKind::Answer.to_string().contains("could not be used"));
 }
 
 #[test]
 fn a_failure_is_never_taken_for_silence() {
     use std::error::Error as _;
     // The very first request fails: nothing is known, and that is what the report says.
-    let plan = plan(HS, &Options::default());
+    let plan = plan(HS, &options(Sweep::AllRequests));
     let (outcome, events) = run_on(
         &plan,
         failing(
@@ -1478,19 +1874,25 @@ fn a_failure_is_never_taken_for_silence() {
     );
     let stopped = outcome.unwrap_err();
     assert!(matches!(
-        stopped.error,
+        stopped.error().expose(),
         Error::Driver(obdkit_stn::Error::Fault {
             fault: obdkit_stn::Fault::CanError,
             ..
         })
     ));
+    assert_eq!(stopped.kind(), StopKind::Fault(obdkit_stn::Fault::CanError));
+    assert_eq!(
+        stopped.completed.vehicle_information,
+        InformationPhase::NotReached
+    );
     assert!(stopped.completed.probes.is_empty() && stopped.completed.units.is_empty());
     assert_eq!(requests(&events), [(0x7DF, vec![0x01, 0x00])]);
-    assert!(stopped.source().is_some());
+    // No source: an error reporter that prints the chain must not get at the driver's text.
+    assert!(stopped.source().is_none());
     assert_eq!(
         stopped.to_string(),
-        "discovery stopped at request 1 (7DF -> 7E8 to 7EF  01 00): `0100`: CAN error (is \
-         the adapter connected to a powered bus?)"
+        "discovery stopped at request 1 (7DF -> 7E8 to 7EF  01 00): the adapter reported a \
+         fault: CAN error (is the adapter connected to a powered bus?)"
     );
 
     // In the middle of the sweep: the probe that failed has no record at all.
@@ -1521,12 +1923,13 @@ fn a_message_from_another_units_identifier_stops_discovery() {
     });
     let stopped = outcome.unwrap_err();
     assert!(matches!(
-        stopped.error,
+        stopped.error().expose(),
         Error::BadAnswer {
             fault: AnswerFault::OutsideTarget,
             ..
         }
     ));
+    assert_eq!(stopped.kind(), StopKind::OutsideTarget);
     assert!(stopped.completed.units.is_empty(), "no unit is made of it");
     assert_eq!(stopped.completed.probes.len(), 2);
     assert_eq!(requests(&events).len(), 3);
@@ -1536,105 +1939,144 @@ fn a_message_from_another_units_identifier_stops_discovery() {
         Ok(vec![(0x7E0, vec![0x41, 0x00, 0x80, 0x00, 0x00, 0x00])])
     });
     let stopped = outcome.unwrap_err();
-    assert!(matches!(
-        stopped.error,
-        Error::BadAnswer {
-            fault: AnswerFault::OutsideTarget,
-            ..
-        }
-    ));
+    assert_eq!(stopped.kind(), StopKind::OutsideTarget);
     assert!(stopped.completed.units.is_empty() && stopped.completed.probes.is_empty());
 }
 
 // Late answers.
 
-#[test]
-fn a_late_answer_from_one_unit_is_not_taken_for_another_unit_answering() {
-    // Unit A (7E8) says "pending" to its probe and sends the answer late, while the
-    // functional request for vehicle information is being listened to. Unit B (7E9)
-    // answers that request.
+/// Two units on the legislated pairs or their 29-bit counterparts. Unit A does not
+/// answer its probe before the adapter stops listening, and its answer arrives while
+/// the functional request for vehicle information is listened to. Unit B answers that
+/// request.
+fn late_answer_scenario(protocol: Protocol, sweep: Sweep, a: (u32, u32), b: (u32, u32)) {
     let late = [0x62, 0xF1, 0x86, 0x01];
-    let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E1)));
+    let functional = plan(protocol, &presence_only(Sweep::None))
+        .probes()
+        .next()
+        .unwrap()
+        .target()
+        .request_id()
+        .raw();
+    let plan = plan(protocol, &options(sweep));
     let report = run(
         &plan,
         vec![
-            ecu(0x7E0, 0x7E8)
-                .on(&[0x01, 0x00], &[&[0x41, 0x00, 0x80, 0x00, 0x00, 0x00]])
-                .on(&PROBE, &[&[0x7F, 0x22, 0x78]])
+            ecu(a.0, a.1)
+                .on(&[0x01, 0x00], &[&PIDS])
                 .on(&[0x09, 0x00], &[&late]),
-            ecu(0x7E1, 0x7E9)
-                .on(&[0x01, 0x00], &[&[0x41, 0x00, 0x80, 0x00, 0x00, 0x00]])
+            ecu(b.0, b.1)
+                .on(&[0x01, 0x00], &[&PIDS])
                 .on(&[0x09, 0x00], &[&[0x49, 0x00, 0x40, 0x00, 0x00, 0x00]])
                 .on(&[0x09, 0x02], &[&info(0x02, FAKE_VIN)]),
         ],
     );
-    assert_eq!(heard(&report), [0x7E8, 0x7E9]);
+    assert_eq!(heard(&report), [a.1, b.1]);
 
-    let a = unit(&report, 0x7E8);
-    // Its probe stays what it was: the late answer does not turn it into a positive one.
-    assert!(matches!(a.physical, Some(Outcome::PendingOnly)));
-    assert!(a.identifiers.is_empty());
+    let unit_a = unit(&report, a.1);
+    // Its probe stays unanswered: the late answer does not turn it into a positive one.
+    assert!(matches!(unit_a.physical, Some(Outcome::NoAnswer)));
+    assert!(unit_a.identifiers.is_empty());
     // It did not answer service 09, and is not said to have.
-    let information = a.obd_information.as_ref().unwrap();
+    let information = unit_a.obd_information.as_ref().unwrap();
     let (fault, message) = unusable(&information.supported);
     assert_eq!((fault, message), (&AnswerFault::OtherService, &late[..]));
     assert!(information.vin.is_none());
 
-    let b = unit(&report, 0x7E9);
+    let unit_b = unit(&report, b.1);
     // B never answered a probe of its own, and the late answer is not counted as one.
-    assert!(matches!(b.physical, Some(Outcome::NoAnswer)));
-    assert!(b.identifiers.is_empty());
-    let information = b.obd_information.as_ref().unwrap();
+    assert!(matches!(unit_b.physical, Some(Outcome::NoAnswer)));
+    assert!(unit_b.identifiers.is_empty());
+    let information = unit_b.obd_information.as_ref().unwrap();
     assert_eq!(positive(&information.supported), [0x40, 0x00, 0x00, 0x00]);
     assert!(information.vin.as_ref().unwrap().expose().is_ok());
 
     // The late message is listed under the unit it came from and the request it came with.
     assert_eq!(report.strays.len(), 1);
-    assert_eq!(report.strays[0].unit.raw(), 0x7E8);
+    assert_eq!(report.strays[0].unit.raw(), a.1);
     assert_eq!(report.strays[0].message.expose(), &late);
     assert_eq!(
         sent(&report)[report.strays[0].sent],
-        (0x7DF, vec![0x09, 0x00])
+        (functional, vec![0x09, 0x00])
     );
     // Nothing was read from either unit with service 22 after the probes.
     assert_eq!(
         sent(&report),
         [
-            (0x7DF, vec![0x01, 0x00]),
-            (0x7E0, PROBE.to_vec()),
-            (0x7E1, PROBE.to_vec()),
-            (0x7DF, vec![0x09, 0x00]),
-            (0x7DF, vec![0x09, 0x02]),
+            (functional, vec![0x01, 0x00]),
+            (a.0, PROBE.to_vec()),
+            (b.0, PROBE.to_vec()),
+            (functional, vec![0x09, 0x00]),
+            (functional, vec![0x09, 0x02]),
         ]
     );
 }
 
 #[test]
+fn a_late_answer_from_one_unit_is_not_taken_for_another_unit_answering() {
+    late_answer_scenario(
+        HS,
+        Sweep::Requests(0x7E0..=0x7E1),
+        (0x7E0, 0x7E8),
+        (0x7E1, 0x7E9),
+    );
+}
+
+#[test]
+fn a_late_answer_from_one_29_bit_unit_is_not_taken_for_another_unit_answering() {
+    late_answer_scenario(
+        HS_29,
+        Sweep::Addresses(0x10..=0x11),
+        (0x18DA_10F1, 0x18DA_F110),
+        (0x18DA_11F1, 0x18DA_F111),
+    );
+}
+
+#[test]
+fn a_unit_first_heard_after_its_probe_is_listed_with_the_probe_unanswered() {
+    // Nothing from 7EA until the request for vehicle information, when the answer to its
+    // probe arrives late. It is a unit, and its probe is on record as sent and silent.
+    let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E2)));
+    let report = run(
+        &plan,
+        vec![
+            engine_with_everything(),
+            ecu(0x7E2, 0x7EA).on(&[0x09, 0x00], &[&[0x62, 0xF1, 0x86, 0x01]]),
+        ],
+    );
+    assert_eq!(heard(&report), [0x7E8, 0x7EA]);
+    let late = unit(&report, 0x7EA);
+    assert!(matches!(late.functional, Some(Outcome::NoAnswer)));
+    assert!(matches!(late.physical, Some(Outcome::NoAnswer)));
+    assert!(late.identifiers.is_empty());
+    assert_eq!(probe_result(&report, 0x7E2), &answered(&[]));
+}
+
+#[test]
 fn a_late_answer_to_the_functional_probe_does_not_answer_a_units_own_probe() {
+    // Neither unit answers the functional probe while the adapter listens. The answers
+    // arrive during the units' own probes.
     let late = [0x41, 0x00, 0x80, 0x00, 0x00, 0x00];
     let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E1)));
     let report = run(
         &plan,
         vec![
             // Late and nothing else: something transmits on 7E8, and that is all.
-            ecu(0x7E0, 0x7E8)
-                .on(&[0x01, 0x00], &[&[0x7F, 0x01, 0x78]])
-                .on(&PROBE, &[&late]),
+            ecu(0x7E0, 0x7E8).on(&PROBE, &[&late]),
             // Late, and then the answer to the probe.
             ecu(0x7E1, 0x7E9)
-                .on(&[0x01, 0x00], &[&[0x7F, 0x01, 0x78]])
                 .on(&PROBE, &[&late, &[0x62, 0xF1, 0x86, 0x01]])
                 .on(&read(0xF187), &[&record(0xF187, FAKE_PART)]),
         ],
     );
     let first = unit(&report, 0x7E8);
-    assert!(matches!(first.functional, Some(Outcome::PendingOnly)));
+    assert!(matches!(first.functional, Some(Outcome::NoAnswer)));
     let (fault, message) = unusable(first.physical.as_ref().unwrap());
     assert_eq!((fault, message), (&AnswerFault::OtherService, &late[..]));
     assert!(first.identifiers.is_empty(), "not read: it never answered");
 
     let second = unit(&report, 0x7E9);
-    assert!(matches!(second.functional, Some(Outcome::PendingOnly)));
+    assert!(matches!(second.functional, Some(Outcome::NoAnswer)));
     assert_eq!(positive(second.physical.as_ref().unwrap()), [0x01]);
     assert_eq!(positive(&second.identifiers[0].outcome), FAKE_PART);
 
@@ -1646,6 +2088,256 @@ fn a_late_answer_to_the_functional_probe_does_not_answer_a_units_own_probe() {
     assert_eq!(strays, [(0x7E8, 1), (0x7E9, 2)]);
     // No unit answered the functional probe positively, so service 09 is not sent.
     assert!(!sent(&report).iter().any(|(_, bytes)| bytes[0] == 0x09));
+    assert_eq!(report.vehicle_information, InformationPhase::NoObdUnit);
+}
+
+// Units that owe an answer.
+
+const BUSY: [u8; 3] = [0x7F, 0x22, 0x21];
+const PENDING: [u8; 3] = [0x7F, 0x22, 0x78];
+
+#[test]
+fn a_unit_that_owes_an_answer_to_the_functional_probe_is_not_probed() {
+    for unsettled in [&[0x7F, 0x01, 0x78][..], &[0x7F, 0x01, 0x21]] {
+        let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E2)));
+        let report = run(
+            &plan,
+            vec![
+                engine_with_everything(),
+                // It would answer its probe and every identifier, if it were asked.
+                ecu(0x7E1, 0x7E9)
+                    .on(&[0x01, 0x00], &[unsettled])
+                    .on(&PROBE, &[&[0x62, 0xF1, 0x86, 0x01]])
+                    .on(&read(0xF187), &[&record(0xF187, FAKE_PART)]),
+            ],
+        );
+        assert_eq!(
+            probe_result(&report, 0x7E1),
+            &ProbeResult::NotAsked {
+                unit: CanId::new(0x7E9).unwrap()
+            }
+        );
+        let owing = unit(&report, 0x7E9);
+        assert!(owing.physical.is_none() && owing.identifiers.is_empty());
+        assert!(owing.obd_information.is_none());
+        // Nothing more goes to the functional address, which would reach it.
+        assert_eq!(
+            report.vehicle_information,
+            InformationPhase::Withheld {
+                unit: CanId::new(0x7E9).unwrap()
+            }
+        );
+        // The other units are still probed and read, one at a time.
+        assert_eq!(
+            sent(&report),
+            [
+                (0x7DF, vec![0x01, 0x00]),
+                (0x7E0, PROBE.to_vec()),
+                (0x7E2, PROBE.to_vec()),
+                (0x7E0, read(0xF187)),
+                (0x7E0, read(0xF189)),
+                (0x7E0, read(0xF191)),
+                (0x7E0, read(0xF18C)),
+                (0x7E0, read(0xF190)),
+            ],
+            "{unsettled:02X?}"
+        );
+        assert_eq!(report.probes.len(), 4);
+    }
+}
+
+#[test]
+fn nothing_goes_to_the_functional_address_once_a_unit_owes_an_answer_to_its_probe() {
+    for unsettled in [PENDING, BUSY] {
+        let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E1)));
+        let report = run(
+            &plan,
+            vec![
+                engine_with_everything(),
+                ecu(0x7E1, 0x7E9)
+                    .on(&PROBE, &[&unsettled])
+                    .on(&read(0xF187), &[&record(0xF187, FAKE_PART)]),
+            ],
+        );
+        assert_eq!(
+            report.vehicle_information,
+            InformationPhase::Withheld {
+                unit: CanId::new(0x7E9).unwrap()
+            }
+        );
+        assert!(!sent(&report).iter().any(|(_, bytes)| bytes[0] == 0x09));
+        // After its probe, the third request, nothing more goes to it.
+        assert_eq!(sent(&report)[2], (0x7E1, PROBE.to_vec()));
+        assert!(!sent(&report)[3..].iter().any(|(on, _)| *on == 0x7E1));
+        assert!(unit(&report, 0x7E9).identifiers.is_empty());
+        assert_eq!(unit(&report, 0x7E8).identifiers.len(), 5);
+    }
+}
+
+#[test]
+fn vehicle_information_ends_at_the_first_request_a_unit_does_not_finish() {
+    // The second unit says "pending" to the VIN request and no more. The calibration
+    // identifications and the name are not requested, and that unit is not read from.
+    for unsettled in [&[0x7F, 0x09, 0x78][..], &[0x7F, 0x09, 0x21]] {
+        let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E1)));
+        let report = run(
+            &plan,
+            vec![
+                engine_with_everything(),
+                ecu(0x7E1, 0x7E9)
+                    .on(&[0x01, 0x00], &[&PIDS])
+                    .on(&[0x09, 0x02], &[unsettled])
+                    .on(&PROBE, &[&[0x62, 0xF1, 0x86, 0x01]])
+                    .on(&read(0xF187), &[&record(0xF187, FAKE_PART)]),
+            ],
+        );
+        assert_eq!(report.vehicle_information, InformationPhase::Requested);
+        assert_eq!(
+            sent(&report),
+            [
+                (0x7DF, vec![0x01, 0x00]),
+                (0x7E0, PROBE.to_vec()),
+                (0x7E1, PROBE.to_vec()),
+                (0x7DF, vec![0x09, 0x00]),
+                (0x7DF, vec![0x09, 0x02]),
+                (0x7E0, read(0xF187)),
+                (0x7E0, read(0xF189)),
+                (0x7E0, read(0xF191)),
+                (0x7E0, read(0xF18C)),
+                (0x7E0, read(0xF190)),
+            ],
+            "{unsettled:02X?}"
+        );
+        let engine = unit(&report, 0x7E8).obd_information.as_ref().unwrap();
+        assert!(engine.vin.is_some() && engine.calibration_ids.is_none());
+        assert!(unit(&report, 0x7E9).identifiers.is_empty());
+    }
+
+    // The same when it is the list of information types that is not finished.
+    let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E1)));
+    let report = run(
+        &plan,
+        vec![
+            engine_with_everything(),
+            ecu(0x7E1, 0x7E9)
+                .on(&[0x01, 0x00], &[&PIDS])
+                .on(&[0x09, 0x00], &[&[0x7F, 0x09, 0x78]]),
+        ],
+    );
+    let information: Vec<Vec<u8>> = sent(&report)
+        .into_iter()
+        .filter(|(_, bytes)| bytes[0] == 0x09)
+        .map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(information, [vec![0x09, 0x00]]);
+}
+
+#[test]
+fn the_report_says_what_became_of_vehicle_information() {
+    let phase =
+        |options: Options, ecus: Vec<Ecu>| run(&plan(HS, &options), ecus).vehicle_information;
+    assert_eq!(
+        phase(presence_only(Sweep::None), vec![engine_with_everything()]),
+        InformationPhase::NotPlanned
+    );
+    assert_eq!(
+        phase(options(Sweep::None), Vec::new()),
+        InformationPhase::NoObdUnit
+    );
+    assert_eq!(
+        phase(options(Sweep::None), vec![engine_with_everything()]),
+        InformationPhase::Requested
+    );
+}
+
+// Traffic that is not an answer.
+
+#[test]
+fn unsolicited_messages_on_a_response_identifier_are_not_an_answer() {
+    // Something sends on 70A whatever is asked: not a diagnostic answer, and there in
+    // every exchange that listens to 70A.
+    let noise = [0x05, 0x00];
+    let plan = plan(HS, &options(Sweep::Requests(0x700..=0x70C)));
+    let (outcome, events) = run_on(&plan, |_, target, _| {
+        Ok(match target.responders() {
+            Responders::One(response) if response.raw() == 0x70A => {
+                vec![(0x70A, noise.to_vec()), (0x70A, noise.to_vec())]
+            }
+            _ => Vec::new(),
+        })
+    });
+    let report = outcome.unwrap();
+    // Something transmits on 70A: listed, with an outcome that is not an answer.
+    assert_eq!(heard(&report), [0x70A]);
+    let noisy = unit(&report, 0x70A);
+    let (fault, message) = unusable(noisy.physical.as_ref().unwrap());
+    assert_eq!((fault, message), (&AnswerFault::OtherService, &noise[..]));
+    assert!(noisy.identifiers.is_empty(), "nothing more is sent to it");
+    assert!(noisy.functional.is_none());
+    // Both messages are on record, and nothing is transmitted on 70A afterwards.
+    assert_eq!(report.strays.len(), 2);
+    assert_eq!(
+        probe_result(&report, 0x70A),
+        &ProbeResult::Withheld {
+            answering: CanId::new(0x70A).unwrap()
+        }
+    );
+    let on: Vec<u32> = requests(&events).iter().map(|(on, _)| *on).collect();
+    let mut expected = vec![0x7DF];
+    expected.extend((0x700..=0x70C).filter(|request| *request != 0x70A));
+    assert_eq!(on, expected);
+}
+
+#[test]
+fn traffic_the_driver_cannot_read_ends_the_run() {
+    // Frames that are not ISO 15765-2 on a probed response identifier come back from the
+    // driver as an error. The run stops there: it cannot skip the identifier.
+    let plan = plan(HS, &presence_only(Sweep::Requests(0x700..=0x70C)));
+    let (outcome, events) = run_on(&plan, |_, target, _| match target.responders() {
+        Responders::One(response) if response.raw() == 0x70A => Err(obdkit_stn::Error::Reassembly(
+            "a consecutive frame without a first frame".into(),
+        )),
+        _ => Ok(Vec::new()),
+    });
+    let stopped = outcome.unwrap_err();
+    assert_eq!(stopped.kind(), StopKind::Reassembly);
+    assert_eq!(requests(&events).last().unwrap().0, 0x702);
+    assert_eq!(stopped.completed.probes.len(), 3);
+}
+
+#[test]
+fn a_29_bit_run_stops_on_a_driver_error_with_what_it_found() {
+    let ecus = || {
+        vec![ecu(0x18DA_10F1, 0x18DA_F110)
+            .on(&[0x01, 0x00], &[&PIDS])
+            .on(&PROBE, &[&[0x62, 0xF1, 0x86, 0x01]])
+            .on(&read(0xF187), &[&record(0xF187, FAKE_PART)])]
+    };
+    let plan = plan(HS_29, &Options::default());
+    let complete = run(&plan, ecus());
+    // 253 probes, the list of information types, and two identifiers before silence.
+    assert_eq!(complete.sent.len(), 256);
+    for at in [0, 1, 17, 18, 200, 253, 254, 255] {
+        for error in driver_errors() {
+            let (outcome, events) = run_on(&plan, failing(at, error, ecus()));
+            let stopped = outcome.unwrap_err();
+            assert!(matches!(stopped.error().expose(), Error::Driver(_)));
+            let report = &stopped.completed;
+            assert_eq!(requests(&events).len(), at + 1);
+            assert_eq!(sent(report), sent(&complete)[..=at]);
+            assert_eq!(report.probes[..], complete.probes[..at.min(253)]);
+            assert_eq!(report.protocol, HS_29);
+            assert_eq!(report.units.len(), usize::from(at >= 1));
+            if at >= 18 {
+                // The probe of address 10 is the eighteenth request.
+                let engine = unit(report, 0x18DA_F110);
+                assert_eq!(engine.request.raw(), 0x18DA_10F1);
+                assert!(matches!(engine.physical, Some(Outcome::Positive(_))));
+                assert_eq!(engine.identifiers.len(), at.saturating_sub(254));
+            }
+            assert!(stopped.to_string().contains("18DA") || at == 0);
+        }
+    }
 }
 
 #[test]
@@ -1685,7 +2377,7 @@ fn there_is_one_pause_between_every_two_requests_and_none_elsewhere() {
     for pause in [
         Duration::from_millis(50),
         Duration::from_millis(275),
-        Duration::ZERO,
+        Duration::from_nanos(1),
     ] {
         let plan = plan(
             HS,
@@ -1783,7 +2475,12 @@ fn everything_answers() -> impl FnMut(usize, &CanTarget, &[u8]) -> Answers {
 fn nothing_outside_the_plan_and_the_read_only_list_is_ever_sent() {
     let cases = [
         (HS, Options::default()),
+        (HS, options(Sweep::AllRequests)),
         (HS, options(Sweep::Requests(0x700..=0x7FF))),
+        (
+            HS,
+            options(pairs(&[(0x712, 0x77A), (0x77A, 0x7C0), (0x7E0, 0x7E8)])),
+        ),
         (
             HS,
             Options {
@@ -1996,22 +2693,102 @@ fn a_private_value_prints_nothing_of_itself_and_gives_itself_up_when_asked() {
 }
 
 #[test]
-fn a_stopped_discovery_does_not_print_what_control_units_sent() {
-    let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E0)));
-    let (outcome, _) = run_on(
-        &plan,
-        failing(
-            10,
-            obdkit_stn::Error::AdapterReset,
-            vec![engine_with_everything()],
-        ),
-    );
-    let stopped = outcome.unwrap_err();
-    assert_eq!(stopped.completed.sent.len(), 11);
-    for text in [format!("{stopped:?}"), stopped.to_string()] {
-        for secret in [FAKE_VIN.as_slice(), FAKE_SERIAL] {
-            assert!(!text.contains(&String::from_utf8(secret.to_vec()).unwrap()));
+fn a_stopped_discovery_prints_the_kind_of_failure_and_nothing_a_unit_sent() {
+    let decimal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let compact: String = FAKE_VIN.iter().map(|byte| format!("{byte:02X}")).collect();
+    // A frame line as the driver quotes it: the identifier, the length digit and bytes
+    // of the number in hex without spaces.
+    let line = format!("7E88{}", &compact[..16]);
+    let text = String::from_utf8(FAKE_VIN.to_vec()).unwrap();
+
+    let failures: Vec<Box<dyn Fn() -> Answers>> = vec![
+        Box::new(|| {
+            Err(obdkit_stn::Error::Reassembly(format!(
+                "frame out of sequence: {line}"
+            )))
+        }),
+        Box::new(|| {
+            Err(obdkit_stn::Error::UnexpectedReply {
+                command: "22F190".into(),
+                reply: format!("{line} {text} {}", hex(FAKE_VIN)),
+            })
+        }),
+        Box::new(|| Err(obdkit_stn::Error::Reassembly(decimal(FAKE_VIN)))),
+        // A message from outside the target: the error holds the message itself.
+        Box::new(|| Ok(vec![(0x7E9, record(0xF190, FAKE_VIN))])),
+    ];
+    let kinds = [
+        StopKind::Reassembly,
+        StopKind::UnexpectedReply,
+        StopKind::Reassembly,
+        StopKind::OutsideTarget,
+    ];
+    for (failure, kind) in failures.iter().zip(kinds) {
+        let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E0)));
+        let mut engine = vehicle(vec![engine_with_everything()]);
+        // The read of the VIN is the eleventh request.
+        let (outcome, _) = run_on(&plan, |number, target, request| {
+            if number == 10 {
+                assert_eq!(request, read(0xF190));
+                return failure();
+            }
+            engine(number, target, request)
+        });
+        let stopped = outcome.unwrap_err();
+        assert_eq!(stopped.kind(), kind);
+        assert_eq!(stopped.completed.sent.len(), 11);
+
+        let printed = [
+            stopped.to_string(),
+            format!("{stopped:?}"),
+            format!("{stopped:#?}"),
+            format!("{:?}", stopped.error()),
+            format!("{:?}", stopped.kind()),
+        ];
+        for output in &printed {
+            for secret in [FAKE_VIN.as_slice(), FAKE_SERIAL] {
+                let plain = String::from_utf8(secret.to_vec()).unwrap();
+                let squeezed: String = secret.iter().map(|byte| format!("{byte:02X}")).collect();
+                assert!(!output.contains(&plain), "{plain} as text in {output}");
+                assert!(!output.contains(&hex(secret)), "{plain} as hex");
+                assert!(
+                    !output.contains(&hex(&secret[..4])),
+                    "{plain} as hex, in part"
+                );
+                assert!(!output.contains(&squeezed), "{plain} as hex without spaces");
+                assert!(!output.contains(&squeezed[..8]), "{plain} as hex, in part");
+                assert!(!output.contains(&decimal(secret)), "{plain} as bytes");
+                assert!(
+                    !output.contains(&decimal(&secret[..4])),
+                    "{plain} as bytes, in part"
+                );
+            }
         }
+        // What can be said without it is said: the kind and the request.
+        assert_eq!(
+            stopped.to_string(),
+            format!("discovery stopped at request 11 (7E0 -> 7E8  22 F1 90): {kind}")
+        );
+        assert!(printed[1].contains(&format!("kind: {kind:?}")));
+        assert!(printed[1].contains("<withheld>"));
+
+        // The error is there, whole, for a caller that asks for it.
+        let exposed = match stopped.error().expose() {
+            Error::Driver(error) => error.to_string(),
+            other => other.to_string(),
+        };
+        assert!(
+            exposed.contains(&compact[..16])
+                || exposed.contains(&hex(FAKE_VIN))
+                || exposed.contains(&decimal(FAKE_VIN)),
+            "{exposed}"
+        );
     }
 }
 
@@ -2020,7 +2797,7 @@ fn the_pause_can_be_the_standard_sleep() {
     let plan = plan(
         HS,
         &Options {
-            pause: Duration::ZERO,
+            pause: Duration::from_nanos(1),
             ..presence_only(Sweep::Requests(0x700..=0x701))
         },
     );
