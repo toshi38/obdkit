@@ -9,7 +9,9 @@ use crate::failure::Failure;
 use crate::reader::Selection;
 use obdkit_diag::obd::CodeKind;
 use obdkit_stn::{CanId, Protocol};
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::hash::Hash;
 
 pub const USAGE: &str = "usage: obdkit COMMAND [ARGUMENTS] [OPTIONS]
 
@@ -381,7 +383,7 @@ impl Given {
 }
 
 /// Reads every word with `read`. No word may be missing, unreadable or given twice.
-fn list<V: PartialEq>(
+fn list<V: Clone + Eq + Hash>(
     words: &[String],
     one: &str,
     form: &str,
@@ -390,11 +392,12 @@ fn list<V: PartialEq>(
     if words.is_empty() {
         return Err(Failure::usage(format!("give at least {one} ({form})")));
     }
+    let mut seen = HashSet::new();
     let mut items = Vec::new();
     for word in words {
         let item =
             read(word).ok_or_else(|| Failure::usage(format!("`{word}` is not {one} ({form})")))?;
-        if items.contains(&item) {
+        if !seen.insert(item.clone()) {
             return Err(Failure::usage(format!("`{word}` is given twice")));
         }
         items.push(item);

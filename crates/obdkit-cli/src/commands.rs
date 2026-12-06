@@ -9,11 +9,11 @@ use crate::device::{describe_protocol, Device, Paced};
 use crate::failure::Failure;
 use crate::privacy::Privacy;
 use crate::reader::Plan;
-use crate::report::{Body, Report};
+use crate::report::{Body, InfoType, Report};
 use obdkit_defs::Definitions;
-use obdkit_diag::obd::CodeKind;
-use obdkit_diag::{DtcStatus, Obd, Uds, UnitResult};
-use obdkit_stn::{CanId, CanTarget, IdBits, Protocol, ReadRequest, Responders};
+use obdkit_diag::obd::{CodeKind, Supported};
+use obdkit_diag::{DtcStatus, Obd, Stray, Transport, Uds, UnitResult};
+use obdkit_stn::{CanId, CanTarget, IdBits, Message, Protocol, ReadRequest, Responders};
 use std::time::Duration;
 
 /// A command that is ready to run.
@@ -91,9 +91,23 @@ impl<'d> Job<'d> {
         })
     }
 
+    /// Whether the job needs the adapter. A `values` job none of whose values can be asked
+    /// for does not: it neither opens the adapter nor selects a protocol.
+    pub fn needs_adapter(&self) -> bool {
+        match self {
+            Job::Values(plan) => plan.requests().next().is_some(),
+            _ => true,
+        }
+    }
+
     /// What the job will send to, in words, one line each. Empty for a job that sends
     /// nothing to a vehicle.
     pub fn announcement(&self, protocol: Protocol) -> Vec<String> {
+        if !self.needs_adapter() {
+            return vec![
+                "no request can be sent for the chosen values, so the adapter is not opened".into(),
+            ];
+        }
         let mut lines = vec![format!("protocol {}", describe_protocol(protocol))];
         match self {
             Job::Adapter => return Vec::new(),
@@ -119,9 +133,6 @@ impl<'d> Job<'d> {
                         Some((_, requests)) => requests.push(request),
                         None => targets.push((target, vec![request])),
                     }
-                }
-                if targets.is_empty() {
-                    lines.push("no request can be sent for the chosen values".into());
                 }
                 for (target, requests) in targets {
                     let requests: Vec<String> = requests
@@ -159,6 +170,7 @@ impl<'d> Job<'d> {
                         protocol: device.protocol_description().map_err(driver)?,
                     },
                     strays: Vec::new(),
+                    stopped: None,
                 }),
                 _ => Err(Failure::usage("the command needs --protocol")),
             };
@@ -166,6 +178,7 @@ impl<'d> Job<'d> {
         let diag = |error: obdkit_diag::Error| Failure::diag(&error, privacy);
         let mut paced = Paced::new(device, bus.interval);
         let mut strays = Vec::new();
+        let mut stopped = None;
         let body = match self {
             Job::Adapter => return Err(Failure::usage("adapter does not take --protocol")),
             Job::ObdPids => {
@@ -197,21 +210,27 @@ impl<'d> Job<'d> {
             }
             Job::ObdInfo => {
                 let mut obd = Obd::with_target(&mut paced, obd_target(bus.protocol));
-                let vin = obd.vin().map_err(diag)?;
+                let supported = obd.supported_info_types().map_err(diag)?;
                 strays.extend_from_slice(obd.strays());
-                let calibration_ids = obd.calibration_ids().map_err(diag)?;
-                strays.extend_from_slice(obd.strays());
-                let verification_numbers = obd.calibration_verification_numbers().map_err(diag)?;
-                strays.extend_from_slice(obd.strays());
-                let names = obd.ecu_name().map_err(diag)?;
-                strays.extend_from_slice(obd.strays());
-                answered([
-                    vin.len(),
-                    calibration_ids.len(),
-                    verification_numbers.len(),
-                    names.len(),
-                ])?;
+                answered([supported.len()])?;
+                let mut info = Info {
+                    obd,
+                    supported: &supported,
+                    strays: &mut strays,
+                };
+                let vin = info.read(INFO_VIN, Obd::vin).map_err(diag)?;
+                let calibration_ids = info
+                    .read(INFO_CALIBRATION_IDS, Obd::calibration_ids)
+                    .map_err(diag)?;
+                let verification_numbers = info
+                    .read(
+                        INFO_CALIBRATION_VERIFICATION_NUMBERS,
+                        Obd::calibration_verification_numbers,
+                    )
+                    .map_err(diag)?;
+                let names = info.read(INFO_ECU_NAME, Obd::ecu_name).map_err(diag)?;
                 Body::Info {
+                    supported,
                     vin,
                     calibration_ids,
                     verification_numbers,
@@ -239,15 +258,23 @@ impl<'d> Job<'d> {
                 let mut uds = Uds::new(&mut paced, target).map_err(diag)?;
                 let list = uds.dtcs_by_status(DtcStatus(mask));
                 strays.extend_from_slice(uds.strays());
-                Body::UdsDtcs {
-                    target,
-                    mask,
-                    list: list.map_err(diag)?,
+                match list {
+                    Ok(list) => Body::UdsDtcs { target, mask, list },
+                    Err(error) => {
+                        return Err(with_strays(
+                            Failure::diag(&error, privacy),
+                            &strays,
+                            privacy,
+                        ))
+                    }
                 }
             }
             Job::Values(plan) => {
-                let readings = plan.read(&mut paced).map_err(driver)?;
+                let readings = plan.read(&mut paced);
                 strays = readings.strays;
+                stopped = readings
+                    .stopped
+                    .map(|error| Failure::driver(&error, privacy));
                 Body::Values(readings.readings)
             }
         };
@@ -255,8 +282,101 @@ impl<'d> Job<'d> {
             protocol: Some(bus.protocol),
             body,
             strays,
+            stopped,
         })
     }
+
+    /// Runs a job that does not need the adapter (see [`Job::needs_adapter`]): a `values`
+    /// job whose every value has an error before anything is sent.
+    pub fn run_without_adapter(self, protocol: Protocol) -> Result<Report<'d>, Failure> {
+        match self {
+            Job::Values(plan) if plan.requests().next().is_none() => {
+                let readings = plan.read(&mut Unopened);
+                Ok(Report {
+                    protocol: Some(protocol),
+                    body: Body::Values(readings.readings),
+                    strays: readings.strays,
+                    stopped: None,
+                })
+            }
+            _ => Err(Failure::input("the command needs the adapter")),
+        }
+    }
+}
+
+/// The transport of a job that does not open the adapter. It is never asked to carry a
+/// request, and refuses one.
+struct Unopened;
+
+impl Transport for Unopened {
+    fn request(
+        &mut self,
+        _: &CanTarget,
+        _: &ReadRequest,
+    ) -> obdkit_stn::error::Result<Vec<Message>> {
+        Err(obdkit_stn::Error::InvalidCommand(
+            "the adapter is not open".into(),
+        ))
+    }
+}
+
+/// Information types of service 09 that `obd-info` reads.
+const INFO_VIN: u8 = 0x02;
+const INFO_CALIBRATION_IDS: u8 = 0x04;
+const INFO_CALIBRATION_VERIFICATION_NUMBERS: u8 = 0x06;
+const INFO_ECU_NAME: u8 = 0x0A;
+
+/// Reads information types of service 09 that some control unit lists as supported.
+struct Info<'o, 't, T: Transport + ?Sized> {
+    obd: Obd<'t, T>,
+    /// The answers to the requests for supported information types.
+    supported: &'o [UnitResult<Supported>],
+    strays: &'o mut Vec<Stray>,
+}
+
+impl<'t, T: Transport + ?Sized> Info<'_, 't, T> {
+    /// Reads `info_type` with `read` if a control unit lists it, and notes the control
+    /// units that list it and did not answer.
+    fn read<V>(
+        &mut self,
+        info_type: u8,
+        read: impl FnOnce(&mut Obd<'t, T>) -> obdkit_diag::Result<Vec<UnitResult<V>>>,
+    ) -> obdkit_diag::Result<InfoType<V>> {
+        let listing: Vec<CanId> = self
+            .supported
+            .iter()
+            .filter(|unit| matches!(&unit.result, Ok(types) if types.contains(info_type)))
+            .map(|unit| unit.unit)
+            .collect();
+        if listing.is_empty() {
+            return Ok(InfoType::NotSupported);
+        }
+        let units = read(&mut self.obd)?;
+        self.strays.extend_from_slice(self.obd.strays());
+        let missing = listing
+            .into_iter()
+            .filter(|listed| units.iter().all(|unit| unit.unit != *listed))
+            .collect();
+        Ok(InfoType::Asked { units, missing })
+    }
+}
+
+/// `failure` with the messages that were set aside during the exchange, which may
+/// explain it.
+fn with_strays(failure: Failure, strays: &[Stray], privacy: &Privacy) -> Failure {
+    if strays.is_empty() {
+        return failure;
+    }
+    let mut message = failure.message;
+    message.push_str("\nSet aside (messages that do not answer what was asked):");
+    for stray in strays {
+        message.push_str(&format!(
+            "\n  {}: {}",
+            stray.unit,
+            privacy.hex(&stray.message)
+        ));
+    }
+    Failure::new(failure.kind, message)
 }
 
 /// Fails when no control unit answered any of the requests of a command, given how many

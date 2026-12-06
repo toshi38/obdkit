@@ -6,13 +6,14 @@
 
 use crate::commands::{failures, responders};
 use crate::device::protocol_name;
+use crate::failure::Failure;
 use crate::privacy::Privacy;
-use crate::reader::{Reading, ValueError};
+use crate::reader::{Part, Reading, ValueError};
 use obdkit_defs::{Decoded, Interpretation, Verification};
 use obdkit_diag::obd::{pid_name, CodeKind, Ignition, MonitorStatus, Supported, Value};
 use obdkit_diag::uds::DtcList;
-use obdkit_diag::{Dtc, DtcStatus, Stray, UnitResult};
-use obdkit_stn::{CanTarget, Identity, Protocol};
+use obdkit_diag::{Dtc, DtcStatus, NegativeResponseCode, Stray, UnitResult};
+use obdkit_stn::{CanId, CanTarget, Identity, Protocol};
 use serde_json::{json, Map, Value as Json};
 use std::fmt::Write;
 
@@ -24,7 +25,26 @@ pub struct Report<'d> {
     pub body: Body<'d>,
     /// Messages that came back and were not taken as an answer.
     pub strays: Vec<Stray>,
+    /// The failure that ended the command after part of the report was read. Only
+    /// `values` reports what it read before such a failure; every other command fails
+    /// without a report.
+    pub stopped: Option<Failure>,
 }
+
+/// One information type of service 09.
+pub enum InfoType<T> {
+    /// No control unit lists it among its supported information types, so it was not
+    /// asked for.
+    NotSupported,
+    /// It was asked for. `missing` are the control units that list it and did not answer.
+    Asked {
+        units: Vec<UnitResult<T>>,
+        missing: Vec<CanId>,
+    },
+}
+
+/// What a control unit that lists an information type and did not answer has instead.
+const MISSING: &str = "no answer, though it lists the information type as supported";
 
 /// The findings of each command.
 pub enum Body<'d> {
@@ -37,10 +57,12 @@ pub enum Body<'d> {
     Data(Vec<(u8, Vec<UnitResult<obdkit_diag::obd::Reading>>)>),
     Codes(Vec<(CodeKind, Vec<UnitResult<Vec<Dtc>>>)>),
     Info {
-        vin: Vec<UnitResult<String>>,
-        calibration_ids: Vec<UnitResult<Vec<String>>>,
-        verification_numbers: Vec<UnitResult<Vec<[u8; 4]>>>,
-        names: Vec<UnitResult<String>>,
+        /// The answers to the requests for supported information types.
+        supported: Vec<UnitResult<Supported>>,
+        vin: InfoType<String>,
+        calibration_ids: InfoType<Vec<String>>,
+        verification_numbers: InfoType<Vec<[u8; 4]>>,
+        names: InfoType<String>,
     },
     UdsData {
         target: CanTarget,
@@ -69,6 +91,12 @@ const STATUS_BITS: [&str; 8] = [
 impl Report<'_> {
     /// How many reads failed, and how many there were. A request to the functional address
     /// counts one read per control unit that answered, or one failed read when none did.
+    ///
+    /// What is not supported is not a failed read: a kind of trouble code no control unit
+    /// answered while another kind was answered, a control unit that answers a kind of
+    /// trouble code with "service not supported", and an information type no control unit
+    /// lists. A control unit that lists an information type and does not answer for it is
+    /// a failed read.
     pub fn failures(&self) -> (usize, usize) {
         let sum = |counts: Vec<(usize, usize)>| {
             counts
@@ -79,17 +107,37 @@ impl Report<'_> {
             Body::Adapter { .. } | Body::UdsDtcs { .. } => (0, 1),
             Body::Pids(units) => failures(units),
             Body::Data(data) => sum(data.iter().map(|(_, units)| failures(units)).collect()),
-            Body::Codes(codes) => sum(codes.iter().map(|(_, units)| failures(units)).collect()),
+            Body::Codes(codes) => {
+                let answered = any_answered(codes);
+                sum(codes
+                    .iter()
+                    .map(|(_, units)| {
+                        if units.is_empty() {
+                            return if answered { (0, 0) } else { (1, 1) };
+                        }
+                        let counted: Vec<_> = units
+                            .iter()
+                            .filter(
+                                |unit| !matches!(&unit.result, Err(error) if not_supported(error)),
+                            )
+                            .collect();
+                        let failed = counted.iter().filter(|unit| unit.result.is_err()).count();
+                        (failed, counted.len())
+                    })
+                    .collect())
+            }
             Body::Info {
+                supported,
                 vin,
                 calibration_ids,
                 verification_numbers,
                 names,
             } => sum(vec![
-                failures(vin),
-                failures(calibration_ids),
-                failures(verification_numbers),
-                failures(names),
+                failures(supported),
+                info_failures(vin),
+                info_failures(calibration_ids),
+                info_failures(verification_numbers),
+                info_failures(names),
             ]),
             Body::UdsData { records, .. } => (
                 records.iter().filter(|(_, record)| record.is_err()).count(),
@@ -132,19 +180,19 @@ impl Report<'_> {
                 voltage,
                 protocol,
             } => {
-                writeln!(out, "Device:    {}", identity.device)?;
-                writeln!(out, "Firmware:  {}", identity.firmware)?;
-                writeln!(out, "Serial #:  {}", privacy.serial(&identity.serial))?;
-                writeln!(out, "Voltage:   {voltage:.1} V")?;
-                writeln!(out, "Protocol:  {protocol}")?;
+                writeln!(out, "Device:    {}", escaped(&identity.device))?;
+                writeln!(out, "Firmware:  {}", escaped(&identity.firmware))?;
+                writeln!(
+                    out,
+                    "Serial #:  {}",
+                    escaped(&privacy.serial(&identity.serial))
+                )?;
+                writeln!(out, "Voltage:   {} V", number(volts(*voltage)))?;
+                writeln!(out, "Protocol:  {}", escaped(protocol))?;
             }
             Body::Pids(units) => {
                 writeln!(out, "Supported PIDs (service 01)")?;
-                text_units(out, units, privacy, |supported| {
-                    let pids: Vec<String> =
-                        supported.iter().map(|pid| format!("{pid:02X}")).collect();
-                    format!("{} ({} supported)", pids.join(" "), pids.len())
-                })?;
+                text_units(out, units, privacy, supported_text)?;
             }
             Body::Data(data) => {
                 for (pid, units) in data {
@@ -158,36 +206,45 @@ impl Report<'_> {
                 }
             }
             Body::Codes(codes) => {
+                let answered = any_answered(codes);
                 for (kind, units) in codes {
                     let (name, service) = kind_name(*kind);
                     writeln!(out, "{name} trouble codes (service {service})")?;
-                    text_units(out, units, privacy, |codes| {
+                    if units.is_empty() && answered {
+                        writeln!(out, "  not supported: no control unit answered")?;
+                        continue;
+                    }
+                    let codes = |codes: &Vec<Dtc>| {
                         if codes.is_empty() {
                             "none".into()
                         } else {
                             join(codes.iter(), " ")
                         }
-                    })?;
+                    };
+                    text_units_of(out, units, privacy, codes, true)?;
                 }
             }
             Body::Info {
+                supported,
                 vin,
                 calibration_ids,
                 verification_numbers,
                 names,
             } => {
+                writeln!(out, "Supported information types (service 09)")?;
+                text_units(out, supported, privacy, supported_text)?;
                 writeln!(out, "Vehicle identification number")?;
-                text_units(out, vin, privacy, |vin| privacy.vin(vin))?;
+                text_info(out, vin, privacy, |vin| privacy.vin(vin))?;
                 writeln!(out, "Calibration identifications")?;
-                text_units(out, calibration_ids, privacy, |ids| {
+                text_info(out, calibration_ids, privacy, |ids| {
                     list_or_none(ids.iter())
                 })?;
                 writeln!(out, "Calibration verification numbers")?;
-                text_units(out, verification_numbers, privacy, |numbers| {
+                text_info(out, verification_numbers, privacy, |numbers| {
                     list_or_none(numbers.iter().map(cvn))
                 })?;
                 writeln!(out, "ECU names")?;
-                text_units(out, names, privacy, |name| name.clone())?;
+                text_info(out, names, privacy, |name| name.clone())?;
             }
             Body::UdsData { target, records } => {
                 writeln!(out, "{}", unit_line(target))?;
@@ -247,20 +304,26 @@ impl Report<'_> {
                         Ok(decoded) => decoded_text(reading, decoded),
                         Err(error) => format!("error: {}", value_error(error, privacy)),
                     };
+                    // Everything here may come from the definitions file.
                     writeln!(
                         out,
-                        "{} ({}): {found}",
-                        reading.value.id, reading.value.name
+                        "{} ({}): {}",
+                        escaped(&reading.value.id),
+                        escaped(&reading.value.name),
+                        escaped(&found)
                     )?;
+                    let verification = match reading.unverified().as_slice() {
+                        [] => "definition and control unit observed on a vehicle".to_owned(),
+                        parts => format!(
+                            "UNVERIFIED {}",
+                            join(parts.iter().map(|part| part.name()), " and ")
+                        ),
+                    };
                     write!(
                         out,
-                        "    control unit {}; source: {}; {}",
-                        reading.control_unit.id,
-                        reading.source.name,
-                        match reading.value.provenance.verification {
-                            Verification::Unverified => "UNVERIFIED definition",
-                            Verification::ObservedOnVehicle => "definition observed on a vehicle",
-                        }
+                        "    control unit {}; source: {}; {verification}",
+                        escaped(&reading.control_unit.id),
+                        escaped(&reading.source.name),
                     )?;
                     if reading.model_years_unchecked {
                         write!(out, "; limited to some model years, not checked")?;
@@ -296,20 +359,12 @@ impl Report<'_> {
                 object.insert("device".into(), json!(identity.device));
                 object.insert("firmware".into(), json!(identity.firmware));
                 object.insert("serial".into(), json!(privacy.serial(&identity.serial)));
-                object.insert(
-                    "voltage".into(),
-                    json!((f64::from(*voltage) * 100.0).round() / 100.0),
-                );
+                object.insert("voltage".into(), json!(volts(*voltage)));
                 object.insert("adapter_protocol".into(), json!(protocol));
                 "adapter"
             }
             Body::Pids(units) => {
-                let results = json_units(units, privacy, |supported| {
-                    json!(supported
-                        .iter()
-                        .map(|pid| format!("{pid:02X}"))
-                        .collect::<Vec<_>>())
-                });
+                let results = json_units(units, privacy, supported_json);
                 object.insert("results".into(), results);
                 "obd-pids"
             }
@@ -330,6 +385,7 @@ impl Report<'_> {
                 "obd-data"
             }
             Body::Codes(codes) => {
+                let answered = any_answered(codes);
                 let codes: Vec<Json> = codes
                     .iter()
                     .map(|(kind, units)| {
@@ -337,9 +393,10 @@ impl Report<'_> {
                         json!({
                             "kind": name.to_lowercase(),
                             "service": service,
-                            "results": json_units(units, privacy, |codes| {
+                            "not_supported": units.is_empty() && answered,
+                            "results": json_units_of(units, privacy, |codes| {
                                 json!(codes.iter().map(Dtc::to_string).collect::<Vec<_>>())
-                            }),
+                            }, true),
                         })
                     })
                     .collect();
@@ -347,29 +404,42 @@ impl Report<'_> {
                 "obd-codes"
             }
             Body::Info {
+                supported,
                 vin,
                 calibration_ids,
                 verification_numbers,
                 names,
             } => {
                 object.insert(
-                    "vin".into(),
-                    json_units(vin, privacy, |vin| json!(privacy.vin(vin))),
+                    "supported_info_types".into(),
+                    json_units(supported, privacy, supported_json),
                 );
-                object.insert(
-                    "calibration_ids".into(),
-                    json_units(calibration_ids, privacy, |ids| json!(ids)),
+                let mut not_supported = Vec::new();
+                let mut info = |key: &'static str, json: Option<Json>| match json {
+                    Some(json) => {
+                        object.insert(key.into(), json);
+                    }
+                    None => {
+                        object.insert(key.into(), json!([]));
+                        not_supported.push(key);
+                    }
+                };
+                info(
+                    "vin",
+                    json_info(vin, privacy, |vin| json!(privacy.vin(vin))),
                 );
-                object.insert(
-                    "calibration_verification_numbers".into(),
-                    json_units(verification_numbers, privacy, |numbers| {
+                info(
+                    "calibration_ids",
+                    json_info(calibration_ids, privacy, |ids| json!(ids)),
+                );
+                info(
+                    "calibration_verification_numbers",
+                    json_info(verification_numbers, privacy, |numbers| {
                         json!(numbers.iter().map(cvn).collect::<Vec<_>>())
                     }),
                 );
-                object.insert(
-                    "ecu_names".into(),
-                    json_units(names, privacy, |name| json!(name)),
-                );
+                info("ecu_names", json_info(names, privacy, |name| json!(name)));
+                object.insert("not_supported".into(), json!(not_supported));
                 "obd-info"
             }
             Body::UdsData { target, records } => {
@@ -443,6 +513,9 @@ impl Report<'_> {
             })
             .collect();
         object.insert("strays".into(), json!(strays));
+        if let Some(stopped) = &self.stopped {
+            object.insert("stopped".into(), json!(stopped.message));
+        }
         // Last, so that it covers everything above.
         object.insert(
             "identifiers_masked".into(),
@@ -472,12 +545,30 @@ fn text_units<T>(
     privacy: &Privacy,
     show: impl Fn(&T) -> String,
 ) -> std::fmt::Result {
+    text_units_of(out, units, privacy, show, false)
+}
+
+/// Like [`text_units`]. With `quiet`, a control unit that says the service is not
+/// supported is printed as such rather than as an error.
+fn text_units_of<T>(
+    out: &mut String,
+    units: &[UnitResult<T>],
+    privacy: &Privacy,
+    show: impl Fn(&T) -> String,
+    quiet: bool,
+) -> std::fmt::Result {
     if units.is_empty() {
         writeln!(out, "  no answer")?;
     }
     for unit in units {
         match &unit.result {
             Ok(value) => writeln!(out, "  {}: {}", unit.unit, show(value))?,
+            Err(error) if quiet && not_supported(error) => writeln!(
+                out,
+                "  {}: not supported ({})",
+                unit.unit,
+                privacy.diag_error(error)
+            )?,
             Err(error) => writeln!(out, "  {}: error: {}", unit.unit, privacy.diag_error(error))?,
         }
     }
@@ -486,16 +577,133 @@ fn text_units<T>(
 
 /// One object per control unit, with `result` or `error`. An empty list is no answer.
 fn json_units<T>(units: &[UnitResult<T>], privacy: &Privacy, show: impl Fn(&T) -> Json) -> Json {
+    json_units_of(units, privacy, show, false)
+}
+
+/// Like [`json_units`]. With `quiet`, a control unit that says the service is not
+/// supported has `not_supported` rather than `error`.
+fn json_units_of<T>(
+    units: &[UnitResult<T>],
+    privacy: &Privacy,
+    show: impl Fn(&T) -> Json,
+    quiet: bool,
+) -> Json {
     units
         .iter()
         .map(|unit| match &unit.result {
             Ok(value) => json!({ "control_unit": unit.unit.to_string(), "result": show(value) }),
+            Err(error) if quiet && not_supported(error) => json!({
+                "control_unit": unit.unit.to_string(),
+                "not_supported": privacy.diag_error(error),
+            }),
             Err(error) => json!({
                 "control_unit": unit.unit.to_string(),
                 "error": privacy.diag_error(error),
             }),
         })
         .collect()
+}
+
+/// An information type as text: "not supported", or one line per control unit that
+/// answered or lists it.
+fn text_info<T>(
+    out: &mut String,
+    info: &InfoType<T>,
+    privacy: &Privacy,
+    show: impl Fn(&T) -> String,
+) -> std::fmt::Result {
+    match info {
+        InfoType::NotSupported => writeln!(out, "  not supported by any control unit"),
+        InfoType::Asked { units, missing } => {
+            if !units.is_empty() {
+                text_units(out, units, privacy, show)?;
+            }
+            for unit in missing {
+                writeln!(out, "  {unit}: error: {MISSING}")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// An information type as JSON, like [`json_units`], with an error for each control unit
+/// that lists it and did not answer. `None` when no control unit lists it.
+fn json_info<T>(info: &InfoType<T>, privacy: &Privacy, show: impl Fn(&T) -> Json) -> Option<Json> {
+    let InfoType::Asked { units, missing } = info else {
+        return None;
+    };
+    let Json::Array(mut entries) = json_units(units, privacy, show) else {
+        unreachable!("json_units makes an array");
+    };
+    entries.extend(
+        missing
+            .iter()
+            .map(|unit| json!({ "control_unit": unit.to_string(), "error": MISSING })),
+    );
+    Some(Json::Array(entries))
+}
+
+/// Failed reads and reads of an information type: none when no control unit lists it.
+fn info_failures<T>(info: &InfoType<T>) -> (usize, usize) {
+    match info {
+        InfoType::NotSupported => (0, 0),
+        InfoType::Asked { units, missing } => (
+            units.iter().filter(|unit| unit.result.is_err()).count() + missing.len(),
+            units.len() + missing.len(),
+        ),
+    }
+}
+
+/// Whether some kind of trouble code was answered by some control unit.
+fn any_answered(codes: &[(CodeKind, Vec<UnitResult<Vec<Dtc>>>)]) -> bool {
+    codes.iter().any(|(_, units)| !units.is_empty())
+}
+
+/// Whether `error` is a control unit saying it does not support the service.
+fn not_supported(error: &obdkit_diag::Error) -> bool {
+    matches!(
+        error,
+        obdkit_diag::Error::Negative {
+            code: NegativeResponseCode::ServiceNotSupported,
+            ..
+        }
+    )
+}
+
+fn supported_text(supported: &Supported) -> String {
+    let ids: Vec<String> = supported.iter().map(|id| format!("{id:02X}")).collect();
+    format!("{} ({} supported)", ids.join(" "), ids.len())
+}
+
+fn supported_json(supported: &Supported) -> Json {
+    json!(supported
+        .iter()
+        .map(|id| format!("{id:02X}"))
+        .collect::<Vec<_>>())
+}
+
+/// Text from a definitions file or the adapter, with control characters and the
+/// characters that change the direction of text written as escapes (`\u{a}`), so that it
+/// cannot start a line of its own or drive the terminal.
+pub(crate) fn escaped(text: &str) -> String {
+    let hidden = |character: char| {
+        character.is_control()
+            || matches!(character, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars()
+        .map(|character| {
+            if hidden(character) {
+                character.escape_unicode().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The adapter's voltage, to the hundredth of a volt it is measured in.
+fn volts(voltage: f32) -> f64 {
+    (f64::from(voltage) * 100.0).round() / 100.0
 }
 
 fn kind_name(kind: CodeKind) -> (&'static str, &'static str) {
@@ -535,14 +743,13 @@ fn status_bits(status: DtcStatus) -> Vec<&'static str> {
         .collect()
 }
 
-/// A number with at most two decimal places and no trailing zeros.
+/// A number in the shortest form that reads back as the same number, which is also the
+/// number in the JSON output. Negative zero is `0`.
 fn number(value: f64) -> String {
-    let text = format!("{value:.2}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text == "-0" {
+    if value == 0.0 {
         "0".into()
     } else {
-        text.to_owned()
+        value.to_string()
     }
 }
 
@@ -559,7 +766,19 @@ fn value_text(value: &Value, privacy: &Privacy) -> String {
         Value::MonitorStatus(status) => monitor_text(status),
         Value::TroubleCode(code) => code.to_string(),
         Value::Raw(bytes) => format!("{} (not decoded)", privacy.hex(bytes)),
-        other => format!("{other:?}"),
+        other => unknown_value(other, privacy),
+    }
+}
+
+/// A kind of value this tool does not know how to print. What it holds is not known
+/// either, so it is withheld unless identifiers are shown.
+fn unknown_value(value: &Value, privacy: &Privacy) -> String {
+    if privacy.may_print_raw() {
+        format!("{value:?}")
+    } else {
+        "a value of a kind this tool does not print (withheld: it can hold identifiers, \
+         --show-identifiers prints it)"
+            .into()
     }
 }
 
@@ -598,7 +817,7 @@ fn value_json(value: &Value, privacy: &Privacy) -> Json {
         }),
         Value::TroubleCode(code) => json!({ "trouble_code": code.to_string() }),
         Value::Raw(bytes) => json!({ "raw": privacy.hex(bytes) }),
-        other => json!({ "other": format!("{other:?}") }),
+        other => json!({ "other": unknown_value(other, privacy) }),
     }
 }
 
@@ -627,6 +846,7 @@ fn value_error(error: &ValueError, privacy: &Privacy) -> String {
         ValueError::Decode { error, response } => {
             format!("{error} (received: {})", privacy.hex(response))
         }
+        ValueError::Driver(error) => Failure::driver(error, privacy).message,
         other => other.to_string(),
     }
 }
@@ -642,10 +862,21 @@ fn reading_json(reading: &Reading, privacy: &Privacy) -> Json {
     );
     entry.insert(
         "verification".into(),
-        json!(match reading.value.provenance.verification {
+        json!(match reading.verification() {
             Verification::Unverified => "unverified",
             Verification::ObservedOnVehicle => "observed-on-vehicle",
         }),
+    );
+    entry.insert(
+        "unverified".into(),
+        json!(reading
+            .unverified()
+            .into_iter()
+            .map(|part| match part {
+                Part::Definition => "definition",
+                Part::ControlUnit => "control_unit",
+            })
+            .collect::<Vec<_>>()),
     );
     entry.insert(
         "model_years_unchecked".into(),
@@ -677,19 +908,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_are_printed_with_at_most_two_decimal_places() {
+    fn numbers_are_printed_in_full_in_their_shortest_form() {
         for (value, text) in [
             (1726.0, "1726"),
             (355.25, "355.25"),
-            (39.215_686, "39.22"),
+            (39.215_686, "39.215686"),
+            (3.705, "3.705"),
+            (0.004, "0.004"),
+            (0.99997, "0.99997"),
+            (2.0 / 3.0, "0.6666666666666666"),
             (0.5, "0.5"),
             (-10.0, "-10"),
-            (-0.001, "0"),
+            (-0.001, "-0.001"),
+            (-0.0, "0"),
             (0.0, "0"),
             (100.0, "100"),
+            (1e-7, "0.0000001"),
         ] {
             assert_eq!(number(value), text);
+            // The text reads back as the number that is in the JSON output.
+            assert_eq!(text.parse::<f64>().unwrap(), value + 0.0);
         }
+    }
+
+    #[test]
+    fn control_characters_from_a_file_are_escaped() {
+        assert_eq!(escaped("plain text, 100 %"), "plain text, 100 %");
+        assert_eq!(escaped("a\nb"), "a\\u{a}b");
+        assert_eq!(escaped("\u{1b}[31mred"), "\\u{1b}[31mred");
+        assert_eq!(escaped("\u{202e}txt"), "\\u{202e}txt");
+        assert_eq!(escaped("tab\there\r"), "tab\\u{9}here\\u{d}");
+        assert_eq!(escaped("äöå °C"), "äöå °C");
+    }
+
+    #[test]
+    fn a_kind_of_value_the_tool_does_not_print_is_withheld_unless_identifiers_are_shown() {
+        let value = Value::Raw(b"QQQIIIOOOQQQIIIOO".to_vec());
+        let privacy = Privacy::new(false);
+        let text = unknown_value(&value, &privacy);
+        assert!(text.contains("withheld") && !text.contains("81"), "{text}");
+        assert!(privacy.masked_anything());
+        let full = Privacy::new(true);
+        assert_eq!(unknown_value(&value, &full), format!("{value:?}"));
+        assert!(!full.masked_anything());
+    }
+
+    #[test]
+    fn the_voltage_is_given_to_the_hundredth_in_both_formats() {
+        assert_eq!(volts(12.34), 12.34);
+        assert_eq!(number(volts(12.34)), "12.34");
+        assert_eq!(number(volts(12.3)), "12.3");
+        assert_eq!(number(volts(0.0)), "0");
     }
 
     #[test]

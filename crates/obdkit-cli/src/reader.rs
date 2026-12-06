@@ -15,13 +15,18 @@ use crate::device::bit_rate;
 use obdkit_defs::{
     ControlUnit, DecodeError, Decoded, Definitions, Source, ValueDefinition, Verification,
 };
-use obdkit_diag::{AnswerFault, Kwp, NegativeResponseCode, Stray, Transport, Uds};
-use obdkit_stn::{CanId, CanTarget, IdBits, Protocol, ReadRequest, Responders};
+use obdkit_diag::{Kwp, Obd, Stray, Transport, Uds, UnitResult};
+use obdkit_stn::{CanId, CanTarget, IdBits, Message, Protocol, ReadRequest, Responders};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
 /// Longest request the driver sends: one ISO 15765-2 single frame.
 const MAX_REQUEST: usize = 7;
+/// OBD service 01, current data.
+const CURRENT_DATA: u8 = 0x01;
+/// OBD service 09, vehicle information.
+const VEHICLE_INFORMATION: u8 = 0x09;
 
 /// Which values to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +84,12 @@ pub enum ValueError {
     TargetRefused(String),
     /// The request is longer than the driver sends.
     RequestTooLong { length: usize },
-    /// The driver does not send this request.
+    /// The driver, or the reader, does not send this request.
     RequestRefused(String),
+    /// Another chosen value has the same request to a control unit with another request
+    /// identifier and the same response identifier: an answer from that identifier could
+    /// be the other unit's, so neither is asked. `other` is the other control unit.
+    SharedResponse { other: String },
     /// The exchange with the control unit failed: no answer, a negative response, an
     /// answer announced as pending that never came, or a message that is not the answer.
     /// Values that share a request share this error.
@@ -91,6 +100,10 @@ pub enum ValueError {
         error: DecodeError,
         response: Vec<u8>,
     },
+    /// The driver failed on this value's request, which ended the reading.
+    Driver(Rc<obdkit_stn::Error>),
+    /// Not asked: the driver failed on an earlier request.
+    NotAsked,
 }
 
 impl fmt::Display for ValueError {
@@ -115,9 +128,38 @@ impl fmt::Display for ValueError {
                 f,
                 "the request is {length} bytes long and at most {MAX_REQUEST} can be sent"
             ),
-            ValueError::RequestRefused(why) => write!(f, "the driver refuses the request: {why}"),
+            ValueError::RequestRefused(why) => write!(f, "the request is refused: {why}"),
+            ValueError::SharedResponse { other } => write!(
+                f,
+                "control unit `{other}` answers from the same identifier, has another \
+                 request identifier and is asked the same request, so an answer could be \
+                 its; neither is asked"
+            ),
             ValueError::Exchange(error) => write!(f, "{error}"),
             ValueError::Decode { error, .. } => write!(f, "{error}"),
+            ValueError::Driver(error) => write!(f, "the adapter failed: {error}"),
+            ValueError::NotAsked => {
+                f.write_str("not asked: the adapter failed on an earlier request")
+            }
+        }
+    }
+}
+
+/// A part of what a reading rests on that can be unverified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The value's definition: its request, its bits and their meaning.
+    Definition,
+    /// The control unit's entry: its identifiers and its bus.
+    ControlUnit,
+}
+
+impl Part {
+    /// The part in words.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Definition => "definition",
+            Part::ControlUnit => "control unit",
         }
     }
 }
@@ -136,9 +178,32 @@ pub struct Reading<'d> {
 }
 
 impl Reading<'_> {
-    /// Whether nobody has seen the value's definition hold on a vehicle.
+    /// The parts of the reading nobody has seen hold on a vehicle: the value's definition,
+    /// its control unit's entry, both or neither.
+    pub fn unverified(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        if self.value.provenance.verification == Verification::Unverified {
+            parts.push(Part::Definition);
+        }
+        if self.control_unit.provenance.verification == Verification::Unverified {
+            parts.push(Part::ControlUnit);
+        }
+        parts
+    }
+
+    /// The weaker of the verification of the definition and of its control unit: a value
+    /// counts as observed on a vehicle only when both are.
+    pub fn verification(&self) -> Verification {
+        if self.unverified().is_empty() {
+            Verification::ObservedOnVehicle
+        } else {
+            Verification::Unverified
+        }
+    }
+
+    /// Whether any part of the reading is unverified.
     pub fn is_unverified(&self) -> bool {
-        self.value.provenance.verification == Verification::Unverified
+        self.verification() == Verification::Unverified
     }
 }
 
@@ -149,6 +214,10 @@ pub struct Readings<'d> {
     pub readings: Vec<Reading<'d>>,
     /// Messages that came back and were not taken as an answer.
     pub strays: Vec<Stray>,
+    /// The failure of the driver that ended the reading, if one did. The value it
+    /// happened on has it as [`ValueError::Driver`], and the values after it are
+    /// [`ValueError::NotAsked`].
+    pub stopped: Option<Rc<obdkit_stn::Error>>,
 }
 
 struct Entry<'d> {
@@ -165,6 +234,14 @@ pub struct Plan<'d> {
     entries: Vec<Entry<'d>>,
     requests: Vec<(CanTarget, ReadRequest)>,
 }
+
+/// A chosen value, with the request that would read it.
+type Wanted<'d> = (
+    &'d ValueDefinition,
+    &'d ControlUnit,
+    &'d Source,
+    Result<(CanTarget, ReadRequest), ValueError>,
+);
 
 impl<'d> Plan<'d> {
     /// Plans the reading of `selection` from `definitions` on `protocol`.
@@ -185,9 +262,10 @@ impl<'d> Plan<'d> {
                 if ids.is_empty() {
                     return Err(PlanError::Nothing);
                 }
+                let mut named = HashSet::new();
                 let mut values = Vec::new();
-                for (at, id) in ids.iter().enumerate() {
-                    if ids[..at].contains(id) {
+                for id in ids {
+                    if !named.insert(id) {
                         return Err(PlanError::Repeated(id.clone()));
                     }
                     values.push(
@@ -214,10 +292,7 @@ impl<'d> Plan<'d> {
             }
         };
 
-        let mut plan = Plan {
-            entries: Vec::new(),
-            requests: Vec::new(),
-        };
+        let mut wanted: Vec<Wanted<'d>> = Vec::new();
         for value in values {
             // A loaded file has the control unit and the source of each of its values. One
             // put together in memory may not.
@@ -228,7 +303,21 @@ impl<'d> Plan<'d> {
                 .sources
                 .get(&value.provenance.source)
                 .ok_or_else(|| PlanError::UnknownValue(value.id.clone()))?;
-            let request = plan.request_for(value, control_unit, protocol, model_year);
+            let request = request_for(value, control_unit, protocol, model_year);
+            wanted.push((value, control_unit, source, request));
+        }
+
+        let shared = shared_responses(&wanted);
+        let mut plan = Plan {
+            entries: Vec::new(),
+            requests: Vec::new(),
+        };
+        for ((value, control_unit, source, request), other) in wanted.into_iter().zip(shared) {
+            let request = match (request, other) {
+                (Err(error), _) => Err(error),
+                (Ok(_), Some(other)) => Err(ValueError::SharedResponse { other }),
+                (Ok(wanted), None) => Ok(plan.index_of(wanted)),
+            };
             plan.entries.push(Entry {
                 value,
                 control_unit,
@@ -240,41 +329,15 @@ impl<'d> Plan<'d> {
         Ok(plan)
     }
 
-    fn request_for(
-        &mut self,
-        value: &ValueDefinition,
-        control_unit: &ControlUnit,
-        protocol: Protocol,
-        model_year: Option<u16>,
-    ) -> Result<usize, ValueError> {
-        if let (Some(year), Some(years)) = (model_year, &value.model_years) {
-            if !years.includes(year) {
-                return Err(ValueError::ModelYear { year });
+    /// Where `wanted` is among the requests, added if it is not there yet.
+    fn index_of(&mut self, wanted: (CanTarget, ReadRequest)) -> usize {
+        match self.requests.iter().position(|known| *known == wanted) {
+            Some(at) => at,
+            None => {
+                self.requests.push(wanted);
+                self.requests.len() - 1
             }
         }
-        if let Some(rate) = control_unit.bit_rate {
-            if rate != bit_rate(protocol) {
-                return Err(ValueError::BitRate {
-                    control_unit: rate,
-                    protocol: bit_rate(protocol),
-                });
-            }
-        }
-        let response = control_unit
-            .response_id
-            .ok_or(ValueError::NoResponseIdentifier)?;
-        let target = target(control_unit.request_id, response)?;
-        let request = read_request(&value.request.bytes())?;
-        let wanted = (target, request);
-        Ok(
-            match self.requests.iter().position(|known| *known == wanted) {
-                Some(at) => at,
-                None => {
-                    self.requests.push(wanted);
-                    self.requests.len() - 1
-                }
-            },
-        )
     }
 
     /// Every request the plan will send, in order, with its target.
@@ -287,17 +350,24 @@ impl<'d> Plan<'d> {
     /// Sends each request once and decodes every value from the answer to its request.
     ///
     /// A failure of the driver ends the reading: it says nothing about one value and
-    /// everything about whether more can be sent.
-    pub fn read<T: Transport + ?Sized>(
-        self,
-        transport: &mut T,
-    ) -> Result<Readings<'d>, obdkit_stn::Error> {
+    /// everything about whether more can be sent. What was read before it is kept, and
+    /// the failure is in [`Readings::stopped`].
+    pub fn read<T: Transport + ?Sized>(self, transport: &mut T) -> Readings<'d> {
         let mut strays = Vec::new();
-        let mut answers = Vec::new();
+        let mut answers: Vec<Result<Vec<u8>, ValueError>> = Vec::new();
+        let mut stopped = None;
         for (target, request) in &self.requests {
+            if stopped.is_some() {
+                answers.push(Err(ValueError::NotAsked));
+                continue;
+            }
             match answer(transport, target, request, &mut strays) {
-                Err(obdkit_diag::Error::Driver(error)) => return Err(error),
-                other => answers.push(other.map_err(Rc::new)),
+                Err(obdkit_diag::Error::Driver(error)) => {
+                    let error = Rc::new(error);
+                    answers.push(Err(ValueError::Driver(Rc::clone(&error))));
+                    stopped = Some(error);
+                }
+                other => answers.push(other.map_err(|error| ValueError::Exchange(Rc::new(error)))),
             }
         }
         let readings = self
@@ -314,7 +384,7 @@ impl<'d> Plan<'d> {
                                 response: response.clone(),
                             })
                     }
-                    Err(error) => Err(ValueError::Exchange(Rc::clone(error))),
+                    Err(error) => Err(error.clone()),
                 });
                 Reading {
                     value: entry.value,
@@ -325,8 +395,75 @@ impl<'d> Plan<'d> {
                 }
             })
             .collect();
-        Ok(Readings { readings, strays })
+        Readings {
+            readings,
+            strays,
+            stopped,
+        }
     }
+}
+
+/// The request and target for one value, or why there is none.
+fn request_for(
+    value: &ValueDefinition,
+    control_unit: &ControlUnit,
+    protocol: Protocol,
+    model_year: Option<u16>,
+) -> Result<(CanTarget, ReadRequest), ValueError> {
+    if let (Some(year), Some(years)) = (model_year, &value.model_years) {
+        if !years.includes(year) {
+            return Err(ValueError::ModelYear { year });
+        }
+    }
+    if let Some(rate) = control_unit.bit_rate {
+        if rate != bit_rate(protocol) {
+            return Err(ValueError::BitRate {
+                control_unit: rate,
+                protocol: bit_rate(protocol),
+            });
+        }
+    }
+    let response = control_unit
+        .response_id
+        .ok_or(ValueError::NoResponseIdentifier)?;
+    let target = target(control_unit.request_id, response)?;
+    let request = read_request(&value.request.bytes())?;
+    Ok((target, request))
+}
+
+/// A response identifier and the request bytes answered from it.
+type Asked = (CanId, Vec<u8>);
+
+/// For each chosen value, the control unit it is ambiguous with, if any: one with another
+/// request identifier, the same response identifier and the same request. A late answer
+/// to one of the two could be taken for the other's.
+fn shared_responses(wanted: &[Wanted]) -> Vec<Option<String>> {
+    let key = |target: &CanTarget, request: &ReadRequest| match target.responders() {
+        Responders::One(response) => Some((response, request.bytes().to_vec())),
+        Responders::ObdFunctional | Responders::ObdFunctional29Bit => None,
+    };
+    let mut askers: HashMap<Asked, Vec<(CanId, &str)>> = HashMap::new();
+    for (_, control_unit, _, request) in wanted {
+        if let Ok((target, request)) = request {
+            if let Some(key) = key(target, request) {
+                askers
+                    .entry(key)
+                    .or_default()
+                    .push((target.request_id(), control_unit.id.as_str()));
+            }
+        }
+    }
+    wanted
+        .iter()
+        .map(|(_, _, _, request)| {
+            let (target, request) = request.as_ref().ok()?;
+            askers
+                .get(&key(target, request)?)?
+                .iter()
+                .find(|(asked, _)| *asked != target.request_id())
+                .map(|(_, other)| (*other).to_owned())
+        })
+        .collect()
 }
 
 /// The target for one control unit, if the driver takes its identifiers.
@@ -340,12 +477,20 @@ fn target(request: u16, response: u16) -> Result<CanTarget, ValueError> {
         .map_err(|error| ValueError::TargetRefused(refusal(error)))
 }
 
-/// The request with `bytes`, if the driver sends it.
+/// The request with `bytes`, if the driver sends it and the reader can read its answer.
 fn read_request(bytes: &[u8]) -> Result<ReadRequest, ValueError> {
     if bytes.len() > MAX_REQUEST {
         return Err(ValueError::RequestTooLong {
             length: bytes.len(),
         });
+    }
+    if let [VEHICLE_INFORMATION, info_type] = bytes {
+        if info_type % 0x20 == 0 {
+            return Err(ValueError::RequestRefused(format!(
+                "information type {info_type:02X} lists the supported information types \
+                 and has no data items to read a value from"
+            )));
+        }
     }
     ReadRequest::new(bytes).map_err(|error| ValueError::RequestRefused(refusal(error)))
 }
@@ -359,10 +504,13 @@ fn refusal(error: obdkit_stn::Error) -> String {
 }
 
 /// Sends `request` and returns the complete positive answer: the response service byte,
-/// the repeated identifier, then at least one byte of data.
+/// the repeated identifier, then the data.
 ///
-/// Services 22, 21 and 1A go through the diagnostic services layer. It has no read of a
-/// record as bytes for services 01 and 09, so those are sorted by [`identified`].
+/// Every service goes through the diagnostic services layer, which sorts the messages
+/// that come back (`docs/diagnostics.md`, "From messages to answers"): services 22, 21
+/// and 1A with [`Uds`] and [`Kwp`], services 01 and 09 with [`Obd`] on the control unit's
+/// target. For services 01 and 09 the layer has no read of a record as bytes, so the
+/// answer is taken from the message the layer accepted (see [`obd_answer`]).
 fn answer<T: Transport + ?Sized>(
     transport: &mut T,
     target: &CanTarget,
@@ -388,7 +536,15 @@ fn answer<T: Transport + ?Sized>(
             strays.extend_from_slice(kwp.strays());
             data?
         }
-        _ => return identified(transport, target, request, strays),
+        (CURRENT_DATA | VEHICLE_INFORMATION, &[identifier]) => {
+            return obd_answer(transport, target, service, identifier, strays)
+        }
+        _ => {
+            return Err(obdkit_diag::Error::Refused(format!(
+                "the reader has no read for service {service:02X} with a {}-byte identifier",
+                identifier.len()
+            )))
+        }
     };
     let mut response = vec![service.wrapping_add(0x40)];
     response.extend_from_slice(identifier);
@@ -396,103 +552,86 @@ fn answer<T: Transport + ?Sized>(
     Ok(response)
 }
 
-/// What one message is, seen from the request.
-enum Kind {
-    Pending,
-    Positive,
-    Negative(NegativeResponseCode),
-    Stray(AnswerFault),
+/// A transport that keeps the messages of the latest request it carried.
+struct Kept<'t, T: Transport + ?Sized> {
+    transport: &'t mut T,
+    messages: Vec<Message>,
 }
 
-fn classify(service: u8, echo: &[u8], data: &[u8]) -> Kind {
-    match data {
-        [] => Kind::Stray(AnswerFault::Empty),
-        [0x7F, rejected, ..] if *rejected != service => Kind::Stray(AnswerFault::OtherService),
-        [0x7F, _, code] => match NegativeResponseCode::from_byte(*code) {
-            NegativeResponseCode::ResponsePending => Kind::Pending,
-            code => Kind::Negative(code),
-        },
-        [0x7F, ..] => Kind::Stray(AnswerFault::NegativeResponseLength),
-        [first, rest @ ..] if *first == service.wrapping_add(0x40) => {
-            if rest.len() < echo.len() {
-                Kind::Stray(AnswerFault::TooShort)
-            } else if &rest[..echo.len()] != echo {
-                Kind::Stray(AnswerFault::OtherIdentifier)
-            } else {
-                Kind::Positive
-            }
-        }
-        _ => Kind::Stray(AnswerFault::OtherService),
+impl<T: Transport + ?Sized> Transport for Kept<'_, T> {
+    fn request(
+        &mut self,
+        target: &CanTarget,
+        request: &ReadRequest,
+    ) -> obdkit_stn::error::Result<Vec<Message>> {
+        self.messages = self.transport.request(target, request)?;
+        Ok(self.messages.clone())
     }
 }
 
-/// Sends `request` to one control unit and picks its answer out of the messages that come
-/// back, by the rules of the diagnostic services layer (`docs/diagnostics.md`, "From
-/// messages to answers"): a positive response that repeats the request's identifier or a
-/// negative response for its service is the answer, "response pending" is not, anything
-/// else is set aside, and two answers are an error.
-fn identified<T: Transport + ?Sized>(
+/// Reads PID or information type `identifier` of service 01 or 09 from the one control
+/// unit of `target`, through [`Obd`].
+///
+/// The layer checks the answer: for service 01 [`Obd::current_data`], which requires the
+/// length SAE J1979 gives a PID it decodes and at least one byte for any other PID; for
+/// service 09 [`Obd::vehicle_info_raw`], which requires a count that divides the bytes
+/// after it into that many items of equal length (none for a count of 0). Only when it
+/// accepts the answer is the message it accepted returned: the one positive response
+/// that repeats the identifier.
+fn obd_answer<T: Transport + ?Sized>(
     transport: &mut T,
     target: &CanTarget,
-    request: &ReadRequest,
+    service: u8,
+    identifier: u8,
     strays: &mut Vec<Stray>,
 ) -> obdkit_diag::Result<Vec<u8>> {
-    let service = request.service();
-    let echo = &request.bytes()[1..];
-    let Responders::One(unit) = target.responders() else {
-        return Err(obdkit_diag::Error::Refused(
-            "a value is read from one control unit, not from the functional address".into(),
-        ));
+    let mut kept = Kept {
+        transport,
+        messages: Vec::new(),
     };
-    let bad = |fault, response: Vec<u8>| obdkit_diag::Error::BadAnswer {
-        service,
-        fault,
-        response,
+    let (outcome, set_aside) = {
+        let mut obd = Obd::with_target(&mut kept, *target);
+        let outcome = if service == CURRENT_DATA {
+            obd.current_data(identifier).map(outcomes)
+        } else {
+            obd.vehicle_info_raw(identifier).map(outcomes)
+        };
+        (outcome, obd.strays().to_vec())
     };
-    let mut pending = false;
-    let mut answers: Vec<(Vec<u8>, Option<NegativeResponseCode>)> = Vec::new();
-    let mut first_stray = None;
-    for message in transport.request(target, request)? {
-        if message.id != unit.raw() {
-            return Err(bad(AnswerFault::OutsideTarget, message.data));
-        }
-        match classify(service, echo, &message.data) {
-            Kind::Pending => pending = true,
-            Kind::Positive => answers.push((message.data, None)),
-            Kind::Negative(code) => answers.push((message.data, Some(code))),
-            Kind::Stray(fault) => {
-                first_stray.get_or_insert_with(|| (fault, message.data.clone()));
-                strays.push(Stray {
-                    unit,
-                    message: message.data,
-                });
-            }
+    strays.extend(set_aside);
+    let mut units = outcome?.into_iter();
+    match (units.next(), units.next()) {
+        (Some(unit), None) => unit.result?,
+        (None, _) => return Err(obdkit_diag::Error::NoAnswer { service }),
+        // A target of one control unit admits one identifier.
+        (Some(_), Some(_)) => {
+            return Err(obdkit_diag::Error::Refused(
+                "answers from more than one control unit to a request to one".into(),
+            ))
         }
     }
-    let mut answers = answers.into_iter();
-    match (answers.next(), answers.next()) {
-        (None, _) if pending => Err(obdkit_diag::Error::PendingWithoutAnswer { service }),
-        (None, _) => match first_stray {
-            Some((fault, response)) => Err(bad(fault, response)),
-            None => Err(obdkit_diag::Error::NoAnswer { service }),
-        },
-        (Some((_, Some(code))), None) => Err(obdkit_diag::Error::Negative { service, code }),
-        (Some((response, None)), None) => {
-            if response.len() == 1 + echo.len() {
-                let fault = AnswerFault::DataLength {
-                    expected: 1,
-                    exactly: false,
-                    actual: 0,
-                };
-                return Err(bad(fault, response));
-            }
-            Ok(response)
-        }
-        (Some((first, _)), Some((second, _))) => {
-            strays.extend(answers.map(|(message, _)| Stray { unit, message }));
-            Err(bad(AnswerFault::SecondAnswer { first }, second))
-        }
+    let head = [service.wrapping_add(0x40), identifier];
+    let mut accepted = kept
+        .messages
+        .into_iter()
+        .filter(|message| message.data.starts_with(&head));
+    match (accepted.next(), accepted.next()) {
+        (Some(message), None) => Ok(message.data),
+        _ => Err(obdkit_diag::Error::Refused(
+            "the answer the services layer accepted is not among the messages".into(),
+        )),
     }
+}
+
+/// Each control unit's outcome, without what was decoded from it.
+fn outcomes<V>(units: Vec<UnitResult<V>>) -> Vec<UnitResult<()>> {
+    units
+        .into_iter()
+        .map(|unit| UnitResult {
+            unit: unit.unit,
+            result: unit.result.map(|_| ()),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -500,6 +639,7 @@ mod tests {
     use super::*;
     use crate::fake::{physical, Fake, DEFINITIONS as FILE};
     use obdkit_defs::model::Request;
+    use obdkit_diag::{AnswerFault, NegativeResponseCode};
 
     const HS: Protocol = Protocol::HsCan500Kbps;
 
@@ -527,8 +667,9 @@ mod tests {
         mut fake: Fake,
     ) -> Readings<'d> {
         let plan = Plan::new(definitions, selection, HS, None).unwrap();
-        let readings = plan.read(&mut fake).unwrap();
+        let readings = plan.read(&mut fake);
         fake.finish();
+        assert!(readings.stopped.is_none());
         readings
     }
 
@@ -632,7 +773,11 @@ mod tests {
                 &[0x01, 0x0C],
                 &[(0x7E8, &[0x41, 0x0C, 0x1A, 0xF8])],
             )
-            .on(engine(), &[0x09, 0x04], &[(0x7E8, &[0x49, 0x04, 0x02])])
+            .on(
+                engine(),
+                &[0x09, 0x04],
+                &[(0x7E8, &[0x49, 0x04, 0x02, 0x01, 0x02, 0x03, 0x04])],
+            )
             .on(engine(), &[0x21, 0x04], &[(0x7E8, &[0x61, 0x04, 0x2A])])
             .on(engine(), &[0x1A, 0x9B], &[(0x7E8, &[0x5A, 0x9B, 0x07])]);
         let readings = read(&definitions, &Selection::ControlUnit("engine".into()), fake);
@@ -712,7 +857,7 @@ mod tests {
             &[0x01, 0x0C],
             &[(0x7E8, &[0x41, 0x0C, 0x00, 0x04])],
         );
-        let readings = plan.read(&mut fake).unwrap();
+        let readings = plan.read(&mut fake);
         fake.finish();
         assert!(matches!(
             readings.readings[0].result,
@@ -730,7 +875,7 @@ mod tests {
         let selection = names(&["PACK_CURRENT"]);
         let plan = Plan::new(&definitions, &selection, HS, Some(2015)).unwrap();
         assert_eq!(plan.requests().count(), 0);
-        let readings = plan.read(&mut Fake::new()).unwrap();
+        let readings = plan.read(&mut Fake::new());
         assert!(matches!(
             readings.readings[0].result,
             Err(ValueError::ModelYear { year: 2015 })
@@ -742,7 +887,7 @@ mod tests {
             &[0x22, 0x1E, 0x3D],
             &[(0x7ED, &[0x62, 0x1E, 0x3D, 0x00, 0x64])],
         );
-        let readings = plan.read(&mut fake).unwrap();
+        let readings = plan.read(&mut fake);
         assert_eq!(number(&readings.readings[0]), 10.0);
         assert!(!readings.readings[0].model_years_unchecked);
     }
@@ -939,8 +1084,8 @@ mod tests {
         assert_eq!(
             fault(&empty).0,
             AnswerFault::DataLength {
-                expected: 1,
-                exactly: false,
+                expected: 2,
+                exactly: true,
                 actual: 0
             }
         );
@@ -990,34 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_failure_ends_the_reading_and_nothing_more_is_sent() {
-        let definitions = file();
-        let selection = names(&["PACK_VOLTAGE", "PACK_CURRENT", "ENGINE_SPEED"]);
-        for service_01_first in [false, true] {
-            let mut fake = if service_01_first {
-                Fake::new().fails(engine(), &[0x01, 0x0C], obdkit_stn::Error::AdapterReset)
-            } else {
-                Fake::new().fails(
-                    battery(),
-                    &[0x22, 0x1E, 0x3B],
-                    obdkit_stn::Error::AdapterReset,
-                )
-            };
-            let selection = if service_01_first {
-                names(&["ENGINE_SPEED", "PACK_VOLTAGE"])
-            } else {
-                selection.clone()
-            };
-            let plan = Plan::new(&definitions, &selection, HS, None).unwrap();
-            assert!(matches!(
-                plan.read(&mut fake),
-                Err(obdkit_stn::Error::AdapterReset)
-            ));
-            assert_eq!(fake.sent.len(), 1);
-        }
-    }
-
-    #[test]
     fn every_request_of_a_plan_is_listed_before_it_is_sent() {
         let definitions = file();
         let all: Vec<String> = definitions
@@ -1041,5 +1158,411 @@ mod tests {
                 vec![0x1A, 0x9B],
             ]
         );
+    }
+
+    #[test]
+    fn a_driver_failure_ends_the_reading_and_keeps_what_was_read() {
+        let definitions = file();
+        let selection = names(&["PACK_VOLTAGE", "ENGINE_SPEED", "OIL_LEVEL", "PACK_STATE"]);
+        let voltage: (CanTarget, &[u8], &[u8]) = (
+            battery(),
+            &[0x22, 0x1E, 0x3B],
+            &[0x62, 0x1E, 0x3B, 0x05, 0x8D, 0x01],
+        );
+        let speed: (CanTarget, &[u8], &[u8]) = (engine(), &[0x01, 0x0C], &[0x41, 0x0C, 0x00, 0x08]);
+        let oil: (CanTarget, &[u8], &[u8]) = (engine(), &[0x21, 0x04], &[0x61, 0x04, 0x09]);
+        let requests = [voltage, speed, oil];
+        // The failure on each request in turn: through UDS, OBD and KWP2000.
+        for failing in 0..requests.len() {
+            let mut fake = Fake::new();
+            for (target, request, answer) in &requests[..failing] {
+                fake = fake.on(*target, request, &[(target.request_id().raw() + 8, answer)]);
+            }
+            let (target, request, _) = requests[failing];
+            fake = fake.fails(target, request, obdkit_stn::Error::AdapterReset);
+            let plan = Plan::new(&definitions, &selection, HS, None).unwrap();
+            let readings = plan.read(&mut fake);
+            fake.finish();
+            assert_eq!(
+                fake.sent.len(),
+                failing + 1,
+                "nothing is sent after the failure"
+            );
+            assert!(matches!(
+                readings.stopped.as_deref(),
+                Some(obdkit_stn::Error::AdapterReset)
+            ));
+            // PACK_VOLTAGE and PACK_STATE share the first request.
+            let at = |value: usize| match value {
+                0 | 3 => 0,
+                other => other,
+            };
+            for (value, reading) in readings.readings.iter().enumerate() {
+                let request = at(value);
+                match &reading.result {
+                    Err(ValueError::Driver(error)) => {
+                        assert_eq!(request, failing, "{value}");
+                        assert!(matches!(**error, obdkit_stn::Error::AdapterReset));
+                    }
+                    Err(ValueError::NotAsked) => assert!(request > failing, "{value}"),
+                    Ok(_) => assert!(request < failing, "{value}"),
+                    other => panic!("{value}: {other:?}"),
+                }
+            }
+        }
+        assert!(ValueError::NotAsked.to_string().contains("earlier request"));
+        assert!(ValueError::Driver(Rc::new(obdkit_stn::Error::AdapterReset))
+            .to_string()
+            .contains("the adapter failed"));
+    }
+
+    #[test]
+    fn service_01_answer_with_bytes_the_pid_does_not_have_is_not_decoded() {
+        let answer = [0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x2D];
+        let readings = engine_speed(&[(0x7E8, &answer)]);
+        assert_eq!(
+            fault(&readings),
+            (
+                AnswerFault::DataLength {
+                    expected: 2,
+                    exactly: true,
+                    actual: 4
+                },
+                answer.to_vec()
+            )
+        );
+        let short = engine_speed(&[(0x7E8, &[0x41, 0x0C, 0x1A])]);
+        assert!(matches!(
+            fault(&short).0,
+            AnswerFault::DataLength { expected: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn service_01_answer_for_a_pid_without_a_known_length_is_taken_as_it_is() {
+        let mut definitions = file();
+        let speed = definitions
+            .values
+            .iter_mut()
+            .find(|value| value.id == "ENGINE_SPEED")
+            .unwrap();
+        speed.request = Request::new(0x01, &[0xA6]).unwrap();
+        let fake = Fake::new().on(
+            engine(),
+            &[0x01, 0xA6],
+            &[(0x7E8, &[0x41, 0xA6, 0x00, 0x04, 0x02, 0x03])],
+        );
+        let readings = read(&definitions, &names(&["ENGINE_SPEED"]), fake);
+        assert_eq!(number(&readings.readings[0]), 1.0);
+        // It must still carry data.
+        let fake = Fake::new().on(engine(), &[0x01, 0xA6], &[(0x7E8, &[0x41, 0xA6])]);
+        let readings = read(&definitions, &names(&["ENGINE_SPEED"]), fake);
+        assert!(matches!(
+            exchange_error(&readings.readings[0]),
+            obdkit_diag::Error::BadAnswer {
+                fault: AnswerFault::DataLength {
+                    expected: 1,
+                    exactly: false,
+                    actual: 0
+                },
+                ..
+            }
+        ));
+    }
+
+    /// One exchange for the service 09 value of the made-up file.
+    fn info_count(answers: &[(u32, &[u8])]) -> Readings<'static> {
+        let definitions: &'static Definitions = Box::leak(Box::new(file()));
+        let fake = Fake::new().on(engine(), &[0x09, 0x04], answers);
+        read(definitions, &names(&["INFO_COUNT"]), fake)
+    }
+
+    #[test]
+    fn service_09_answer_must_have_as_many_items_as_its_count_says() {
+        let two = info_count(&[(0x7E8, &[0x49, 0x04, 0x02, 0x01, 0x02, 0x03, 0x04])]);
+        assert_eq!(number(&two.readings[0]), 2.0);
+        let none = info_count(&[(0x7E8, &[0x49, 0x04, 0x00])]);
+        assert_eq!(number(&none.readings[0]), 0.0);
+        for (answer, announced, carried) in [
+            (&[0x49u8, 0x04, 0x02, 0x01, 0x02, 0x03][..], 2, 3),
+            (&[0x49, 0x04, 0x02], 2, 0),
+            (&[0x49, 0x04, 0x00, 0x01], 0, 1),
+        ] {
+            let readings = info_count(&[(0x7E8, answer)]);
+            match exchange_error(&readings.readings[0]) {
+                obdkit_diag::Error::BadAnswer {
+                    service: 0x09,
+                    fault,
+                    response,
+                } => {
+                    assert_eq!(
+                        *fault,
+                        AnswerFault::CountMismatch { announced, carried },
+                        "{answer:02X?}"
+                    );
+                    assert_eq!(response, answer);
+                }
+                other => panic!("{answer:02X?}: {other}"),
+            }
+        }
+        let empty = info_count(&[(0x7E8, &[0x49, 0x04])]);
+        assert!(matches!(
+            exchange_error(&empty.readings[0]),
+            obdkit_diag::Error::BadAnswer {
+                fault: AnswerFault::TooShort,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn information_types_that_list_supported_types_are_refused_before_anything_is_sent() {
+        let mut definitions = file();
+        let count = definitions
+            .values
+            .iter_mut()
+            .find(|value| value.id == "INFO_COUNT")
+            .unwrap();
+        count.request = Request::new(0x09, &[0x20]).unwrap();
+        let plan = Plan::new(&definitions, &names(&["INFO_COUNT"]), HS, None).unwrap();
+        assert_eq!(plan.requests().count(), 0);
+        let readings = plan.read(&mut Fake::new());
+        match &readings.readings[0].result {
+            Err(ValueError::RequestRefused(why)) => {
+                assert!(why.contains("information type 20"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_message_from_outside_the_target_drops_the_strays_of_its_exchange() {
+        let readings = engine_speed(&[
+            (0x7E8, &[0x41, 0x0D, 0x20]),
+            (0x7E9, &[0x41, 0x0C, 0x00, 0x04]),
+        ]);
+        assert_eq!(fault(&readings).0, AnswerFault::OutsideTarget);
+        assert!(readings.strays.is_empty(), "{:?}", readings.strays);
+    }
+
+    #[test]
+    fn the_same_request_to_two_control_units_answering_from_one_identifier_is_not_sent() {
+        let mut definitions = file();
+        // The engine and the charger both answer from 748, from requests to 740 and 744.
+        definitions.control_units[1].request_id = 0x740;
+        definitions.control_units[1].response_id = Some(0x748);
+        definitions.control_units[2].response_id = Some(0x748);
+        let selection = names(&["OIL_LEVEL", "CHARGE_STATE", "ENGINE_SPEED"]);
+        let plan = Plan::new(&definitions, &selection, HS, None).unwrap();
+        let requests: Vec<Vec<u8>> = plan
+            .requests()
+            .map(|(_, request)| request.bytes().to_vec())
+            .collect();
+        assert_eq!(requests, [vec![0x01, 0x0C]]);
+        let mut fake = Fake::new().on(
+            physical(0x740, 0x748),
+            &[0x01, 0x0C],
+            &[(0x748, &[0x41, 0x0C, 0x00, 0x04])],
+        );
+        let readings = plan.read(&mut fake);
+        fake.finish();
+        for (reading, other) in readings.readings[..2].iter().zip(["charger", "engine"]) {
+            match &reading.result {
+                Err(error @ ValueError::SharedResponse { other: named }) => {
+                    assert_eq!(named, other);
+                    assert!(error.to_string().contains(&format!("`{other}`")));
+                }
+                result => panic!("{result:?}"),
+            }
+        }
+        assert_eq!(number(&readings.readings[2]), 1.0);
+        // Either value alone is read.
+        let plan = Plan::new(&definitions, &names(&["CHARGE_STATE"]), HS, None).unwrap();
+        assert_eq!(plan.requests().count(), 1);
+    }
+
+    #[test]
+    fn a_reading_is_as_verified_as_the_weaker_of_its_definition_and_control_unit() {
+        let mut definitions = file();
+        let parts = |definitions: &Definitions, value: &str| {
+            let value = definitions.value(value).unwrap();
+            let reading = Reading {
+                value,
+                control_unit: definitions.control_unit(&value.control_unit).unwrap(),
+                source: &definitions.sources[&value.provenance.source],
+                model_years_unchecked: false,
+                result: Ok(Decoded::NotAvailable),
+            };
+            (reading.unverified(), reading.verification())
+        };
+        assert_eq!(
+            parts(&definitions, "PACK_VOLTAGE"),
+            (vec![], Verification::ObservedOnVehicle)
+        );
+        assert_eq!(
+            parts(&definitions, "PACK_STATE"),
+            (vec![Part::Definition], Verification::Unverified)
+        );
+        assert_eq!(
+            parts(&definitions, "ENGINE_SPEED"),
+            (
+                vec![Part::Definition, Part::ControlUnit],
+                Verification::Unverified
+            )
+        );
+        definitions.control_units[0].provenance.verification = Verification::Unverified;
+        assert_eq!(
+            parts(&definitions, "PACK_VOLTAGE"),
+            (vec![Part::ControlUnit], Verification::Unverified)
+        );
+        assert_eq!(Part::ControlUnit.name(), "control unit");
+    }
+
+    /// What the reader and the diagnostic services layer each make of the same messages
+    /// in answer to `request` to the engine control unit: the outcome, with the answer's
+    /// bytes when there is one, and the messages set aside.
+    fn both(
+        request: &[u8],
+        messages: &[(u32, Vec<u8>)],
+    ) -> [(obdkit_diag::Result<Vec<u8>>, Vec<Stray>); 2] {
+        let answers: Vec<(u32, &[u8])> = messages
+            .iter()
+            .map(|(id, data)| (*id, data.as_slice()))
+            .collect();
+        let script = || Fake::new().on(engine(), request, &answers);
+
+        let mut fake = script();
+        let mut strays = Vec::new();
+        let read_request = ReadRequest::new(request).unwrap();
+        let reader = answer(&mut fake, &engine(), &read_request, &mut strays);
+        fake.finish();
+
+        let mut fake = script();
+        let single = |units: obdkit_diag::Result<Vec<UnitResult<Vec<u8>>>>| {
+            let mut units = units?.into_iter();
+            match (units.next(), units.next()) {
+                (Some(unit), None) => unit.result,
+                (None, _) => Err(obdkit_diag::Error::NoAnswer {
+                    service: request[0],
+                }),
+                _ => panic!("two control units behind one target"),
+            }
+        };
+        let head = [request[0] + 0x40, request[1]];
+        let with_head = |data: &[u8]| [&head[..], data].concat();
+        let layer = match request {
+            [0x01, pid] => {
+                let mut obd = Obd::with_target(&mut fake, engine());
+                let result = obd.current_data(*pid).map(|units| {
+                    // The layer decodes the data. Its bytes are what the reader returns,
+                    // so the message that holds them is looked up in the script.
+                    let accepted = messages
+                        .iter()
+                        .find(|(_, data)| data.starts_with(&head))
+                        .map(|(_, data)| data.clone());
+                    units
+                        .into_iter()
+                        .map(|unit| UnitResult {
+                            unit: unit.unit,
+                            result: unit.result.map(|_| accepted.clone().unwrap()),
+                        })
+                        .collect()
+                });
+                (single(result), obd.strays().to_vec())
+            }
+            [0x09, info_type] => {
+                let mut obd = Obd::with_target(&mut fake, engine());
+                let result = obd.vehicle_info_raw(*info_type).map(|units| {
+                    units
+                        .into_iter()
+                        .map(|unit| UnitResult {
+                            unit: unit.unit,
+                            result: unit.result.map(|items| {
+                                let mut data = vec![items.len() as u8];
+                                data.extend(items.concat());
+                                with_head(&data)
+                            }),
+                        })
+                        .collect()
+                });
+                (single(result), obd.strays().to_vec())
+            }
+            [0x22, high, low] => {
+                let mut uds = Uds::new(&mut fake, engine()).unwrap();
+                let result = uds
+                    .read_data_by_identifier(u16::from_be_bytes([*high, *low]))
+                    .map(|data| [&[0x62, *high, *low][..], &data].concat());
+                (result, uds.strays().to_vec())
+            }
+            other => panic!("no layer read for {other:02X?}"),
+        };
+        fake.finish();
+        [(reader, strays), layer]
+    }
+
+    #[test]
+    fn the_reader_and_the_services_layer_sort_the_same_messages_the_same_way() {
+        type Case<'c> = (&'c [u8], &'c [u8], &'c [u8], &'c [u8]);
+        let cases: [Case; 3] = [
+            // Request, answer, an answer for another identifier, an answer with bytes the
+            // identifier cannot have.
+            (
+                &[0x01, 0x0C],
+                &[0x41, 0x0C, 0x1A, 0xF8],
+                &[0x41, 0x0D, 0x2D],
+                &[0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x2D],
+            ),
+            (
+                &[0x09, 0x04],
+                &[0x49, 0x04, 0x01, 0x41, 0x42],
+                &[0x49, 0x06, 0x01, 0x12, 0x34, 0x56, 0x78],
+                &[0x49, 0x04, 0x02, 0x41, 0x42, 0x43],
+            ),
+            (
+                &[0x22, 0x1E, 0x3B],
+                &[0x62, 0x1E, 0x3B, 0x05, 0x8D],
+                &[0x62, 0x1E, 0x3D, 0x00],
+                &[0x62, 0x1E, 0x3B],
+            ),
+        ];
+        for (request, good, other, bad) in cases {
+            let service = request[0];
+            let from = |data: &[u8]| (0x7E8, data.to_vec());
+            let negative = [0x7F, service, 0x31];
+            let pending = [0x7F, service, 0x78];
+            let elsewhere = (0x7E9, good.to_vec());
+            let sequences: Vec<Vec<(u32, Vec<u8>)>> = vec![
+                vec![],
+                vec![from(good)],
+                vec![from(&pending), from(good)],
+                vec![from(&pending)],
+                vec![from(&pending), from(&pending)],
+                vec![from(&negative)],
+                vec![from(other)],
+                vec![from(other), from(good)],
+                vec![from(good), from(other)],
+                vec![from(good), from(good)],
+                vec![from(good), from(&negative), from(good)],
+                vec![from(&[])],
+                vec![from(&[0x7F, service])],
+                vec![from(&[0x7F, 0x10, 0x11]), from(good)],
+                vec![from(bad)],
+                vec![elsewhere.clone()],
+                vec![from(other), elsewhere.clone()],
+                vec![from(good), elsewhere],
+            ];
+            for messages in sequences {
+                let [(reader, reader_strays), (layer, layer_strays)] = both(request, &messages);
+                assert_eq!(
+                    format!("{reader:?}"),
+                    format!("{layer:?}"),
+                    "{request:02X?} {messages:02X?}"
+                );
+                assert_eq!(
+                    reader_strays, layer_strays,
+                    "{request:02X?} {messages:02X?}"
+                );
+            }
+        }
     }
 }

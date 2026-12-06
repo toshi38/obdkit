@@ -66,12 +66,46 @@ fn attempt<D: Device>(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let output = |error: std::io::Error| Failure::new(Kind::Output, format!("output: {error}"));
     let invocation: Invocation = args::parse(args)?;
     if invocation.command == Command::Help {
         return writeln!(stdout, "{}", args::USAGE).map_err(output);
     }
     let privacy = Privacy::new(invocation.show_identifiers);
+    let mut printed = false;
+    let outcome = execute(&invocation, open, &privacy, stdout, stderr, &mut printed);
+    // Also after a failure: its message may have been masked, or a report printed.
+    if privacy.masked_anything() {
+        writeln!(
+            stderr,
+            "note: identifiers are masked (VINs, serial numbers, and text in records that \
+             may be one). --show-identifiers prints them in full."
+        )
+        .map_err(output)?;
+    }
+    if printed && privacy.shows_identifiers() {
+        writeln!(
+            stderr,
+            "note: identifiers are printed in full. They are personal data: keep saved \
+             output under local/, which git ignores."
+        )
+        .map_err(output)?;
+    }
+    outcome
+}
+
+fn output(error: std::io::Error) -> Failure {
+    Failure::new(Kind::Output, format!("output: {error}"))
+}
+
+/// Runs the command of `invocation`. `printed` is set once the report is written.
+fn execute<D: Device>(
+    invocation: &Invocation,
+    open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
+    privacy: &Privacy,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    printed: &mut bool,
+) -> Result<(), Failure> {
     let definitions = match &invocation.command {
         Command::Values { file, .. } => Some(load(file)?),
         _ => None,
@@ -87,57 +121,55 @@ fn attempt<D: Device>(
         interval: Duration::from_millis(invocation.interval_ms),
     });
 
-    let mut device = open(invocation.port.as_deref(), invocation.baud, &privacy)?;
-    if let Some(bus) = bus {
-        for line in job.announcement(bus.protocol) {
-            writeln!(stderr, "obdkit: {line}").map_err(output)?;
+    let mut report = match bus {
+        Some(bus) if !job.needs_adapter() => {
+            for line in job.announcement(bus.protocol) {
+                writeln!(stderr, "obdkit: {line}").map_err(output)?;
+            }
+            job.run_without_adapter(bus.protocol)?
         }
-        let driver = |error: obdkit_stn::Error| Failure::driver(&error, &privacy);
-        device.set_protocol(bus.protocol).map_err(driver)?;
-        if let Some(timeout) = bus.timeout_ms {
-            device.set_response_timeout(timeout).map_err(driver)?;
+        _ => {
+            let mut device = open(invocation.port.as_deref(), invocation.baud, privacy)?;
+            if let Some(bus) = bus {
+                for line in job.announcement(bus.protocol) {
+                    writeln!(stderr, "obdkit: {line}").map_err(output)?;
+                }
+                let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
+                device.set_protocol(bus.protocol).map_err(driver)?;
+                if let Some(timeout) = bus.timeout_ms {
+                    device.set_response_timeout(timeout).map_err(driver)?;
+                }
+            }
+            job.run(&mut device, bus, privacy)?
         }
-    }
-    let report = job.run(&mut device, bus, &privacy)?;
+    };
 
     let text = if invocation.json {
-        let mut text = serde_json::to_string_pretty(&report.json(&privacy))
+        let mut text = serde_json::to_string_pretty(&report.json(privacy))
             .map_err(|error| Failure::new(Kind::Output, format!("output: {error}")))?;
         text.push('\n');
         text
     } else {
-        report.text(&privacy)
+        report.text(privacy)
     };
     stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.flush())
         .map_err(output)?;
+    *printed = true;
 
     let (failed, total) = report.failures();
     let unverified = report.unverified();
     if unverified > 0 {
         writeln!(
             stderr,
-            "note: {unverified} of {total} values use an UNVERIFIED definition: nobody has \
-             seen it hold on a vehicle."
+            "note: {unverified} of {total} values use an UNVERIFIED definition or control \
+             unit: nobody has seen it hold on a vehicle."
         )
         .map_err(output)?;
     }
-    if privacy.masked_anything() {
-        writeln!(
-            stderr,
-            "note: identifiers are masked (VINs, serial numbers, and text in records that \
-             may be one). --show-identifiers prints them in full."
-        )
-        .map_err(output)?;
-    }
-    if privacy.shows_identifiers() {
-        writeln!(
-            stderr,
-            "note: identifiers are printed in full. They are personal data: keep saved \
-             output under local/, which git ignores."
-        )
-        .map_err(output)?;
+    if let Some(stopped) = report.stopped.take() {
+        return Err(stopped);
     }
     if failed > 0 {
         return Err(Failure::new(
@@ -152,7 +184,10 @@ fn attempt<D: Device>(
 fn load(file: &str) -> Result<Definitions, Failure> {
     let text = std::fs::read_to_string(file)
         .map_err(|error| Failure::input(format!("{file}: {error}")))?;
-    Definitions::from_json(&text).map_err(|error| Failure::input(format!("{file}: {error}")))
+    // The error may quote the file, whose text is printed with its control characters
+    // escaped.
+    Definitions::from_json(&text)
+        .map_err(|error| Failure::input(format!("{file}: {}", report::escaped(&error.to_string()))))
 }
 
 /// Opens the adapter on `port`, or on the only `/dev/cu.usbserial-*` device.

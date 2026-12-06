@@ -97,7 +97,8 @@ impl Failure {
                     format!("`{command}`: unexpected reply `{}`", privacy.serial(reply)),
                 )
             }
-            other => Failure::new(Kind::Driver, other.to_string()),
+            // Lines of the adapter that the error quotes may be frames of an answer.
+            other => Failure::new(Kind::Driver, privacy.driver_error(other)),
         }
     }
 
@@ -179,6 +180,18 @@ mod tests {
         assert!(!masked.message.contains('0'), "{}", masked.message);
         let shown = Failure::driver(&error, &Privacy::new(true));
         assert!(shown.message.contains("000000000000 extra"));
+    }
+
+    #[test]
+    fn frames_quoted_by_the_driver_are_withheld_unless_identifiers_are_shown() {
+        let error = obdkit_stn::Error::Reassembly("`7E8 21 5A 5A 5A 46 41 4B 45`: bad".into());
+        let privacy = Privacy::new(false);
+        let masked = Failure::driver(&error, &privacy);
+        assert_eq!(masked.kind, Kind::Driver);
+        assert!(!masked.message.contains("5A 5A"), "{}", masked.message);
+        assert!(privacy.masked_anything());
+        let shown = Failure::driver(&error, &Privacy::new(true));
+        assert!(shown.message.contains("5A 5A"));
     }
 
     #[test]
