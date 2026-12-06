@@ -1034,7 +1034,7 @@ fn what_to_listen_to_and_for_how_long_are_refused_outside_their_limits() {
             }
         }
     }
-    // 1 to 32767 frames, 1 ms to 10 minutes. There is no way to leave either out.
+    // 1 to 32767 frames, 100 ms to 10 minutes. There is no way to leave either out.
     let second = std::time::Duration::from_secs(1);
     for frames in 0..=u16::MAX {
         assert_eq!(
@@ -1046,9 +1046,10 @@ fn what_to_listen_to_and_for_how_long_are_refused_outside_their_limits() {
     for (microseconds, allowed) in [
         (0, false),
         (1, false),
-        (999, false),
-        (1000, true),
-        (1001, true),
+        (1000, false),
+        (99_999, false),
+        (100_000, true),
+        (100_001, true),
         (600_000_000, true),
         (600_000_001, false),
         (3_600_000_000, false),

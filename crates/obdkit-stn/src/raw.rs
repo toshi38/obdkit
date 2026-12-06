@@ -3,7 +3,9 @@
 //! Raw means frames as they are on the bus (ISO 11898), without the ISO 15765-2 transport
 //! that [`Adapter::can_request`] uses. [`Adapter::listen`] puts the adapter in its
 //! receive-only monitoring mode, in which it transmits nothing and acknowledges nothing,
-//! and returns the frames whose identifiers the caller asked for.
+//! and returns the frames whose identifiers the caller asked for. It needs an ISO 15765
+//! protocol to have been selected, which it selects again when it is done, so that the
+//! preset the adapter keeps stored is the same after the call as before it.
 //!
 //! Nothing in this module sends a frame. The values a caller chooses that reach the
 //! adapter are one of four preset numbers, patterns and masks that are identifiers by
@@ -23,8 +25,9 @@ const MOST_FILTERS: usize = 8;
 const MOST_FRAMES: u16 = 32_767;
 /// The longest one call can listen.
 const LONGEST_LISTEN: Duration = Duration::from_secs(600);
-/// The shortest one call can listen.
-const SHORTEST_LISTEN: Duration = Duration::from_millis(1);
+/// The shortest one call can listen. The adapter takes about 15 ms to turn a line
+/// around, and the character that stops it must not be on its way before it monitors.
+const SHORTEST_LISTEN: Duration = Duration::from_millis(100);
 /// The most data bytes a CAN frame carries.
 const MOST_DATA_BYTES: usize = 8;
 
@@ -196,7 +199,9 @@ impl Listen {
 }
 
 /// When to stop listening: after a number of frames or after a time, whichever comes
-/// first. There is no way to listen without both.
+/// first. There is no way to listen without both. The time is at least 100 ms, so that
+/// the character that stops the adapter is never on its way before the adapter has
+/// started to listen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListenLimits {
     frames: u16,
@@ -204,7 +209,7 @@ pub struct ListenLimits {
 }
 
 impl ListenLimits {
-    /// Refused unless `frames` is 1 to 32767 and `time` is 1 ms to 10 minutes.
+    /// Refused unless `frames` is 1 to 32767 and `time` is 100 ms to 10 minutes.
     pub fn new(frames: u16, time: Duration) -> Result<ListenLimits> {
         if !(1..=MOST_FRAMES).contains(&frames) {
             return Err(Error::RequestRefused(format!(
@@ -213,7 +218,7 @@ impl ListenLimits {
         }
         if !(SHORTEST_LISTEN..=LONGEST_LISTEN).contains(&time) {
             return Err(Error::RequestRefused(format!(
-                "{time:?}: the time to listen is 1 ms to 10 minutes"
+                "{time:?}: the time to listen is 100 ms to 10 minutes"
             )));
         }
         Ok(ListenLimits { frames, time })
@@ -536,9 +541,10 @@ mod tests {
         assert!(ListenLimits::new(u16::MAX, second).is_err());
         assert!(ListenLimits::new(1, second).is_ok());
         assert!(ListenLimits::new(32_767, second).is_ok());
-        assert!(refused(ListenLimits::new(1, Duration::ZERO)).contains("1 ms to 10 minutes"));
-        assert!(ListenLimits::new(1, Duration::from_micros(999)).is_err());
-        assert!(ListenLimits::new(1, Duration::from_millis(1)).is_ok());
+        assert!(refused(ListenLimits::new(1, Duration::ZERO)).contains("100 ms to 10 minutes"));
+        assert!(ListenLimits::new(1, Duration::from_millis(1)).is_err());
+        assert!(ListenLimits::new(1, Duration::from_micros(99_999)).is_err());
+        assert!(ListenLimits::new(1, Duration::from_millis(100)).is_ok());
         assert!(ListenLimits::new(1, Duration::from_secs(600)).is_ok());
         assert!(ListenLimits::new(1, Duration::from_millis(600_001)).is_err());
         assert!(ListenLimits::new(1, Duration::MAX).is_err());

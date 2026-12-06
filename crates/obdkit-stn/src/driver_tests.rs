@@ -3930,7 +3930,7 @@ fn session_call(
                 )
             };
             let listen = Listen::new(raw, &filters).unwrap();
-            let limits = ListenLimits::new(100, Duration::from_millis(50)).unwrap();
+            let limits = ListenLimits::new(100, Duration::from_millis(100)).unwrap();
             adapter.listen(&listen, limits).map(|_| ())
         }
         18 => ask(adapter, &unit, &read(&[0x01, 0x00])),

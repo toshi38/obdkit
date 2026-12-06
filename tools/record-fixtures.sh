@@ -13,10 +13,10 @@
 # pre-commit hook reads. See docs/driver.md, "Recording and replay".
 #
 # Run it with no vehicle attached: the fixtures expect every request to end in the
-# adapter's CAN error and nothing to be heard when the adapter listens. It opens the serial port, so nothing else may be using it. Before
-# recording, it runs the probe once without recording, so that every fixture starts from
-# an initialised adapter (echo off, batched commands on, preset 33), whatever the adapter
-# was doing before.
+# adapter's CAN error and nothing to be heard when the adapter listens. It opens the
+# serial port, so nothing else may be using it. Before recording, it runs the probe once
+# without recording, so that every fixture starts from an initialised adapter (echo off,
+# batched commands on, preset 33), whatever the adapter was doing before.
 set -eu
 
 root=$(git rev-parse --show-toplevel)

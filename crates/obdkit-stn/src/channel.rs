@@ -166,6 +166,61 @@ pub(crate) struct Monitored {
     pub(crate) stopped_by_host: bool,
 }
 
+/// The lines a monitoring adapter has printed so far.
+#[derive(Default)]
+struct Printed {
+    /// The whole lines, each with the time it was read.
+    lines: Vec<(Duration, String)>,
+    /// The line that has not ended yet.
+    current: Vec<u8>,
+    /// How many bytes have been read in all.
+    received: usize,
+}
+
+/// What a read added to the lines of a monitoring adapter.
+struct Taken {
+    /// Where in the bytes read the prompt stands, if it is there. Nothing after it is
+    /// taken.
+    prompt: Option<usize>,
+    /// Whether one of the new lines is an error message other than `STOPPED`.
+    fault: bool,
+}
+
+impl Printed {
+    /// Takes the bytes of one read, which returned `at` after the monitoring started.
+    fn take(&mut self, chunk: &[u8], at: Duration) -> Taken {
+        let mut fault = false;
+        self.received += chunk.len();
+        for (index, &byte) in chunk.iter().enumerate() {
+            match byte {
+                // The prompt stands at the start of a line.
+                b'>' if self.current.is_empty() => {
+                    return Taken {
+                        prompt: Some(index),
+                        fault,
+                    }
+                }
+                b'\r' | b'\n' => {
+                    let text = printable(&std::mem::take(&mut self.current));
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        fault |=
+                            ends_a_batch(text) && Fault::from_line(text) != Some(Fault::Stopped);
+                        self.lines.push((at, text.to_owned()));
+                    }
+                }
+                // NUL bytes carry nothing.
+                0 => {}
+                other => self.current.push(other),
+            }
+        }
+        Taken {
+            prompt: None,
+            fault,
+        }
+    }
+}
+
 /// The command/reply channel to an adapter.
 pub(crate) struct Channel {
     link: Box<dyn Link>,
@@ -344,6 +399,14 @@ impl Channel {
     /// Reads the lines of a monitoring adapter up to its prompt, stopping the adapter
     /// when `listen_for` has passed. Returns the lines, each with the time it was
     /// complete, and whether the adapter was stopped.
+    ///
+    /// The space is written only after a read that returned nothing: if bytes were still
+    /// arriving when the time was up, one more short read comes first. So an adapter
+    /// whose restart banner is arriving at that moment is not written to, and one whose
+    /// prompt is arriving is not stopped. On a bus that never falls silent the space is
+    /// written after that one read, whatever it returned. A banner that starts to
+    /// arrive after the last read, while the space is being written, is still followed
+    /// by the space, which a restarted adapter ignores at the start of a line.
     fn read_monitoring(
         &mut self,
         command: &str,
@@ -352,64 +415,48 @@ impl Channel {
         let started = self.link.now();
         let mut stop_at = started + listen_for;
         let mut stopped_at = None;
-        let mut lines: Vec<(Duration, String)> = Vec::new();
-        let mut current: Vec<u8> = Vec::new();
-        let mut received = 0;
+        let mut printed = Printed::default();
+        // Whether the last read returned bytes, so that more may be on their way.
+        let mut more_may_follow = false;
         self.trailing_input = false;
         loop {
             let now = self.link.now();
-            let deadline = match stopped_at {
-                Some(stopped) => stopped + STOP_WAIT,
-                None if now >= stop_at => {
-                    self.interrupt()?;
-                    stopped_at = Some(now);
-                    now + STOP_WAIT
+            let stopping = stopped_at.is_none() && now >= stop_at;
+            if stopping && !more_may_follow {
+                self.interrupt()?;
+                stopped_at = Some(now);
+            }
+            let deadline = stopped_at.map_or(stop_at, |stopped| stopped + STOP_WAIT);
+            let wait = match stopped_at {
+                // Time is up, and bytes were arriving: read what follows them first.
+                None if stopping => DRAIN_SLICE,
+                _ if now >= deadline => {
+                    return Err(Error::Timeout {
+                        command: command.into(),
+                    })
                 }
-                None => stop_at,
+                _ => (deadline - now).min(READ_SLICE),
             };
-            if now >= deadline {
-                return Err(Error::Timeout {
-                    command: command.into(),
-                });
-            }
-            let chunk = self.pull((deadline - now).min(READ_SLICE))?;
-            // An adapter that has restarted is not written to, not even to stop it.
+            let chunk = self.pull(wait)?;
+            // An adapter that is seen to have restarted is not written to, not even to
+            // stop it.
             self.check_restart()?;
-            let at = self.link.now() - started;
-            received += chunk.len();
-            for (index, &byte) in chunk.iter().enumerate() {
-                match byte {
-                    // The prompt stands at the start of a line.
-                    b'>' if current.is_empty() => {
-                        self.trailing_input = index + 1 < chunk.len();
-                        return Ok((lines, stopped_at.is_some()));
-                    }
-                    b'\r' | b'\n' => {
-                        let text = printable(&std::mem::take(&mut current));
-                        let text = text.trim();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if stopped_at.is_none()
-                            && ends_a_batch(text)
-                            && Fault::from_line(text) != Some(Fault::Stopped)
-                        {
-                            // The adapter has said that something went wrong. If it
-                            // does not end by itself, it is stopped shortly.
-                            stop_at = stop_at.min(self.link.now() + QUIET);
-                        }
-                        lines.push((at, text.to_owned()));
-                    }
-                    // NUL bytes carry nothing.
-                    0 => {}
-                    other => current.push(other),
-                }
+            let taken = printed.take(&chunk, self.link.now() - started);
+            if let Some(prompt) = taken.prompt {
+                self.trailing_input = prompt + 1 < chunk.len();
+                return Ok((printed.lines, stopped_at.is_some()));
             }
-            if received > MAX_REPLY_BYTES {
+            if printed.received > MAX_REPLY_BYTES {
                 return Err(Error::UnexpectedReply {
                     command: command.into(),
                     reply: format!("more than {MAX_REPLY_BYTES} bytes without a prompt"),
                 });
+            }
+            more_may_follow = !chunk.is_empty() && !stopping;
+            if taken.fault && stopped_at.is_none() {
+                // The adapter has said that something went wrong. If it does not end
+                // by itself, it is stopped shortly.
+                stop_at = stop_at.min(self.link.now() + QUIET);
             }
         }
     }

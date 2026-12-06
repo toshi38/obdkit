@@ -67,10 +67,23 @@
 //! adapter answered `S`, `TSS`, `0100,`, `0100:`, `D:0100` and `7E8,7FF`. An empty line
 //! with no command before it is answered `?`.
 //!
+//! The CAN hardware filter follows the manual. "When a CAN frame comes in from the
+//! network, it must first go through the CAN hardware filter", whatever the protocol, so
+//! it stands before the flow control filters of a request as it stands before the pass
+//! filters of monitoring. `ATCM` and `ATCF` set its mask and its pattern, and setting
+//! it switches automatic filtering off. `ATAR` and `ATCRA` without a parameter "reset
+//! the CAN hardware filter to its default state", in which it is set from the protocol,
+//! and `ATAR` also brings automatic filtering back. "Using STP will overwrite the value
+//! previously set", so selecting a preset puts the filter back in that state as well.
+//! The simulator's choices: the filter compares the identifier, of either length, under
+//! the mask; set from an ISO 15765 preset it lets every frame through, and set from an
+//! ISO 11898 preset none; a mask given alone has an all-zero pattern, and a pattern
+//! given alone is compared in every bit. `ATCRA` with a parameter is not modelled.
+//!
 //! Monitoring follows the manual and what the real adapter (no bus attached) was seen to
 //! do. From the manual: on an ISO 11898 preset (31, 32, 51 and 52, all accepted by the
-//! real adapter) every received frame goes through the CAN hardware filter (`ATCM`,
-//! `ATCF`, reset by `ATCRA`) and then to the pass filters (`STFPA`, cleared by `STFAC`),
+//! real adapter) every received frame goes through the CAN hardware filter and then to
+//! the pass filters (`STFPA`, cleared by `STFAC`),
 //! which are compared with the first bytes of the frame like every filter; `STM` prints
 //! the frames that pass "using current filters" and `STM n` stops after `n` of them;
 //! `STCMM` selects whether the adapter acknowledges frames while it monitors (0: it
@@ -83,12 +96,13 @@
 //! does nothing. The simulator's choices, where neither speaks: a frame line is the
 //! identifier, the length digit and the data bytes as for a request, with a length of 0
 //! to 8; `STM n` counts the frames printed, and when the count is reached the answer
-//! ends with an empty line like the answer to a request; until both `ATCM` and `ATCF`
-//! have been given the hardware filter of an ISO 11898 preset lets nothing through;
-//! a damaged frame is printed with `<RX ERROR` after it and monitoring goes on; after
+//! ends with an empty line like the answer to a request; a damaged frame is printed with `<RX ERROR` after it and monitoring goes on; after
 //! `BUFFER FULL` monitoring ends, or goes on if a test says so; and how many pass
 //! filters fit is a setting (the real adapter took 16). `STM` on any other preset and
-//! `STMA` are not modelled and are answered `?`. Remote frames are not modelled.
+//! `STMA` are not modelled and are answered `?`. Remote frames are not modelled. A
+//! test can give the adapter a time after the monitoring line in which it is not yet
+//! monitoring and discards a character sent to stop it. The real adapter was stopped
+//! by a space written 0.2 ms to 20 ms after the line in each of 36 trials.
 //!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
@@ -237,6 +251,8 @@ struct Listening {
     monitoring: bool,
     /// When the adapter acknowledges a frame on the bus while it monitors.
     acknowledgements: VecDeque<Instant>,
+    /// Until when a monitoring adapter discards a character sent to stop it.
+    deaf_to_a_stop_until: Instant,
 }
 
 /// A frame from other nodes on the bus, there for the adapter to hear while it monitors.
@@ -392,9 +408,9 @@ pub struct Sim {
     /// The monitoring mode (`STCMM`): 0 receive only, 1 a normal node that acknowledges,
     /// 2 receive everything without acknowledging.
     monitor_mode: u8,
-    /// The CAN hardware filter mask (`ATCM`) and pattern (`ATCF`), once given.
-    hardware_mask: Option<u32>,
-    hardware_pattern: Option<u32>,
+    /// The CAN hardware filter as the user set it: mask (`ATCM`) and pattern (`ATCF`).
+    /// `None` while it is in its default state, set from the protocol.
+    hardware: Option<(u32, u32)>,
     /// The pass filters (`STFPA`): pattern and mask, as bytes of equal number.
     pass_filters: Vec<(Vec<u8>, Vec<u8>)>,
     /// Single frames that arrived after the adapter stopped listening, with the time each
@@ -475,6 +491,9 @@ pub struct Sim {
     /// Whether a stopped adapter drops the rest of its line. The real adapter went on
     /// with it: `STOPPED`, then the `OK` of the next command.
     pub stopping_ends_the_batch: bool,
+    /// How long after the monitoring line the adapter discards a character sent to
+    /// stop it, as an adapter would that had not started to monitor yet.
+    pub monitor_turnaround: Duration,
     /// What a monitoring adapter prints when it is stopped, in place of `STOPPED` and
     /// the rest of its line. Nothing at all, if this is empty.
     pub stop_reply: Option<Vec<u8>>,
@@ -576,8 +595,7 @@ impl Sim {
             measured: VecDeque::new(),
             listening: None,
             monitor_mode: 0,
-            hardware_mask: None,
-            hardware_pattern: None,
+            hardware: None,
             pass_filters: Vec::new(),
             unheard: Vec::new(),
             fail_next_write: false,
@@ -611,6 +629,7 @@ impl Sim {
             monitor_buffer: 4096,
             buffer_full_ends_monitoring: true,
             stopping_ends_the_batch: false,
+            monitor_turnaround: Duration::ZERO,
             stop_reply: None,
             lose_next_command_and_print: None,
             default_echo: true,
@@ -800,8 +819,7 @@ impl Sim {
         self.adaptive_timing = 1;
         self.measured.clear();
         self.monitor_mode = self.default_monitor_mode;
-        self.hardware_mask = None;
-        self.hardware_pattern = None;
+        self.hardware = None;
         self.pass_filters.clear();
     }
 
@@ -926,6 +944,15 @@ impl Sim {
             // A line feed is ignored. Any other character stops the monitoring and is
             // itself discarded, a carriage return included.
             if byte == b'\n' {
+                return;
+            }
+            // A character that arrives before the adapter has started to monitor is
+            // lost, if a test gave it such a time.
+            if self
+                .listening
+                .as_ref()
+                .is_some_and(|l| self.clock < l.deaf_to_a_stop_until)
+            {
                 return;
             }
             self.listening = None;
@@ -1190,9 +1217,11 @@ impl Sim {
             "STCMM0" => self.monitor_mode = 0,
             "STCMM1" => self.monitor_mode = 1,
             "STCMM2" => self.monitor_mode = 2,
-            "ATCRA" => {
-                self.hardware_mask = None;
-                self.hardware_pattern = None;
+            "ATCRA" => self.hardware = None,
+            "ATAR" => {
+                self.hardware = None;
+                self.automatic_filter = true;
+                self.flow_control_filters.clear();
             }
             "STM" => return self.monitor(None),
             "STCFCPC" => self.flow_control_pairs.clear(),
@@ -1254,6 +1283,9 @@ impl Sim {
                         {
                             self.protocol = Some(preset);
                             self.stored_protocol = Some(preset);
+                            // The hardware filter is set from the protocol again,
+                            // whatever the user had set.
+                            self.hardware = None;
                             ok()
                         }
                         _ => unknown(),
@@ -1308,11 +1340,15 @@ impl Sim {
                     if let Some(digits) = compact.strip_prefix(name) {
                         return match (digits.len(), u32::from_str_radix(digits, 16)) {
                             (3 | 8, Ok(value)) => {
-                                if mask {
-                                    self.hardware_mask = Some(value);
-                                } else {
-                                    self.hardware_pattern = Some(value);
-                                }
+                                self.hardware = Some(match (mask, self.hardware) {
+                                    (true, set) => (value, set.map_or(0, |(_, pattern)| pattern)),
+                                    (false, set) => {
+                                        (set.map_or(0x1FFF_FFFF, |(mask, _)| mask), value)
+                                    }
+                                });
+                                // Setting the hardware filter switches automatic
+                                // filtering off.
+                                self.automatic_filter = false;
                                 ok()
                             }
                             _ => unknown(),
@@ -1342,6 +1378,9 @@ impl Sim {
     fn accepts(&self, extended: bool, id: u32, data: &[u8]) -> bool {
         if self.ignore_filters {
             return true;
+        }
+        if !self.passes_hardware_filter(id) {
+            return false;
         }
         // The frame as the filters see it: the identifier bytes, then the data.
         let mut frame = if extended {
@@ -1463,8 +1502,36 @@ impl Sim {
             ends_batch,
             monitoring: true,
             acknowledgements,
+            deaf_to_a_stop_until: started + self.monitor_turnaround,
         });
         Vec::new()
+    }
+
+    /// Whether a frame with this identifier gets past the CAN hardware filter, which
+    /// every received frame meets first. In its default state the filter is set from
+    /// the protocol: open on an ISO 15765 preset, closed on an ISO 11898 one.
+    fn passes_hardware_filter(&self, id: u32) -> bool {
+        match self.hardware {
+            Some((mask, pattern)) => id & mask == pattern & mask,
+            None => !self
+                .protocol
+                .is_some_and(|preset| RAW_PRESETS.contains(&preset)),
+        }
+    }
+
+    /// The protocol preset the adapter has stored, which a restart comes back on.
+    pub fn stored_preset(&self) -> Option<u8> {
+        self.stored_protocol
+    }
+
+    /// Whether the adapter is monitoring a bus.
+    pub fn is_monitoring(&self) -> bool {
+        self.listening.as_ref().is_some_and(|l| l.monitoring)
+    }
+
+    /// Whether the CAN hardware filter is in its default state, set from the protocol.
+    pub fn hardware_filter_is_default(&self) -> bool {
+        self.hardware.is_none()
     }
 
     /// Whether a frame on the bus reaches the serial port of a monitoring adapter: it
@@ -1474,10 +1541,7 @@ impl Sim {
         if self.ignore_filters {
             return true;
         }
-        let (Some(mask), Some(pattern)) = (self.hardware_mask, self.hardware_pattern) else {
-            return false;
-        };
-        if frame.id & mask != pattern & mask {
+        if !self.passes_hardware_filter(frame.id) {
             return false;
         }
         let mut bytes = if frame.extended {
@@ -1780,6 +1844,7 @@ impl Sim {
                     ends_batch: self.ends_a_batch(message),
                     monitoring: false,
                     acknowledgements: VecDeque::new(),
+                    deaf_to_a_stop_until: self.clock,
                 });
                 self.transmit_due(self.clock);
                 return Vec::new();
@@ -1981,6 +2046,7 @@ impl Sim {
             ends_batch,
             monitoring: false,
             acknowledgements: VecDeque::new(),
+            deaf_to_a_stop_until: self.clock,
         });
         self.transmit_due(self.clock);
         Vec::new()
@@ -3323,8 +3389,16 @@ mod tests {
         assert_eq!(heard(&mut link), "");
         run(&mut link, "STFPA 01200021, 1FFFFFFF|ATSS");
         assert_eq!(heard(&mut link), "");
-        run(&mut link, "ATCM 00000000|ATSS");
+        // A pattern alone is compared in every bit, and a mask alone has no pattern.
+        run(&mut link, "ATCF 00000000|ATSS");
         assert_eq!(heard(&mut link), "");
+        run(&mut link, "ATCM 00000000|ATSS");
+        assert_eq!(heard(&mut link), "012000211AA\r");
+        // Selecting a preset overwrites what was set, so the order matters: the mask
+        // and the pattern come after the preset.
+        run(&mut link, "STP 32|ATSS");
+        assert_eq!(heard(&mut link), "");
+        run(&mut link, "ATCM 00000000|ATSS");
         run(&mut link, "ATCF 00000000|ATSS");
         assert_eq!(heard(&mut link), "012000211AA\r");
         // A hardware filter that compares bits lets through only what fits.
@@ -3341,6 +3415,62 @@ mod tests {
         // Monitoring is modelled on the ISO 11898 presets only.
         run(&mut link, "STP 33|ATSS");
         assert_eq!(bytes(&mut link, "STM|ATSS"), "?\r\r>");
+    }
+
+    #[test]
+    fn the_hardware_filter_stands_before_the_answers_to_a_request_too() {
+        // Automatic filtering on the default header: the answer is printed.
+        let mut link = adapter(&[], 0);
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        // Setting the hardware filter switches automatic filtering off, so nothing is
+        // taken for an answer until a flow control filter is added.
+        run(&mut link, "ATCM 000");
+        run(&mut link, "ATCF 000");
+        assert!(!link.0.borrow().hardware_filter_is_default());
+        assert_eq!(run(&mut link, "22F100").0, ["NO DATA"]);
+        run(&mut link, "STFFCA 7E8, 7FF");
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        // A hardware filter that the answer does not fit keeps it from every filter.
+        run(&mut link, "ATCM 7FF");
+        run(&mut link, "ATCF 7E9");
+        assert_eq!(run(&mut link, "22F100").0, ["NO DATA"]);
+        // Resetting it lets the answer through again, and so does selecting a preset,
+        // which overwrites it.
+        run(&mut link, "ATCRA");
+        assert!(link.0.borrow().hardware_filter_is_default());
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        run(&mut link, "ATCM 7FF");
+        run(&mut link, "ATCF 7E9");
+        assert_eq!(run(&mut link, "22F100").0, ["NO DATA"]);
+        run(&mut link, "STP 33");
+        assert!(link.0.borrow().hardware_filter_is_default());
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        // `ATAR` resets it as well and brings automatic filtering back.
+        run(&mut link, "ATCM 7FF");
+        run(&mut link, "ATCF 7E9");
+        run(&mut link, "ATAR");
+        assert!(link.0.borrow().hardware_filter_is_default());
+        assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
+        // A reset puts it back in its default state too.
+        run(&mut link, "ATCM 7FF");
+        run(&mut link, "ATWS");
+        assert!(link.0.borrow().hardware_filter_is_default());
+    }
+
+    #[test]
+    fn a_character_sent_before_the_adapter_monitors_can_be_made_to_go_missing() {
+        let mut link = monitor();
+        link.0.borrow_mut().monitor_turnaround = ms(15);
+        link.write_all(b"STM|ATSS\r").unwrap();
+        pass(&link, 10);
+        link.write_all(b" ").unwrap();
+        // The space was lost: the adapter monitors, and the next one stops it.
+        assert_eq!(within(&mut link, 1000), "");
+        assert!(link.0.borrow().is_monitoring());
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+        assert!(!link.0.borrow().is_monitoring());
+        assert_eq!(link.0.borrow().interrupted, 1);
     }
 
     #[test]

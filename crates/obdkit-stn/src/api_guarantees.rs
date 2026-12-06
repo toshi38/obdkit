@@ -1019,8 +1019,7 @@ mod tests {
     /// opened, the filters are cleared and the pass filters added, and only then is the
     /// adapter told to monitor, once. A capture is returned only after the filters have
     /// been cleared again, the hardware filter reset and the protocol closed, and after
-    /// the protocol that was selected before, if any, has been selected again. Nothing
-    /// in the call is a request.
+    /// an ISO 15765 protocol has been selected again. Nothing in the call is a request.
     fn check_listen(
         during: &[String],
         answered: &[Answered],
@@ -1083,10 +1082,9 @@ mod tests {
             .count();
         let leaving = &during[at + 1 + resynchronised..];
         assert!(
-            leaving == ["STFAC", "ATCRA", "STPC"]
-                || (leaving.len() == 4
-                    && leaving[..3] == ["STFAC", "ATCRA", "STPC"]
-                    && classify(&leaving[3]) == Sent::Protocol),
+            leaving.len() == 4
+                && leaving[..3] == ["STFAC", "ATCRA", "STPC"]
+                && classify(&leaving[3]) == Sent::Protocol,
             "{during:?}"
         );
         assert!(answered[at + 1..]
@@ -1209,7 +1207,7 @@ mod tests {
                 15 => {
                     let (listen, filters) = random_listen(&mut random);
                     let frames = random.pick(&[1, 2, 3, 100, 32_767]);
-                    let time = Duration::from_millis(1 + random.below(300));
+                    let time = Duration::from_millis(100 + random.below(300));
                     let limits = ListenLimits::new(frames, time).unwrap();
                     let stops = device.borrow().stopped;
                     let result = adapter.listen(&listen, limits);
@@ -1526,20 +1524,18 @@ mod tests {
             adapter.set_adaptive_timing(true).unwrap();
             adapter.close_protocol().unwrap();
         }
-        // Listening: every preset, with and without a protocol selected before, every
+        // Listening: every preset, after protocols of both identifier lengths, every
         // kind of filter, one filter and eight, and the smallest and the largest count.
         let exactly = |bits, raw| match bits {
             IdBits::Eleven => short(raw & 0x7FF),
             IdBits::TwentyNine => long(raw),
         };
         for selected in [
-            None,
-            Some(Protocol::HsCan500Kbps),
-            Some(Protocol::HsCan250Kbps29Bit),
+            Protocol::HsCan500Kbps,
+            Protocol::MsCan125Kbps,
+            Protocol::HsCan250Kbps29Bit,
         ] {
-            if let Some(protocol) = selected {
-                adapter.set_protocol(protocol).unwrap();
-            }
+            adapter.set_protocol(selected).unwrap();
             for raw in [
                 RawProtocol::HsCan500Kbps11Bit,
                 RawProtocol::HsCan500Kbps29Bit,
@@ -1568,7 +1564,7 @@ mod tests {
                 for filters in [&one[..], &eight[..], &masked[..]] {
                     let listen = Listen::new(raw, filters).unwrap();
                     for frames in [1, 100, 32_767] {
-                        let limits = ListenLimits::new(frames, Duration::from_millis(20));
+                        let limits = ListenLimits::new(frames, Duration::from_millis(100));
                         // The device prints frames from the last filter, which the masked
                         // pair does not always let through. Only what was written matters.
                         let _ = adapter.listen(&listen, limits.unwrap());

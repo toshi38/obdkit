@@ -13,7 +13,9 @@
 //! The one other thing an [`Adapter`] does on a bus is listen: [`Adapter::listen`] puts
 //! the adapter in its receive-only monitoring mode on a raw CAN preset and returns the
 //! frames whose identifiers the caller asked for. It sends nothing on the bus and takes
-//! nothing that could be sent.
+//! nothing that could be sent. A protocol has to be selected first: listening selects it
+//! again when it is done, so the preset the adapter has stored is a raw one only while
+//! it listens.
 //!
 //! Inside:
 //!

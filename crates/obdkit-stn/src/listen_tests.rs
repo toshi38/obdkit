@@ -115,6 +115,11 @@ fn lines(parts: &[&[&str]]) -> Vec<String> {
 /// adapter that has never listened: the whole target setup, then the request, one frame
 /// on the bus, and the answer.
 fn assert_reads_as_before(link: &SimLink, adapter: &mut Adapter, case: &str) {
+    // The adapter is not monitoring, has the ISO 15765 preset stored that it had before,
+    // and its hardware filter is the protocol's again.
+    assert!(!link.0.borrow().is_monitoring(), "{case}");
+    assert_eq!(link.0.borrow().stored_preset(), Some(33), "{case}");
+    assert!(link.0.borrow().hardware_filter_is_default(), "{case}");
     let from = mark(link);
     let transmitted = link.0.borrow().transmitted.len();
     let target = CanTarget::physical(standard(0x7E0), standard(0x7E8)).unwrap();
@@ -156,7 +161,7 @@ fn assert_stopped_until_reinitialised(link: &SimLink, adapter: &mut Adapter, cas
     );
     assert!(
         matches!(
-            adapter.listen(&heard(), limits(1, 10)),
+            adapter.listen(&heard(), limits(1, 100)),
             Err(Error::AdapterReset)
         ),
         "{case}"
@@ -372,7 +377,7 @@ fn every_preset_and_every_filter_is_written_as_documented() {
         let (link, mut adapter) = on_a_bus(|_| {});
         let from = mark(&link);
         let listen = Listen::new(protocol, &filters).unwrap();
-        adapter.listen(&listen, limits(9, 20)).unwrap();
+        adapter.listen(&listen, limits(9, 100)).unwrap();
         let mut all = vec![
             "STPC".to_string(),
             preset.to_string(),
@@ -393,7 +398,7 @@ fn every_preset_and_every_filter_is_written_as_documented() {
         .collect();
     let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &filters).unwrap();
     let from = mark(&link);
-    adapter.listen(&listen, limits(32_767, 20)).unwrap();
+    adapter.listen(&listen, limits(32_767, 100)).unwrap();
     let all = sent(&link, from);
     assert_eq!(
         all.iter().filter(|line| line.starts_with("STFPA ")).count(),
@@ -450,39 +455,206 @@ fn the_adapter_does_not_acknowledge_even_if_its_default_is_to() {
 }
 
 #[test]
-fn the_protocol_selected_before_is_selected_again_and_none_stays_none() {
+fn the_protocol_selected_before_is_selected_again_and_is_the_stored_one() {
     // A 29-bit ISO 15765 protocol.
     let (link, mut adapter) = on_a_bus(|_| {});
     adapter.set_protocol(Protocol::HsCan500Kbps29Bit).unwrap();
     let from = mark(&link);
-    adapter.listen(&heard(), limits(1, 20)).unwrap();
+    adapter.listen(&heard(), limits(1, 100)).unwrap();
     assert_eq!(sent(&link, from).last().unwrap(), "STP 34");
     assert_eq!(
         adapter.protocol_description().unwrap(),
         "HS CAN (ISO 15765, 500K/29B)"
     );
 
-    // No protocol selected: none is selected afterwards, and a request is refused
-    // before anything is written, as it was before.
+    assert_eq!(link.0.borrow().stored_preset(), Some(34));
+}
+
+#[test]
+fn listening_is_refused_until_a_protocol_is_selected() {
+    // With no protocol selected there is nothing to select again on leaving, and the
+    // adapter would keep the raw preset as its stored one. So nothing is written.
     let mut sim = Sim::new();
     sim.bus = Some(vec![
         Ecu::new(0x7E0, 0x7E8).answer(&[0x01, 0x00], &ENGINE_ANSWER)
     ]);
+    sim.traffic = vec![Traffic::extended(5, HEARD, &[1])];
     let link = SimLink::new(sim);
     let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
-    let from = mark(&link);
-    adapter.listen(&heard(), limits(1, 20)).unwrap();
-    assert_eq!(sent(&link, from), lines(&[&ENTER, &["STM 1"], &LEAVE[..3]]));
-    let before = written(&link);
-    let target = CanTarget::physical(standard(0x7E0), standard(0x7E8)).unwrap();
-    assert!(matches!(
-        adapter.can_request(&target, &ReadRequest::new(&[0x01, 0x00]).unwrap()),
-        Err(Error::RequestRefused(_))
-    ));
-    assert_eq!(written(&link), before);
-    assert!(link.0.borrow().transmitted.is_empty());
+    assert_eq!(link.0.borrow().stored_preset(), None);
+    let refuse = |adapter: &mut Adapter, case: &str| {
+        let stored = link.0.borrow().stored_preset();
+        let before = written(&link);
+        match adapter.listen(&heard(), limits(1, 100)) {
+            Err(Error::RequestRefused(why)) => {
+                assert!(why.contains("no protocol selected"), "{case}: {why}")
+            }
+            other => panic!("{case}: {other:?}"),
+        }
+        assert_eq!(written(&link), before, "{case}");
+        assert_eq!(link.0.borrow().stored_preset(), stored, "{case}");
+        assert!(!link.0.borrow().is_monitoring(), "{case}");
+    };
+    refuse(&mut adapter, "after opening");
+    // After a second initialisation, which forgets the protocol.
     adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+    adapter.reinitialise().unwrap();
+    assert_eq!(link.0.borrow().stored_preset(), Some(33));
+    refuse(&mut adapter, "after initialising again");
+    // After a protocol that the adapter refused.
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("STP33".into(), vec!["?".into()]));
+    assert!(adapter.set_protocol(Protocol::HsCan500Kbps).is_err());
+    refuse(&mut adapter, "after a refused protocol");
+    link.0.borrow_mut().overrides.clear();
+    // With one selected it listens, and the stored preset is that one afterwards.
+    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+    let capture = adapter.listen(&heard(), limits(1, 100)).unwrap();
+    assert_eq!(ids_and_data(&capture), [frame(HEARD, &[1])]);
     assert_reads_as_before(&link, &mut adapter, "after selecting a protocol");
+}
+
+#[test]
+fn the_raw_preset_is_the_stored_one_only_while_the_adapter_listens() {
+    // `STP` stores its preset, so a restart during the call comes back on the raw one.
+    let (link, mut adapter) = on_a_bus(|sim| sim.restart_in_request = Some(ms(50)));
+    assert_eq!(link.0.borrow().stored_preset(), Some(33));
+    assert!(matches!(
+        adapter.listen(&heard(), limits(10, 100)),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(link.0.borrow().stored_preset(), Some(32));
+    // Initialising again does not change it. Selecting a protocol does.
+    adapter.reinitialise().unwrap();
+    assert_eq!(link.0.borrow().stored_preset(), Some(32));
+    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+    assert_reads_as_before(&link, &mut adapter, "after a restart while listening");
+}
+
+#[test]
+fn leaving_puts_the_hardware_filter_back_even_if_the_adapter_did_not_reset_it() {
+    // The manual: selecting a preset overwrites a hardware filter the user set. So the
+    // last line of leaving restores it by itself, and a request reads as before even
+    // from an adapter that answered `OK` to `ATCRA` and did nothing.
+    let (link, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[1])]);
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("ATCRA".into(), vec!["OK".into()]));
+    adapter.listen(&heard(), limits(1, 100)).unwrap();
+    assert_reads_as_before(&link, &mut adapter, "after a reset that did nothing");
+}
+
+#[test]
+fn a_space_that_the_adapter_loses_ends_in_a_timeout_with_the_adapter_stopped() {
+    // The adapter is not yet monitoring when the space arrives, discards it, and then
+    // monitors. The host sees no prompt for two seconds. The resynchronisation before
+    // the first line of leaving stops the adapter, and every line after is confirmed.
+    let (link, mut adapter) = on_a_bus(|sim| sim.monitor_turnaround = ms(150));
+    let from = mark(&link);
+    let error = adapter.listen(&heard(), limits(10, 100)).unwrap_err();
+    assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
+    assert_eq!(link.0.borrow().interrupted, 1);
+    assert_eq!(
+        sent(&link, from),
+        lines(&[&ENTER, &["STM 10", "ATI"], &LEAVE])
+    );
+    assert_reads_as_before(&link, &mut adapter, "after a space that was lost");
+
+    // The same with frames arriving all the while: the resynchronisation waits for a
+    // quiet line, gives up, and stops the adapter all the same.
+    let (link, mut adapter) = on_a_bus(|sim| {
+        sim.monitor_turnaround = ms(150);
+        sim.traffic = (0..2000)
+            .map(|index| Traffic::extended(index * 5, HEARD, &[index as u8]))
+            .collect();
+    });
+    let error = adapter.listen(&heard(), limits(30_000, 100)).unwrap_err();
+    assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
+    assert_reads_as_before(
+        &link,
+        &mut adapter,
+        "after a space that was lost on a busy bus",
+    );
+}
+
+/// An adapter that a program left monitoring when it died: initialised as the driver
+/// does it, set up to listen on preset 32, and told to monitor.
+fn left_monitoring(traffic: Vec<Traffic>) -> SimLink {
+    let mut sim = Sim::new();
+    sim.bus = Some(vec![
+        Ecu::new(0x7E0, 0x7E8).answer(&[0x01, 0x00], &ENGINE_ANSWER)
+    ]);
+    sim.traffic = traffic;
+    let mut link = SimLink::new(sim);
+    let mut type_line = |line: &str| {
+        link.write_all(format!("{line}\r").as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 64];
+        while !reply.contains(&b'>') {
+            let count = link.read(&mut chunk, ms(100)).unwrap();
+            assert!(count > 0, "`{line}` was not answered");
+            reply.extend_from_slice(&chunk[..count]);
+        }
+    };
+    for line in ["ATWS", "STBC 1"] {
+        type_line(line);
+    }
+    for line in [
+        "ATE0",
+        "ATS0",
+        "ATH1",
+        "ATD1",
+        "STP 33",
+        "STPC",
+        "STP 32",
+        "STCMM 0",
+        "ATCM 00000000",
+        "ATCF 00000000",
+        "STFAC",
+        "STFPA 01200021, 1FFFFFFF",
+    ] {
+        type_line(&format!("{line}|ATSS"));
+    }
+    link.write_all(b"STM 32767|ATSS\r").unwrap();
+    link.0.borrow_mut().pass(ms(500));
+    assert!(link.0.borrow().is_monitoring());
+    link
+}
+
+#[test]
+fn an_adapter_left_monitoring_by_a_program_that_died_is_stopped_when_it_is_opened() {
+    let busy: Vec<Traffic> = (0..10_000)
+        .map(|index| Traffic::extended(index * 5, HEARD, &[index as u8]))
+        .collect();
+    for (case, traffic) in [("a quiet bus", Vec::new()), ("a busy bus", busy)] {
+        let link = left_monitoring(traffic);
+        let mut adapter = Adapter::with_link(Box::new(link.clone()))
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert!(!link.0.borrow().is_monitoring(), "{case}");
+        assert_eq!(link.0.borrow().interrupted, 1, "{case}");
+        assert!(link.0.borrow().transmitted.is_empty(), "{case}");
+        assert_eq!(link.0.borrow().acknowledged, 0, "{case}");
+        // The reset of the initialisation put the hardware filter back. The adapter
+        // still has the raw preset stored, and no request goes out until a protocol
+        // has been selected.
+        assert!(link.0.borrow().hardware_filter_is_default(), "{case}");
+        assert_eq!(link.0.borrow().stored_preset(), Some(32), "{case}");
+        let before = written(&link);
+        let target = CanTarget::physical(standard(0x7E0), standard(0x7E8)).unwrap();
+        assert!(
+            matches!(
+                adapter.can_request(&target, &ReadRequest::new(&[0x01, 0x00]).unwrap()),
+                Err(Error::RequestRefused(_))
+            ),
+            "{case}"
+        );
+        assert_eq!(written(&link), before, "{case}");
+        adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+        assert_reads_as_before(&link, &mut adapter, case);
+    }
 }
 
 #[test]
@@ -490,7 +662,7 @@ fn listening_twice_and_between_requests_leaves_no_trace() {
     let (link, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[1])]);
     assert_reads_as_before(&link, &mut adapter, "first");
     for round in 0..3 {
-        let capture = adapter.listen(&heard(), limits(1, 50)).unwrap();
+        let capture = adapter.listen(&heard(), limits(1, 100)).unwrap();
         assert_eq!(ids_and_data(&capture), [frame(HEARD, &[1])], "{round}");
         assert_reads_as_before(&link, &mut adapter, "between captures");
     }
@@ -597,7 +769,7 @@ fn a_filter_the_adapter_has_no_room_for_ends_the_call_before_it_monitors() {
         .collect();
     let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &filters).unwrap();
     let from = mark(&link);
-    let error = adapter.listen(&listen, limits(1, 50)).unwrap_err();
+    let error = adapter.listen(&listen, limits(1, 100)).unwrap_err();
     assert!(is_fault(&error, Fault::OutOfMemory), "{error:?}");
     let written = sent(&link, from);
     assert!(!written.iter().any(|line| line.starts_with("STM")));
@@ -618,7 +790,7 @@ fn a_line_of_the_setup_that_is_refused_ends_the_call_before_it_monitors() {
                 .overrides
                 .push((name, vec![answer.to_string()]));
             let from = mark(&link);
-            let error = adapter.listen(&heard(), limits(1, 50)).unwrap_err();
+            let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
             let written = sent(&link, from);
             assert_eq!(written[..=index], ENTER[..=index], "{case}");
             assert!(
@@ -658,7 +830,7 @@ fn a_line_of_leaving_that_is_not_confirmed_stops_the_driver_until_it_is_initiali
                 .overrides
                 .push((name.to_string(), vec![answer.to_string()]));
             let from = mark(&link);
-            let error = adapter.listen(&heard(), limits(1, 50)).unwrap_err();
+            let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
             // The capture was whole, and is still not returned.
             match answer {
                 "?" => assert!(is_fault(&error, Fault::UnknownCommand), "{case}: {error:?}"),
@@ -675,7 +847,7 @@ fn a_line_of_leaving_that_is_not_confirmed_stops_the_driver_until_it_is_initiali
     // A line of leaving that is never answered.
     let (link, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[1])]);
     link.0.borrow_mut().hang_on = Some("ATCRA".into());
-    let error = adapter.listen(&heard(), limits(1, 50)).unwrap_err();
+    let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
     assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
     link.0.borrow_mut().hang_on = None;
     assert_stopped_until_reinitialised(&link, &mut adapter, "ATCRA never answered");
@@ -691,7 +863,7 @@ fn something_arriving_unasked_while_the_setup_is_undone_stops_the_driver() {
         sim.noise_after = Some(("ATCRA".into(), b"STRAY\r\r>".to_vec()));
     });
     let from = mark(&link);
-    let error = adapter.listen(&heard(), limits(1, 50)).unwrap_err();
+    let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
     match &error {
         Error::UnexpectedReply { reply, .. } => assert!(reply.contains("stay idle"), "{reply}"),
         other => panic!("{other:?}"),
@@ -710,7 +882,7 @@ fn something_arriving_unasked_while_the_setup_is_undone_stops_the_driver() {
         sim.noise_after = Some(("STM1".into(), b"STRAY\r\r>".to_vec()));
     });
     let from = mark(&link);
-    let capture = adapter.listen(&heard(), limits(1, 50)).unwrap();
+    let capture = adapter.listen(&heard(), limits(1, 100)).unwrap();
     assert_eq!(ids_and_data(&capture), [frame(HEARD, &[1])]);
     assert_eq!(
         sent(&link, from),
@@ -750,7 +922,7 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
             ];
         },
         2,
-        50,
+        100,
     );
     match &error {
         Error::UnexpectedReply { reply, .. } => {
@@ -770,7 +942,7 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
             ]
         },
         5,
-        50,
+        100,
     );
     match &error {
         Error::UnexpectedReply { reply, .. } => {
@@ -787,7 +959,7 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
         &[IdFilter::exactly(standard(0x7E8))],
     )
     .unwrap();
-    match adapter.listen(&listen, limits(5, 50)).unwrap_err() {
+    match adapter.listen(&listen, limits(5, 100)).unwrap_err() {
         Error::UnexpectedReply { reply, .. } => {
             assert!(reply.contains("29-bit identifier 07E81234"), "{reply}")
         }
@@ -814,7 +986,7 @@ fn a_line_that_is_not_a_whole_frame_fails_the_capture() {
         "OK",
     ] {
         let (link, mut adapter, error, _) =
-            failing(printing(&["012000212AABB", bad, "012000210"]), 3, 50);
+            failing(printing(&["012000212AABB", bad, "012000210"]), 3, 100);
         assert!(matches!(error, Error::Reassembly(_)), "{bad}: {error:?}");
         assert_reads_as_before(&link, &mut adapter, bad);
     }
@@ -826,7 +998,7 @@ fn a_line_that_is_not_a_whole_frame_fails_the_capture() {
         .push(("ATD1".into(), vec!["OK".into()]));
     adapter.reinitialise().unwrap();
     adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
-    let error = adapter.listen(&heard(), limits(1, 50)).unwrap_err();
+    let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
     assert!(matches!(error, Error::Reassembly(_)), "{error:?}");
 }
 
@@ -834,7 +1006,7 @@ fn a_line_that_is_not_a_whole_frame_fails_the_capture() {
 fn an_end_the_call_cannot_have_had_fails_the_capture() {
     // The adapter ends by itself with fewer frames than asked for, or with none.
     for printed in [&["012000212AABB"][..], &[]] {
-        let (link, mut adapter, error, _) = failing(printing(printed), 3, 50);
+        let (link, mut adapter, error, _) = failing(printing(printed), 3, 100);
         match &error {
             Error::UnexpectedReply { reply, .. } => assert!(reply.contains("by itself"), "{reply}"),
             other => panic!("{other:?}"),
@@ -843,11 +1015,11 @@ fn an_end_the_call_cannot_have_had_fails_the_capture() {
     }
     // More frames than asked for.
     let four = ["012000210"; 4];
-    let (link, mut adapter, error, _) = failing(printing(&four), 3, 50);
+    let (link, mut adapter, error, _) = failing(printing(&four), 3, 100);
     assert!(matches!(error, Error::UnexpectedReply { .. }), "{error:?}");
     assert_reads_as_before(&link, &mut adapter, "too many frames");
     // `STOPPED` though the host stopped nothing.
-    let (link, mut adapter, error, _) = failing(printing(&["012000210", "STOPPED"]), 3, 50);
+    let (link, mut adapter, error, _) = failing(printing(&["012000210", "STOPPED"]), 3, 100);
     assert!(matches!(error, Error::UnexpectedReply { .. }), "{error:?}");
     assert_reads_as_before(&link, &mut adapter, "stopped by nobody");
 }
@@ -871,7 +1043,7 @@ fn a_stop_that_is_not_confirmed_is_an_error_not_a_capture() {
                 sim.stop_reply = Some(reply.to_vec());
             },
             10,
-            50,
+            100,
         );
         assert!(
             matches!(error, Error::UnexpectedReply { .. }),
@@ -888,7 +1060,7 @@ fn a_stop_that_is_not_confirmed_is_an_error_not_a_capture() {
         assert_reads_as_before(&link, &mut adapter, case);
     }
     // The setting that makes a stopped adapter drop the rest of its line.
-    let (link, mut adapter, error, _) = failing(|sim| sim.stopping_ends_the_batch = true, 10, 50);
+    let (link, mut adapter, error, _) = failing(|sim| sim.stopping_ends_the_batch = true, 10, 100);
     assert!(matches!(error, Error::UnexpectedReply { .. }), "{error:?}");
     assert_reads_as_before(&link, &mut adapter, "a stopped adapter that drops its line");
 }
@@ -919,7 +1091,7 @@ fn the_adapter_is_not_told_to_monitor_on_a_line_that_is_not_idle() {
             sim.noise_after_every = Some(("STFPA01200021,1FFFFFFF".into(), b"STRAY\r\r>".to_vec()));
         },
         10,
-        50,
+        100,
     );
     assert!(matches!(error, Error::UnexpectedReply { .. }), "{error:?}");
     assert!(!written.iter().any(|line| line.starts_with("STM")));
@@ -934,7 +1106,7 @@ fn the_adapter_is_not_told_to_monitor_on_a_line_that_is_not_idle() {
             sim.noise_after_every = Some(("STCMM0".into(), b"STRAY\r\r>".to_vec()));
         },
         10,
-        50,
+        100,
     );
     match &error {
         Error::UnexpectedReply { reply, .. } => assert!(reply.contains("stay idle"), "{reply}"),
@@ -949,7 +1121,7 @@ fn the_adapter_is_not_told_to_monitor_on_a_line_that_is_not_idle() {
 fn a_serial_link_that_fails_is_an_io_error_and_stops_the_driver() {
     let (link, mut adapter) = on_a_bus(|_| {});
     link.0.borrow_mut().fail_next_write = true;
-    let error = adapter.listen(&heard(), limits(1, 50)).unwrap_err();
+    let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
     assert!(matches!(error, Error::Io(_)), "{error:?}");
     // The first line of leaving went through, and the adapter answered all of them.
     assert_reads_as_before(&link, &mut adapter, "after a failed write");
@@ -959,9 +1131,10 @@ fn a_serial_link_that_fails_is_an_io_error_and_stops_the_driver() {
 
 #[test]
 fn a_restart_while_the_adapter_monitors_ends_the_call_and_nothing_more_is_written() {
-    // With the low voltage banner, before the first frame, between frames, and after
-    // the last one.
-    for after in [1, 15, 60, 99] {
+    // With the low voltage banner, before the first frame, between frames, after the
+    // last one, and at the moment the time is up, when the banner is still arriving as
+    // the host is about to write its space.
+    for after in [1, 15, 60, 99, 100] {
         let case = format!("a restart {after} ms into the monitoring");
         let (link, mut adapter) = on_a_bus(|sim| {
             sim.traffic = vec![
@@ -1006,14 +1179,14 @@ fn a_restart_with_no_banner_while_the_adapter_monitors_is_seen_when_it_is_stoppe
 fn a_restart_between_any_two_lines_of_a_listen_is_seen_in_the_next_line() {
     let (link, mut adapter) = on_a_bus(|_| {});
     let from = mark(&link);
-    adapter.listen(&heard(), limits(10, 50)).unwrap();
+    adapter.listen(&heard(), limits(10, 100)).unwrap();
     let count = sent(&link, from).len();
     assert_eq!(count, ENTER.len() + 1 + LEAVE.len());
     for answered in 1..count {
         let case = format!("a restart after {answered} lines");
         let (link, mut adapter) = on_a_bus(|_| {});
         link.0.borrow_mut().silent_restart_in = Some(answered);
-        let error = adapter.listen(&heard(), limits(10, 50)).unwrap_err();
+        let error = adapter.listen(&heard(), limits(10, 100)).unwrap_err();
         assert!(matches!(error, Error::AdapterReset), "{case}: {error:?}");
         assert!(link.0.borrow().transmitted.is_empty(), "{case}");
         assert_stopped_until_reinitialised(&link, &mut adapter, &case);
@@ -1021,7 +1194,7 @@ fn a_restart_between_any_two_lines_of_a_listen_is_seen_in_the_next_line() {
     // After the last line the capture is whole, and the next call sees the restart.
     let (link, mut adapter) = on_a_bus(|_| {});
     link.0.borrow_mut().silent_restart_in = Some(count);
-    adapter.listen(&heard(), limits(10, 50)).unwrap();
+    adapter.listen(&heard(), limits(10, 100)).unwrap();
     assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
     assert_stopped_until_reinitialised(&link, &mut adapter, "a restart after the last line");
 }
@@ -1034,7 +1207,7 @@ fn an_adapter_that_has_restarted_is_not_written_to() {
         .reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
     let before = written(&link);
     assert!(matches!(
-        adapter.listen(&heard(), limits(1, 50)),
+        adapter.listen(&heard(), limits(1, 100)),
         Err(Error::AdapterReset)
     ));
     assert_eq!(written(&link), before);
@@ -1044,9 +1217,9 @@ fn an_adapter_that_has_restarted_is_not_written_to() {
 #[test]
 fn a_capture_holds_the_frames_as_values_a_caller_can_compare() {
     let (_, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[0xAB])]);
-    let capture = adapter.listen(&heard(), limits(1, 50)).unwrap();
+    let capture = adapter.listen(&heard(), limits(1, 100)).unwrap();
     let RawFrame { id, data, at } = capture.frames[0].clone();
     assert_eq!((id, data), frame(HEARD, &[0xAB]));
     assert!(at >= ms(5) && at < ms(50));
-    assert!(heard() == heard() && limits(1, 50) == limits(1, 50));
+    assert!(heard() == heard() && limits(1, 100) == limits(1, 100));
 }

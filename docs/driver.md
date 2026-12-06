@@ -37,6 +37,7 @@ Listening takes what to listen for and when to stop, and returns the frames it h
 use obdkit_stn::{CanId, IdFilter, Listen, ListenLimits, RawProtocol};
 use std::time::Duration;
 
+adapter.set_protocol(Protocol::HsCan500Kbps29Bit)?;
 let unit = IdFilter::exactly(CanId::extended(0x01200021).unwrap());
 let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &[unit])?;
 let capture = adapter.listen(&listen, ListenLimits::new(2000, Duration::from_secs(5))?)?;
@@ -115,6 +116,10 @@ flow control frame. See "Listening on a raw preset". What it does not widen:
 - A raw preset is a `RawProtocol`, not a `Protocol`. `can_request` runs only with a
   `Protocol` selected, and while the adapter is on a raw preset none is, so no request
   can go out on one.
+- It is refused, before anything is written, unless a `Protocol` is selected. Leaving
+  selects that protocol again, so the preset the adapter has stored after the call is
+  the one it had stored before. During the call the stored preset is the raw one: see
+  "The stored preset" under "Listening on a raw preset".
 - Every line it writes has the terminator, like every other line. The one thing it
   writes that is not a line is the single space that stops the adapter, which is the
   same space that starts a resynchronisation.
@@ -620,9 +625,13 @@ one the filters of the call have, and the only one a returned frame can have.
 - `STM` always has a count (1 to 32767, the range the manual gives), so the adapter
   leaves monitoring by itself in the end even if the host never stops it.
 - `STPO` is not sent. The real adapter starts monitoring on a closed protocol.
+- The mask and the pattern come after the preset: the manual says that `STP`
+  overwrites a hardware filter the user set.
 - If the adapter had to be resynchronised between the first of these lines and the
   monitoring line, or is not idle when that line is about to be written, the adapter is
   not told to monitor and the call fails.
+- Without a protocol selected (`set_protocol`) the call is refused with
+  `Error::RequestRefused` and none of these lines is written.
 
 *Stopping.* The call ends in one of three ways:
 
@@ -632,15 +641,44 @@ one the filters of the call have, and the only one a returned frame can have.
    host writes exactly one space and waits at most two seconds for the prompt.
 3. A fault message or a restart (below).
 
-Why a space, and never a carriage return: measured on the real adapter, a space stops
-monitoring and does nothing at an idle prompt, where the adapter is if it reached its
-count at the moment the host gave up. A carriage return stops monitoring too, but at an
-idle prompt it repeats the last line, which is the monitoring line. A line feed does not
-stop monitoring.
+Why a space, and never a carriage return:
+
+- Measured on the real adapter: a space stops monitoring, and does nothing at an idle
+  prompt, where the adapter is if it reached its count at the moment the host gave up.
+  A carriage return stops monitoring too and is discarded. A line feed does not stop
+  monitoring.
+- From the manual, not measured for this case: an empty line at an idle prompt
+  replays the last line (section 16.2.1, "Sending an empty message with a carriage
+  return will replay the last set of batched commands"), which here is the monitoring
+  line. The driver relies on never writing one, not on what it would do.
+
+The space is written only after a read that returned nothing. If bytes were still
+arriving when the time was up, one more read of a millisecond comes first, so that a
+restart banner or a prompt that is arriving at that moment is seen before anything is
+written: an adapter that has restarted is not written to, and one that is back at its
+prompt is not stopped. On a bus that never falls silent the space follows that one
+read. A banner that starts to arrive after the last read, while the space is being
+written, is still followed by the space. A restarted adapter ignores a space at the
+start of a line.
+
+The time is at least 100 ms. The adapter takes about 15 ms to turn a line around, and
+a space that reached it before it had started to monitor could be lost, leaving it
+monitoring with the host waiting for a prompt. On the real adapter that did not
+happen: a space written 0.2, 1, 2, 5, 10 and 20 ms after `STM|ATSS`, six times each,
+stopped it every time (`STOPPED`, `|OK`, the prompt). If a space is lost all the same,
+the call ends in `Error::Timeout` after two seconds, and the resynchronisation ahead of
+the first line of leaving stops the adapter.
 
 *What the adapter prints, and what counts.* A stopped adapter prints `STOPPED` and goes
-on with its line, so the reply to the monitoring line ends with the `OK` of the
-terminator in both cases: `STOPPED\r\r|OK\r\r>` when stopped (recorded), and the frame
+on with its line. That is measured, on firmware 5.13.1 only. The manual says otherwise
+for a batch in general: monitoring in the middle of a batch "may cause the remainder of
+the batch to be aborted", among other things "because the command is manually
+interrupted (STOPPED)" (section 16.1). An adapter whose firmware drops the rest of the
+line prints `STOPPED` and the prompt with no `OK`, and on it every listen that the host
+has to stop fails with `Error::UnexpectedReply`: no capture is returned, the driver
+resynchronises, and the adapter is left as it was. A listen that ends at its count is
+not affected. On firmware 5.13.1 the reply to the monitoring line ends with the `OK` of
+the terminator in both cases: `STOPPED\r\r|OK\r\r>` when stopped (recorded), and the frame
 lines, an empty line and `|OK` when the count is reached (the manual's form for a
 request in a batch, not seen). That `OK` is required. `STOPPED` without it is
 `Error::UnexpectedReply`, not a capture. So is the `OK` without `STOPPED` when the host
@@ -669,7 +707,7 @@ time.
 
 *Limits.* One to eight filters in a call (the real adapter took sixteen), each a
 pattern and a mask over the identifier only. `IdFilter::everything` has an all-zero
-mask and passes every identifier of its length. 1 to 32767 frames, and 1 ms to 10
+mask and passes every identifier of its length. 1 to 32767 frames, and 100 ms to 10
 minutes. There is no call that listens without both limits.
 
 *Overflow.* At 115200 baud the serial line carries 11520 characters a second, which is
@@ -690,7 +728,7 @@ restarted:
 | `STFAC` | Clears the pass filters. |
 | `ATCRA` | Gives the CAN hardware filter back to the protocol. |
 | `STPC` | Closes the protocol. |
-| `STP nn` | Only if an ISO 15765 protocol was selected before the call: selects it again. |
+| `STP nn` | Selects the ISO 15765 protocol that was selected before the call, which also makes it the stored preset again. |
 
 - The frames are returned only after every one of these lines has been answered `OK`
   with the `OK` of the terminator after it, and without a resynchronisation between
@@ -698,8 +736,11 @@ restarted:
 - The target setup of the read path is forgotten, so the next `can_request` sets its
   target up afresh, filters included, and behaves as it does on an adapter that has
   never listened.
-- If no protocol was selected before, none is selected after, and `can_request`
-  refuses until `set_protocol` is called.
+- By the manual, `STP` alone puts the hardware filter back ("Using STP will overwrite
+  the value previously set by ATCF", and the same for `ATCM`), so `ATCRA` ahead of it
+  is a second line to the same end. The simulated adapter follows the manual in this,
+  and a request after a listen reads as before there even if `ATCRA` did nothing.
+  What a real adapter sets the hardware filter to has not been seen on a bus (#111).
 - If a line of leaving is not confirmed, the driver does not know which preset and
   filters the adapter has. It then refuses every call with `Error::AdapterReset`,
   writing nothing, until `Adapter::reinitialise` has succeeded, after which the
@@ -708,16 +749,25 @@ restarted:
   that went wrong, or `Error::AdapterReset` if the adapter turned out to have
   restarted.
 
-*The stored preset.* `STP` stores its preset in the adapter. While the adapter listens,
-and afterwards if no protocol was selected before the call, the stored preset is a raw
-one. An adapter that restarts comes back on its stored preset, and what the two ends of
-`STBC 1` that are hex digits would put on the bus from there is one frame on that
-preset (#97). A caller that wants an ISO 15765 preset stored selects a protocol before
-it listens.
+*The stored preset.* `STP` stores its preset in the adapter, and an adapter that
+restarts comes back on its stored preset. A listen needs a protocol selected, and
+leaving selects it again, so the stored preset after a listen is the one from before.
+What is left:
+
+- For the duration of a listen, up to ten minutes, the stored preset is the raw one.
+  An adapter that restarts in that time comes back on it. The driver then refuses
+  everything until it is initialised again, and what the two ends of `STBC 1` that are
+  hex digits would put on the bus during that initialisation is one frame on the raw
+  preset (#97). The raw preset stays stored until a protocol is selected.
+- The same holds after a listen whose leaving was not confirmed, and after a program
+  that died while the adapter listened.
 
 *A program that dies while the adapter monitors* leaves it monitoring until it has
-counted its frames. The next `Adapter::open` finds it so and stops it, as described
-under "Resynchronising".
+counted its frames, with the raw preset stored. The next `Adapter::open` finds it so
+and stops it with the space of its first resynchronisation, on a quiet bus and on a
+busy one, and the reset of the initialisation puts the filters back. A request is
+refused until a protocol has been selected. This has run against the simulated
+adapter only.
 
 *The tests.* `src/listen_tests.rs` runs the driver against the simulated adapter: every
 way of ending, every refusal and fault, a restart between any two lines, while the
@@ -976,6 +1026,9 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
     trials with `STM|ATSS` written 600 to 1000 ms after `ATZ`, the line was dropped
     whole 267 times and refused whole 134 times, and the adapter was never left
     monitoring. No trial hit a partial read.
+  - A space written 0.2, 1, 2, 5, 10 and 20 ms after `STM|ATSS`, six trials each: in all
+    36 the adapter answered `STOPPED\r\r|OK\r\r>`, between 2 and 16 ms after the
+    space. No space was lost, and a second space afterwards printed nothing.
 - The commands for 29-bit targets, typed by hand and each answered `OK`: `STP 34` and
   `STP 36` with the protocol descriptions quoted under "29-bit identifiers", and on preset
   34 `ATSH 18DA10F1`, `ATSH 18DB33F1`, `STFAC`, `STFFCA 18DAF110, 1FFFFFFF`,
@@ -1110,6 +1163,20 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   - The count reached at the moment the host stops the adapter, so that the space
     arrives at an idle prompt: the simulated adapter only. The real adapter ignored a
     space at an idle prompt.
+  - A space that the adapter loses because it has not started to monitor: the
+    simulated adapter can be given such a time, and the driver then ends in a timeout
+    with the adapter stopped by the resynchronisation. The real adapter lost no space
+    (see the list above).
+  - An adapter left monitoring by a program that died, opened again, on a quiet and on
+    a busy bus.
+  - An adapter that drops the rest of its line when it is stopped, as the manual says
+    a batch may be: the simulated adapter has a setting for it, and the driver's result
+    is an error and an adapter left as it was. Firmware 5.13.1 goes on with the line.
+  - The CAN hardware filter on the read path. In the simulated adapter every received
+    frame meets it first, as the manual says, `STP` overwrites what `ATCM` and `ATCF`
+    set, setting it switches automatic filtering off, and `ATCRA` and `ATAR` reset it.
+    What the filter is when it is set from a protocol is the simulated adapter's
+    choice: open on an ISO 15765 preset, closed on an ISO 11898 one.
   - A carriage return that arrives when the count has just been reached. The driver
     never writes one to stop the adapter.
 - Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next

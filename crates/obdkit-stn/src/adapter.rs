@@ -843,11 +843,15 @@ impl Adapter {
     /// - [`Error::Timeout`]: no prompt within two seconds of the stop.
     /// - [`Error::AdapterReset`]: the adapter restarted, at any point.
     ///
+    /// A protocol has to be selected first ([`Adapter::set_protocol`]): without one the
+    /// call is refused before anything is written. The adapter stores the preset it is
+    /// given, and a restarted adapter comes back on its stored preset. So the raw preset
+    /// is the stored one while the call runs, and leaving selects the protocol that was
+    /// selected before, which makes that the stored preset again.
+    ///
     /// Afterwards the adapter is as it was: its filters are cleared, the protocol is
     /// closed and the ISO 15765 protocol that was selected before is selected again, so
     /// the next [`Adapter::can_request`] sets its target up afresh and behaves as before.
-    /// If no protocol was selected before, none is selected after, and the adapter keeps
-    /// the raw preset as its stored one until a protocol is selected.
     ///
     /// If the adapter does not confirm every line that undoes the setup, the driver does
     /// not know which preset and filters it has. Every later call then returns
@@ -857,9 +861,16 @@ impl Adapter {
         if !self.ready {
             return Err(Error::AdapterReset);
         }
+        let Some(selected) = self.protocol else {
+            return Err(Error::RequestRefused(
+                "no protocol selected: select one first, so that the adapter can be given it \
+                 back as its stored preset after listening"
+                    .into(),
+            ));
+        };
         // No request may go out on the raw preset: until the protocol that was selected
         // has been selected again, none is.
-        let selected = self.protocol.take();
+        self.protocol = None;
         self.configured = None;
         let heard = self.monitor(listen, limits);
         if !self.ready {
@@ -868,7 +879,7 @@ impl Adapter {
         }
         match self.leave_monitoring(selected) {
             Ok(()) => {
-                self.protocol = selected;
+                self.protocol = Some(selected);
                 heard
             }
             Err(left) => {
@@ -928,22 +939,20 @@ impl Adapter {
     }
 
     /// Undoes the setup for listening: clears the pass filters, gives the hardware
-    /// filter back to the protocol, closes the protocol and selects `selected` again if
-    /// there is one. `STP` stores its preset in the adapter, so this is also what keeps
-    /// a raw preset from being the one a later restart comes back on.
+    /// filter back to the protocol, closes the protocol and selects `selected` again.
+    /// `STP` stores its preset in the adapter, so this is also what keeps a raw preset
+    /// from being the one a later restart comes back on.
     ///
     /// The lines count only if the adapter stayed idle from the first to the last: a
     /// resynchronisation between them means something arrived that was not asked for,
     /// and the lines before it do not count as done.
-    fn leave_monitoring(&mut self, selected: Option<Protocol>) -> Result<()> {
+    fn leave_monitoring(&mut self, selected: Protocol) -> Result<()> {
         self.prepare()?;
         let before = self.channel.resynchronisations();
         self.expect_ok("STFAC")?;
         self.expect_ok("ATCRA")?;
         self.expect_ok("STPC")?;
-        if let Some(protocol) = selected {
-            self.expect_ok(&format!("STP {}", protocol.preset()))?;
-        }
+        self.expect_ok(&format!("STP {}", selected.preset()))?;
         if self.channel.resynchronisations() != before {
             return Err(Error::UnexpectedReply {
                 command: "leaving the setup for listening".into(),
