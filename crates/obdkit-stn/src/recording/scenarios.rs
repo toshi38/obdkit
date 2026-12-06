@@ -3,12 +3,17 @@
 //!
 //! The tool and the replay tests both include this file with `#[path]`, so the calls a
 //! fixture was recorded with are the calls its test makes. Whoever includes it brings
-//! `Adapter`, `CanId`, `CanTarget`, `Ended`, `Error`, `IdFilter`, `Listen`,
-//! `ListenLimits`, `Protocol`, `RawProtocol` and `ReadRequest` into the including module.
+//! `Adapter`, `CanId`, `CanTarget`, `Ended`, `Error`, `Framing`, `IdFilter`, `Listen`,
+//! `ListenLimits`, `Protocol`, `RawProtocol`, `RawSanction`, `ReadRequest` and `UnitReads`
+//! into the including module.
+//!
+//! No scenario of a build without the cargo feature `bench` sends a raw frame: the one
+//! that enters a raw session leaves it again without sending. The scenario that sends
+//! one exists only in a build for the bench, and is for an adapter with no bus.
 
 use super::{
-    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
-    ReadRequest,
+    Adapter, CanId, CanTarget, Ended, Error, Framing, IdFilter, Listen, ListenLimits, Protocol,
+    RawProtocol, RawSanction, ReadRequest, UnitReads,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -21,11 +26,14 @@ pub(crate) enum Scenario {
     Timing,
     Reset,
     Listen,
+    RawSession,
+    #[cfg(feature = "bench")]
+    RawSessionQuiet,
 }
 
 impl Scenario {
     /// Every scenario, by the name the tool and the fixtures know it by.
-    pub(crate) const ALL: [(&'static str, Scenario); 8] = [
+    pub(crate) const ALL: &'static [(&'static str, Scenario)] = &[
         ("info", Scenario::Info),
         ("probe", Scenario::Probe),
         ("probe-29bit", Scenario::Probe29Bit),
@@ -34,6 +42,9 @@ impl Scenario {
         ("timing", Scenario::Timing),
         ("reset", Scenario::Reset),
         ("listen", Scenario::Listen),
+        ("raw-session", Scenario::RawSession),
+        #[cfg(feature = "bench")]
+        ("raw-session-quiet", Scenario::RawSessionQuiet),
     ];
 
     pub(crate) fn named(name: &str) -> Option<Scenario> {
@@ -140,7 +151,90 @@ pub(crate) fn play(
                 ask(adapter, &CanTarget::obd_functional()),
             );
         }
+        Scenario::RawSession => {
+            let selected = done(adapter.set_protocol(Protocol::HsCan500Kbps));
+            said("select 500 kbps CAN", selected);
+            said(
+                "enter and leave a raw session on 500 kbps raw CAN with 29-bit identifiers",
+                enter_and_leave(adapter),
+            );
+            said(
+                "request 01 00 to everyone",
+                ask(adapter, &CanTarget::obd_functional()),
+            );
+        }
+        #[cfg(feature = "bench")]
+        Scenario::RawSessionQuiet => {
+            let selected = done(adapter.set_protocol(Protocol::HsCan500Kbps));
+            said("select 500 kbps CAN", selected);
+            said(
+                "one read in a raw session on a quiet 500 kbps raw CAN bus",
+                read_on_a_quiet_bus(adapter),
+            );
+            said(
+                "request 01 00 to everyone",
+                ask(adapter, &CanTarget::obd_functional()),
+            );
+        }
     }
+}
+
+/// One block of one unit of the Volvo P1 framing on the 500 kbps raw preset, with
+/// answers expected from one identifier.
+fn reads_of_one_unit() -> Result<RawSanction, Error> {
+    let answers = CanId::extended(0x0120_0021).expect("an identifier in range");
+    RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
+        .reads(
+            Framing::VolvoP1.request_id(),
+            Framing::VolvoP1,
+            &[UnitReads::of(0x50).block(0xFB)],
+        )?
+        .answers_from(IdFilter::exactly(answers))
+}
+
+/// Enters a raw session and leaves it again without sending anything. On a bus where
+/// nothing is heard the session is refused, which is how this ends with no bus.
+fn enter_and_leave(adapter: &mut Adapter) -> Result<String, Error> {
+    match adapter.raw_session(reads_of_one_unit()?, std::time::Duration::from_secs(5)) {
+        Ok(session) => {
+            session.close()?;
+            Ok("the bus was heard, and nothing was sent".to_string())
+        }
+        Err(Error::RequestRefused(why)) => Ok(format!("refused: {why}")),
+        Err(other) => Err(other),
+    }
+}
+
+/// The scenario that transmits a raw frame runs only if the adapter reads less than
+/// this many volts on the battery pin of its OBD plug. With nothing on the plug the
+/// adapter reads 0.0 V, which is what every recording from it holds. A vehicle or a
+/// bench supply puts its supply there, and the adapter's own working range starts at
+/// 8 V.
+#[cfg(feature = "bench")]
+pub(crate) const NOTHING_ON_THE_PLUG_BELOW_VOLTS: f32 = 1.0;
+
+/// Enters a raw session on a bus that is taken to be quiet, sends one read and leaves.
+/// With no bus the frame ends in the adapter's CAN error.
+///
+/// Refused, with nothing but the voltage asked for, unless the adapter's reading shows
+/// that nothing is connected to its plug: the session skips the check that hears the
+/// bus, so it must not run on one.
+#[cfg(feature = "bench")]
+fn read_on_a_quiet_bus(adapter: &mut Adapter) -> Result<String, Error> {
+    let volts = adapter.voltage()?;
+    if volts.is_nan() || volts >= NOTHING_ON_THE_PLUG_BELOW_VOLTS {
+        return Err(Error::RequestRefused(format!(
+            "the adapter reads {volts:.1} V on its plug, so something is connected to it: \
+             this scenario transmits a raw frame without hearing the bus first and runs \
+             only below {NOTHING_ON_THE_PLUG_BELOW_VOLTS:.1} V"
+        )));
+    }
+    let sanction = reads_of_one_unit()?.on_a_quiet_bus();
+    let mut session = adapter.raw_session(sanction, std::time::Duration::from_secs(5))?;
+    let read_a_block = [0xCB, 0x50, 0xB9, 0xFB, 0x00, 0x00, 0x00, 0x00];
+    let answer = session.exchange(Framing::VolvoP1.request_id(), &read_a_block);
+    session.close()?;
+    answer.map(|frames| format!("{} frames", frames.len()))
 }
 
 /// Listens for one identifier and for a range of them, for at most a hundred frames or

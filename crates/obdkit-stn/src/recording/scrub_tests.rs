@@ -2,7 +2,7 @@
 
 use super::format::{entry_line, header, Direction, Kind};
 use super::replay::ReplayLink;
-use super::replay_tests::{entries, Tape, FIXTURES};
+use super::replay_tests::{entries, Tape, FIXTURES, UNPLAYED};
 use super::scrub::{vin_shaped, vin_shaped_line};
 use super::{scrub, RecordingLink};
 use crate::sim::{Ecu, Sim, SimLink};
@@ -659,6 +659,48 @@ fn every_command_the_driver_sends_is_known() {
 }
 
 #[test]
+fn a_raw_frame_line_passes_only_with_the_adapters_own_messages_after_it() {
+    let line = "STPX h:000FFFFE, d:CB50B9FB00000000, t:200\r";
+    // What an adapter with no bus answers, and what one on a bus where nothing answers
+    // does.
+    for reply in ["CAN ERROR\r\r|OK\r\r>", "NO DATA\r\r|OK\r\r>"] {
+        let recording = on_a_bus("STP 32\r", &[('>', line), ('<', reply)]);
+        assert!(scrub(&recording).is_ok(), "{reply}");
+    }
+    for short in [
+        "STPX h:000FFFFE, d:00, t:200\r",
+        "STPX h:7E0, d:0102030405060708, t:200\r",
+    ] {
+        let recording = on_a_bus("STP 32\r", &[('>', short), ('<', "CAN ERROR\r\r|OK\r\r>")]);
+        assert!(scrub(&recording).is_ok(), "{short}");
+    }
+    // A frame in answer to it does not pass, of either identifier length.
+    for frame in ["012000218CE50F9FB01020304", "0120002131A2B3C", "7E82AABB"] {
+        let reply = format!("{frame}\r\r|OK\r\r>");
+        let recording = on_a_bus("STP 32\r", &[('>', line), ('<', &reply)]);
+        refused_for_a_frame(&recording, frame);
+    }
+    // Another response window, another parameter, more than one frame of data, and a
+    // line without its data are not lines the driver writes.
+    for command in [
+        "STPX h:000FFFFE, d:CB50B9FB00000000, t:50",
+        "STPX h:000FFFFE, d:CB50B9FB00000000, t:2000",
+        "STPX h:000FFFFE, d:CB50B9FB00000000, t:200, r:0",
+        "STPX h:000FFFFE, d:CB50B9FB00000000, r:0",
+        "STPX h:000FFFFE, d:CB50B9FB0000000000, t:200",
+        "STPX h:000FFFFE, t:200",
+        "STPX h:000FFFFE, d:CB50B9FB00000000,t:200",
+    ] {
+        let written = format!("{command}\r");
+        let message = refusal(&raw(&[('>', &written), ('<', "CAN ERROR\r\r|OK\r\r>")]));
+        assert!(
+            message.contains("is not one the scrubber knows"),
+            "{command}: {message}"
+        );
+    }
+}
+
+#[test]
 fn monitoring_passes_only_when_the_adapter_printed_no_frame() {
     let setup = [
         ('>', "STP 32\r"),
@@ -1076,17 +1118,20 @@ fn every_tracked_fixture_is_scrubbed_and_scrubbing_it_again_changes_nothing() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     on_disk.sort();
-    let mut known: Vec<String> = FIXTURES
+    // The fixtures this build replays, and the ones whose scenario it does not have.
+    let all: Vec<(&str, &str)> = FIXTURES
         .iter()
-        .map(|(name, _, _)| format!("{name}.rec"))
+        .map(|(name, text, _)| (*name, *text))
+        .chain(UNPLAYED.iter().copied())
         .collect();
+    let mut known: Vec<String> = all.iter().map(|(name, _)| format!("{name}.rec")).collect();
     known.sort();
     assert_eq!(
         on_disk, known,
         "every file in tests/fixtures is checked here"
     );
 
-    for (name, text, _) in FIXTURES {
+    for (name, text) in all {
         assert!(
             text.starts_with("obdkit-stn recording 1 scrubbed\n"),
             "{name} is not marked as scrubbed"

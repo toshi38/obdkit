@@ -12,8 +12,11 @@
 # USB serial device, are added to local/never-publish.txt of the main checkout, which the
 # pre-commit hook reads. See docs/driver.md, "Recording and replay".
 #
-# Run it with no vehicle attached: the fixtures expect every request to end in the
-# adapter's CAN error and nothing to be heard when the adapter listens. It opens the
+# Run it with no vehicle attached and nothing on the adapter's OBD plug: the fixtures
+# expect every request to end in the adapter's CAN error and nothing to be heard when
+# the adapter listens, and one of them, raw-session-quiet, makes the adapter try to
+# transmit a raw frame. That one is recorded with a build of the tool that has the cargo
+# feature `bench`, which is the only build with that scenario. It opens the
 # serial port, so nothing else may be using it. Before recording, it runs the probe once
 # without recording, so that every fixture starts from an initialised adapter (echo off,
 # batched commands on, preset 33), whatever the adapter was doing before.
@@ -34,6 +37,9 @@ fi
 cd "$root"
 cargo build --quiet --bin obdkit-adapter
 tool=$root/target/debug/obdkit-adapter
+# The build for the bench, kept apart from the tool that is used otherwise.
+cargo build --quiet --bin obdkit-adapter --features bench --target-dir "$root/target/bench"
+bench_tool=$root/target/bench/debug/obdkit-adapter
 
 never_publish=$main/local/never-publish.txt
 can_error='CAN error (is the adapter connected to a powered bus?)'
@@ -125,6 +131,13 @@ record unit-29bit
 record probe-29bit
 # Listens on a raw preset, which the adapter stores, and selects preset 33 again.
 record listen
+# Enters a raw session, which hears nothing and is refused, and selects preset 33 again.
+record raw-session
+# The same on a bus taken to be quiet: one raw frame, which ends in the CAN error.
+plain_tool=$tool
+tool=$bench_tool
+record raw-session-quiet
+tool=$plain_tool
 # Last, so that the adapter is left in the starting state again.
 record probe
 

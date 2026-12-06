@@ -3,7 +3,8 @@
 //! The scrubber works from a list of what it knows to be harmless. It follows the
 //! recording line by line. Every line written must be one the driver writes: `ATI`,
 //! `ATWS` or `STBC 1` alone, or one command the scrubber knows followed by `|ATSS`. A
-//! line of hex digits is not among them: a request is a message sent with `STPX`. The
+//! line of hex digits is not among them: a request is a message sent with `STPX`, and
+//! so is a raw frame, which has the response window `t:200` after its data. The
 //! reply to a line is the echo of the line, if there is one, and then the answer to each
 //! of its commands, with a `|` at the start of a line between two answers. Every line of
 //! an answer must be of a kind the scrubber knows for that command:
@@ -480,6 +481,16 @@ fn reply_to(command: &str) -> Option<Reply> {
                 })
         })
     };
+    // A raw frame: the identifier, 1 to 8 bytes of data, and the one response window
+    // the driver writes.
+    let raw_frame = |text: &str| {
+        text.strip_suffix(", t:200").is_some_and(|rest| {
+            message(rest)
+                && rest
+                    .split_once(", d:")
+                    .is_some_and(|(_, digits)| digits.len() <= 16)
+        })
+    };
     Some(match command {
         "ATI" => Reply::Banner,
         "STI" | "STIX" => Reply::Firmware,
@@ -512,6 +523,7 @@ fn reply_to(command: &str) -> Option<Reply> {
             Reply::Ok
         }
         _ if command.strip_prefix("STPX ").is_some_and(message) => Reply::Request,
+        _ if command.strip_prefix("STPX ").is_some_and(raw_frame) => Reply::Request,
         // Monitoring, for a number of frames.
         _ if command
             .strip_prefix("STM ")

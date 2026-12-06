@@ -75,6 +75,7 @@
 
 use crate::error::{Error, Fault, Result};
 use crate::link::Link;
+use crate::transmit::Admitted;
 use std::time::Duration;
 
 /// Longest reply accepted, to bound memory if something other than an adapter is talking.
@@ -316,6 +317,56 @@ impl Channel {
             });
         }
         self.send(command, patience.into())
+    }
+
+    /// Writes the line that transmits one raw CAN frame and returns the lines of its
+    /// answer, like [`Channel::command_if_idle`]: refused if the line is not idle.
+    ///
+    /// This is the one place that composes a raw transmit line: `STPX` with the
+    /// identifier (`h:`), the data (`d:`) and the response window in milliseconds
+    /// (`t:`), always all three and nothing else. The identifier travels with the data,
+    /// and the line gets the ending every line has. The identifier and the data are
+    /// taken from a frame that a sanction has admitted, a value only the sanction's
+    /// own module can make, so no other bytes can be handed to this function.
+    pub(crate) fn raw_transmit(
+        &mut self,
+        frame: &Admitted<'_>,
+        window_ms: u16,
+        patience: Patience,
+    ) -> Result<Vec<String>> {
+        let identifier = frame.id();
+        let digits: String = frame
+            .data()
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        let command = format!("STPX h:{identifier}, d:{digits}, t:{window_ms}");
+        self.command_if_idle(&command, patience)
+    }
+
+    /// Writes the line that closes the protocol and does not wait for its reply. For a
+    /// raw session that is dropped without being closed: the adapter stops taking part
+    /// in the bus, and the caller treats the adapter as lost until it is initialised
+    /// again. Nothing is written to an adapter that is known to have restarted, or
+    /// before batched commands are on. The next command resynchronises first.
+    pub(crate) fn close_protocol_unanswered(&mut self) -> Result<()> {
+        const CLOSE_PROTOCOL: &str = "STPC";
+        if self.restart_seen {
+            return Err(Error::AdapterReset);
+        }
+        if !self.shaped {
+            return Err(Error::InvalidCommand(format!(
+                "`{CLOSE_PROTOCOL}` is not written before batched commands are on"
+            )));
+        }
+        self.in_sync = false;
+        let line = self.line_for(CLOSE_PROTOCOL);
+        self.write_line(&line)
+    }
+
+    /// The time on the clock of the link.
+    pub(crate) fn now(&self) -> std::time::Instant {
+        self.link.now()
     }
 
     /// Writes the command that starts the adapter monitoring a bus, reads what it prints

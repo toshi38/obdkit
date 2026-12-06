@@ -36,12 +36,26 @@
 
 ## Layout and checks
 
-- `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
-  diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
-  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules). The one
-  other thing it can do on a bus is listen (`Adapter::listen`, `src/raw.rs`), which
-  sends nothing there: it takes no identifier to send to and no data, and a raw preset
-  is not a `Protocol` that a request can go out on. Keep that as well.
+- `crates/obdkit-stn`: the Rust adapter driver. Its public API can send two things and
+  nothing else; keep it that way, and keep the `link` and `channel` modules private.
+  - A request: only read-only diagnostic services, to diagnostic identifiers (11-bit
+    and 29-bit), on an ISO 15765 protocol (`src/request.rs`, `CanTarget`).
+  - A raw CAN frame, in a raw session (`Adapter::raw_session`, `src/transmit.rs`): only
+    a frame that a framing admits as a read (`src/framing.rs`), on the identifier the
+    caller's `RawSanction` names for that session, to a unit it names, and only an
+    identifier, a block or the trouble codes it names for that unit (nothing is
+    admitted that is not named), after the bus has been heard at the sanctioned bit
+    rate. The functions that write the transmit line take an `Admitted`, which only
+    the sanction's module can make; keep that seal. The read list of a framing is
+    service plus identifier or block, written out in the code and pinned by tests that
+    walk every service. Whole-frame patterns (`unclassified`) and the override for a
+    silent bus (`on_a_quiet_bus`) exist only with the cargo feature `bench`, which no
+    build used on a vehicle has. `docs/raw-can.md` is the design of record.
+  - Nothing in the crate writes to a vehicle: no write service, no session change, no
+    security access. `docs/write-gate.md` designs that, and nothing of it is built.
+  - Raw transmit is not connected to a vehicle until #116, #111, #99 and #119 are met.
+  - It can also listen (`Adapter::listen`, `src/raw.rs`), which sends nothing: it takes
+    no identifier to send to and no data.
 - Every line the driver writes once batched commands are on ends with `|ATSS`, and a
   request is always `STPX` with its identifier, never a line of hex digits, so that an
   adapter which restarts and reads the end of a line transmits nothing. The channel is
@@ -63,7 +77,11 @@
   replay tests fail until the fixtures are recorded again from a real adapter with
   `tools/record-fixtures.sh`. Never edit a fixture by hand.
 - Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test`, and `uv run --with pytest python -m pytest -q tests`.
+  `cargo test`, and `uv run --with pytest python -m pytest -q tests`. A change to
+  `crates/obdkit-stn` also runs clippy and the tests with the cargo feature `bench`, in
+  a target directory of its own (`cargo test -p obdkit-stn --features bench --target-dir
+  target/bench`, and clippy likewise), as the `rust` jobs in CI do. Never build with
+  that feature into `target/debug`: the tool built with it can transmit a raw frame.
 - Test doubles for hardware (`tests/test_stnflash.py`, `crates/obdkit-stn/src/sim.rs`) are
   written from the vendor documentation and share no code with what they test.
 - Docs say which behaviour has run on real hardware or a vehicle and which has only run

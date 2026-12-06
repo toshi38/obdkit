@@ -2,8 +2,8 @@
 
 use obdkit_stn::recording::scrub;
 use obdkit_stn::{
-    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
-    ReadRequest,
+    Adapter, CanId, CanTarget, Ended, Error, Framing, IdFilter, Listen, ListenLimits, Protocol,
+    RawProtocol, RawSanction, ReadRequest, UnitReads,
 };
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -28,6 +28,8 @@ const USAGE: &str =
             reset        select a protocol, initialise again, ask what is selected
             listen       listen on 500 kbps raw CAN without transmitting for one second,
                          then the probe
+            raw-session  enter a raw CAN session, which listens for traffic first, and
+                         leave it without sending anything, then the probe
   scrub   make a fixture that can be published out of the raw recording RAW
 
   Each call is printed with how it ended. The exit status is 1 if any call failed.
@@ -44,6 +46,18 @@ const USAGE: &str =
 
   Errors never show what follows `usbserial-` in a device name: on macOS that is the
   adapter's serial number.";
+
+/// What a build with the cargo feature `bench` prints on every run, ahead of anything
+/// else: that it is one, and what it can do that the tool otherwise cannot.
+#[cfg(feature = "bench")]
+const BENCH_NOTICE: &str =
+    "obdkit-adapter: THIS IS A BUILD FOR THE BENCH (cargo feature `bench`). Never use it on a vehicle.
+  It has one scenario more than the tool otherwise has:
+    run raw-session-quiet  enter a raw CAN session WITHOUT hearing the bus first and
+                           TRANSMIT one raw frame, then the probe. For an adapter with
+                           nothing on its OBD plug: it is refused unless the adapter
+                           reads less than 1.0 V there.
+";
 
 /// What a raw recording's file name must end in. `.gitignore` ignores it.
 const RAW_SUFFIX: &str = ".raw.rec";
@@ -67,6 +81,8 @@ struct Options {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "bench")]
+    eprintln!("{BENCH_NOTICE}");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}");
@@ -375,7 +391,7 @@ mod tests {
                 record: Some("local/captures/x.raw.rec".into())
             }
         );
-        for (name, scenario) in Scenario::ALL {
+        for (name, scenario) in Scenario::ALL.iter().copied() {
             assert_eq!(
                 parse(&args(&["run", name])).unwrap().action,
                 Action::Play(scenario)
@@ -575,5 +591,28 @@ mod tests {
         assert!(several.contains("cu.usbserial-A") && several.contains("cu.usbserial-B"));
         std::fs::remove_dir_all(&directory).unwrap();
         assert!(find_port(&directory).unwrap_err().contains("cannot list"));
+    }
+
+    #[test]
+    fn only_a_build_for_the_bench_has_the_scenario_that_transmits_and_it_says_so_first() {
+        let transmits = "raw-session-quiet";
+        let listed = Scenario::ALL.iter().any(|(name, _)| *name == transmits);
+        assert_eq!(listed, cfg!(feature = "bench"));
+        assert!(!USAGE.contains(transmits));
+        #[cfg(feature = "bench")]
+        {
+            assert!(BENCH_NOTICE.contains("BUILD FOR THE BENCH"));
+            assert!(BENCH_NOTICE.contains(transmits) && BENCH_NOTICE.contains("TRANSMIT"));
+            assert!(BENCH_NOTICE.contains("less than 1.0 V"));
+        }
+        // The notice is the first thing `main` does, before the arguments are looked at.
+        let source = include_str!("obdkit-adapter.rs");
+        let start = source.find("fn main() -> ExitCode {").unwrap();
+        let body = source[start..].lines().nth(1).unwrap().trim().to_owned()
+            + source[start..].lines().nth(2).unwrap().trim();
+        assert_eq!(
+            body,
+            "#[cfg(feature = \"bench\")]eprintln!(\"{BENCH_NOTICE}\");"
+        );
     }
 }

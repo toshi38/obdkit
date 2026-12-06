@@ -400,12 +400,12 @@ Writing is part of the library, in the crates that read:
 
 What stays as it is: `link` and `channel` are private. `Adapter::can_request` keeps
 taking `ReadRequest` only, and the read-only list does not grow. The crate's guarantee
-becomes two sentences where it is one today: a read can only be a read-only service, and
-a write can only come out of a plan built from a listed operation and run-time reads.
-`AGENTS.md`, `docs/driver.md`, `docs/cli.md` and the crate documentation state the first
-sentence today and gain the second in the pull request that builds the write module,
-together with the tests that pin it. Raw transmit changes the same sentence once more
-(`docs/raw-can.md`, section 4).
+gains a sentence: a request can only be a read-only service, a raw frame of a session
+can only be a read of a framing under a sanction (`docs/raw-can.md`, section 4), and a
+write can only come out of a plan built from a listed operation and run-time reads.
+`AGENTS.md`, `docs/driver.md` and the crate documentation state the first two today and
+gain the third in the pull request that builds the write module, together with the tests
+that pin it.
 
 ### Types
 
@@ -603,8 +603,9 @@ built it is part of the tool.
 
 ### Today
 
-The driver sends read-only services and can listen on a raw preset without transmitting
-(`Adapter::listen`). Nothing writes.
+The driver sends read-only services, can listen on a raw preset without transmitting
+(`Adapter::listen`), and can send reads of a framing in a raw session
+(`Adapter::raw_session`), which is not to be connected to a vehicle yet. Nothing writes.
 
 ### Needed before the first stage
 
@@ -618,8 +619,9 @@ The driver sends read-only services and can listen on a raw preset without trans
 - The bench rig (#4) with fault injection, and the adapter's voltage reading measured on
   it (#117).
 - Listening confirmed on a bus (#111), for the second tester check (decision D11).
-- For a control unit that does not speak ISO 15765-2: raw transmit (#11, #116,
-  `docs/raw-can.md`) and the framing's read list.
+- For a control unit that does not speak ISO 15765-2: raw transmit confirmed on a bench
+  bus (#116, `docs/raw-can.md`), the framing's read list checked against a unit (#119)
+  and long answers put together (#118).
 
 ### Stage 1: clear stored trouble codes on one control unit
 
