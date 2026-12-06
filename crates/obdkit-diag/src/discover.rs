@@ -914,6 +914,10 @@ pub enum StopKind {
     RequestRefused,
     /// The driver refused a command to the adapter.
     InvalidCommand,
+    /// A request longer than one frame may not have reached the control unit: it had no
+    /// room for it, or the adapter said `NO DATA`. Discovery sends no such request, so
+    /// this kind is not expected.
+    LongRequest,
     /// A message came from an identifier outside the target.
     OutsideTarget,
     /// This crate refused to make the request.
@@ -936,6 +940,9 @@ impl fmt::Display for StopKind {
             StopKind::Reassembly => f.write_str("the frames received do not form valid messages"),
             StopKind::RequestRefused => f.write_str("the driver refused the request"),
             StopKind::InvalidCommand => f.write_str("the driver refused a command"),
+            StopKind::LongRequest => {
+                f.write_str("a request longer than one frame may not have been delivered")
+            }
             StopKind::OutsideTarget => {
                 f.write_str("a message came from an identifier outside the target")
             }
@@ -977,6 +984,8 @@ impl Stopped {
                 obdkit_stn::Error::Reassembly(_) => StopKind::Reassembly,
                 obdkit_stn::Error::RequestRefused(_) => StopKind::RequestRefused,
                 obdkit_stn::Error::InvalidCommand(_) => StopKind::InvalidCommand,
+                obdkit_stn::Error::FlowControlOverflow(_)
+                | obdkit_stn::Error::LongRequestUnanswered(_) => StopKind::LongRequest,
             },
             Error::BadAnswer {
                 fault: AnswerFault::OutsideTarget,

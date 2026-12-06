@@ -1838,6 +1838,16 @@ fn every_kind_of_failure_has_its_name() {
             StopKind::InvalidCommand,
             "refused a command",
         ),
+        (
+            kind(obdkit_stn::Error::FlowControlOverflow("x".into())),
+            StopKind::LongRequest,
+            "may not have been delivered",
+        ),
+        (
+            kind(obdkit_stn::Error::LongRequestUnanswered("x".into())),
+            StopKind::LongRequest,
+            "may not have been delivered",
+        ),
     ];
     for (found, expected, text) in cases {
         assert_eq!(found, expected);
