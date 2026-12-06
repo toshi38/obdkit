@@ -10,7 +10,10 @@ use super::format::{quote, Direction, Recording};
 use super::replay::{ReplayLink, WRITE_TOLERANCE};
 use super::RecordingLink;
 use crate::link::Link;
-use crate::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest};
+use crate::{
+    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
+    ReadRequest,
+};
 use std::cell::RefCell;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -31,7 +34,7 @@ macro_rules! fixture {
 }
 
 /// Every fixture in `tests/fixtures`.
-pub(crate) const FIXTURES: [Fixture; 7] = [
+pub(crate) const FIXTURES: [Fixture; 8] = [
     fixture!("info", info),
     fixture!("probe", probe),
     fixture!("probe-29bit", probe_29bit),
@@ -39,6 +42,7 @@ pub(crate) const FIXTURES: [Fixture; 7] = [
     fixture!("unit-29bit", unit_29bit),
     fixture!("timing", timing),
     fixture!("reset", reset),
+    fixture!("listen", listen),
 ];
 
 #[path = "scenarios.rs"]
@@ -161,6 +165,22 @@ fn reset(adapter: &mut Adapter) {
             // The preset is still selected after the warm reset.
             PROTOCOL,
             "supply voltage: 0.0 V",
+        ],
+    );
+}
+
+/// `obdkit-adapter run listen`. With no bus attached the adapter hears nothing, the host
+/// stops it when the second is up, and the request that follows ends as it always does.
+fn listen(adapter: &mut Adapter) {
+    expect(
+        adapter,
+        Scenario::Listen,
+        "7DF",
+        &[
+            "select 500 kbps CAN: done",
+            "listen on 500 kbps raw CAN with 29-bit identifiers for one second: 0 frames, \
+             ended by the time limit",
+            "request 01 00 to everyone: {CAN_ERROR}",
         ],
     );
 }

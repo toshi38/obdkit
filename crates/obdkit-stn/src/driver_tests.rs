@@ -2,7 +2,10 @@
 
 use crate::link::Link;
 use crate::sim::{Ecu, Reception, Sim, SimLink, STREAM_BYTE_TIME};
-use crate::{Adapter, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest};
+use crate::{
+    Adapter, CanId, CanTarget, Error, Fault, IdFilter, Listen, ListenLimits, Message, Protocol,
+    RawProtocol, ReadRequest,
+};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -3852,9 +3855,13 @@ fn a_fault_is_reported_whether_or_not_the_adapter_goes_on_with_the_line_after_it
     ));
 }
 
+/// The call of a session that listens on a raw preset.
+const LISTEN_CALL: usize = 17;
+
 /// One call of a session, by number. The calls go through every kind of line the driver
 /// writes once batching is on: queries, settings, the setup of each kind of target,
-/// requests short and long, a resynchronisation, closing and selecting a protocol.
+/// requests short and long, a resynchronisation, closing and selecting a protocol, and
+/// listening on a raw preset until the host stops the adapter.
 fn session_call(
     link: &SimLink,
     adapter: &mut Adapter,
@@ -3904,6 +3911,29 @@ fn session_call(
         14 => adapter.close_protocol(),
         15 => adapter.set_protocol(protocol),
         16 => ask(adapter, &unit, &read(&[0x3E, 0x00])),
+        LISTEN_CALL => {
+            let (raw, filters) = if extended_ids {
+                (
+                    RawProtocol::HsCan500Kbps29Bit,
+                    [
+                        IdFilter::exactly(extended(0x0120_0021)),
+                        IdFilter::masked(extended(0x18DA_F100), 0x1FFF_FF00).unwrap(),
+                    ],
+                )
+            } else {
+                (
+                    RawProtocol::HsCan500Kbps11Bit,
+                    [
+                        IdFilter::exactly(id(0x120)),
+                        IdFilter::masked(id(0x7E8), 0x7F8).unwrap(),
+                    ],
+                )
+            };
+            let listen = Listen::new(raw, &filters).unwrap();
+            let limits = ListenLimits::new(100, Duration::from_millis(100)).unwrap();
+            adapter.listen(&listen, limits).map(|_| ())
+        }
+        18 => ask(adapter, &unit, &read(&[0x01, 0x00])),
         _ => return None,
     })
 }
@@ -3989,11 +4019,27 @@ fn sweep_restarts_over_a_session(extended_ids: bool) {
         // restart there leaves the whole line to be read, so it is placed after the space.
         let space = usize::from(line.starts_with(' '));
         let line = &line[space..];
+        // The lines of the call that listens. Up to the one that starts the monitoring,
+        // a line that fails is followed by the lines that undo the setup, and the first
+        // of those comes back echoed. The line after it was written behind the space
+        // that stopped the adapter, which the adapter swallowed.
+        let first_of_call = match call {
+            0 => 0,
+            _ => undisturbed.after_call[call - 1].0 - undisturbed.first_line,
+        };
+        let monitoring = undisturbed.lines[first_of_call..]
+            .iter()
+            .position(|line| line.starts_with("STM "))
+            .map(|at| first_of_call + at)
+            .filter(|_| call == LISTEN_CALL);
+        let before_leaving = monitoring.is_some_and(|monitoring| index <= monitoring);
+        let stopped = usize::from(monitoring.is_some_and(|monitoring| index == monitoring + 1));
         // The line as written has its carriage return after it: one byte more.
         for lost in 0..=line.len() + 1 {
             let case = format!("`{line}` (line {index}, call {call}) with {lost} bytes lost");
             let (link, mut adapter) = session_vehicle(extended_ids);
-            link.0.borrow_mut().restart_at = Some((number, space, STREAM_BYTE_TIME * lost as u32));
+            link.0.borrow_mut().restart_at =
+                Some((number, space + stopped, STREAM_BYTE_TIME * lost as u32));
             for earlier in 0..call {
                 session_call(&link, &mut adapter, extended_ids, earlier)
                     .unwrap()
@@ -4014,7 +4060,9 @@ fn sweep_restarts_over_a_session(extended_ids: bool) {
             };
             // A resynchronisation that is refused with no echo asks again, and the second
             // question comes back echoed.
-            let expected = if lost > line.len() {
+            let expected = if before_leaving {
+                "the echo of what it read: a restart"
+            } else if lost > line.len() {
                 "no reply"
             } else if read.is_empty() && space == 0 {
                 "a refusal with no echo"
@@ -4108,6 +4156,12 @@ fn the_session_of_the_sweep_writes_every_kind_of_line() {
             " ATI",
             "STPC",
             "STP 3",
+            "STCMM 0",
+            "ATCM ",
+            "ATCF ",
+            "STFPA ",
+            "STM 100",
+            "ATCRA",
         ] {
             assert!(
                 commands.iter().any(|command| command.starts_with(start)),

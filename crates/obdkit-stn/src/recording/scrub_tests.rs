@@ -536,6 +536,18 @@ fn a_command_the_scrubber_does_not_know_is_refused() {
         "STFFCA 7E8",
         "STFFCA 7E8, 7F",
         "STCFCPA 7E0, 18DAF110",
+        // Monitoring without a count or in another form, another monitoring mode, and
+        // filters that are not a pattern and a mask of one length.
+        "STM",
+        "STM 100000",
+        "STM x",
+        "STCMM 1",
+        "STCMM",
+        "ATCM 00",
+        "ATCF 0000000",
+        "ATCRA 7E8",
+        "STFPA 7E8",
+        "STFPA 7E8, 1FFFFFFF",
         // A line of hex digits is not how the driver sends a request.
         "010",
         "0100",
@@ -593,6 +605,19 @@ fn every_command_the_driver_sends_is_known() {
         "STFFCA 18DAF100, 1FFFFF00",
         "STCFCPA 7E0, 7E8",
         "STCFCPA 18DA10F1, 18DAF110",
+        "STP 31",
+        "STP 32",
+        "STP 51",
+        "STP 52",
+        "STCMM 0",
+        "ATCM 000",
+        "ATCM 00000000",
+        "ATCF 000",
+        "ATCF 00000000",
+        "ATCRA",
+        "STFPA 7E8, 7F8",
+        "STFPA 01200021, 1FFFFFFF",
+        "STFPA 00000000, 00000000",
     ] {
         let written = format!("{command}\r");
         // Accepted, with and without the `OK` of the terminator, and refused.
@@ -631,6 +656,60 @@ fn every_command_the_driver_sends_is_known() {
     assert!(scrub(&raw(&[('>', &longest), ('<', "CAN ERROR\r\r|OK\r\r>")])).is_ok());
     let longer = format!("STPX h:18DA10F1, d:22{}\r", "F100".repeat(33));
     assert!(refusal(&raw(&[('>', &longer), ('<', "?\r\r>")])).contains("is not one the scrubber"));
+}
+
+#[test]
+fn monitoring_passes_only_when_the_adapter_printed_no_frame() {
+    let setup = [
+        ('>', "STP 32\r"),
+        ('<', "OK\r\r|OK\r\r>"),
+        ('>', "STFPA 01200021, 1FFFFFFF\r"),
+        ('<', "OK\r\r|OK\r\r>"),
+    ];
+    let with = |rest: &[(char, &'static str)]| {
+        let mut exchanges = setup.to_vec();
+        exchanges.extend_from_slice(rest);
+        raw(&exchanges)
+    };
+    // A quiet bus: nothing until the space that stops the adapter, then `STOPPED` and
+    // the `OK` of the terminator, and the line that follows the space.
+    for count in ["STM 1\r", "STM 100\r", "STM 32767\r"] {
+        let quiet = with(&[
+            ('>', count),
+            ('>', " "),
+            ('<', "STOPPED\r\r|OK\r\r>"),
+            ('>', "STFAC\r"),
+            ('<', "OK\r\r|OK\r\r>"),
+        ]);
+        let scrubbed = scrub(&quiet).unwrap();
+        assert!(scrubbed.replaced.is_empty());
+        assert_eq!(
+            read(&scrubbed.text),
+            "OK\r\r|OK\r\r>OK\r\r|OK\r\r>STOPPED\r\r|OK\r\r>OK\r\r|OK\r\r>"
+        );
+    }
+    // The adapter's own messages pass, as after a request.
+    for reply in ["BUFFER FULL\r\r>", "?\r\r>", "STOPPED\r\r>"] {
+        assert!(scrub(&with(&[('>', "STM 100\r"), ('<', reply)])).is_ok());
+    }
+    // A frame does not, whatever stands around it.
+    for reply in [
+        "012000212AABB\r\r|OK\r\r>",
+        "012000212AABB\rSTOPPED\r\r|OK\r\r>",
+        "7E80\rSTOPPED\r\r|OK\r\r>",
+        "012000212AABB<RX ERROR\rSTOPPED\r\r|OK\r\r>",
+        "01 20 00 21 2 AA BB\rSTOPPED\r\r|OK\r\r>",
+    ] {
+        let recording = with(&[('>', "STM 100\r"), ('>', " "), ('<', reply)]);
+        refused_for_a_frame(&recording, reply.split('\r').next().unwrap());
+    }
+    // More answers than the line has commands.
+    let recording = with(&[
+        ('>', "STM 100\r"),
+        ('>', " "),
+        ('<', "STOPPED\r\r|OK\r\r|OK\r\r>"),
+    ]);
+    assert!(refusal(&recording).contains("more answers than its line has commands"));
 }
 
 /// What an OBDLink EX printed for `STSLCS`.

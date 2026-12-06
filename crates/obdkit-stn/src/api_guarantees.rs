@@ -49,6 +49,76 @@
 //! }
 //! ```
 //!
+//! # Listening takes nothing that could be sent
+//!
+//! ```
+//! use obdkit_stn::{Adapter, Listen, ListenLimits};
+//! fn hear(adapter: &mut Adapter, listen: &Listen, limits: ListenLimits) {
+//!     let _ = adapter.listen(listen, limits);
+//! }
+//! ```
+//!
+//! It takes no bytes:
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, Listen, ListenLimits};
+//! fn hear(adapter: &mut Adapter, listen: &Listen, limits: ListenLimits) {
+//!     let _ = adapter.listen(listen, limits, &[0x00u8; 8]);
+//! }
+//! ```
+//!
+//! and a raw preset is not a protocol that a request can be sent on:
+//!
+//! ```
+//! use obdkit_stn::{Adapter, Protocol};
+//! fn select(adapter: &mut Adapter) {
+//!     let _ = adapter.set_protocol(Protocol::HsCan500Kbps29Bit);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, RawProtocol};
+//! fn select(adapter: &mut Adapter) {
+//!     let _ = adapter.set_protocol(RawProtocol::HsCan500Kbps29Bit);
+//! }
+//! ```
+//!
+//! What to listen to and for how long are checked when they are built, and cannot be
+//! put together around the checks:
+//!
+//! ```
+//! use obdkit_stn::{CanId, IdFilter, Listen, ListenLimits, RawProtocol};
+//! use std::time::Duration;
+//! let filter = IdFilter::exactly(CanId::extended(0x0120_0021).unwrap());
+//! let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &[filter]).unwrap();
+//! let limits = ListenLimits::new(100, Duration::from_secs(1)).unwrap();
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Listen, RawProtocol};
+//! let listen = Listen { protocol: RawProtocol::HsCan500Kbps29Bit, filters: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::ListenLimits;
+//! use std::time::Duration;
+//! let limits = ListenLimits { frames: 0, time: Duration::from_secs(86_400) };
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{CanId, IdFilter};
+//! let filter = IdFilter { pattern: CanId::new(0x7E8).unwrap(), mask: 0xFFFF_FFFF };
+//! ```
+//!
+//! A frame that was heard cannot be handed back to the adapter:
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, CanTarget, RawFrame};
+//! fn replay(adapter: &mut Adapter, target: &CanTarget, frame: &RawFrame) {
+//!     let _ = adapter.can_request(target, frame);
+//! }
+//! ```
+//!
 //! # A target is only built by its two constructors
 //!
 //! ```
@@ -119,7 +189,10 @@
 #[cfg(test)]
 mod tests {
     use crate::link::Link;
-    use crate::{Adapter, CanId, CanTarget, Error, IdBits, Protocol, ReadRequest, Responders};
+    use crate::{
+        Adapter, CanId, CanTarget, Ended, Error, IdBits, IdFilter, Listen, ListenLimits, Protocol,
+        RawProtocol, ReadRequest, Responders,
+    };
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
@@ -160,6 +233,11 @@ mod tests {
     /// nothing in it is run. `STBC 1` turns them on: the commands are then run from left
     /// to right, each answer ends with an empty line, a `|` stands before every answer
     /// but the first, and a command answered `?` ends the line.
+    ///
+    /// Monitoring follows what a real adapter with no bus was seen to do: `STM` with a
+    /// count prints nothing more once it has started, a character other than a line feed
+    /// stops it, and it then prints `STOPPED` and goes on with its line. The frames it
+    /// prints here before that are made up, from the pattern of the last pass filter.
     struct Device {
         written: Vec<u8>,
         line: Vec<u8>,
@@ -171,6 +249,12 @@ mod tests {
         answered: Vec<Answered>,
         /// The identifier of the flow control filter last added: where answers come from.
         answering: Option<String>,
+        /// The pattern of the pass filter last added: what a monitoring device hears.
+        passing: Option<String>,
+        /// Whether the device is monitoring, until a character stops it.
+        monitoring: bool,
+        /// How many times a character stopped it.
+        stopped: usize,
         random: Random,
         /// One command in this many is answered oddly. Zero for never.
         oddity: u64,
@@ -201,6 +285,8 @@ mod tests {
         terminated: bool,
         /// Whether the device restarted without a word right after this reply.
         then_restarted_silently: bool,
+        /// How many frames the device printed, if the line made it monitor.
+        heard: Option<usize>,
     }
 
     /// What the real adapter printed for `STSLCS`, written out here.
@@ -222,6 +308,9 @@ mod tests {
                 batching: false,
                 answered: Vec::new(),
                 answering: None,
+                passing: None,
+                monitoring: false,
+                stopped: 0,
                 random: Random(seed),
                 oddity,
                 flood_on: None,
@@ -231,6 +320,16 @@ mod tests {
         }
 
         fn receive(&mut self, byte: u8) {
+            if self.monitoring {
+                // A line feed is ignored. Any other character stops the monitoring and
+                // is discarded, and the line goes on to its last command.
+                if byte != b'\n' {
+                    self.monitoring = false;
+                    self.stopped += 1;
+                    self.print("STOPPED\r\r|OK\r\r>");
+                }
+                return;
+            }
             match byte {
                 b'\r' => {
                     let received = String::from_utf8_lossy(&self.line).into_owned();
@@ -251,6 +350,8 @@ mod tests {
             self.echo = true;
             self.batching = false;
             self.answering = None;
+            self.passing = None;
+            self.monitoring = false;
         }
 
         /// Answers the line `received`. Characters are echoed as they were received. The
@@ -308,6 +409,26 @@ mod tests {
                 if !restart_silently {
                     return;
                 }
+            }
+            if let Some(count) = commands[0].strip_prefix("STM") {
+                // A few frames from the identifier the last pass filter names, and then
+                // the end of the answer if that was as many as the line asked for.
+                // Otherwise the device waits for a character.
+                let count: u64 = count.parse().expect("a count of frames");
+                let heard = self.random.below(4).min(count);
+                let line = self.passing.clone().map(|id| format!("{id}2AABB\r"));
+                for _ in 0..heard {
+                    self.print(line.as_deref().unwrap_or("7FF0\r"));
+                }
+                let answered = self.answered.last_mut().unwrap();
+                answered.terminated = commands.len() == 2 && commands[1] == "ATSS";
+                answered.heard = Some(heard as usize);
+                if heard == count {
+                    self.print("\r|OK\r\r>");
+                } else {
+                    self.monitoring = true;
+                }
+                return;
             }
             let mut replies = Vec::new();
             for command in &commands {
@@ -370,6 +491,13 @@ mod tests {
                     if let Some(filter) = typed.strip_prefix("STFFCA") {
                         let (pattern, _) = filter.split_once(',').expect("a pattern and a mask");
                         self.answering = Some(pattern.to_string());
+                    }
+                    if let Some(filter) = typed.strip_prefix("STFPA") {
+                        let (pattern, _) = filter.split_once(',').expect("a pattern and a mask");
+                        self.passing = Some(pattern.to_string());
+                    }
+                    if typed == "STFAC" {
+                        self.passing = None;
                     }
                     "OK".to_string()
                 }
@@ -437,6 +565,14 @@ mod tests {
         Pair(CanId, CanId),
         /// A request, with the identifier it names.
         Request(CanId, Vec<u8>),
+        /// One of the four ISO 11898 presets, which are only listened on.
+        RawProtocol,
+        /// The CAN hardware filter mask or pattern, with no bit compared.
+        HardwareFilter,
+        /// A pass filter for monitoring: pattern and mask.
+        PassFilter(CanId, u32),
+        /// Monitoring, for at most this many frames.
+        Monitor(u16),
     }
 
     /// Whole bytes from upper case hex digits.
@@ -493,17 +629,39 @@ mod tests {
 
     /// Classifies a command, panicking on anything the driver has no business sending.
     fn classify(line: &str) -> Sent {
-        const FIXED: [&str; 24] = [
+        const FIXED: [&str; 26] = [
             "ATI", "ATWS", "STBC 1", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1",
             "ATAT1", "ATAT0", "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0",
-            "STFAC", "STCFCPC", "STSLCS", "ATSS",
+            "STFAC", "STCFCPC", "STSLCS", "ATSS", "STCMM 0", "ATCRA",
         ];
         if FIXED.contains(&line) {
             return Sent::Fixed;
         }
         if let Some(preset) = line.strip_prefix("STP ") {
+            if ["31", "32", "51", "52"].contains(&preset) {
+                return Sent::RawProtocol;
+            }
             assert!(["33", "34", "35", "36", "53"].contains(&preset), "`{line}`");
             return Sent::Protocol;
+        }
+        // The hardware filter is only ever opened: no bit of the mask is set.
+        if ["ATCM 000", "ATCM 00000000", "ATCF 000", "ATCF 00000000"].contains(&line) {
+            return Sent::HardwareFilter;
+        }
+        if let Some(filter) = line.strip_prefix("STFPA ") {
+            let (pattern, mask) = pair(filter);
+            let pattern = identifier(pattern);
+            let mask = identifier(mask);
+            assert_eq!(pattern.bits(), mask.bits(), "`{line}`");
+            assert_eq!(pattern.raw() & !mask.raw(), 0, "`{line}`");
+            return Sent::PassFilter(pattern, mask.raw());
+        }
+        // Monitoring always has a count: the adapter leaves it by itself in the end.
+        if let Some(count) = line.strip_prefix("STM ") {
+            let value: u16 = count.parse().expect("a decimal count of frames");
+            assert!((1..=32_767).contains(&value), "`{line}`");
+            assert_eq!(value.to_string(), count, "`{line}`");
+            return Sent::Monitor(value);
         }
         if let Some(milliseconds) = line.strip_prefix("STPTO ") {
             let value: u32 = milliseconds.parse().expect("a decimal timeout");
@@ -773,8 +931,14 @@ mod tests {
             Responders::ObdFunctional29Bit => (CanId::extended(0x18DA_F100).unwrap(), 0x1FFF_FF00),
         };
         assert_eq!(filter, Some(expected), "receive filter");
-        let protocol = before.iter().rposition(|sent| *sent == Sent::Protocol);
+        let protocol = before
+            .iter()
+            .rposition(|sent| matches!(sent, Sent::Protocol | Sent::RawProtocol));
         let preset = all[protocol.expect("a protocol was selected")].clone();
+        assert!(
+            ["STP 33", "STP 34", "STP 35", "STP 36", "STP 53"].contains(&preset.as_str()),
+            "a request went out after `{preset}`, which is not an ISO 15765 preset"
+        );
         let long = ["STP 34", "STP 36"].contains(&preset.as_str());
         assert_eq!(
             long,
@@ -843,6 +1007,123 @@ mod tests {
         /// How many times the device restarted without a word: right after answering a
         /// line, or between two calls.
         silent_restarts: usize,
+        /// How many calls listened and returned a capture, and how many frames they held.
+        captures: usize,
+        heard: usize,
+    }
+
+    /// Checks the lines written during one call that listened, and what it returned.
+    ///
+    /// Written out here from `docs/driver.md`: the protocol is closed, a raw preset is
+    /// selected, the monitoring mode is set to receive only, the hardware filter is
+    /// opened, the filters are cleared and the pass filters added, and only then is the
+    /// adapter told to monitor, once. A capture is returned only after the filters have
+    /// been cleared again, the hardware filter reset and the protocol closed, and after
+    /// an ISO 15765 protocol has been selected again. Nothing in the call is a request.
+    fn check_listen(
+        during: &[String],
+        answered: &[Answered],
+        filters: &[IdFilter],
+        result: &Result<crate::Capture, Error>,
+    ) {
+        let sent: Vec<Sent> = during.iter().map(|line| classify(line)).collect();
+        assert!(
+            !sent.iter().any(|sent| matches!(sent, Sent::Request(..))),
+            "a call that listens sent a request: {during:?}"
+        );
+        let monitors: Vec<usize> = (0..sent.len())
+            .filter(|&at| matches!(sent[at], Sent::Monitor(_)))
+            .collect();
+        assert!(monitors.len() <= 1, "{during:?}");
+        let Some(&at) = monitors.first() else {
+            assert!(result.is_err(), "a capture without monitoring: {during:?}");
+            return;
+        };
+        // The setup, whole and in order, directly before the monitoring line.
+        let setup = &during[..at];
+        let passes = setup
+            .iter()
+            .rev()
+            .take_while(|line| line.starts_with("STFPA "))
+            .count();
+        assert_eq!(passes, filters.len(), "{during:?}");
+        let fixed = &setup[..setup.len() - passes];
+        assert!(fixed.len() >= 6, "{during:?}");
+        let fixed = &fixed[fixed.len() - 6..];
+        assert_eq!(fixed[0], "STPC", "{during:?}");
+        assert_eq!(classify(&fixed[1]), Sent::RawProtocol, "{during:?}");
+        assert_eq!(fixed[2], "STCMM 0", "{during:?}");
+        assert!(fixed[3].starts_with("ATCM ") && fixed[4].starts_with("ATCF "));
+        assert_eq!(fixed[5], "STFAC", "{during:?}");
+        let Ok(capture) = result else {
+            return;
+        };
+        // The device ran the monitoring line as a batch, and the capture holds what it
+        // printed and nothing else.
+        let monitored = &answered[at];
+        assert!(monitored.batching && monitored.terminated, "{during:?}");
+        assert_eq!(Some(capture.frames.len()), monitored.heard, "{during:?}");
+        assert!(capture
+            .frames
+            .iter()
+            .all(|frame| filters.iter().any(|filter| filter.accepts(frame.id))));
+        let Sent::Monitor(count) = sent[at] else {
+            unreachable!()
+        };
+        assert_eq!(
+            capture.ended == Ended::FrameLimit,
+            capture.frames.len() == usize::from(count)
+        );
+        // Everything was undone, each line confirmed by a device that had not restarted.
+        // A resynchronisation may come first, and nowhere else.
+        let resynchronised = during[at + 1..]
+            .iter()
+            .take_while(|line| *line == "ATI")
+            .count();
+        let leaving = &during[at + 1 + resynchronised..];
+        assert!(
+            leaving.len() == 4
+                && leaving[..3] == ["STFAC", "ATCRA", "STPC"]
+                && classify(&leaving[3]) == Sent::Protocol,
+            "{during:?}"
+        );
+        assert!(answered[at + 1..]
+            .iter()
+            .all(|line| line.batching && line.terminated));
+    }
+
+    /// What to listen to, at random: any of the four presets, one to eight filters of
+    /// every kind.
+    fn random_listen(random: &mut Random) -> (Listen, Vec<IdFilter>) {
+        let protocol = random.pick(&[
+            RawProtocol::HsCan500Kbps11Bit,
+            RawProtocol::HsCan500Kbps29Bit,
+            RawProtocol::MsCan125Kbps11Bit,
+            RawProtocol::MsCan125Kbps29Bit,
+        ]);
+        let bits = protocol.id_bits();
+        let highest = match bits {
+            IdBits::Eleven => 0x7FF,
+            IdBits::TwentyNine => 0x1FFF_FFFF,
+        };
+        let filters: Vec<IdFilter> = (0..1 + random.below(8))
+            .map(|_| {
+                let raw = random.next() as u32 & highest;
+                let id = |raw| match bits {
+                    IdBits::Eleven => CanId::new(raw).unwrap(),
+                    IdBits::TwentyNine => CanId::extended(raw).unwrap(),
+                };
+                match random.below(3) {
+                    0 => IdFilter::exactly(id(raw)),
+                    1 => {
+                        let mask = random.next() as u32 & highest;
+                        IdFilter::masked(id(raw & mask), mask).unwrap()
+                    }
+                    _ => IdFilter::everything(bits),
+                }
+            })
+            .collect();
+        (Listen::new(protocol, &filters).unwrap(), filters)
     }
 
     /// Drives an adapter through `steps` random public operations and checks every line it
@@ -853,6 +1134,7 @@ mod tests {
 
     fn session_outcome(seed: u64, oddity: u64, steps: usize) -> Outcome {
         let mut long_answers = 0;
+        let (mut captures, mut heard) = (0, 0);
         let device = Rc::new(RefCell::new(Device::new(seed, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
         device.borrow_mut().oddity = oddity;
@@ -922,6 +1204,27 @@ mod tests {
                 4 => adapter.set_response_timeout(random.next() as u16),
                 5 => adapter.close_protocol(),
                 7 => adapter.set_adaptive_timing(random.below(2) == 0),
+                15 => {
+                    let (listen, filters) = random_listen(&mut random);
+                    let frames = random.pick(&[1, 2, 3, 100, 32_767]);
+                    let time = Duration::from_millis(100 + random.below(300));
+                    let limits = ListenLimits::new(frames, time).unwrap();
+                    let stops = device.borrow().stopped;
+                    let result = adapter.listen(&listen, limits);
+                    let device = device.borrow();
+                    let all = commands(&lines(&device.written));
+                    let first = lines(&device.written[..before]).len();
+                    assert_eq!(all.len(), device.answered.len());
+                    check_listen(&all[first..], &device.answered[first..], &filters, &result);
+                    // The device was stopped at most once, and is never left monitoring.
+                    assert!(device.stopped - stops <= 1);
+                    assert!(!device.monitoring, "the device was left monitoring");
+                    if let Ok(capture) = &result {
+                        captures += 1;
+                        heard += capture.frames.len();
+                    }
+                    result.map(|_| ())
+                }
                 _ => {
                     let target = targets[random.below(2) as usize];
                     let request = random_request(&mut random);
@@ -1040,6 +1343,8 @@ mod tests {
                     .iter()
                     .filter(|answered| answered.then_restarted_silently)
                     .count(),
+            captures,
+            heard,
         }
     }
 
@@ -1059,6 +1364,9 @@ mod tests {
             outcome.long_answers
         );
         assert_eq!(outcome.lines_on_defaults, 0);
+        // The session listened as well, and heard what the device printed.
+        assert!(outcome.captures > 8, "only {} captures", outcome.captures);
+        assert!(outcome.heard > 8, "only {} frames", outcome.heard);
     }
 
     #[test]
@@ -1130,8 +1438,9 @@ mod tests {
 
     /// Everything the public interface can make the driver write, gone through in a fixed
     /// order: an initialisation, every query, every protocol, every kind of target, every
-    /// setting, requests of every read-only service and every length, and a second
-    /// initialisation. Returns what was written.
+    /// setting, requests of every read-only service and every length, listening on every
+    /// raw preset with every kind of filter, and a second initialisation. Returns what
+    /// was written.
     fn tour() -> Vec<u8> {
         let device = Rc::new(RefCell::new(Device::new(7, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
@@ -1215,6 +1524,54 @@ mod tests {
             adapter.set_adaptive_timing(true).unwrap();
             adapter.close_protocol().unwrap();
         }
+        // Listening: every preset, after protocols of both identifier lengths, every
+        // kind of filter, one filter and eight, and the smallest and the largest count.
+        let exactly = |bits, raw| match bits {
+            IdBits::Eleven => short(raw & 0x7FF),
+            IdBits::TwentyNine => long(raw),
+        };
+        for selected in [
+            Protocol::HsCan500Kbps,
+            Protocol::MsCan125Kbps,
+            Protocol::HsCan250Kbps29Bit,
+        ] {
+            adapter.set_protocol(selected).unwrap();
+            for raw in [
+                RawProtocol::HsCan500Kbps11Bit,
+                RawProtocol::HsCan500Kbps29Bit,
+                RawProtocol::MsCan125Kbps11Bit,
+                RawProtocol::MsCan125Kbps29Bit,
+            ] {
+                let bits = raw.id_bits();
+                let one = [IdFilter::exactly(exactly(bits, 0x0120_0021))];
+                let eight: Vec<IdFilter> = [
+                    0x0000_0000,
+                    0x1FFF_FFFF,
+                    0x0000_00BC,
+                    0x0000_00C1,
+                    0x1100_0104,
+                    0x0022_1101,
+                    0x18DA_F110,
+                    0x18DB_33F1,
+                ]
+                .iter()
+                .map(|value| IdFilter::exactly(exactly(bits, *value)))
+                .collect();
+                let masked = [
+                    IdFilter::masked(exactly(bits, 0x0000_0700), 0x700).unwrap(),
+                    IdFilter::everything(bits),
+                ];
+                for filters in [&one[..], &eight[..], &masked[..]] {
+                    let listen = Listen::new(raw, filters).unwrap();
+                    for frames in [1, 100, 32_767] {
+                        let limits = ListenLimits::new(frames, Duration::from_millis(100));
+                        // The device prints frames from the last filter, which the masked
+                        // pair does not always let through. Only what was written matters.
+                        let _ = adapter.listen(&listen, limits.unwrap());
+                    }
+                }
+            }
+        }
         adapter.reinitialise().unwrap();
         adapter.voltage().unwrap();
         let written = device.borrow().written.clone();
@@ -1240,6 +1597,7 @@ mod tests {
             "ATAT1",
             "ATCAF1",
             "ATCFC1",
+            "ATCRA",
             "ATD1",
             "ATE0",
             "ATH1",
@@ -1249,12 +1607,17 @@ mod tests {
             "ATS0",
             "ATWS",
             "Filter",
+            "HardwareFilter",
             "Header",
+            "Monitor",
             "Pair",
+            "PassFilter",
             "Protocol",
+            "RawProtocol",
             "STBC 1",
             "STCAF 0",
             "STCFCPC",
+            "STCMM 0",
             "STDI",
             "STFAC",
             "STI",
@@ -1276,6 +1639,27 @@ mod tests {
         for ending in ["d:0104|ATSS", "d:221101|ATSS", "d:19100327012E|ATSS"] {
             assert!(all.iter().any(|line| line.ends_with(ending)), "{ending}");
         }
+        // Every line of listening, with each preset, both lengths of filter and the
+        // longest count.
+        for line in [
+            "STP 31|ATSS",
+            "STP 32|ATSS",
+            "STP 51|ATSS",
+            "STP 52|ATSS",
+            "ATCM 000|ATSS",
+            "ATCF 00000000|ATSS",
+            "STFPA 0BC, 7FF|ATSS",
+            "STFPA 000000C1, 1FFFFFFF|ATSS",
+            "STFPA 00221101, 1FFFFFFF|ATSS",
+            "STFPA 00000000, 00000000|ATSS",
+            "STM 1|ATSS",
+            "STM 32767|ATSS",
+        ] {
+            assert!(all.iter().any(|written| written == line), "{line}");
+        }
+        // The character that stops a monitoring adapter is a space, alone, and nothing
+        // else that is not a line was written.
+        assert!(written.windows(13).any(|bytes| bytes == b"|ATSS\r STFAC|"));
         check_every_end_of_every_line(&written);
         // The same, for the resynchronisation that follows unprompted input.
         let device = Rc::new(RefCell::new(Device::new(7, 0)));
@@ -1411,7 +1795,29 @@ mod tests {
             "ATSP0",
             "ATZ",
             "ATMA",
-            "STP 31",
+            "STP 61",
+            "STP 62",
+            "STP 3",
+            // Monitoring without a count, with one out of range, in another mode, with
+            // the filters replaced, and anything that opens the bus or transmits on it.
+            "STM",
+            "STM 0",
+            "STM 32768",
+            "STM 01",
+            "STMA",
+            "STMA 5",
+            "ATMA",
+            "STCMM 1",
+            "STCMM 2",
+            "STPO",
+            "ATCM 7FF",
+            "ATCF 7E8",
+            "ATCM 1FFFFFFF",
+            "ATCRA 7E8",
+            "STFPA 7E8, 7F0",
+            "STFPA 7E8, 1FFFFFFF",
+            "STFPA 7E8",
+            "STFBA 7E8, 7FF",
             "STPTO 0",
             "STPTO 65536",
             "ATSH 7e0",
@@ -1464,5 +1870,12 @@ mod tests {
             Sent::Header(CanId::extended(0x18DA_10F1).unwrap())
         );
         assert_eq!(classify("STP 34"), Sent::Protocol);
+        assert_eq!(classify("STP 32"), Sent::RawProtocol);
+        assert_eq!(classify("ATCM 000"), Sent::HardwareFilter);
+        assert_eq!(classify("STM 32767"), Sent::Monitor(32_767));
+        assert_eq!(
+            classify("STFPA 01200000, 1FFF0000"),
+            Sent::PassFilter(CanId::extended(0x0120_0000).unwrap(), 0x1FFF_0000)
+        );
     }
 }
