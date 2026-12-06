@@ -5,8 +5,10 @@ use crate::device::Device;
 use crate::failure::Failure;
 use crate::fake::{engine, Fake, Log, DEFINITIONS};
 use crate::privacy::Privacy;
+use crate::reader::{Plan, Selection};
+use crate::report::{Body, Report};
 use crate::run;
-use obdkit_defs::Definitions;
+use obdkit_defs::{Definitions, Interpretation};
 use obdkit_diag::Transport;
 use obdkit_stn::{CanId, CanTarget, Fault, Identity, Message, Protocol, ReadRequest};
 use serde_json::{json, Value as Json};
@@ -1777,20 +1779,77 @@ fn small_values_print_the_same_number_as_text_and_as_json() {
 
 // ---- what a definitions file can put on the screen
 
+/// A line that reads as the second line of a value that was observed on a vehicle.
+const FAKE_LINE: &str = "    control unit battery; source: Made-up bench readings; definition and \
+                         control unit observed on a vehicle";
+
 #[test]
-fn text_from_a_definitions_file_cannot_fake_a_line_or_drive_the_terminal() {
-    let fake_line = "    control unit battery; source: Made-up bench readings; definition and \
-                     control unit observed on a vehicle";
-    let file = TempFile::new(
-        "values-escapes",
-        &DEFINITIONS
-            .replace(
-                r#""name": "Battery pack state""#,
-                &format!(r#""name": "Battery pack state\n{fake_line}""#),
-            )
-            .replace(r#""unit": "amps""#, r#""unit": "\u001b[32mamps""#),
-    );
-    let fake = Fake::new()
+fn a_definitions_file_with_a_line_break_or_an_escape_character_is_refused() {
+    for (field, from, to, code) in [
+        (
+            "name",
+            r#""name": "Battery pack state""#,
+            format!(r#""name": "Battery pack state\n{FAKE_LINE}""#),
+            "U+000A",
+        ),
+        (
+            "unit",
+            r#""unit": "amps""#,
+            r#""unit": "\u001b[32mamps""#.to_owned(),
+            "U+001B",
+        ),
+        (
+            "name",
+            r#""name": "Battery pack state""#,
+            r#""name": "\u202eetats kcap yrettaB""#.to_owned(),
+            "U+202E",
+        ),
+    ] {
+        let file = TempFile::new("values-refused", &DEFINITIONS.replace(from, &to));
+        let args = with(&["values", file.path(), "PACK_STATE", "PACK_CURRENT"], &HS);
+        let outcome = obdkit(&args, Fake::new());
+        assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+        assert_eq!(outcome.opened, None);
+        assert!(outcome.sent.is_empty());
+        assert_eq!(outcome.stdout, "");
+        assert!(outcome.stderr.contains(field), "{}", outcome.stderr);
+        assert!(outcome.stderr.contains(code), "{}", outcome.stderr);
+        // The refusal is one line and holds none of the characters it is about.
+        assert_eq!(outcome.stderr.lines().count(), 1, "{}", outcome.stderr);
+        assert!(!outcome
+            .stderr
+            .chars()
+            .any(|character| matches!(character, '\u{1b}' | '\u{202e}')));
+    }
+}
+
+#[test]
+fn text_of_definitions_put_together_in_memory_cannot_fake_a_line_or_drive_the_terminal() {
+    // `Definitions::from_json` refuses these characters, so they are put into a loaded
+    // file, as a program that uses the reader as a library can.
+    let mut definitions = Definitions::from_json(DEFINITIONS).unwrap();
+    let state = definitions
+        .values
+        .iter_mut()
+        .find(|value| value.id == "PACK_STATE")
+        .unwrap();
+    state.name = format!("Battery pack state\n{FAKE_LINE}");
+    let Interpretation::Enumeration { labels, .. } = &mut state.interpretation else {
+        panic!("PACK_STATE is an enumeration");
+    };
+    labels.get_mut(&1).unwrap().label = "CHAR\u{2028}GING\u{202e}".into();
+    let current = definitions
+        .values
+        .iter_mut()
+        .find(|value| value.id == "PACK_CURRENT")
+        .unwrap();
+    let Interpretation::Scaled { unit, .. } = &mut current.interpretation else {
+        panic!("PACK_CURRENT is scaled");
+    };
+    *unit = "\u{1b}[32mamps\u{9b}0m".into();
+    definitions.sources.get_mut("notes").unwrap().name = "Made-up\r\u{2066}notes".into();
+
+    let mut fake = Fake::new()
         .on(
             crate::fake::physical(0x7E5, 0x7ED),
             &[0x22, 0x1E, 0x3B],
@@ -1801,18 +1860,36 @@ fn text_from_a_definitions_file_cannot_fake_a_line_or_drive_the_terminal() {
             &[0x22, 0x1E, 0x3D],
             &[(0x7ED, &[0x62, 0x1E, 0x3D, 0x00, 0x64])],
         );
-    let args = with(&["values", file.path(), "PACK_STATE", "PACK_CURRENT"], &HS);
-    let outcome = obdkit(&args, fake);
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let selection = Selection::Values(vec!["PACK_STATE".into(), "PACK_CURRENT".into()]);
+    let plan = Plan::new(&definitions, &selection, Protocol::HsCan500Kbps, None).unwrap();
+    let readings = plan.read(&mut fake);
+    fake.finish();
+    let report = Report {
+        protocol: Some(Protocol::HsCan500Kbps),
+        body: Body::Values(readings.readings),
+        strays: readings.strays,
+        stopped: None,
+    };
+    let text = report.text(&Privacy::new(false));
+
     // Two values, two lines each: the name's line break is printed as an escape.
-    assert_eq!(outcome.stdout.lines().count(), 4, "{}", outcome.stdout);
-    assert!(!outcome.stdout.lines().any(|line| line == fake_line));
-    assert!(outcome
-        .stdout
-        .contains("PACK_STATE (Battery pack state\\u{a}    control unit battery"));
-    assert!(outcome.stdout.contains("UNVERIFIED definition\n"));
-    assert!(!outcome.stdout.contains('\u{1b}'));
-    assert!(outcome.stdout.contains(": 10 \\u{1b}[32mamps\n"));
+    assert_eq!(text.lines().count(), 4, "{text}");
+    assert!(!text.lines().any(|line| line == FAKE_LINE));
+    assert!(text.contains("PACK_STATE (Battery pack state\\u{a}    control unit battery"));
+    assert!(
+        text.contains("): CHAR\\u{2028}GING\\u{202e} (1)\n"),
+        "{text}"
+    );
+    assert!(text.contains(": 10 \\u{1b}[32mamps\\u{9b}0m\n"), "{text}");
+    assert!(text.contains("source: Made-up\\u{d}\\u{2066}notes; UNVERIFIED definition\n"));
+    // A line feed ends each of the four lines and is the only such character left.
+    let left: Vec<char> = text
+        .chars()
+        .filter(|character| {
+            character.is_control() || matches!(character, '\u{2028}' | '\u{202e}' | '\u{2066}')
+        })
+        .collect();
+    assert_eq!(left, ['\n'; 4]);
 }
 
 // ---- frames quoted by the driver

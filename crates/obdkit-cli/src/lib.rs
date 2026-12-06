@@ -145,10 +145,8 @@ fn execute<D: Device>(
     };
 
     let text = if invocation.json {
-        let mut text = serde_json::to_string_pretty(&report.json(privacy))
-            .map_err(|error| Failure::new(Kind::Output, format!("output: {error}")))?;
-        text.push('\n');
-        text
+        report::json_text(&report.json(privacy))
+            .map_err(|error| Failure::new(Kind::Output, format!("output: {error}")))?
     } else {
         report.text(privacy)
     };

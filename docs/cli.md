@@ -6,6 +6,12 @@ describes. It only reads. It has no command that clears codes, changes a session
 anything, and it is built on layers that cannot send such a request
 (`docs/driver.md`, `docs/diagnostics.md`).
 
+**Do not connect it to a vehicle yet.** Every request the tool sends goes through the
+driver, and the driver must not be connected to a vehicle until a bench bus has shown
+what a request of one frame looks like on the wire (`docs/driver.md`, "Status", and #99).
+Until then the tool is for an adapter with no bus, or a bench bus with nothing on it that
+matters. See "Status" below.
+
 ```sh
 cargo run --bin obdkit -- adapter
 cargo run --bin obdkit -- obd-pids --protocol hs-can-500
@@ -174,10 +180,22 @@ counts as observed on a vehicle only when both are; otherwise the text says whic
 error counts such values. A value read with an unverified part is a number nobody has
 checked.
 
-Names, units, labels and other text from the definitions file are printed with control
-characters and the characters that change the direction of text written as escapes
-(`\u{a}` for a line break), so a file cannot start a line of its own or drive the
-terminal.
+A definitions file that holds a control character, a line or paragraph separator or a
+character that changes the direction of text is refused when it is loaded
+(`docs/definitions.md`, "Text"), with exit code 1 and nothing sent. The tool does not
+rely on that alone. In text output, everything it prints of a definition (identifiers,
+names, units, labels, the name of a source), the adapter's identity and the error for a
+file that was refused go through one function that writes such a character as an escape (`\u{a}` for a
+line break), so no text can start a line of its own or drive the terminal, whichever way
+it reached the tool. Written as escapes: the control characters (U+0000 to U+001F, U+007F
+to U+009F), U+061C, U+200B to U+200F, U+2028 to U+202E and U+2066 to U+206F. That is
+every character a definitions file may not hold in free text, and the three characters of
+no width U+200B to U+200D, which a file may hold in free text and which are printed as
+escapes all the same.
+
+With `--json` the same characters are written as JSON escapes (`\u200e`) wherever they
+are in the output, so a program that reads the JSON gets the text as it is and a terminal
+that shows it does not.
 
 How a value is read (`obdkit_cli::reader`, usable as a library with any
 `obdkit_diag::Transport`):
@@ -304,9 +322,19 @@ What is not supported is printed as such and is not a failed read:
 
 ## Status
 
-Nothing in this tool has run against a vehicle, a control unit or a real bus.
+Nothing in this tool has run against a vehicle, a control unit or a real bus, and it
+must not be connected to a vehicle yet. The driver sends every request, those of one
+frame included, with the adapter's `STPX` command, and what such a request looks like on
+a bus has not been seen. If the adapter left out the length byte, a request such as
+`01 04` would reach the control units as service 04, which clears the stored trouble
+codes. `docs/driver.md` ("Status") says what has to be shown on a bench bus first (#99).
+The tool has no check of its own for this and cannot have one: the reply would look
+right.
 
-On a real adapter (OBDLink EX, firmware 5.13.1) with no bus connected:
+The tool has not run on a real adapter with the driver as it is. The following was seen
+on a real adapter (OBDLink EX, firmware 5.13.1) with no bus connected, with a driver that
+sent a request of one frame as plain data and not through `STPX`, and that did not end
+its lines with `|ATSS` (#76):
 
 - `adapter` and `adapter --json` print the identity with the serial number masked, and
   exit with 0.
@@ -332,10 +360,11 @@ not run on the real adapter.
 
 - Everything the tool prints rests on `obdkit-diag` and `obdkit-defs`, whose own status
   sections say what in them is unconfirmed.
-- `--timeout` uses the driver's response timeout, which has only run against the
-  simulated adapter.
+- `--timeout` uses the driver's response timeout. The real adapter accepted the driver's
+  command for it with no bus (`docs/driver.md`, "Status"); what it does on a bus has not
+  been seen, and the tool's option has only run against the scripted adapter.
 
-To run on a real adapter with no vehicle attached:
+To run on a real adapter with no vehicle and no bus attached:
 
 ```sh
 cargo run --bin obdkit -- adapter

@@ -682,14 +682,10 @@ fn supported_json(supported: &Supported) -> Json {
         .collect::<Vec<_>>())
 }
 
-/// Text from a definitions file or the adapter, with control characters and the
-/// characters that change the direction of text written as escapes (`\u{a}`), so that it
-/// cannot start a line of its own or drive the terminal.
+/// Text from a definitions file, the adapter or a control unit, with the characters that
+/// [`hidden`] names written as escapes (`\u{a}`), so that it cannot start a line of its
+/// own or drive the terminal.
 pub(crate) fn escaped(text: &str) -> String {
-    let hidden = |character: char| {
-        character.is_control()
-            || matches!(character, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-    };
     text.chars()
         .map(|character| {
             if hidden(character) {
@@ -699,6 +695,46 @@ pub(crate) fn escaped(text: &str) -> String {
             }
         })
         .collect()
+}
+
+/// `value` as indented JSON that ends with a line break, with the characters that
+/// [`hidden`] names written as JSON escapes (`\u200e`). JSON itself escapes only the
+/// characters below U+0020. Every other one can only stand inside a string, where the
+/// escape reads back as the same character.
+pub(crate) fn json_text(value: &Json) -> serde_json::Result<String> {
+    let mut text = String::new();
+    for character in serde_json::to_string_pretty(value)?.chars() {
+        // A line break here is one between two lines of the output: inside a string
+        // JSON has already written it as an escape.
+        if hidden(character) && character != '\n' {
+            write!(text, "\\u{:04x}", u32::from(character)).expect("writing to a string");
+        } else {
+            text.push(character);
+        }
+    }
+    text.push('\n');
+    Ok(text)
+}
+
+/// Whether `character` is never printed as it is: a control character (Unicode category
+/// Cc), a line or paragraph separator, a character that marks or changes the direction of
+/// text, one of the deprecated format characters U+206A to U+206F, or a character of no
+/// width (U+200B to U+200D).
+///
+/// It covers every character `obdkit-defs` refuses in the free text of a definitions file
+/// (`docs/definitions.md`, "Text"). A loaded file holds none of them. Text that reaches
+/// the screen another way, such as an adapter's reply, is not checked by anything else.
+fn hidden(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{206F}'
+        )
 }
 
 /// The adapter's voltage, to the hundredth of a volt it is measured in.
@@ -906,6 +942,7 @@ fn reading_json(reading: &Reading, privacy: &Privacy) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obdkit_defs::Definitions;
 
     #[test]
     fn numbers_are_printed_in_full_in_their_shortest_form() {
@@ -932,13 +969,73 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_from_a_file_are_escaped() {
+    fn characters_that_break_a_line_or_drive_the_terminal_are_escaped() {
         assert_eq!(escaped("plain text, 100 %"), "plain text, 100 %");
         assert_eq!(escaped("a\nb"), "a\\u{a}b");
         assert_eq!(escaped("\u{1b}[31mred"), "\\u{1b}[31mred");
+        assert_eq!(escaped("\u{9b}31mred"), "\\u{9b}31mred");
         assert_eq!(escaped("\u{202e}txt"), "\\u{202e}txt");
         assert_eq!(escaped("tab\there\r"), "tab\\u{9}here\\u{d}");
-        assert_eq!(escaped("äöå °C"), "äöå °C");
+        assert_eq!(escaped("a\u{2028}b\u{2029}c"), "a\\u{2028}b\\u{2029}c");
+        assert_eq!(
+            escaped("\u{61c}a\u{200e}b\u{200f}"),
+            "\\u{61c}a\\u{200e}b\\u{200f}"
+        );
+        assert_eq!(
+            escaped("\u{2066}a\u{2069}b\u{206a}c\u{206f}"),
+            "\\u{2066}a\\u{2069}b\\u{206a}c\\u{206f}"
+        );
+        assert_eq!(escaped("a\u{200b}b"), "a\\u{200b}b");
+        assert_eq!(escaped("äöå °C µ\u{a0}"), "äöå °C µ\u{a0}");
+    }
+
+    #[test]
+    fn json_output_holds_no_character_that_drives_the_terminal_and_reads_back_the_same() {
+        let text = "a\nb\u{1b}[31m\u{7f}\u{9b}0m\u{61c}\u{200b}\u{200e}\u{2028}\u{202e}\u{2066}\u{206f} äöå °C";
+        let value = json!({ "name": text, text: [1, 2] });
+        let printed = json_text(&value).unwrap();
+        assert!(printed.ends_with("}\n"));
+        assert!(
+            printed.contains("\\u009b0m\\u061c\\u200b\\u200e\\u2028\\u202e\\u2066\\u206f äöå °C")
+        );
+        assert!(
+            !printed
+                .chars()
+                .any(|character| hidden(character) && character != '\n'),
+            "{printed:?}"
+        );
+        // Line breaks only where the indented output has them.
+        assert_eq!(printed.lines().count(), 7, "{printed}");
+        assert_eq!(serde_json::from_str::<Json>(&printed).unwrap(), value);
+    }
+
+    #[test]
+    fn every_character_a_definitions_file_may_not_hold_in_free_text_is_escaped() {
+        // The characters `obdkit-defs` refuses in free text are all below U+10000.
+        let mut refused = 0;
+        for character in (0..=0xFFFF_u32).filter_map(char::from_u32) {
+            let file = json!({
+                "format": "obdkit-definitions",
+                "version": 1,
+                "title": format!("a{character}b"),
+                "sources": {},
+            });
+            match Definitions::from_json(&file.to_string()) {
+                Ok(_) => {}
+                Err(error) => {
+                    let code = format!("U+{:04X}", u32::from(character));
+                    assert!(error.to_string().contains(&code), "{code}: {error}");
+                    assert!(hidden(character), "{code} is refused in a file and printed");
+                    refused += 1;
+                }
+            }
+        }
+        // 65 control characters, 2 separators, 8 marks and overrides, 10 from U+2066.
+        assert_eq!(refused, 85);
+        // Ordinary text is printed as it is.
+        for character in ['a', 'Z', '0', '_', '-', 'é', '°', 'µ', '\u{a0}', '\u{ad}'] {
+            assert!(!hidden(character), "{character:?}");
+        }
     }
 
     #[test]
