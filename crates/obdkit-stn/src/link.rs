@@ -1,7 +1,7 @@
 //! Byte transport to the adapter.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A byte pipe to an adapter.
 pub(crate) trait Link {
@@ -11,6 +11,14 @@ pub(crate) trait Link {
     /// Reads what is available into `buf`, waiting at most `timeout` for the first byte.
     /// `Ok(0)` means nothing arrived in that time.
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
+
+    /// The time now, by the clock that this link's read timeouts run on. The driver
+    /// measures every wait with it. For a real port that is the system clock, which is
+    /// what this returns unless a link says otherwise. A link that stands in for hardware
+    /// in tests keeps a clock of its own, moved on by its reads.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 #[cfg(feature = "serial")]
@@ -109,5 +117,14 @@ mod tests {
         );
         assert!(waited < Duration::from_secs(2), "returned after {waited:?}");
         assert_eq!(link.read(&mut buf, Duration::ZERO).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_serial_link_tells_the_time_by_the_system_clock() {
+        let (link, _other) = pair();
+        let before = Instant::now();
+        let told = link.now();
+        let after = Instant::now();
+        assert!(before <= told && told <= after);
     }
 }

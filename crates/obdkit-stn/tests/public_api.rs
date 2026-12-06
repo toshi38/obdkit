@@ -1,0 +1,1198 @@
+//! What code outside the crate can do with it, using nothing but the public API.
+//!
+//! The rules are written out here from `docs/driver.md`, not taken from the crate, so a
+//! change to the read-only list, the identifier range or the public surface fails a test.
+
+use obdkit_stn::isotp::reassemble;
+use obdkit_stn::{
+    Adapter, CanFrame, CanId, CanTarget, Error, Fault, IdBits, Message, Protocol, ReadRequest,
+    Responders,
+};
+use std::collections::HashSet;
+
+const READ_ONLY: [u8; 17] = [
+    0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
+    0x3E,
+];
+
+/// A small fixed-seed generator, so a failure can be replayed.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+
+    fn bytes(&mut self, count: usize) -> Vec<u8> {
+        (0..count).map(|_| self.next() as u8).collect()
+    }
+}
+
+// ---- requests
+
+/// Whether a request of `length` bytes exists for `service`. Written out from
+/// `docs/driver.md`: one frame (1 to 7 bytes) for every read-only service, and beyond that
+/// only service 22 with 4 to 32 whole identifiers, which is 9, 11, 13 and so on to 65
+/// bytes.
+fn a_request_exists(service: u8, length: usize) -> bool {
+    let one_frame = (1..=7).contains(&length);
+    let several_identifiers = service == 0x22 && (9..=65).contains(&length) && length % 2 == 1;
+    READ_ONLY.contains(&service) && (one_frame || several_identifiers)
+}
+
+#[test]
+fn a_request_exists_only_for_a_read_only_service_in_one_frame_or_as_several_identifiers() {
+    let mut random = Random(0x0BD0_1001);
+    let mut long = 0;
+    for service in 0u8..=0xFF {
+        for length in 0usize..=70 {
+            for _ in 0..4 {
+                let mut bytes = vec![service];
+                bytes.extend(random.bytes(length.saturating_sub(1)));
+                bytes.truncate(length);
+                let allowed = a_request_exists(service, length);
+                match ReadRequest::new(&bytes) {
+                    Ok(request) => {
+                        assert!(allowed, "{bytes:02X?} was accepted");
+                        assert_eq!(request.bytes(), bytes);
+                        assert_eq!(request.service(), service);
+                        assert_eq!(request.clone(), request);
+                        long += usize::from(length > 7);
+                    }
+                    Err(Error::RequestRefused(_)) => {
+                        assert!(!allowed, "{bytes:02X?} was refused");
+                    }
+                    Err(other) => panic!("{bytes:02X?}: {other:?}"),
+                }
+            }
+        }
+    }
+    // 29 lengths from 9 to 65, four requests each, all of them service 22.
+    assert_eq!(long, 29 * 4);
+}
+
+#[test]
+fn the_lengths_of_a_request_are_these_and_no_others() {
+    // Every accepted length, written out for each kind of service.
+    let lengths = |service: u8| -> Vec<usize> {
+        (0..=4200usize)
+            .filter(|&length| ReadRequest::new(&vec![service; length]).is_ok())
+            .collect()
+    };
+    let one_frame: Vec<usize> = vec![1, 2, 3, 4, 5, 6, 7];
+    let with_identifiers: Vec<usize> = vec![
+        1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43,
+        45, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65,
+    ];
+    for service in 0u8..=0xFF {
+        let expected = match service {
+            0x22 => &with_identifiers,
+            _ if READ_ONLY.contains(&service) => &one_frame,
+            _ => &Vec::new(),
+        };
+        assert_eq!(&lengths(service), expected, "service 0x{service:02X}");
+    }
+}
+
+#[test]
+fn a_longer_request_gives_no_other_service_a_form_of_its_own() {
+    // What follows the service in a request above seven bytes is refused whatever it is:
+    // sub-functions with and without the bit that suppresses the positive response, the
+    // tester present variants, local identifiers with a transmission mode, lists of
+    // parameter identifiers.
+    let mut random = Random(0x0BD0_1003);
+    for service in READ_ONLY {
+        if service == 0x22 {
+            continue;
+        }
+        for length in 8usize..=70 {
+            for second in [0x00u8, 0x01, 0x02, 0x80, 0x81, 0x82, 0xFF] {
+                let mut bytes = vec![service, second];
+                bytes.extend(random.bytes(length - 2));
+                match ReadRequest::new(&bytes) {
+                    Err(Error::RequestRefused(why)) => {
+                        assert!(why.contains("has no request longer than 7 bytes"), "{why}")
+                    }
+                    other => panic!("{bytes:02X?}: {other:?}"),
+                }
+            }
+        }
+    }
+    // Service 22 with whole identifiers has an odd length and no other service goes beyond
+    // seven bytes: no request of eight bytes exists, for any service.
+    for service in 0u8..=0xFF {
+        let mut bytes = vec![service];
+        bytes.extend(random.bytes(7));
+        assert!(ReadRequest::new(&bytes).is_err(), "{bytes:02X?}");
+    }
+}
+
+#[test]
+fn services_that_change_a_vehicle_are_refused_whatever_follows_them() {
+    // OBD clear codes and control; UDS and KWP2000 sessions, reset, clear codes, security
+    // access, communication control, periodic and dynamic identifiers, writes, I/O control,
+    // routines, download, upload, transfer, write memory, DTC setting, link control; GMLAN
+    // device control and programming mode.
+    let writers = [
+        0x04u8, 0x08, 0x10, 0x11, 0x14, 0x20, 0x23, 0x24, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2E, 0x2F,
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x3B, 0x3D, 0x83, 0x84, 0x85, 0x86,
+        0x87, 0xA5, 0xAE,
+    ];
+    let mut random = Random(0x0BD0_1002);
+    for service in writers {
+        assert!(!READ_ONLY.contains(&service));
+        assert!(ReadRequest::service_name(service).is_none());
+        // One frame, and every length a request for several identifiers can have.
+        for length in 1usize..=70 {
+            for _ in 0..20 {
+                let mut bytes = vec![service];
+                bytes.extend(random.bytes(length - 1));
+                assert!(
+                    matches!(ReadRequest::new(&bytes), Err(Error::RequestRefused(_))),
+                    "{bytes:02X?}"
+                );
+                // Dressed as identifiers of service 22 after the first byte.
+                let mut dressed = vec![service];
+                dressed.resize(length, 0x22);
+                assert!(ReadRequest::new(&dressed).is_err(), "{dressed:02X?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_first_byte_decides_and_a_positive_response_code_is_not_a_service() {
+    // A read-only service somewhere later in the bytes does not make a request readable,
+    // and the answer to a read (service + 0x40) is not itself on the list.
+    assert!(ReadRequest::new(&[0x2E, 0x22, 0xF1, 0x90]).is_err());
+    assert!(ReadRequest::new(&[0x00, 0x01, 0x00]).is_err());
+    for service in READ_ONLY {
+        assert!(ReadRequest::new(&[service + 0x40, 0x00]).is_err());
+        assert!(ReadRequest::new(&[service | 0x80, 0x00]).is_err());
+        let name = ReadRequest::service_name(service).expect("a name");
+        assert!(!name.is_empty());
+    }
+}
+
+// ---- identifiers and targets
+
+fn upper_case_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
+}
+
+#[test]
+fn identifiers_are_range_checked_and_print_as_three_or_eight_upper_case_hex_digits() {
+    for raw in 0..=0x7FFu32 {
+        let id = CanId::new(raw).expect("11 bits");
+        assert_eq!((id.raw(), id.bits()), (raw, IdBits::Eleven));
+        let text = id.to_string();
+        assert!(text.len() == 3 && upper_case_hex(&text), "{text}");
+        assert_eq!(u32::from_str_radix(&text, 16).unwrap(), raw);
+    }
+    let too_long_for_11 = [
+        0x800u32,
+        0x801,
+        0xFFF,
+        0x1000,
+        0x7FF + 0x800,
+        0x18DA_F110,
+        0x1FFF_FFFF,
+        0x8000_07E0,
+        u32::MAX,
+    ];
+    for raw in too_long_for_11 {
+        assert!(CanId::new(raw).is_none(), "{raw:X}");
+    }
+
+    let mut random = Random(0x0BD0_1003);
+    let edges = [
+        0u32,
+        0x7E0,
+        0x7FF,
+        0x800,
+        0x18DA_10F1,
+        0x1FFF_FFFE,
+        0x1FFF_FFFF,
+    ];
+    for index in 0..20_000 {
+        let raw = match edges.get(index) {
+            Some(edge) => *edge,
+            None => random.next() as u32 & 0x1FFF_FFFF,
+        };
+        let id = CanId::extended(raw).expect("29 bits");
+        assert_eq!((id.raw(), id.bits()), (raw, IdBits::TwentyNine));
+        let text = id.to_string();
+        assert!(text.len() == 8 && upper_case_hex(&text), "{text}");
+        assert_eq!(u32::from_str_radix(&text, 16).unwrap(), raw);
+        // The same value 11 bits long is another identifier.
+        assert!(CanId::new(raw) != Some(id));
+    }
+    for raw in [
+        0x2000_0000u32,
+        0x2000_07E0,
+        0x8000_0000,
+        0x98DA_10F1,
+        u32::MAX,
+    ] {
+        assert!(CanId::extended(raw).is_none(), "{raw:X}");
+    }
+}
+
+#[test]
+fn an_11_bit_physical_target_is_never_built_outside_the_documented_rules() {
+    let id = |raw| CanId::new(raw).unwrap();
+    // The rules as `docs/driver.md` puts them, written out. The OBD control units: each of
+    // 7E0 to 7E7 is a request identifier answered on the identifier 8 above it.
+    let obd_pairs = [
+        (0x7E0u32, 0x7E8u32),
+        (0x7E1, 0x7E9),
+        (0x7E2, 0x7EA),
+        (0x7E3, 0x7EB),
+        (0x7E4, 0x7EC),
+        (0x7E5, 0x7ED),
+        (0x7E6, 0x7EE),
+        (0x7E7, 0x7EF),
+    ];
+    // The manufacturer specific identifiers: 700 to 7FF without the functional address 7DF
+    // and without the OBD identifiers 7E0 to 7EF.
+    let manufacturer = |raw: u32| (0x700..=0x7DE).contains(&raw) || (0x7F0..=0x7FF).contains(&raw);
+    let mut accepted = 0u32;
+    for request in 0..=0x7FFu32 {
+        for response in 0..=0x7FFu32 {
+            let within = obd_pairs.contains(&(request, response))
+                || (manufacturer(request) && manufacturer(response) && request != response);
+            match CanTarget::physical(id(request), id(response)) {
+                Ok(target) => {
+                    assert!(within, "{request:03X} -> {response:03X} was accepted");
+                    assert_eq!(target.request_id().raw(), request);
+                    assert_eq!(target.responders(), Responders::One(id(response)));
+                    assert_eq!(target.id_bits(), IdBits::Eleven);
+                    accepted += 1;
+                }
+                Err(Error::RequestRefused(_)) => {
+                    assert!(!within, "{request:03X} -> {response:03X} was refused")
+                }
+                Err(other) => panic!("{request:03X} -> {response:03X}: {other:?}"),
+            }
+        }
+    }
+    // 239 manufacturer specific identifiers, each with the 238 others, and the 8 OBD pairs.
+    assert_eq!(accepted, 239 * 238 + 8);
+    for (request, response) in [(0x7E0, 0x7E8), (0x7E1, 0x7E9), (0x744, 0x7AE)] {
+        assert!(CanTarget::physical(id(request), id(response)).is_ok());
+    }
+}
+
+#[test]
+fn the_adapter_is_never_pointed_at_an_obd_response_identifier_to_transmit_on() {
+    let id = |raw| CanId::new(raw).unwrap();
+    // No physical target transmits on 7E8 to 7EF, whatever it is paired with, 11-bit or
+    // 29-bit, and no functional target does.
+    for request in 0x7E8..=0x7EFu32 {
+        for response in 0..=0x7FFu32 {
+            assert!(
+                matches!(
+                    CanTarget::physical(id(request), id(response)),
+                    Err(Error::RequestRefused(_))
+                ),
+                "{request:03X} -> {response:03X}"
+            );
+        }
+        let long = CanId::extended(request).unwrap();
+        assert!(CanTarget::physical(long, CanId::extended(request - 8).unwrap()).is_err());
+        assert!(CanTarget::physical(id(request), long).is_err());
+        assert_ne!(CanTarget::obd_functional().request_id(), id(request));
+    }
+    // The engine pair with the two arguments the wrong way round.
+    match CanTarget::physical(id(0x7E8), id(0x7E0)) {
+        Err(Error::RequestRefused(why)) => assert!(why.contains("7E8"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // Nor is anything expected to answer on a request identifier of the OBD block.
+    for response in 0x7E0..=0x7E7u32 {
+        for request in 0..=0x7FFu32 {
+            assert!(
+                CanTarget::physical(id(request), id(response)).is_err(),
+                "{request:03X} -> {response:03X}"
+            );
+        }
+    }
+}
+
+/// Whether a pair of 29-bit identifiers is one control unit under ISO 15765-4 normal fixed
+/// addressing with the tester at F1, as `docs/driver.md` puts it.
+fn one_control_unit_29bit(request: u32, response: u32) -> bool {
+    let address = (request >> 8) & 0xFF;
+    request == 0x18DA_00F1 | address << 8
+        && response == 0x18DA_F100 | address
+        && ![0xF1, 0x33, 0xFF, 0xFE].contains(&address)
+}
+
+#[test]
+fn a_29_bit_physical_target_is_never_built_outside_the_documented_rules() {
+    let id = |raw| CanId::extended(raw).unwrap();
+    let mut random = Random(0x0BD0_1004);
+    let mut accepted = HashSet::new();
+    let mut check =
+        |request: u32, response: u32| match CanTarget::physical(id(request), id(response)) {
+            Ok(target) => {
+                assert!(
+                    one_control_unit_29bit(request, response),
+                    "{request:08X} -> {response:08X} was accepted"
+                );
+                assert_eq!(target.request_id(), id(request));
+                assert_eq!(target.responders(), Responders::One(id(response)));
+                assert_eq!(target.id_bits(), IdBits::TwentyNine);
+                accepted.insert((request, response));
+            }
+            Err(Error::RequestRefused(_)) => {}
+            Err(other) => panic!("{request:08X} -> {response:08X}: {other:?}"),
+        };
+    for address in 0..=0xFFu32 {
+        let (request, response) = (0x18DA_00F1 | address << 8, 0x18DA_F100 | address);
+        check(request, response);
+        // The pair the other way round, and each identifier with one bit changed.
+        check(response, request);
+        for bit in 0..29 {
+            check(request ^ 1 << bit, response);
+            check(request, response ^ 1 << bit);
+            check(request ^ 1 << bit, response ^ 1 << bit);
+        }
+        // Another unit's answer does not go with this unit's request.
+        check(request, 0x18DA_F100 | random.below(0x100) as u32);
+    }
+    for _ in 0..200_000 {
+        check(
+            random.next() as u32 & 0x1FFF_FFFF,
+            random.next() as u32 & 0x1FFF_FFFF,
+        );
+    }
+    // The functional address, J1939 traffic and 11-bit values written 29 bits long.
+    for (request, response) in [
+        (0x18DB_33F1, 0x18DA_F110),
+        (0x18DA_33F1, 0x18DA_F133),
+        (0x0CF0_0400, 0x0CF0_0401),
+        (0x18EA_FFF9, 0x18EC_FF00),
+        (0x0000_07E0, 0x0000_07E8),
+        (0x18DA_10F0, 0x18DA_F010),
+        (0x1CDA_10F1, 0x1CDA_F110),
+        (0x19DA_10F1, 0x19DA_F110),
+    ] {
+        check(request, response);
+        assert!(!one_control_unit_29bit(request, response));
+    }
+    assert_eq!(
+        accepted.len(),
+        252,
+        "one target for each address that is one control unit"
+    );
+}
+
+#[test]
+fn identifiers_of_different_lengths_never_make_a_target() {
+    let mut random = Random(0x0BD0_1005);
+    let mixed = [
+        (0x7E0u32, 0x18DA_F110u32),
+        (0x7E0, 0x7E8),
+        (0x0F1, 0x18DA_F110),
+        (0x7DF, 0x18DA_F100),
+    ];
+    for (short, long) in mixed {
+        let (short, long) = (CanId::new(short).unwrap(), CanId::extended(long).unwrap());
+        assert!(matches!(
+            CanTarget::physical(short, long),
+            Err(Error::RequestRefused(_))
+        ));
+        assert!(matches!(
+            CanTarget::physical(long, short),
+            Err(Error::RequestRefused(_))
+        ));
+    }
+    for _ in 0..20_000 {
+        let short = CanId::new(random.below(0x800) as u32).unwrap();
+        let address = random.below(0x100) as u32;
+        let request = CanId::extended(0x18DA_00F1 | address << 8).unwrap();
+        let response = CanId::extended(0x18DA_F100 | address).unwrap();
+        assert!(CanTarget::physical(short, response).is_err());
+        assert!(CanTarget::physical(request, short).is_err());
+    }
+}
+
+#[test]
+fn a_target_accepts_answers_from_its_own_responders_only() {
+    let short = |raw| CanId::new(raw).unwrap();
+    let long = |raw| CanId::extended(raw).unwrap();
+    let functional = CanTarget::obd_functional();
+    assert_eq!(functional.request_id(), short(0x7DF));
+    assert_eq!(functional.responders(), Responders::ObdFunctional);
+    let functional_29bit = CanTarget::obd_functional_29bit();
+    assert_eq!(functional_29bit.request_id(), long(0x18DB_33F1));
+    assert_eq!(
+        functional_29bit.responders(),
+        Responders::ObdFunctional29Bit
+    );
+    let engine = CanTarget::physical(short(0x7E0), short(0x7E8)).unwrap();
+    let engine_29bit = CanTarget::physical(long(0x18DA_10F1), long(0x18DA_F110)).unwrap();
+
+    for raw in 0..=0x7FFu32 {
+        let from = short(raw);
+        assert_eq!(
+            functional.responders().accepts(from),
+            (0x7E8..=0x7EF).contains(&raw),
+            "{raw:03X}"
+        );
+        assert_eq!(engine.responders().accepts(from), raw == 0x7E8, "{raw:03X}");
+        assert!(!functional_29bit.responders().accepts(from), "{raw:03X}");
+        assert!(!engine_29bit.responders().accepts(from), "{raw:03X}");
+        // The same value 29 bits long is another identifier.
+        assert!(!functional.responders().accepts(long(raw)), "{raw:08X}");
+        assert!(!engine.responders().accepts(long(raw)), "{raw:08X}");
+    }
+    let mut random = Random(0x0BD0_1006);
+    for index in 0..200_000u32 {
+        let raw = if index < 0x200 {
+            0x18DA_F080 + index
+        } else {
+            random.next() as u32 & 0x1FFF_FFFF
+        };
+        let from = long(raw);
+        assert_eq!(
+            functional_29bit.responders().accepts(from),
+            (0x18DA_F100..=0x18DA_F1FF).contains(&raw),
+            "{raw:08X}"
+        );
+        assert_eq!(
+            engine_29bit.responders().accepts(from),
+            raw == 0x18DA_F110,
+            "{raw:08X}"
+        );
+        assert!(!functional.responders().accepts(from), "{raw:08X}");
+        assert!(!engine.responders().accepts(from), "{raw:08X}");
+    }
+}
+
+#[test]
+fn the_protocol_presets_are_the_five_iso_15765_ones() {
+    let presets: Vec<(u8, IdBits)> = [
+        Protocol::HsCan500Kbps,
+        Protocol::HsCan250Kbps,
+        Protocol::MsCan125Kbps,
+        Protocol::HsCan500Kbps29Bit,
+        Protocol::HsCan250Kbps29Bit,
+    ]
+    .iter()
+    .map(|protocol| (protocol.preset(), protocol.id_bits()))
+    .collect();
+    assert_eq!(
+        presets,
+        [
+            (33, IdBits::Eleven),
+            (35, IdBits::Eleven),
+            (53, IdBits::Eleven),
+            (34, IdBits::TwentyNine),
+            (36, IdBits::TwentyNine),
+        ]
+    );
+}
+
+// ---- the public surface
+
+/// The names of the `pub fn` items in a source file, in order.
+fn public_functions(source: &str) -> Vec<&str> {
+    source
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("pub fn "))
+        .map(|rest| rest.split(['(', '<']).next().unwrap())
+        .collect()
+}
+
+#[test]
+fn the_adapter_module_exposes_exactly_these_functions() {
+    // A new public function here is a new way to reach the adapter. Add it to this list
+    // only after checking that it cannot send anything but a read-only request.
+    assert_eq!(
+        public_functions(include_str!("../src/adapter.rs")),
+        [
+            "new",
+            "extended",
+            "raw",
+            "bits",
+            "accepts",
+            "physical",
+            "obd_functional",
+            "obd_functional_29bit",
+            "id_bits",
+            "request_id",
+            "responders",
+            "preset",
+            "id_bits",
+            "open",
+            "open_recording",
+            "reinitialise",
+            "identity",
+            "voltage",
+            "set_protocol",
+            "protocol_description",
+            "set_response_timeout",
+            "set_adaptive_timing",
+            "close_protocol",
+            "can_request",
+        ]
+    );
+    assert_eq!(
+        public_functions(include_str!("../src/request.rs")),
+        ["new", "bytes", "service", "service_name"]
+    );
+    // These only read what the adapter printed.
+    assert_eq!(
+        public_functions(include_str!("../src/isotp.rs")),
+        ["format_id", "parse_line", "reassemble"]
+    );
+}
+
+#[test]
+fn the_link_and_the_channel_stay_private() {
+    let library = include_str!("../src/lib.rs");
+    let declarations: Vec<&str> = library
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("pub ") || line.starts_with("mod "))
+        .collect();
+    assert!(declarations.contains(&"mod channel;"), "{declarations:?}");
+    assert!(declarations.contains(&"mod link;"), "{declarations:?}");
+    for line in &declarations {
+        if line.starts_with("pub ") {
+            assert!(
+                !line.contains("channel") && !line.contains("link") && !line.contains("sim"),
+                "`{line}` makes a private module reachable"
+            );
+        }
+    }
+    for (name, source) in [
+        ("channel.rs", include_str!("../src/channel.rs")),
+        ("link.rs", include_str!("../src/link.rs")),
+    ] {
+        for line in source.lines().map(str::trim_start) {
+            assert!(
+                !line.starts_with("pub ") && !line.starts_with("pub(super)"),
+                "{name}: `{line}` is visible outside the crate's own modules"
+            );
+        }
+    }
+    let adapter = include_str!("../src/adapter.rs");
+    assert!(adapter.contains("pub(crate) fn with_link("));
+    assert!(!adapter.contains("pub channel") && !adapter.contains("pub fn channel"));
+}
+
+#[test]
+fn recording_adds_nothing_that_writes_to_an_adapter() {
+    // Outside the crate a recording can be made, by opening the adapter with one, and
+    // scrubbed, which is text in and text out. The link that records, the link that
+    // replays and the file format are for the crate alone.
+    let _: fn(&str, u32, &std::path::Path) -> Result<Adapter, Error> = Adapter::open_recording;
+    let _: fn(&str) -> Result<obdkit_stn::recording::Scrubbed, obdkit_stn::recording::Refused> =
+        obdkit_stn::recording::scrub;
+    assert_eq!(
+        public_functions(include_str!("../src/recording/scrub.rs")),
+        ["scrub"]
+    );
+    let module = include_str!("../src/recording/mod.rs");
+    let public: Vec<&str> = module
+        .lines()
+        .filter(|line| line.starts_with("pub ") || line.starts_with("pub("))
+        .collect();
+    assert_eq!(
+        public,
+        [
+            "pub(crate) mod replay;",
+            "pub(crate) use record::RecordingLink;",
+            "pub use scrub::{scrub, Refused, Scrubbed};",
+        ]
+    );
+    assert!(module.contains("#[cfg(test)]\npub(crate) mod replay;"));
+    for (name, source) in [
+        ("format.rs", include_str!("../src/recording/format.rs")),
+        ("record.rs", include_str!("../src/recording/record.rs")),
+        ("replay.rs", include_str!("../src/recording/replay.rs")),
+    ] {
+        for line in source.lines().map(str::trim_start) {
+            assert!(
+                !line.starts_with("pub ") && !line.starts_with("pub(super)"),
+                "{name}: `{line}` is visible outside the crate's own modules"
+            );
+        }
+    }
+    // The replay shares nothing with the simulated adapter, and the scrubber touches no
+    // link at all.
+    let replay = include_str!("../src/recording/replay.rs");
+    assert!(!replay.contains("sim::") && !replay.contains("channel::"));
+    let scrubber = include_str!("../src/recording/scrub.rs");
+    assert!(!scrubber.contains("link::") && !scrubber.contains("dyn Link"));
+}
+
+#[test]
+fn opening_with_a_recording_sends_nothing_when_the_port_cannot_be_opened() {
+    let missing = std::env::temp_dir().join("obdkit-no-such-port");
+    let recording =
+        std::env::temp_dir().join(format!("obdkit-recording-{}.rec", std::process::id()));
+    let _ = std::fs::remove_file(&recording);
+    match Adapter::open_recording(missing.to_str().unwrap(), 115_200, &recording) {
+        Err(Error::Io(_)) => {}
+        Err(other) => panic!("expected an I/O error, got {other:?}"),
+        Ok(_) => panic!("opened a port that does not exist"),
+    }
+    assert!(
+        !recording.exists(),
+        "no recording is started without a port"
+    );
+}
+
+#[test]
+fn the_driver_and_its_simulator_tests_do_not_use_the_system_clock() {
+    // The driver measures every wait on the clock of its link, so that the simulated
+    // adapter can supply one that does not depend on how fast a test runs.
+    for (name, text) in [
+        ("channel.rs", include_str!("../src/channel.rs")),
+        ("adapter.rs", include_str!("../src/adapter.rs")),
+    ] {
+        for clock in ["Instant::now", "SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+    // The stand-ins for hardware read the system clock once, to start a clock of their
+    // own, and never sleep.
+    for (name, text) in [
+        ("sim.rs", include_str!("../src/sim.rs")),
+        ("driver_tests.rs", include_str!("../src/driver_tests.rs")),
+        (
+            "api_guarantees.rs",
+            include_str!("../src/api_guarantees.rs"),
+        ),
+    ] {
+        assert_eq!(text.matches("Instant::now").count(), 1, "{name}");
+        for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+    // A recording is stamped by the clock of the link it records, and a replay keeps a
+    // clock of its own.
+    for (name, text, system_clock_reads) in [
+        ("record.rs", include_str!("../src/recording/record.rs"), 0),
+        ("format.rs", include_str!("../src/recording/format.rs"), 0),
+        ("scrub.rs", include_str!("../src/recording/scrub.rs"), 0),
+        ("replay.rs", include_str!("../src/recording/replay.rs"), 1),
+        (
+            "replay_tests.rs",
+            include_str!("../src/recording/replay_tests.rs"),
+            0,
+        ),
+        (
+            "scrub_tests.rs",
+            include_str!("../src/recording/scrub_tests.rs"),
+            0,
+        ),
+    ] {
+        assert_eq!(
+            text.matches("Instant::now").count(),
+            system_clock_reads,
+            "{name}"
+        );
+        for clock in ["SystemTime", "thread::sleep", ".elapsed()"] {
+            assert!(!text.contains(clock), "{name} uses {clock}");
+        }
+    }
+}
+
+#[test]
+fn the_signatures_that_carry_requests_take_the_checked_types() {
+    let _: fn(&[u8]) -> Result<ReadRequest, Error> = ReadRequest::new;
+    let _: fn(&mut Adapter, &CanTarget, &ReadRequest) -> Result<Vec<Message>, Error> =
+        Adapter::can_request;
+    let _: fn(CanId, CanId) -> Result<CanTarget, Error> = CanTarget::physical;
+    let _: fn(u32) -> Option<CanId> = CanId::new;
+    let _: fn(u32) -> Option<CanId> = CanId::extended;
+    let _: fn(&mut Adapter, Protocol) -> Result<(), Error> = Adapter::set_protocol;
+    let _: fn(&mut Adapter, u16) -> Result<(), Error> = Adapter::set_response_timeout;
+    let _: fn(&mut Adapter, bool) -> Result<(), Error> = Adapter::set_adaptive_timing;
+    let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::close_protocol;
+    let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::reinitialise;
+}
+
+#[test]
+fn opening_a_port_that_does_not_exist_is_an_io_error() {
+    let missing = std::env::temp_dir().join("obdkit-no-such-port");
+    match Adapter::open(missing.to_str().unwrap(), 115_200) {
+        Err(Error::Io(_)) => {}
+        Err(other) => panic!("expected an I/O error, got {other:?}"),
+        Ok(_) => panic!("opened a port that does not exist"),
+    }
+}
+
+// ---- errors
+
+#[test]
+fn every_fault_and_error_describes_itself() {
+    let faults = [
+        Fault::UnknownCommand,
+        Fault::NoData,
+        Fault::CanError,
+        Fault::BusBusy,
+        Fault::BusError,
+        Fault::BufferFull,
+        Fault::DataError,
+        Fault::ResponseChecksum,
+        Fault::RxError,
+        Fault::FeedbackError,
+        Fault::FlowControlTimeout,
+        Fault::OutOfMemory,
+        Fault::Stopped,
+        Fault::UnableToConnect,
+        Fault::UartOverflow,
+        Fault::LowVoltageReset,
+        Fault::PowerAlert,
+    ];
+    let texts: HashSet<String> = faults.iter().map(|fault| fault.to_string()).collect();
+    assert_eq!(texts.len(), faults.len(), "two faults read the same");
+    assert!(texts.iter().all(|text| !text.is_empty()));
+
+    let errors = [
+        Error::InvalidCommand("why".into()),
+        Error::Timeout {
+            command: "0100".into(),
+        },
+        Error::Fault {
+            command: "0100".into(),
+            fault: Fault::NoData,
+        },
+        Error::UnexpectedReply {
+            command: "ATRV".into(),
+            reply: "garbage".into(),
+        },
+        Error::RequestRefused("why".into()),
+        Error::Reassembly("why".into()),
+        Error::FlowControlOverflow("which".into()),
+        Error::LongRequestUnanswered("why".into()),
+        Error::AdapterReset,
+    ];
+    let texts: HashSet<String> = errors.iter().map(|error| error.to_string()).collect();
+    assert_eq!(texts.len(), errors.len(), "two errors read the same");
+    assert!(Error::Timeout {
+        command: "0100".into()
+    }
+    .to_string()
+    .contains("0100"));
+    assert!(Error::UnexpectedReply {
+        command: "ATRV".into(),
+        reply: "garbage".into()
+    }
+    .to_string()
+    .contains("garbage"));
+}
+
+#[test]
+fn fault_messages_are_matched_whole_and_in_upper_case_only() {
+    let messages = [
+        "?",
+        "NO DATA",
+        "CAN ERROR",
+        "BUS BUSY",
+        "BUS ERROR",
+        "BUFFER FULL",
+        "DATA ERROR",
+        "<DATA ERROR",
+        "<RX ERROR",
+        "FB ERROR",
+        "FC RX TIMEOUT",
+        "OUT OF MEMORY",
+        "STOPPED",
+        "UNABLE TO CONNECT",
+        "UART RX OVERFLOW",
+        "LV RESET",
+        "ACT ALERT",
+        "LP ALERT",
+    ];
+    for message in messages {
+        assert!(Fault::from_line(message).is_some(), "{message}");
+        assert!(
+            Fault::from_line(&format!("!{message}")).is_some(),
+            "{message}"
+        );
+        assert!(
+            Fault::from_line(&format!("{message} 7E8")).is_none(),
+            "{message}"
+        );
+        assert!(
+            Fault::from_line(&format!("7E8 {message}")).is_none(),
+            "{message}"
+        );
+        if message != "?" {
+            assert!(
+                Fault::from_line(&message.to_lowercase()).is_none(),
+                "{message}"
+            );
+        }
+    }
+    // Only the three messages that can follow data are recognised at the end of a line.
+    for message in messages {
+        let appended = Fault::from_line_suffix(&format!("7E8064100 {message}"));
+        let follows_data = ["<DATA ERROR", "<RX ERROR", "BUFFER FULL"].contains(&message);
+        assert_eq!(appended.is_some(), follows_data, "{message}");
+    }
+    assert_eq!(
+        Fault::from_line_suffix("7E8064100 DATA ERROR"),
+        None,
+        "without the angle bracket it is not the appended form"
+    );
+}
+
+// ---- frame lines
+
+#[test]
+fn frame_lines_of_any_content_parse_to_a_valid_frame_or_an_error() {
+    let alphabet: &[u8] = b"0123456789ABCDEFabcdef  \t<>?GZ:.\r\n";
+    let mut random = Random(0x0BD0_2001);
+    let mut parsed = [0, 0];
+    for round in 0..400_000 {
+        let bits = [IdBits::Eleven, IdBits::TwentyNine][round % 2];
+        let length = random.below(30);
+        // Every other line is hex digits and spaces only, so that many of them parse.
+        let letters = if round % 4 < 2 {
+            alphabet
+        } else {
+            &alphabet[..24]
+        };
+        let line: String = (0..length)
+            .map(|_| letters[random.below(letters.len())] as char)
+            .collect();
+        match CanFrame::parse_line(&line, bits) {
+            Ok(frame) => {
+                parsed[round % 2] += 1;
+                assert_eq!(frame.bits, bits, "{line:?}");
+                let highest = match bits {
+                    IdBits::Eleven => 0x7FF,
+                    IdBits::TwentyNine => 0x1FFF_FFFF,
+                };
+                assert!(frame.id <= highest, "{line:?}");
+                assert!((1..=8).contains(&frame.data.len()), "{line:?}");
+                let compact: String = line
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect::<String>()
+                    .to_uppercase();
+                // The identifier, the length digit, then exactly that many data bytes.
+                let printed: String = [bits.format_id(frame.id), frame.data.len().to_string()]
+                    .into_iter()
+                    .chain(frame.data.iter().map(|byte| format!("{byte:02X}")))
+                    .collect();
+                assert_eq!(printed, compact, "{line:?}");
+            }
+            Err(Error::Reassembly(_)) => {}
+            Err(other) => panic!("{line:?}: {other:?}"),
+        }
+    }
+    assert!(
+        parsed[0] > 100 && parsed[1] > 100,
+        "{parsed:?} lines parsed"
+    );
+    for line in ["7E8\u{e9}06", "７E806", "7E8 06 \u{0}", "\u{7ff}"] {
+        assert!(
+            CanFrame::parse_line(line, IdBits::Eleven).is_err(),
+            "{line:?}"
+        );
+        assert!(
+            CanFrame::parse_line(line, IdBits::TwentyNine).is_err(),
+            "{line:?}"
+        );
+    }
+    // A line of one identifier length is never read as the other.
+    assert!(CanFrame::parse_line("18DAF1107064100BE3FA813", IdBits::TwentyNine).is_ok());
+    assert!(CanFrame::parse_line("18DAF1107064100BE3FA813", IdBits::Eleven).is_err());
+    assert!(CanFrame::parse_line("7E87064100BE3FA813", IdBits::Eleven).is_ok());
+    assert!(CanFrame::parse_line("7E87064100BE3FA813", IdBits::TwentyNine).is_err());
+    assert!(CanFrame::parse_line("98DAF11020641", IdBits::TwentyNine).is_err());
+}
+
+#[test]
+fn a_frame_line_is_read_only_when_its_length_digit_matches_its_data_bytes() {
+    for (id, bits) in [("7E8", IdBits::Eleven), ("18DAF110", IdBits::TwentyNine)] {
+        for count in 0..=9usize {
+            let data = "5A".repeat(count);
+            // Without the digit, as the adapter prints the line with the digit off.
+            assert!(
+                CanFrame::parse_line(&format!("{id}{data}"), bits).is_err(),
+                "{id} {data}"
+            );
+            for digit in 0..=15usize {
+                let line = format!("{id}{digit:X}{data}");
+                let read = CanFrame::parse_line(&line, bits);
+                if digit == count && (1..=8).contains(&count) {
+                    assert_eq!(read.unwrap().data, vec![0x5A; count], "{line}");
+                } else {
+                    assert!(matches!(read, Err(Error::Reassembly(_))), "{line}");
+                }
+            }
+        }
+    }
+    // The line of a three byte answer that lost two characters is not a two byte answer.
+    assert!(CanFrame::parse_line("7E8803410C1A55555555", IdBits::Eleven).is_ok());
+    assert!(CanFrame::parse_line("7E8803411A55555555", IdBits::Eleven).is_err());
+}
+
+// ---- reassembly
+
+/// A frame from `id`: 29 bits long if the value does not fit 11 bits.
+fn frame_from(id: u32, data: Vec<u8>) -> CanFrame {
+    let bits = if id > 0x7FF {
+        IdBits::TwentyNine
+    } else {
+        IdBits::Eleven
+    };
+    CanFrame { bits, id, data }
+}
+
+/// The frames that carry `payload` from `id`, cut up as ISO 15765-2 describes.
+fn segment(id: u32, payload: &[u8], padding: Option<u8>) -> Vec<CanFrame> {
+    let pad = |mut data: Vec<u8>| {
+        if let Some(filler) = padding {
+            data.resize(8, filler);
+        }
+        frame_from(id, data)
+    };
+    if payload.len() <= 7 {
+        let mut data = vec![payload.len() as u8];
+        data.extend_from_slice(payload);
+        return vec![pad(data)];
+    }
+    let mut data = vec![0x10 | (payload.len() >> 8) as u8, payload.len() as u8];
+    data.extend_from_slice(&payload[..6]);
+    let mut frames = vec![frame_from(id, data)];
+    for (index, chunk) in payload[6..].chunks(7).enumerate() {
+        let mut data = vec![0x20 | ((index + 1) % 16) as u8];
+        data.extend_from_slice(chunk);
+        frames.push(pad(data));
+    }
+    frames
+}
+
+/// Several senders' frames in one stream, each sender's own frames kept in order.
+fn interleave(random: &mut Random, mut senders: Vec<Vec<CanFrame>>) -> Vec<CanFrame> {
+    let mut stream = Vec::new();
+    senders.retain(|frames| !frames.is_empty());
+    while !senders.is_empty() {
+        let pick = random.below(senders.len());
+        stream.push(senders[pick].remove(0));
+        if senders[pick].is_empty() {
+            senders.remove(pick);
+        }
+    }
+    stream
+}
+
+fn random_payload(random: &mut Random) -> Vec<u8> {
+    let length = match random.below(6) {
+        0 => 1 + random.below(7),
+        1 => 8 + random.below(8),
+        2 => 4000 + random.below(96),
+        _ => 1 + random.below(400),
+    };
+    random.bytes(length)
+}
+
+#[test]
+fn interleaved_answers_from_several_control_units_come_back_whole() {
+    let mut random = Random(0x0BD0_3001);
+    for round in 0..300 {
+        let padding = [None, Some(0x00), Some(0x55), Some(0xAA)][random.below(4)];
+        let mut expected: Vec<(u32, Vec<Vec<u8>>)> = Vec::new();
+        let mut senders = Vec::new();
+        for sender in 0..1 + random.below(4) {
+            let id = [0x7E8, 0x18DA_F110][round % 2] + sender as u32;
+            let payloads: Vec<Vec<u8>> = (0..1 + random.below(3))
+                .map(|_| random_payload(&mut random))
+                .collect();
+            senders.push(
+                payloads
+                    .iter()
+                    .flat_map(|payload| segment(id, payload, padding))
+                    .collect(),
+            );
+            expected.push((id, payloads));
+        }
+        let stream = interleave(&mut random, senders);
+        let messages = reassemble(&stream).unwrap_or_else(|error| panic!("round {round}: {error}"));
+        for (id, payloads) in &expected {
+            let got: Vec<&Vec<u8>> = messages
+                .iter()
+                .filter(|message| message.id == *id)
+                .map(|message| &message.data)
+                .collect();
+            assert_eq!(got, payloads.iter().collect::<Vec<_>>(), "round {round}");
+        }
+        let total: usize = expected.iter().map(|(_, payloads)| payloads.len()).sum();
+        assert_eq!(messages.len(), total, "round {round}");
+    }
+}
+
+#[test]
+fn a_damaged_multi_frame_answer_is_an_error_never_a_shorter_message() {
+    let mut random = Random(0x0BD0_3002);
+    for round in 0..2_000 {
+        let length = 8 + random.below(300);
+        let payload = random.bytes(length);
+        let padding = [None, Some(0x55)][random.below(2)];
+        let mut frames = segment(0x7E8, &payload, padding);
+        let other = segment(0x7E9, &[0x41, 0x00], padding);
+        let at = random.below(frames.len());
+        let damage = random.below(5);
+        match damage {
+            0 => {
+                frames.remove(at);
+            }
+            1 => {
+                let copy = frames[at].clone();
+                frames.insert(at, copy);
+            }
+            2 if frames.len() > 2 && at + 1 < frames.len() && at > 0 => frames.swap(at, at + 1),
+            3 => frames.truncate(at.max(1)),
+            4 => {
+                // A consecutive frame cut short, as a line that lost its end would be.
+                let last = frames.len() - 1;
+                let needed = (payload.len() - 6 - 7 * (last - 1)).min(7);
+                frames[last].data.truncate(needed);
+            }
+            _ => continue,
+        }
+        let stream = interleave(&mut random, vec![frames, other]);
+        match reassemble(&stream) {
+            Err(Error::Reassembly(_)) => {}
+            other => panic!("round {round}, damage {damage} at {at}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn reassembly_of_arbitrary_frames_never_panics_and_never_invents_data() {
+    let mut random = Random(0x0BD0_3003);
+    let mut complete = 0;
+    let mut long_complete = 0;
+    for round in 0..100_000 {
+        let frames: Vec<CanFrame> = (0..random.below(12))
+            .map(|_| {
+                let length = random.below(11);
+                let mut data = random.bytes(length);
+                if let (Some(first), true) = (data.first_mut(), random.below(4) != 0) {
+                    // Mostly plausible frame types and short lengths.
+                    *first = [0x00, 0x10, 0x20, 0x30][random.below(4)] | (*first & 0x0F);
+                }
+                if data.len() > 1 && data[0] >> 4 == 1 && random.below(2) == 0 {
+                    data[1] = random.below(24) as u8;
+                    data[0] = 0x10;
+                }
+                CanFrame {
+                    bits: [IdBits::Eleven, IdBits::TwentyNine][random.below(2)],
+                    id: [0x7E8, 0x7E9, 0x7EA, 0x000, 0x7FF, 0x800, u32::MAX][random.below(7)],
+                    data,
+                }
+            })
+            .collect();
+        // In every fourth round a whole long answer from a sender of its own runs through
+        // the arbitrary frames, so that long messages complete among them.
+        let long = (round % 4 == 0).then(|| {
+            let length = 8 + random.below(120);
+            random.bytes(length)
+        });
+        let frames = match &long {
+            Some(payload) => {
+                let padding = [None, Some(0x55)][random.below(2)];
+                let whole = segment(0x7EB, payload, padding);
+                interleave(&mut random, vec![whole, frames])
+            }
+            None => frames,
+        };
+        let carried: usize = frames.iter().map(|frame| frame.data.len()).sum();
+        if let Ok(messages) = reassemble(&frames) {
+            // The long answer comes back once, whole and unchanged, and nothing else is
+            // attributed to its sender.
+            let from_long: Vec<&Vec<u8>> = messages
+                .iter()
+                .filter(|message| message.id == 0x7EB)
+                .map(|message| &message.data)
+                .collect();
+            assert_eq!(from_long, long.iter().collect::<Vec<_>>(), "{frames:02X?}");
+            long_complete += from_long.len();
+            // Frames are never passed over: only no frames at all make no messages, and
+            // no flow control frame is among frames that were accepted.
+            assert_eq!(messages.is_empty(), frames.is_empty(), "{frames:02X?}");
+            assert!(
+                frames.iter().all(|frame| frame.data[0] >> 4 != 3),
+                "{frames:02X?}"
+            );
+            complete += messages.len();
+            let returned: usize = messages.iter().map(|message| message.data.len()).sum();
+            assert!(returned < carried || messages.is_empty(), "{frames:02X?}");
+            for message in &messages {
+                assert!((1..=4095).contains(&message.data.len()), "{frames:02X?}");
+                assert!(frames.iter().any(|frame| frame.id == message.id));
+            }
+        }
+    }
+    assert!(complete > 400, "only {complete} messages completed");
+    assert!(
+        long_complete > 1000,
+        "only {long_complete} long messages completed"
+    );
+}
+
+#[test]
+fn the_frame_type_and_length_limits_hold_at_their_edges() {
+    let frame = |data: &[u8]| CanFrame {
+        bits: IdBits::Eleven,
+        id: 0x7E8,
+        data: data.to_vec(),
+    };
+    // Single frames: 1 to 7 bytes, and the bytes must be there.
+    assert!(reassemble(&[frame(&[0x00])]).is_err());
+    assert!(reassemble(&[frame(&[0x00, 0, 0, 0, 0, 0, 0, 0])]).is_err());
+    assert!(reassemble(&[frame(&[0x08, 1, 2, 3, 4, 5, 6, 7, 8])]).is_err());
+    assert!(reassemble(&[frame(&[0x0F, 1, 2, 3, 4, 5, 6, 7])]).is_err());
+    assert!(reassemble(&[frame(&[0x07, 1, 2, 3, 4, 5, 6])]).is_err());
+    assert_eq!(
+        reassemble(&[frame(&[0x07, 1, 2, 3, 4, 5, 6, 7])]).unwrap()[0].data,
+        [1, 2, 3, 4, 5, 6, 7]
+    );
+    // First frames: 8 to 4095 bytes.
+    for length in 0u8..=7 {
+        assert!(
+            reassemble(&[frame(&[0x10, length, 1, 2, 3, 4, 5, 6])]).is_err(),
+            "{length}"
+        );
+    }
+    let longest: Vec<u8> = (0..4095u32).map(|index| index as u8).collect();
+    assert_eq!(
+        reassemble(&segment(0x7E8, &longest, Some(0x55))).unwrap()[0].data,
+        longest
+    );
+    // A frame after the message is complete does not belong to it.
+    let mut frames = segment(0x7E8, &longest[..20], Some(0x55));
+    frames.push(frame(&[0x23, 9, 9, 9, 9, 9, 9, 9]));
+    assert!(reassemble(&frames).is_err());
+    // Nothing in, nothing out.
+    assert!(reassemble(&[]).unwrap().is_empty());
+    // A flow control frame is not passed over, alone or next to an answer.
+    for status in [0x30, 0x31, 0x32] {
+        assert!(matches!(
+            reassemble(&[frame(&[status, 0, 0, 0, 0, 0, 0, 0])]),
+            Err(Error::Reassembly(_))
+        ));
+        assert!(reassemble(&[frame(&[0x01, 0x7E]), frame(&[status, 0, 0])]).is_err());
+        assert!(reassemble(&[frame(&[status, 0, 0]), frame(&[0x01, 0x7E])]).is_err());
+    }
+}

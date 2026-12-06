@@ -1,0 +1,14 @@
+[package]
+name = "obdkit-diag"
+version = "0.1.0"
+description = "Read-only OBD-II, UDS and KWP2000 diagnostic services on top of obdkit-stn"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+obdkit-stn = { path = "../obdkit-stn" }
+
+[lints]
+workspace = true

@@ -11,6 +11,16 @@
 
 - gitleaks runs in CI and as a pre-commit hook, with the default secret rules plus a VIN rule
   (`.gitleaks.toml`). The hook also refuses any staged file under `local/`.
+- Recordings of an adapter (`docs/driver.md`, "Recording and replay") are raw until
+  scrubbed. Raw ones are named `*.raw.rec` and stay under `local/captures/`. Only what
+  `obdkit-adapter scrub` wrote goes into `crates/obdkit-stn/tests/fixtures`, after reading
+  it. The scrubber refuses any recording with a frame from a bus in it (#81). The hook
+  refuses a staged raw recording, CI runs the same check over the tracked tree
+  (`tools/find-raw-recordings.sh`), and a test refuses a fixture the scrubber would change.
+- `local/never-publish.txt` (git-ignored, never tracked) lists literal strings that must
+  never be committed, one per line, such as an adapter's serial number. The hook refuses a
+  commit whose staged files contain any of them. `tools/record-fixtures.sh` adds the
+  adapter's serial numbers to it; add anything else by hand.
 - Enable the hook once per clone: `git config core.hooksPath .githooks` (needs `gitleaks`
   installed).
 
@@ -18,16 +28,28 @@
 
 - Every change lands through a pull request, so CI (tests and gitleaks) runs before it
   reaches `main`. Open pull requests ready for review, not as drafts.
-- A ruleset on `main` enforces this: a pull request is required, the `rust`, `pytest` and
-  `gitleaks` checks must pass, and force pushes and deletion are blocked. Nobody can bypass
-  it, so a new required CI job has to be added to the ruleset as well.
+- A ruleset on `main` enforces this: a pull request is required, every CI job must pass
+  (`rust`, `rust-macos`, `pytest`, `pytest-macos` and `gitleaks`), and force pushes and
+  deletion are blocked. Nobody can bypass it.
+- Every CI job is a required check. A change that adds or renames a job adds it to the
+  ruleset as well, and keeps the list above true.
 
 ## Layout and checks
 
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
-  diagnostic services to 11-bit diagnostic identifiers; keep it that way (`src/request.rs`,
-  `CanTarget`, and the private `link` and `channel` modules).
+  diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
+  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules).
+- `crates/obdkit-diag`: read-only diagnostic services (OBD-II, UDS, KWP2000) on top of the
+  driver. It reaches the driver only through `ReadRequest` and its `Transport` trait, and is
+  tested against the scripted transports in `src/fake.rs`.
+- `crates/obdkit-defs`: vehicle definitions as data, and the OBDb importer. A definition can
+  only name a read-only service, and every entry carries provenance; keep both checks.
+  Third-party data (OBDb signalsets, converted files) stays in `local/data/`; test
+  fixtures are written by hand.
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
+- A change to what the driver sends during initialisation or a target setup makes the
+  replay tests fail until the fixtures are recorded again from a real adapter with
+  `tools/record-fixtures.sh`. Never edit a fixture by hand.
 - Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`.
 - Test doubles for hardware (`tests/test_stnflash.py`, `crates/obdkit-stn/src/sim.rs`) are

@@ -1,0 +1,20 @@
+[package]
+name = "obdkit-defs"
+version = "0.1.0"
+description = "Vehicle definitions as data: control units, readable values and trouble code text, with provenance"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip` makes every number load as the nearest floating point value.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+# Only to check that the read-only service list and the address rule match the driver's.
+obdkit-stn = { path = "../obdkit-stn" }
+
+[lints]
+workspace = true

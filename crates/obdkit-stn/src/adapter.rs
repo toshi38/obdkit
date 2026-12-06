@@ -1,18 +1,34 @@
 //! Typed operations on an adapter.
 
-use crate::channel::Channel;
+use crate::channel::{Channel, Patience};
 use crate::error::{Error, Fault, Result};
-use crate::isotp::{reassemble, CanFrame, Message};
+use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
-use crate::request::ReadRequest;
+#[cfg(feature = "serial")]
+use crate::recording::RecordingLink;
+use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
 use std::fmt;
 use std::time::Duration;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-/// Slack added to the adapter's own response timeout when waiting for a request to finish.
+/// Slack added to the longest silence the adapter is expected to keep during a request.
 const REQUEST_SLACK: Duration = Duration::from_secs(2);
+/// How long the adapter is allowed to stay silent while it waits on a control unit that
+/// has answered "response pending" (`7F xx 78`). ISO 14229-2 gives a control unit 5000 ms
+/// (P2* server) for what follows such an answer.
+const PENDING_ALLOWANCE: Duration = Duration::from_secs(5);
+/// The longest a request is waited for in all, however much keeps arriving. The silence
+/// allowed is waited out even when it is longer than this, which it is for a response
+/// timeout above 58 seconds.
+const REQUEST_LIMIT: Duration = Duration::from_secs(60);
+/// The longest separation a control unit can ask for between the consecutive frames of a
+/// long request (STmin in its flow control frame, ISO 15765-2).
+const LONGEST_SEPARATION: Duration = Duration::from_millis(127);
+/// How long the adapter waits for a flow control frame while it transmits a long request,
+/// unless it has been told otherwise with `STCTOR`, which this driver never sends.
+const FLOW_CONTROL_WAIT: Duration = Duration::from_millis(75);
 /// The adapter's power-on response timeout in milliseconds.
 const DEFAULT_RESPONSE_TIMEOUT_MS: u16 = 102;
 /// How many times a target setup is started before giving up on an adapter that keeps
@@ -21,27 +37,74 @@ const SETUP_ATTEMPTS: usize = 3;
 /// 11-bit diagnostic identifiers lie in this range.
 const DIAGNOSTIC_IDS: std::ops::RangeInclusive<u32> = 0x700..=0x7FF;
 const OBD_FUNCTIONAL_REQUEST: u32 = 0x7DF;
+/// The identifiers ISO 15765-4 gives to physical requests to the eight legislated OBD
+/// control units. Each one is answered on the identifier `OBD_PAIR_OFFSET` above it.
+const OBD_REQUESTS: std::ops::RangeInclusive<u32> = 0x7E0..=0x7E7;
 const OBD_RESPONSES: std::ops::RangeInclusive<u32> = 0x7E8..=0x7EF;
+const OBD_PAIR_OFFSET: u32 = 8;
+/// The tester's address in ISO 15765-4 normal fixed addressing. Every 29-bit request is
+/// sent from it and every 29-bit answer is addressed to it.
+const TESTER_ADDRESS: u32 = 0xF1;
+/// The address that stands for every emissions-related control unit.
+const OBD_FUNCTIONAL_ADDRESS: u32 = 0x33;
+/// The J1939 address that every node listens on, and the one that means "no address".
+/// 29-bit diagnostic identifiers share the J1939 identifier layout.
+const J1939_GLOBAL_ADDRESS: u32 = 0xFF;
+const J1939_NULL_ADDRESS: u32 = 0xFE;
+/// A 29-bit physical request to the control unit at address 00: priority 6, physical
+/// addressing (DA), from the tester. The target address goes in the third byte.
+const PHYSICAL_REQUEST_29BIT: u32 = 0x18DA_00F1;
+/// A 29-bit answer from the control unit at address 00 to the tester. The answering
+/// address goes in the last byte.
+const PHYSICAL_RESPONSE_29BIT: u32 = 0x18DA_F100;
+const PHYSICAL_RESPONSE_29BIT_MASK: u32 = 0x1FFF_FF00;
+const OBD_FUNCTIONAL_REQUEST_29BIT: u32 = 0x18DB_33F1;
 
-/// An 11-bit CAN identifier.
+/// A CAN identifier, 11 or 29 bits long.
+///
+/// An 11-bit identifier and a 29-bit identifier with the same value are different
+/// identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CanId(u32);
+pub struct CanId {
+    raw: u32,
+    bits: IdBits,
+}
 
 impl CanId {
-    /// `None` if `id` is above 7FF.
+    /// An 11-bit identifier. `None` if `id` is above 7FF.
     pub fn new(id: u32) -> Option<CanId> {
-        (id <= 0x7FF).then_some(CanId(id))
+        (id <= 0x7FF).then_some(CanId {
+            raw: id,
+            bits: IdBits::Eleven,
+        })
+    }
+
+    /// A 29-bit identifier. `None` if `id` is above 1FFFFFFF.
+    pub fn extended(id: u32) -> Option<CanId> {
+        (id <= 0x1FFF_FFFF).then_some(CanId {
+            raw: id,
+            bits: IdBits::TwentyNine,
+        })
     }
 
     /// The identifier value.
     pub fn raw(self) -> u32 {
-        self.0
+        self.raw
+    }
+
+    /// How long the identifier is.
+    pub fn bits(self) -> IdBits {
+        self.bits
     }
 }
 
+/// Three hex digits for an 11-bit identifier, eight for a 29-bit one.
 impl fmt::Display for CanId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:03X}", self.0)
+        match self.bits {
+            IdBits::Eleven => write!(f, "{:03X}", self.raw),
+            IdBits::TwentyNine => write!(f, "{:08X}", self.raw),
+        }
     }
 }
 
@@ -52,14 +115,23 @@ pub enum Responders {
     One(CanId),
     /// The legislated OBD response identifiers, 7E8 to 7EF.
     ObdFunctional,
+    /// The legislated 29-bit OBD response identifiers, 18DAF100 to 18DAF1FF.
+    ObdFunctional29Bit,
 }
 
 impl Responders {
-    /// Whether an answer from `id` belongs to this set.
-    pub fn accepts(self, id: u32) -> bool {
+    /// Whether an answer from `id` belongs to this set. An identifier of another length
+    /// never does, whatever its value.
+    pub fn accepts(self, id: CanId) -> bool {
         match self {
-            Responders::One(response) => response.raw() == id,
-            Responders::ObdFunctional => OBD_RESPONSES.contains(&id),
+            Responders::One(response) => response == id,
+            Responders::ObdFunctional => {
+                id.bits() == IdBits::Eleven && OBD_RESPONSES.contains(&id.raw())
+            }
+            Responders::ObdFunctional29Bit => {
+                id.bits() == IdBits::TwentyNine
+                    && id.raw() & PHYSICAL_RESPONSE_29BIT_MASK == PHYSICAL_RESPONSE_29BIT
+            }
         }
     }
 }
@@ -74,9 +146,36 @@ pub struct CanTarget {
 impl CanTarget {
     /// One control unit: requests on `request`, answers on `response`.
     ///
-    /// Both must be diagnostic identifiers (700 to 7FF) and differ. The functional address
-    /// 7DF is refused here; use [`CanTarget::obd_functional`].
+    /// With 11-bit identifiers, both must be diagnostic identifiers (700 to 7FF) and
+    /// differ. The functional address 7DF is refused here; use
+    /// [`CanTarget::obd_functional`]. The sixteen identifiers ISO 15765-4 reserves for the
+    /// legislated OBD control units are only accepted in the role and the pair the standard
+    /// gives them: 7E0 to 7E7 as a request identifier, each answered on the identifier 8
+    /// above it and no other, and 7E8 to 7EF as the response identifier of that pair. So
+    /// 7E8 to 7EF, which control units transmit on, are never a request identifier, and a
+    /// call with the two arguments swapped is refused. The rest of the range is
+    /// manufacturer specific and any two different identifiers in it are accepted.
+    ///
+    /// With 29-bit identifiers, the pair must follow ISO 15765-4 normal fixed addressing
+    /// with the tester at address F1: the request is `18DA tt F1` and the response is
+    /// `18DA F1 tt` for the same control unit address `tt`. Four addresses are not one
+    /// control unit and are refused: F1 (the tester), 33 (the functional address), FF (the
+    /// J1939 global address) and FE (the J1939 null address). So is any other 29-bit
+    /// identifier. For the functional address use [`CanTarget::obd_functional_29bit`].
+    ///
+    /// Two identifiers of different lengths are refused.
     pub fn physical(request: CanId, response: CanId) -> Result<CanTarget> {
+        match (request.bits(), response.bits()) {
+            (IdBits::Eleven, IdBits::Eleven) => {}
+            (IdBits::TwentyNine, IdBits::TwentyNine) => {
+                return Self::physical_29bit(request, response)
+            }
+            _ => {
+                return Err(Error::RequestRefused(format!(
+                    "{request} and {response} are identifiers of different lengths"
+                )))
+            }
+        }
         for id in [request, response] {
             if !DIAGNOSTIC_IDS.contains(&id.raw()) {
                 return Err(Error::RequestRefused(format!(
@@ -94,6 +193,67 @@ impl CanTarget {
                 "request and response identifiers are the same".into(),
             ));
         }
+        if OBD_RESPONSES.contains(&request.raw()) {
+            return Err(Error::RequestRefused(format!(
+                "{request} is an OBD response identifier (7E8 to 7EF): control units \
+                 transmit on it, a tester does not"
+            )));
+        }
+        if OBD_REQUESTS.contains(&response.raw()) {
+            return Err(Error::RequestRefused(format!(
+                "{response} is an OBD request identifier (7E0 to 7E7), which no control \
+                 unit answers on"
+            )));
+        }
+        if OBD_REQUESTS.contains(&request.raw())
+            && response.raw() != request.raw() + OBD_PAIR_OFFSET
+        {
+            return Err(Error::RequestRefused(format!(
+                "answers to {request} come from {:03X}, not {response}",
+                request.raw() + OBD_PAIR_OFFSET
+            )));
+        }
+        if OBD_RESPONSES.contains(&response.raw())
+            && request.raw() != response.raw() - OBD_PAIR_OFFSET
+        {
+            return Err(Error::RequestRefused(format!(
+                "{response} answers requests on {:03X}, not {request}",
+                response.raw() - OBD_PAIR_OFFSET
+            )));
+        }
+        Ok(CanTarget {
+            request,
+            responders: Responders::One(response),
+        })
+    }
+
+    fn physical_29bit(request: CanId, response: CanId) -> Result<CanTarget> {
+        let address = (request.raw() >> 8) & 0xFF;
+        if request.raw() != PHYSICAL_REQUEST_29BIT | address << 8 {
+            return Err(Error::RequestRefused(format!(
+                "{request} is not a physical diagnostic request from the tester (18DA tt F1)"
+            )));
+        }
+        if address == TESTER_ADDRESS {
+            return Err(Error::RequestRefused(
+                "F1 is the tester's own address, not a control unit".into(),
+            ));
+        }
+        if address == OBD_FUNCTIONAL_ADDRESS {
+            return Err(Error::RequestRefused(
+                "33 is the functional address, not one control unit".into(),
+            ));
+        }
+        if address == J1939_GLOBAL_ADDRESS || address == J1939_NULL_ADDRESS {
+            return Err(Error::RequestRefused(format!(
+                "{address:02X} is a J1939 global or null address, not one control unit"
+            )));
+        }
+        if response.raw() != PHYSICAL_RESPONSE_29BIT | address {
+            return Err(Error::RequestRefused(format!(
+                "answers to {request} come from 18DAF1{address:02X}, not {response}"
+            )));
+        }
         Ok(CanTarget {
             request,
             responders: Responders::One(response),
@@ -103,9 +263,30 @@ impl CanTarget {
     /// The legislated OBD functional address: request 7DF, answers from 7E8 to 7EF.
     pub fn obd_functional() -> CanTarget {
         CanTarget {
-            request: CanId(OBD_FUNCTIONAL_REQUEST),
+            request: CanId {
+                raw: OBD_FUNCTIONAL_REQUEST,
+                bits: IdBits::Eleven,
+            },
             responders: Responders::ObdFunctional,
         }
+    }
+
+    /// The legislated OBD functional address with 29-bit identifiers: request 18DB33F1,
+    /// answers from 18DAF100 to 18DAF1FF.
+    pub fn obd_functional_29bit() -> CanTarget {
+        CanTarget {
+            request: CanId {
+                raw: OBD_FUNCTIONAL_REQUEST_29BIT,
+                bits: IdBits::TwentyNine,
+            },
+            responders: Responders::ObdFunctional29Bit,
+        }
+    }
+
+    /// How long the target's identifiers are. A request is only sent on a protocol with
+    /// identifiers of the same length.
+    pub fn id_bits(&self) -> IdBits {
+        self.request.bits()
     }
 
     /// The identifier requests are sent on.
@@ -119,15 +300,19 @@ impl CanTarget {
     }
 }
 
-/// An ISO 15765 protocol preset with 11-bit identifiers: which transceiver and bit rate.
+/// An ISO 15765 protocol preset: which transceiver, bit rate and identifier length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
-    /// High speed CAN (OBD pins 6 and 14) at 500 kbps.
+    /// High speed CAN (OBD pins 6 and 14) at 500 kbps, 11-bit identifiers.
     HsCan500Kbps,
-    /// High speed CAN at 250 kbps.
+    /// High speed CAN at 250 kbps, 11-bit identifiers.
     HsCan250Kbps,
-    /// Medium speed CAN (OBD pins 3 and 11) at 125 kbps.
+    /// Medium speed CAN (OBD pins 3 and 11) at 125 kbps, 11-bit identifiers.
     MsCan125Kbps,
+    /// High speed CAN at 500 kbps, 29-bit identifiers.
+    HsCan500Kbps29Bit,
+    /// High speed CAN at 250 kbps, 29-bit identifiers.
+    HsCan250Kbps29Bit,
 }
 
 impl Protocol {
@@ -137,6 +322,18 @@ impl Protocol {
             Protocol::HsCan500Kbps => 33,
             Protocol::HsCan250Kbps => 35,
             Protocol::MsCan125Kbps => 53,
+            Protocol::HsCan500Kbps29Bit => 34,
+            Protocol::HsCan250Kbps29Bit => 36,
+        }
+    }
+
+    /// How long the identifiers are on this protocol.
+    pub fn id_bits(self) -> IdBits {
+        match self {
+            Protocol::HsCan500Kbps | Protocol::HsCan250Kbps | Protocol::MsCan125Kbps => {
+                IdBits::Eleven
+            }
+            Protocol::HsCan500Kbps29Bit | Protocol::HsCan250Kbps29Bit => IdBits::TwentyNine,
         }
     }
 }
@@ -163,6 +360,44 @@ pub struct Adapter {
     /// is unchanged.
     configured: Option<(CanTarget, u64)>,
     response_timeout_ms: u16,
+    host_timing: HostTiming,
+}
+
+/// How long the host waits on the adapter during a request.
+#[derive(Debug, Clone, Copy)]
+struct HostTiming {
+    pending_allowance: Duration,
+    slack: Duration,
+    limit: Duration,
+}
+
+impl Default for HostTiming {
+    fn default() -> Self {
+        HostTiming {
+            pending_allowance: PENDING_ALLOWANCE,
+            slack: REQUEST_SLACK,
+            limit: REQUEST_LIMIT,
+        }
+    }
+}
+
+impl HostTiming {
+    /// How long the adapter is waited for while it runs a request, given its response
+    /// timeout.
+    ///
+    /// The adapter is silent for at most its response timeout before the first frame and
+    /// between frames. After a "response pending" answer it may wait longer for the next
+    /// frame (its handling of `7F xx 78` is a programmable option), so the silence allowed
+    /// also covers the time a control unit has for the answer that follows. Every byte the
+    /// adapter prints starts the silence again. The limit bounds the whole wait, but never
+    /// below the silence allowed.
+    fn patience(self, response_timeout: Duration) -> Patience {
+        let silence = response_timeout.max(self.pending_allowance) + self.slack;
+        Patience {
+            silence,
+            limit: self.limit.max(silence),
+        }
+    }
 }
 
 impl Adapter {
@@ -174,6 +409,29 @@ impl Adapter {
         Self::with_link(Box::new(SerialLink::open(path, baud)?))
     }
 
+    /// Opens the serial port like [`Adapter::open`] and writes every byte sent to the
+    /// adapter and every byte received from it to a new file at `recording`, in the
+    /// format described in [`crate::recording`]. The file must not exist yet. What is sent
+    /// to the adapter, and when, is the same as without a recording.
+    ///
+    /// The file holds the adapter's serial number and whatever a vehicle sends. Keep it
+    /// under the git-ignored `local/` directory.
+    #[cfg(feature = "serial")]
+    pub fn open_recording(path: &str, baud: u32, recording: &std::path::Path) -> Result<Self> {
+        Self::recording_to(Box::new(SerialLink::open(path, baud)?), recording)
+    }
+
+    /// Starts a recording of `link` in a new file and initialises the adapter on it.
+    /// Nothing is written to the link if the file cannot be created.
+    #[cfg(feature = "serial")]
+    pub(crate) fn recording_to(link: Box<dyn Link>, recording: &std::path::Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(recording)?;
+        Self::with_link(Box::new(RecordingLink::new(link, Box::new(file))?))
+    }
+
     /// Takes over the adapter on `link` and initialises it.
     pub(crate) fn with_link(link: Box<dyn Link>) -> Result<Self> {
         let mut adapter = Adapter {
@@ -182,14 +440,15 @@ impl Adapter {
             protocol: None,
             configured: None,
             response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
+            host_timing: HostTiming::default(),
         };
         adapter.reinitialise()?;
         Ok(adapter)
     }
 
     /// Resets the adapter's settings and sets every one this driver depends on: echo off, no
-    /// line feeds, no spaces, headers on, no length digit, CAN formatting, flow control and
-    /// adaptive timing on. Fails if the device is not an STN adapter.
+    /// line feeds, no spaces, headers on, the length digit on, CAN formatting, flow control
+    /// and adaptive timing on. Fails if the device is not an STN adapter.
     ///
     /// The selected protocol is forgotten: call [`Adapter::set_protocol`] again.
     pub fn reinitialise(&mut self) -> Result<()> {
@@ -203,7 +462,7 @@ impl Adapter {
             return Err(unexpected("ATWS", &banner));
         }
         for command in [
-            "ATE0", "ATL0", "ATS0", "ATH1", "ATD0", "ATCAF1", "ATCFC1", "ATAT1",
+            "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
         ] {
             let reply = self.send(command)?;
             if reply != ["OK"] {
@@ -268,15 +527,41 @@ impl Adapter {
 
     /// Sets how long the adapter waits for answers to a request, in milliseconds.
     /// Zero, which the adapter takes as "wait forever", is refused.
+    ///
+    /// The adapter always waits this long for the first frame. How long it waits for each
+    /// frame after that depends on [`Adapter::set_adaptive_timing`].
+    ///
+    /// If the adapter does not answer `OK`, which value it is using is not known. The
+    /// host then waits as for the longer of the two, and the target is set up afresh on
+    /// the next request.
     pub fn set_response_timeout(&mut self, milliseconds: u16) -> Result<()> {
         if milliseconds == 0 {
             return Err(Error::InvalidCommand(
                 "a response timeout of 0 means wait forever".into(),
             ));
         }
+        // Until the adapter has said OK it may be using either value: allow for the longer.
+        self.response_timeout_ms = self.response_timeout_ms.max(milliseconds);
         self.expect_ok(&format!("STPTO {milliseconds}"))?;
         self.response_timeout_ms = milliseconds;
         Ok(())
+    }
+
+    /// Turns the adapter's adaptive timing on (its normal mode, which initialisation
+    /// selects) or off.
+    ///
+    /// With it on, the adapter decides from the answers it has measured how long to wait
+    /// for another frame once one has arrived. With it off, the manual calls the timeout
+    /// fixed, which is read here as the full response timeout after every frame. If that
+    /// reading is right, off together with a response timeout longer than a control unit
+    /// takes keeps the adapter listening after a "response pending" answer. The manual
+    /// does not say so itself, and it has not been tried on a bus.
+    ///
+    /// After a call that failed, which mode the adapter is in is not known. The target is
+    /// set up afresh on the next request, and the wait for a request does not depend on
+    /// the mode.
+    pub fn set_adaptive_timing(&mut self, on: bool) -> Result<()> {
+        self.expect_ok(if on { "ATAT1" } else { "ATAT0" })
     }
 
     /// Closes the protocol, releasing the bus. The next request opens it again.
@@ -285,12 +570,69 @@ impl Adapter {
         self.expect_ok("STPC")
     }
 
-    /// Sends a read-only diagnostic request and returns every complete answer.
+    /// Sends a read-only diagnostic request and returns every complete message the
+    /// adapter received before it stopped listening, in the order they were completed.
     ///
-    /// No answer at all is `Ok` with an empty list. Anything else that is not a set of
-    /// complete answers from the target is an error: a fault reported by the adapter, a
-    /// frame from an identifier outside the target, or frames that do not form complete
-    /// messages. After any error the target is set up afresh on the next request.
+    /// No answer at all is `Ok` with an empty list, and only a reply to a request of one
+    /// frame that is exactly the adapter's `NO DATA` message counts as that. Anything else that is not a set of
+    /// complete messages from the target is an error: a fault reported by the adapter, a
+    /// reply with nothing in it, `NO DATA` next to anything else, a line that is not a
+    /// frame, a frame whose length digit does not match its data bytes, a frame from an
+    /// identifier outside the target, a flow control frame that the request cannot have
+    /// drawn, or frames that do not form complete messages. A list of messages is never
+    /// empty unless the adapter said `NO DATA` to a request of one frame. After any error the target is set up
+    /// afresh on the next request.
+    ///
+    /// A target whose identifiers are not as long as the selected protocol's is refused
+    /// before anything is sent.
+    ///
+    /// A request longer than 7 bytes (see [`ReadRequest`]) is sent as a first frame and
+    /// consecutive frames. The adapter does the segmentation and obeys the control unit's
+    /// flow control frames. Such a request is refused on a functional target before
+    /// anything is sent: ISO 15765-2 allows a first frame only to one control unit. Its
+    /// own ways to fail:
+    ///
+    /// - [`Fault::FlowControlTimeout`] (`FC RX TIMEOUT`): the control unit did not send a
+    ///   flow control frame in time, at the start or between blocks.
+    /// - [`Error::FlowControlOverflow`]: the adapter printed the control unit's flow
+    ///   control frame, and it says the unit has no room for the request.
+    /// - [`Error::Reassembly`] when the last flow control frame the adapter printed says
+    ///   "wait": the rest of the request was never let go.
+    /// - [`Error::LongRequestUnanswered`] when the adapter says `NO DATA`, with or without
+    ///   flow control frames before it. The request reaches the control unit only through
+    ///   its flow control frames, so the unit refused or held back the request without the
+    ///   adapter printing it, or took it and stayed silent: the request may not have been
+    ///   delivered, which is not the same as no answer.
+    /// - [`Fault::OutOfMemory`], [`Fault::UnknownCommand`] and the other fault messages,
+    ///   as for any request.
+    ///
+    /// After any of these, a timeout or a restart, the control unit may have received the
+    /// first frame and some of the consecutive frames. It discards an incomplete request,
+    /// and the complete one would only have read. Flow control frames that the adapter
+    /// prints at the start of the reply are checked and not returned. The wait described
+    /// below is longer for such a request by the time the adapter can take to transmit
+    /// it.
+    ///
+    /// The messages are not interpreted. A control unit that needs more time answers
+    /// "response pending" (`7F`, the service, `78`), possibly several times, and sends its
+    /// answer later. Each of those is returned as a message of its own. If the adapter
+    /// stopped listening before the answer came, the pending messages are all there is: a
+    /// list whose last message from a control unit is a pending one means that unit's
+    /// answer is still outstanding.
+    ///
+    /// A returned message is not proven to answer this request. An answer that comes after
+    /// the adapter stopped listening is not kept, but if it arrives while any later request
+    /// is being listened to, and that request's target accepts the identifier it comes
+    /// from, it is returned with that request's messages. That includes a different target
+    /// with the same response identifier, and the functional targets, 11-bit and 29-bit,
+    /// when the identifier lies in their response range. A caller has to match each
+    /// message to what it asked by its content.
+    ///
+    /// The wait for the adapter ends with [`Error::Timeout`] when the adapter has printed
+    /// nothing for the response timeout or five seconds, whichever is longer, plus two
+    /// seconds. Every byte received starts that silence again. The whole wait ends after a
+    /// minute, or after that silence if it is longer than a minute, which it is for a
+    /// response timeout above 58 seconds.
     pub fn can_request(
         &mut self,
         target: &CanTarget,
@@ -299,8 +641,24 @@ impl Adapter {
         if !self.ready {
             return Err(Error::AdapterReset);
         }
-        if self.protocol.is_none() {
+        let Some(protocol) = self.protocol else {
             return Err(Error::RequestRefused("no protocol selected".into()));
+        };
+        if target.id_bits() != protocol.id_bits() {
+            return Err(Error::RequestRefused(format!(
+                "the target {} has {} identifiers and the selected protocol has {}",
+                target.request,
+                target.id_bits(),
+                protocol.id_bits()
+            )));
+        }
+        if is_long(request) && !matches!(target.responders, Responders::One(_)) {
+            return Err(Error::RequestRefused(format!(
+                "a request of {} bytes is longer than one frame and can only be sent to one \
+                 control unit, not to the functional address {}",
+                request.bytes().len(),
+                target.request
+            )));
         }
         let result = self.exchange_request(target, request);
         if result.is_err() {
@@ -334,34 +692,52 @@ impl Adapter {
             }
         }
 
-        let command: String = request
-            .bytes()
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect();
-        let timeout = Duration::from_millis(u64::from(self.response_timeout_ms)) + REQUEST_SLACK;
-        let sent = self.channel.command_if_idle(&command, timeout);
+        let command = request_command(target, request);
+        let patience = self.request_patience(request);
+        let sent = self.channel.command_if_idle(&command, patience);
         let lines = self.note_restart(sent)?;
 
+        // The adapter prints `NO DATA` when nothing answered. A reply with nothing in it
+        // says nothing of the kind: it is what a prompt that belongs elsewhere looks like.
+        if lines.is_empty() {
+            return Err(Error::UnexpectedReply {
+                command,
+                reply: "nothing before the prompt".into(),
+            });
+        }
+        // What the adapter itself says went wrong comes before anything read from the
+        // other lines, wherever in the reply it stands.
+        let fault_in = |line: &String| {
+            Fault::from_line(line)
+                .or_else(|| Fault::from_line_suffix(line))
+                .filter(|fault| *fault != Fault::NoData)
+        };
+        if lines.iter().any(|line| line.starts_with("SEARCHING")) {
+            // The adapter is hunting for a protocol, so it is not set up as this driver
+            // left it.
+            self.ready = false;
+            return Err(Error::AdapterReset);
+        }
+        if let Some(fault) = lines.iter().find_map(fault_in) {
+            return Err(self.fault(&command, fault));
+        }
+        let mut no_data = 0;
         let mut frames = Vec::new();
         for line in &lines {
-            match Fault::from_line(line).or_else(|| Fault::from_line_suffix(line)) {
-                Some(Fault::NoData) => {}
-                Some(fault) => return Err(self.fault(&command, fault)),
-                None if line.starts_with("SEARCHING") => {
-                    // The adapter is hunting for a protocol, so it is not set up as this
-                    // driver left it.
-                    self.ready = false;
-                    return Err(Error::AdapterReset);
-                }
+            match Fault::from_line(line) {
+                Some(_) => no_data += 1,
                 None => {
-                    let frame = CanFrame::parse_line(line)?;
-                    if !target.responders.accepts(frame.id) {
+                    let frame = CanFrame::parse_line(line, target.id_bits())?;
+                    let sender = match frame.bits {
+                        IdBits::Eleven => CanId::new(frame.id),
+                        IdBits::TwentyNine => CanId::extended(frame.id),
+                    };
+                    if !sender.is_some_and(|id| target.responders.accepts(id)) {
                         return Err(Error::UnexpectedReply {
                             command,
                             reply: format!(
-                                "frame from {:03X}, which is not part of the target",
-                                frame.id
+                                "frame from {}, which is not part of the target",
+                                frame.bits.format_id(frame.id)
                             ),
                         });
                     }
@@ -369,7 +745,66 @@ impl Adapter {
                 }
             }
         }
-        reassemble(&frames)
+        // The control unit's flow control frames for a long request, if the adapter
+        // printed them, stand before everything else. After a request of one frame there
+        // are none to take off, and any flow control frame is refused below.
+        let answer = if is_long(request) {
+            &frames[leading_flow_control(&frames)?..]
+        } else {
+            &frames[..]
+        };
+        if no_data > 0 {
+            // Nothing answered only if `NO DATA` is all the adapter printed, apart from
+            // those flow control frames.
+            let alone = no_data == 1
+                && answer.is_empty()
+                && lines.last().and_then(|line| Fault::from_line(line)) == Some(Fault::NoData);
+            return match (alone, is_long(request)) {
+                (true, false) => Ok(Vec::new()),
+                // A long request reaches the control unit only through its flow control
+                // frames, and a unit that is not there shows as `FC RX TIMEOUT`. So
+                // `NO DATA` here means the unit refused or held back the request without
+                // the adapter printing it, or took it and stayed silent.
+                (true, true) => Err(Error::LongRequestUnanswered(format!(
+                    "`{command}` was answered `NO DATA`"
+                ))),
+                (false, _) => Err(unexpected(&command, &lines)),
+            };
+        }
+        if answer.is_empty() {
+            // Flow control frames and then a prompt, with neither an answer nor `NO DATA`.
+            return Err(unexpected(&command, &lines));
+        }
+        reassemble(answer)
+    }
+
+    /// How long the adapter is waited for during `request`. While it transmits a long
+    /// request the adapter may print nothing, so the time that can take is allowed for on
+    /// top of the wait for answers.
+    fn request_patience(&self, request: &ReadRequest) -> Patience {
+        let patience = self
+            .host_timing
+            .patience(Duration::from_millis(u64::from(self.response_timeout_ms)));
+        let transmit = transmit_allowance(request.bytes().len());
+        Patience {
+            silence: patience.silence + transmit,
+            limit: patience.limit + transmit,
+        }
+    }
+
+    /// Shortens the host's waits so that tests of them do not take seconds.
+    #[cfg(test)]
+    pub(crate) fn set_host_timing(
+        &mut self,
+        pending_allowance: Duration,
+        slack: Duration,
+        limit: Duration,
+    ) {
+        self.host_timing = HostTiming {
+            pending_allowance,
+            slack,
+            limit,
+        };
     }
 
     /// Points the adapter at a target: transmit identifier, normal addressing, which frames
@@ -382,13 +817,23 @@ impl Adapter {
         self.expect_ok("STCFCPC")?;
         match target.responders {
             Responders::One(response) => {
-                self.expect_ok(&format!("STFFCA {response}, 7FF"))?;
+                let mask = match response.bits() {
+                    IdBits::Eleven => "7FF",
+                    IdBits::TwentyNine => "1FFFFFFF",
+                };
+                self.expect_ok(&format!("STFFCA {response}, {mask}"))?;
                 self.expect_ok(&format!("STCFCPA {request}, {response}"))?;
             }
             Responders::ObdFunctional => {
                 // With no address pairs set, the adapter sends each flow control frame on
                 // the answering identifier minus 8: 7E0 to 7E7 for these answers.
                 self.expect_ok("STFFCA 7E8, 7F8")?;
+            }
+            Responders::ObdFunctional29Bit => {
+                // With no address pairs set, the adapter sends each flow control frame on
+                // the answering identifier with its last two bytes swapped: 18DA tt F1
+                // for an answer from 18DA F1 tt.
+                self.expect_ok("STFFCA 18DAF100, 1FFFFF00")?;
             }
         }
         Ok(())
@@ -465,9 +910,59 @@ impl Adapter {
         if reply == "OK" {
             Ok(())
         } else {
+            // An answer that is not the one expected may belong to something else: do not
+            // trust the target setup to still be in place.
+            self.configured = None;
             Err(unexpected(command, &[reply]))
         }
     }
+}
+
+/// Whether `request` does not fit one frame, so that the adapter has to segment it.
+fn is_long(request: &ReadRequest) -> bool {
+    request.bytes().len() > MAX_SINGLE_FRAME
+}
+
+/// The command line that sends `request` to `target`.
+///
+/// A request of one frame is the bytes in hex: the adapter adds the length byte and sends
+/// the frame on the transmit identifier of the target setup.
+///
+/// A longer request goes out with `STPX`, which takes the transmit identifier (`h:`) and
+/// the data (`d:`) in one command and turns the adapter's transmit segmentation on for
+/// that one message. The alternative, the setting `STCSEGT 1` followed by the bytes in
+/// hex, would make what the adapter transmits depend on a setting that a restart turns
+/// off. With `STPX` nothing does: an adapter that has lost its settings still segments the
+/// request and still sends it to this identifier, not to the functional address of its
+/// defaults, as long as the restart kept the protocol preset. An adapter that came back on
+/// automatic protocol searches for one first, as it would for any request (see the Status
+/// section of `docs/driver.md`).
+fn request_command(target: &CanTarget, request: &ReadRequest) -> String {
+    let bytes: String = request
+        .bytes()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    if is_long(request) {
+        format!("STPX h:{}, d:{bytes}", target.request)
+    } else {
+        bytes
+    }
+}
+
+/// The longest the adapter can take to transmit a request of `length` bytes without
+/// printing anything: nothing for a single frame. For a longer request, each consecutive
+/// frame can be preceded by a wait for a flow control frame (a control unit may ask for
+/// blocks of one frame, so a flow control frame comes after the first frame and after every
+/// consecutive frame but the last) and by the longest separation a control unit can ask
+/// for.
+fn transmit_allowance(length: usize) -> Duration {
+    if length <= MAX_SINGLE_FRAME {
+        return Duration::ZERO;
+    }
+    // The first frame carries six bytes and each consecutive frame seven.
+    let consecutive = (length - 6).div_ceil(7) as u32;
+    (FLOW_CONTROL_WAIT + LONGEST_SEPARATION) * consecutive
 }
 
 fn unexpected(command: &str, lines: &[String]) -> Error {
@@ -503,6 +998,24 @@ mod tests {
             (0x7E0, 0x7E0),
             (0x7DF, 0x7E8),
             (0x7E0, 0x7DF),
+            // The two arguments swapped: the adapter would transmit on 7E8.
+            (0x7E8, 0x7E0),
+            (0x7EF, 0x7E7),
+            // An OBD response identifier as the request identifier, whatever answers.
+            (0x7E8, 0x7E9),
+            (0x7E8, 0x700),
+            (0x7EF, 0x7FF),
+            // An OBD request identifier as the response identifier.
+            (0x7E1, 0x7E0),
+            (0x744, 0x7E0),
+            (0x7F0, 0x7E7),
+            // OBD identifiers that are not a pair.
+            (0x7E0, 0x7E9),
+            (0x7E1, 0x7EA),
+            (0x7E0, 0x7AE),
+            (0x7E7, 0x7F0),
+            (0x744, 0x7E8),
+            (0x7D7, 0x7EF),
         ] {
             assert!(
                 matches!(
@@ -515,19 +1028,165 @@ mod tests {
     }
 
     #[test]
+    fn the_11_bit_physical_targets_are_the_eight_obd_pairs_and_the_manufacturer_range() {
+        // Written out here, not taken from the constants.
+        let obd_pairs = [
+            (0x7E0u32, 0x7E8u32),
+            (0x7E1, 0x7E9),
+            (0x7E2, 0x7EA),
+            (0x7E3, 0x7EB),
+            (0x7E4, 0x7EC),
+            (0x7E5, 0x7ED),
+            (0x7E6, 0x7EE),
+            (0x7E7, 0x7EF),
+        ];
+        // 700 to 7FF without the functional address 7DF and the OBD block 7E0 to 7EF.
+        let manufacturer = |id: u32| (0x700..=0x7DE).contains(&id) || (0x7F0..=0x7FF).contains(&id);
+        let id = |raw| CanId::new(raw).unwrap();
+        let mut accepted = 0u32;
+        for request in 0..=0x7FFu32 {
+            for response in 0..=0x7FFu32 {
+                let expected = obd_pairs.contains(&(request, response))
+                    || (manufacturer(request) && manufacturer(response) && request != response);
+                match CanTarget::physical(id(request), id(response)) {
+                    Ok(target) => {
+                        assert!(expected, "{request:03X} -> {response:03X} was accepted");
+                        assert_eq!(target.request_id(), id(request));
+                        assert_eq!(target.responders(), Responders::One(id(response)));
+                        accepted += 1;
+                    }
+                    Err(Error::RequestRefused(_)) => {
+                        assert!(!expected, "{request:03X} -> {response:03X} was refused")
+                    }
+                    Err(other) => panic!("{request:03X} -> {response:03X}: {other:?}"),
+                }
+            }
+        }
+        // 239 manufacturer identifiers paired with each of the 238 others, and 8 OBD pairs.
+        assert_eq!(accepted, 239 * 238 + 8);
+    }
+
+    #[test]
+    fn a_refused_obd_identifier_is_named_with_the_reason() {
+        let id = |raw| CanId::new(raw).unwrap();
+        let why = |request, response| match CanTarget::physical(id(request), id(response)) {
+            Err(Error::RequestRefused(why)) => why,
+            other => panic!("{request:03X} -> {response:03X}: {other:?}"),
+        };
+        assert_eq!(
+            why(0x7E8, 0x7E0),
+            "7E8 is an OBD response identifier (7E8 to 7EF): control units transmit on it, \
+             a tester does not"
+        );
+        assert_eq!(
+            why(0x744, 0x7E3),
+            "7E3 is an OBD request identifier (7E0 to 7E7), which no control unit answers on"
+        );
+        assert_eq!(why(0x7E0, 0x7E9), "answers to 7E0 come from 7E8, not 7E9");
+        assert_eq!(why(0x744, 0x7E9), "7E9 answers requests on 7E1, not 744");
+    }
+
+    #[test]
     fn responders_accept_only_their_own_identifiers() {
-        let one = Responders::One(CanId::new(0x7AE).unwrap());
-        assert!(one.accepts(0x7AE));
-        assert!(!one.accepts(0x7AF) && !one.accepts(0x7A6));
+        let short = |raw| CanId::new(raw).unwrap();
+        let one = Responders::One(short(0x7AE));
+        assert!(one.accepts(short(0x7AE)));
+        assert!(!one.accepts(short(0x7AF)) && !one.accepts(short(0x7A6)));
+        // The same value 29 bits long is another identifier.
+        assert!(!one.accepts(CanId::extended(0x7AE).unwrap()));
         let functional = CanTarget::obd_functional();
         assert_eq!(functional.request_id().raw(), 0x7DF);
         for id in 0..=0x7FFu32 {
             assert_eq!(
-                functional.responders().accepts(id),
+                functional.responders().accepts(short(id)),
                 (0x7E8..=0x7EF).contains(&id),
                 "{id:03X}"
             );
+            assert!(
+                !functional
+                    .responders()
+                    .accepts(CanId::extended(id).unwrap()),
+                "{id:08X}"
+            );
         }
+    }
+
+    #[test]
+    fn the_host_waits_out_seven_seconds_of_silence_and_a_minute_in_all_by_default() {
+        assert_eq!(PENDING_ALLOWANCE, Duration::from_secs(5));
+        assert_eq!(REQUEST_SLACK, Duration::from_secs(2));
+        assert_eq!(REQUEST_LIMIT, Duration::from_secs(60));
+        assert_eq!(DEFAULT_RESPONSE_TIMEOUT_MS, 102);
+        // Response timeout in ms, then the silence allowed and the whole wait in ms.
+        for (response_timeout, silence, limit) in [
+            (1, 7_000, 60_000),
+            (102, 7_000, 60_000),
+            (5_000, 7_000, 60_000),
+            (5_001, 7_001, 60_000),
+            (58_000, 60_000, 60_000),
+            (58_001, 60_001, 60_001),
+            (65_535, 67_535, 67_535),
+        ] {
+            let patience = HostTiming::default().patience(Duration::from_millis(response_timeout));
+            assert_eq!(
+                (patience.silence, patience.limit),
+                (Duration::from_millis(silence), Duration::from_millis(limit)),
+                "{response_timeout}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_allows_for_the_time_a_long_request_takes_to_transmit() {
+        assert_eq!(LONGEST_SEPARATION, Duration::from_millis(127));
+        assert_eq!(FLOW_CONTROL_WAIT, Duration::from_millis(75));
+        for length in 0..=7 {
+            assert_eq!(transmit_allowance(length), Duration::ZERO, "{length}");
+        }
+        // Bytes, then the consecutive frames they take after the six in the first frame:
+        // a wait for a flow control frame and a separation before each.
+        for (length, consecutive) in [
+            (8usize, 1u64),
+            (9, 1),
+            (13, 1),
+            (14, 2),
+            (15, 2),
+            (33, 4),
+            (63, 9),
+            (65, 9),
+            (69, 9),
+            (70, 10),
+        ] {
+            assert_eq!(
+                transmit_allowance(length),
+                Duration::from_millis((75 + 127) * consecutive),
+                "{length}"
+            );
+        }
+        // The longest request: 1818 ms on top of the wait for answers.
+        assert_eq!(transmit_allowance(65), Duration::from_millis(1818));
+    }
+
+    #[test]
+    fn a_long_request_is_one_command_that_names_its_identifier() {
+        let engine =
+            CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap()).unwrap();
+        let short = ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87]).unwrap();
+        assert_eq!(request_command(&engine, &short), "22F190F18CF187");
+        let long =
+            ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87, 0xF1, 0x89]).unwrap();
+        assert_eq!(
+            request_command(&engine, &long),
+            "STPX h:7E0, d:22F190F18CF187F189"
+        );
+        let extended = CanTarget::physical(extended(0x18DA10F1), extended(0x18DAF110)).unwrap();
+        assert_eq!(
+            request_command(&extended, &long),
+            "STPX h:18DA10F1, d:22F190F18CF187F189"
+        );
+        // The longest command line is well inside what the channel sends.
+        let longest = ReadRequest::new(&[0x22; 65]).unwrap();
+        assert_eq!(request_command(&extended, &longest).len(), 149);
     }
 
     #[test]
@@ -535,5 +1194,281 @@ mod tests {
         assert_eq!(Protocol::HsCan500Kbps.preset(), 33);
         assert_eq!(Protocol::HsCan250Kbps.preset(), 35);
         assert_eq!(Protocol::MsCan125Kbps.preset(), 53);
+        assert_eq!(Protocol::HsCan500Kbps29Bit.preset(), 34);
+        assert_eq!(Protocol::HsCan250Kbps29Bit.preset(), 36);
+    }
+
+    #[test]
+    fn each_protocol_has_one_identifier_length() {
+        for protocol in [
+            Protocol::HsCan500Kbps,
+            Protocol::HsCan250Kbps,
+            Protocol::MsCan125Kbps,
+        ] {
+            assert_eq!(protocol.id_bits(), IdBits::Eleven, "{protocol:?}");
+        }
+        for protocol in [Protocol::HsCan500Kbps29Bit, Protocol::HsCan250Kbps29Bit] {
+            assert_eq!(protocol.id_bits(), IdBits::TwentyNine, "{protocol:?}");
+        }
+    }
+
+    fn extended(raw: u32) -> CanId {
+        CanId::extended(raw).unwrap()
+    }
+
+    fn refused(request: CanId, response: CanId) -> bool {
+        matches!(
+            CanTarget::physical(request, response),
+            Err(Error::RequestRefused(_))
+        )
+    }
+
+    #[test]
+    fn extended_can_ids_are_range_checked_and_printed_as_eight_digits() {
+        assert_eq!(extended(0x1FFF_FFFF).raw(), 0x1FFF_FFFF);
+        assert!(CanId::extended(0x2000_0000).is_none());
+        assert!(CanId::extended(u32::MAX).is_none());
+        assert_eq!(extended(0x18DA10F1).to_string(), "18DA10F1");
+        assert_eq!(extended(0x7E0).to_string(), "000007E0");
+        assert_eq!(extended(0x7E0).bits(), IdBits::TwentyNine);
+        assert_eq!(CanId::new(0x7E0).unwrap().bits(), IdBits::Eleven);
+        // The same value with a different length is a different identifier, also as a key.
+        assert_ne!(extended(0x7E0), CanId::new(0x7E0).unwrap());
+        let ids: std::collections::HashSet<CanId> = [
+            CanId::new(0x7E0).unwrap(),
+            extended(0x7E0),
+            CanId::new(0x7E0).unwrap(),
+            extended(0x7E0),
+            extended(0x18DA10F1),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&extended(0x7E0)) && ids.contains(&CanId::new(0x7E0).unwrap()));
+        assert!(!ids.contains(&CanId::new(0x0F1).unwrap()));
+    }
+
+    #[test]
+    fn a_29_bit_physical_target_exists_for_every_address_that_is_one_control_unit() {
+        // Written out here, not taken from the constants: the tester, the functional
+        // address, and the J1939 null and global addresses.
+        let not_one_unit = [0xF1u32, 0x33, 0xFE, 0xFF];
+        let mut accepted = 0;
+        for address in 0..=0xFFu32 {
+            accepted += u32::from(!not_one_unit.contains(&address));
+            let request = extended(0x18DA_00F1 | address << 8);
+            let response = extended(0x18DA_F100 | address);
+            match CanTarget::physical(request, response) {
+                Ok(target) => {
+                    assert!(!not_one_unit.contains(&address), "{address:02X}");
+                    assert_eq!(target.request_id(), request);
+                    assert_eq!(target.responders(), Responders::One(response));
+                    assert_eq!(target.id_bits(), IdBits::TwentyNine);
+                }
+                Err(Error::RequestRefused(_)) => {
+                    assert!(not_one_unit.contains(&address), "{address:02X}");
+                }
+                Err(other) => panic!("{address:02X}: {other:?}"),
+            }
+            // Only the unit's own answering identifier goes with its request identifier.
+            for other in 0..=0xFFu32 {
+                if other != address {
+                    assert!(
+                        refused(request, extended(0x18DA_F100 | other)),
+                        "{address:02X} answered by {other:02X}"
+                    );
+                }
+            }
+        }
+        assert_eq!(accepted, 252);
+    }
+
+    #[test]
+    fn every_29_bit_request_identifier_outside_normal_fixed_addressing_is_refused() {
+        // Every value of the five priority and page bits and of the format byte, for a
+        // fixed target and source: only priority 6 with format DA (18DA) is a physical
+        // diagnostic request.
+        for top in 0..=0x1Fu32 {
+            for format in 0..=0xFFu32 {
+                let raw = top << 24 | format << 16 | 0x10F1;
+                let accepted = CanTarget::physical(extended(raw), extended(0x18DAF110)).is_ok();
+                assert_eq!(accepted, raw == 0x18DA10F1, "{raw:08X}");
+            }
+        }
+        // Every source address: only the tester's, F1.
+        for source in 0..=0xFFu32 {
+            let raw = 0x18DA_1000 | source;
+            let accepted = CanTarget::physical(extended(raw), extended(0x18DAF110)).is_ok();
+            assert_eq!(accepted, source == 0xF1, "{raw:08X}");
+        }
+        // Every single bit flipped in a good request or response identifier.
+        for bit in 0..29 {
+            let request = extended(0x18DA10F1 ^ 1 << bit);
+            assert!(refused(request, extended(0x18DAF110)), "request bit {bit}");
+            let response = extended(0x18DAF110 ^ 1 << bit);
+            assert!(
+                refused(extended(0x18DA10F1), response),
+                "response bit {bit}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifiers_that_are_not_diagnostic_ones_cannot_become_29_bit_targets() {
+        for (request, response) in [
+            // J1939: engine speed, engine temperature, a request and an address claim.
+            (0x0CF00400, 0x0CF00400),
+            (0x18FEEE00, 0x18FEEEF1),
+            (0x18EAFFF9, 0x18EAF9FF),
+            (0x18EEFF00, 0x18DAF100),
+            // The right shape with another priority.
+            (0x0CDA10F1, 0x0CDAF110),
+            (0x1CDA10F1, 0x1CDAF110),
+            (0x00DA10F1, 0x00DAF110),
+            // The data page or extended data page bit set.
+            (0x19DA10F1, 0x19DAF110),
+            (0x1ADA10F1, 0x1ADAF110),
+            // Another tester address.
+            (0x18DA10F2, 0x18DAF210),
+            (0x18DA10FA, 0x18DAFA10),
+            // Mixed addressing (CE, CD) and neighbouring formats.
+            (0x18CE10F1, 0x18CEF110),
+            (0x18CD10F1, 0x18CDF110),
+            (0x18D910F1, 0x18D9F110),
+            // The functional address, in every position a physical target could take it.
+            (0x18DB33F1, 0x18DAF110),
+            (0x18DB10F1, 0x18DBF110),
+            (0x18DA33F1, 0x18DAF133),
+            // The J1939 global and null addresses.
+            (0x18DAFFF1, 0x18DAF1FF),
+            (0x18DAFEF1, 0x18DAF1FE),
+            // The tester talking to itself, and request and response swapped or equal.
+            (0x18DAF1F1, 0x18DAF1F1),
+            (0x18DAF110, 0x18DA10F1),
+            (0x18DA10F1, 0x18DA10F1),
+            // An answer from another unit, and arbitrary identifiers.
+            (0x18DA10F1, 0x18DAF111),
+            (0x18DA10F1, 0x18DBF110),
+            (0x000007E0, 0x000007E8),
+            (0x00000000, 0x00000001),
+            (0x1FFFFFFF, 0x1FFFFFFE),
+            (0x12345678, 0x12345679),
+        ] {
+            assert!(
+                refused(extended(request), extended(response)),
+                "{request:08X} -> {response:08X}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_cannot_mix_identifier_lengths() {
+        let short = |raw| CanId::new(raw).unwrap();
+        assert!(refused(short(0x7E0), extended(0x18DAF110)));
+        assert!(refused(extended(0x18DA10F1), short(0x7E8)));
+        assert!(refused(short(0x7E0), extended(0x7E8)));
+        assert!(refused(extended(0x7E0), short(0x7E8)));
+        // 11-bit diagnostic values are not diagnostic identifiers when 29 bits long.
+        assert!(refused(extended(0x7E0), extended(0x7E8)));
+        assert_eq!(
+            CanTarget::physical(short(0x7E0), short(0x7E8))
+                .unwrap()
+                .id_bits(),
+            IdBits::Eleven
+        );
+        assert_eq!(CanTarget::obd_functional().id_bits(), IdBits::Eleven);
+    }
+
+    #[test]
+    fn the_29_bit_functional_target_is_18db33f1_answered_from_18daf1xx() {
+        let functional = CanTarget::obd_functional_29bit();
+        assert_eq!(functional.request_id(), extended(0x18DB33F1));
+        assert_eq!(functional.id_bits(), IdBits::TwentyNine);
+        assert_eq!(functional.responders(), Responders::ObdFunctional29Bit);
+        let accepts = |responders: Responders, id: u32| responders.accepts(extended(id));
+        for id in 0x18DAF100..=0x18DAF1FFu32 {
+            assert!(accepts(functional.responders(), id), "{id:08X}");
+            // The low 11 bits of an answering identifier, as an 11-bit identifier.
+            let short = CanId::new(id & 0x7FF).unwrap();
+            assert!(!functional.responders().accepts(short), "{short}");
+        }
+        // Everything else within reach of one changed byte or bit, and some known others.
+        for bit in 8..29 {
+            let id = 0x18DAF110 ^ 1 << bit;
+            assert!(!accepts(functional.responders(), id), "{id:08X}");
+        }
+        for id in [
+            0x18DA10F1u32,
+            0x18DB33F1,
+            0x18DBF110,
+            0x18DAF010,
+            0x18DAF210,
+            0x0CDAF110,
+            0x18FEEE00,
+            0x7E8,
+            0,
+            0x1FFFFFFF,
+        ] {
+            assert!(!accepts(functional.responders(), id), "{id:08X}");
+        }
+        // A value above 29 bits is not an identifier at all, so it cannot be offered.
+        for raw in [0xF8DAF110u32, 0x38DAF110, 0x98DAF110, 0x2000_0000] {
+            assert!(CanId::extended(raw).is_none(), "{raw:08X}");
+        }
+        let one = Responders::One(extended(0x18DAF110));
+        assert!(accepts(one, 0x18DAF110));
+        assert!(!accepts(one, 0x18DAF111) && !accepts(one, 0x18DA10F1) && !accepts(one, 0x110));
+        assert!(!one.accepts(CanId::new(0x110).unwrap()));
+    }
+}
+
+#[cfg(all(test, feature = "serial"))]
+mod recording_tests {
+    use super::*;
+    use crate::recording::replay::ReplayLink;
+
+    #[test]
+    fn nothing_is_sent_when_the_recording_cannot_be_started() {
+        let existing =
+            std::env::temp_dir().join(format!("obdkit-existing-{}.rec", std::process::id()));
+        std::fs::write(&existing, "kept").unwrap();
+        // The replay of an empty recording fails the test on the first byte written.
+        let link = ReplayLink::new("nothing", "obdkit-stn recording 1 scrubbed\n");
+        // A recording is never written over a file that is already there.
+        match Adapter::recording_to(Box::new(link), &existing) {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists),
+            Err(other) => panic!("expected an I/O error, got {other:?}"),
+            Ok(_) => panic!("started a recording over an existing file"),
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "kept");
+        std::fs::remove_file(&existing).unwrap();
+    }
+
+    #[test]
+    fn an_adapter_opened_with_a_recording_writes_it_to_the_file() {
+        let file = std::env::temp_dir().join(format!("obdkit-new-{}.rec", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let fixture = include_str!("../tests/fixtures/info.rec");
+        let link = ReplayLink::new("info", fixture);
+        let mut adapter = Adapter::recording_to(Box::new(link), &file).unwrap();
+        adapter.identity().unwrap();
+        adapter.voltage().unwrap();
+        adapter.protocol_description().unwrap();
+        drop(adapter);
+        let recorded = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(recorded.starts_with("obdkit-stn recording 1 raw\n# Raw: "));
+        // Every entry is recorded again. Reads keep their times; a write is stamped just
+        // before the replay takes it, so only its direction and bytes are compared.
+        let entries = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with(|first: char| first.is_ascii_digit()))
+                .map(|line| match line.split_once(" tx ") {
+                    Some((_, bytes)) => format!("tx {bytes}"),
+                    None => line.to_owned(),
+                })
+                .collect()
+        };
+        assert_eq!(entries(&recorded), entries(fixture));
     }
 }
