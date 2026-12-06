@@ -1251,6 +1251,12 @@ impl Adapter {
             return Err(Error::AdapterReset);
         }
         let (protocol, id, window) = (frame.protocol(), frame.id(), frame.window());
+        // Whether the session itself still exists cannot be asked here: the adapter
+        // holds no handle on it. It need not be. A session borrows the adapter for as
+        // long as it exists, so while one does, this function is reached through it
+        // and through nothing else. Once it is gone without a confirmed leave, every
+        // public entry point refuses, and no code outside the module of the sanction
+        // can hold a frame to call this with.
         if self.in_raw_session != Some(protocol) {
             return Err(Error::RequestRefused(format!(
                 "the adapter is not in a raw session on preset {}",

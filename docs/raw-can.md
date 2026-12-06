@@ -84,8 +84,12 @@ one byte too many. Whether a control unit acts on such a frame is not known. Two
 bound it: the sanction names the identifiers that may be read, so the byte is one the
 caller chose, and the framing refuses every identifier whose first byte is `A0` to
 `BF`, where the public descriptions put the framing's services, so the byte is never
-one of those. A line that loses other digits (the marker, the unit address, part of the
-identifier) is not covered by either.
+one of those. That covers the loss of exactly those two digits and nothing else. A
+line that loses other digits (the marker, the unit address, part of the identifier) is
+not covered by either, and neither are two separate losses of one character each: the
+`6` of `A6` and one `0` of the padding, say, leave a frame of the right length whose
+marker still agrees and whose bytes after the unit address are shifted by half a byte,
+so that they can spell a service.
 
 **No setting the read path depends on is changed without being put back.**
 Initialisation sets echo off, headers on, the length digit on, spaces off and CAN

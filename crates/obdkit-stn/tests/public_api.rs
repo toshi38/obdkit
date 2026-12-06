@@ -735,6 +735,33 @@ fn the_link_and_the_channel_stay_private() {
         .map(str::trim)
         .filter(|line| line.starts_with("pub ") || line.starts_with("mod "))
         .collect();
+    // Every module of the crate, as declared: a module added here is a place where
+    // code could be put that the checks of single files do not know.
+    let modules: Vec<&str> = library
+        .lines()
+        .filter(|line| line.contains("mod ") && !line.trim_start().starts_with("//"))
+        .collect();
+    assert_eq!(
+        modules,
+        [
+            "pub mod adapter;",
+            "mod api_guarantees;",
+            "mod channel;",
+            "pub mod error;",
+            "pub mod framing;",
+            "pub mod isotp;",
+            "mod link;",
+            "mod powersave;",
+            "pub mod raw;",
+            "pub mod recording;",
+            "pub mod request;",
+            "pub mod transmit;",
+            "mod driver_tests;",
+            "mod listen_tests;",
+            "mod sim;",
+            "mod transmit_tests;",
+        ]
+    );
     assert!(declarations.contains(&"mod channel;"), "{declarations:?}");
     assert!(declarations.contains(&"mod link;"), "{declarations:?}");
     for line in &declarations {
@@ -1321,6 +1348,22 @@ fn the_read_list_of_the_p1_framing_is_the_one_written_out_here() {
     assert!(!a_p1_read(&[0xCB, 0x50, 0xB9, 0x01, 0, 0, 0, 0]));
 }
 
+/// How often `needle` stands in `line`. A needle that is a name is counted only where
+/// it stands as a whole name, so `raw_transmit` is not found in `raw_transmit_pads`.
+fn occurrences(line: &str, needle: &str) -> usize {
+    let part_of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !needle.chars().all(part_of_a_name) {
+        return line.matches(needle).count();
+    }
+    line.match_indices(needle)
+        .filter(|(at, _)| {
+            let before = line[..*at].chars().next_back();
+            let after = line[at + needle.len()..].chars().next();
+            !before.is_some_and(part_of_a_name) && !after.is_some_and(part_of_a_name)
+        })
+        .count()
+}
+
 #[test]
 fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1380,7 +1423,7 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
                 let count: usize = text
                     .lines()
                     .filter(|line| !line.trim_start().starts_with("//"))
-                    .map(|line| line.matches(needle).count())
+                    .map(|line| occurrences(line, needle))
                     .sum();
                 (name.as_str(), count)
             })
@@ -1390,17 +1433,15 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     let files =
         |needle: &str| -> Vec<&str> { uses(needle).into_iter().map(|(name, _)| name).collect() };
     // The channel's function: defined once, called once, from the adapter's.
-    assert_eq!(
-        uses("raw_transmit("),
-        [("adapter.rs", 1), ("channel.rs", 1)]
-    );
+    // The bare names are counted, so that a function taken as a value (an alias, a
+    // function pointer) is found like a call.
+    assert_eq!(uses("raw_transmit"), [("adapter.rs", 1), ("channel.rs", 1)]);
     assert_eq!(channel.matches("fn raw_transmit(").count(), 1);
     assert_eq!(adapter.matches(".raw_transmit(frame, ").count(), 1);
     // The adapter's function: defined once there, and called in the module of the
     // sanction only, once outside its tests, from `send`.
-    assert_eq!(files("transmit_raw("), ["adapter.rs", "transmit.rs"]);
-    assert_eq!(uses("transmit_raw(")[0], ("adapter.rs", 1));
-    assert_eq!(session.matches("transmit_raw(").count(), 1);
+    assert_eq!(files("transmit_raw"), ["adapter.rs", "transmit.rs"]);
+    assert_eq!(uses("transmit_raw")[0], ("adapter.rs", 1));
     assert_eq!(
         session.matches("self.adapter.transmit_raw(frame)").count(),
         1
@@ -1412,7 +1453,43 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect();
-    assert_eq!(session_code.join("\n").matches("Admitted {").count(), 1);
+    let session_code = session_code.join("\n");
+    assert_eq!(session_code.matches("Admitted {").count(), 1);
+    assert_eq!(occurrences(&session_code, "transmit_raw"), 1);
+    assert_eq!(
+        occurrences("let send = Adapter::transmit_raw;", "transmit_raw"),
+        1
+    );
+    assert_eq!(
+        occurrences("sim.raw_transmit_pads = true;", "raw_transmit"),
+        0
+    );
+    // The type has its four accessors and nothing else: no constructor, no `Self {`,
+    // no second `impl`, no trait that could make one.
+    assert_eq!(session_code.matches("impl Admitted").count(), 1);
+    assert_eq!(session_code.matches("for Admitted").count(), 0);
+    let start = session_code.find("impl Admitted<'_> {").expect("the impl");
+    let body = &session_code[start..];
+    let body = &body[..body.find("\n}\n").expect("its end")];
+    let functions: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("fn "))
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            "pub(crate) fn protocol(&self) -> RawProtocol {",
+            "pub(crate) fn id(&self) -> CanId {",
+            "pub(crate) fn data(&self) -> &[u8] {",
+            "pub(crate) fn window(&self) -> Duration {",
+        ]
+    );
+    assert!(
+        !body.contains("Self {") && !body.contains("Self("),
+        "{body}"
+    );
+    assert!(session.contains("#[derive(Debug)]\npub struct Admitted<'a> {"));
     assert_eq!(files(".close_protocol_unanswered("), ["adapter.rs"]);
     assert_eq!(files(".abandon_raw_session("), ["transmit.rs"]);
     // No macro in the crate could hide such a call: the one macro is in a file of

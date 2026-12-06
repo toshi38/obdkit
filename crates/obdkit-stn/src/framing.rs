@@ -210,7 +210,7 @@ fn p1_check_units(units: &[UnitReads]) -> Result<()> {
         }
         for range in &unit.identifiers {
             let (first, last) = (*range.start(), *range.end());
-            if first > last {
+            if range.is_empty() {
                 return refused(format!(
                     "the identifiers {first:04X} to {last:04X} are none"
                 ));
@@ -590,6 +590,12 @@ mod tests {
         #[allow(clippy::reversed_empty_ranges)]
         let none = UnitReads::of(0x50).identifiers(0x0010..=0x000F);
         assert!(check(&[none]).contains("are none"));
+        // A range that has been gone through to its end holds nothing either.
+        let mut exhausted = 0x0010..=0x0010;
+        assert_eq!(exhausted.next(), Some(0x0010));
+        assert!(exhausted.is_empty());
+        let why = check(&[UnitReads::of(0x50).identifiers(exhausted)]);
+        assert!(why.contains("are none"), "{why}");
         // A range that reaches an identifier whose first byte is a service.
         for (range, allowed) in [
             (0x0000..=0x9FFF, true),

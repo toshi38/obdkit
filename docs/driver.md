@@ -150,8 +150,9 @@ sessions". Its limits:
 - For the whole session the adapter is a node on the bus that acknowledges frames, and
   its stored preset is the raw one.
 - **It is not to be connected to a vehicle** until a bench bus has shown the frame the
-  adapter transmits (#116), that listening is silent at a wrong bit rate (#111), and
-  the read path's own check (#99).
+  adapter transmits (#116), that listening is silent at a wrong bit rate (#111), the
+  read path's own check (#99), and until what a framing's reads reach is known for the
+  unit they are sent to (#119).
 
 **Listening sends nothing.** `Adapter::listen` transmits nothing on a bus: no frame, no
 acknowledgement and no flow control frame. See "Listening on a raw preset". What it
