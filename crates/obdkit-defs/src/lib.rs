@@ -17,6 +17,10 @@
 //!   bit range that does not fit, a zero divisor, a value outside its stated range and a
 //!   number with no label are all errors.
 //!
+//! Two more checks are made when a file is loaded or written: no string holds a control
+//! character or a character that changes the direction of text, and no two control units
+//! answer from the same identifier.
+//!
 //! [`obdb`] converts an OBDb signalset into this format.
 
 pub mod address;
@@ -27,6 +31,7 @@ pub mod model;
 pub mod obdb;
 pub mod service;
 mod strict_json;
+mod text;
 
 pub use decode::Decoded;
 pub use error::{DecodeError, DefinitionError};

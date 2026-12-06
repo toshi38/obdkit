@@ -38,7 +38,15 @@
 
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can only send read-only
   diagnostic services to diagnostic identifiers (11-bit and 29-bit); keep it that way
-  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules).
+  (`src/request.rs`, `CanTarget`, and the private `link` and `channel` modules). The one
+  other thing it can do on a bus is listen (`Adapter::listen`, `src/raw.rs`), which
+  sends nothing there: it takes no identifier to send to and no data, and a raw preset
+  is not a `Protocol` that a request can go out on. Keep that as well.
+- Every line the driver writes once batched commands are on ends with `|ATSS`, and a
+  request is always `STPX` with its identifier, never a line of hex digits, so that an
+  adapter which restarts and reads the end of a line transmits nothing. The channel is
+  the one place that writes lines and it refuses any other shape (`check_shape` in
+  `src/channel.rs`); keep it that way. `docs/driver.md`, "Line tails and the terminator".
 - `crates/obdkit-diag`: read-only diagnostic services (OBD-II, UDS, KWP2000) on top of the
   driver. It reaches the driver only through `ReadRequest` and its `Transport` trait, and is
   tested against the scripted transports in `src/fake.rs`.
@@ -46,6 +54,10 @@
   only name a read-only service, and every entry carries provenance; keep both checks.
   Third-party data (OBDb signalsets, converted files) stays in `local/data/`; test
   fixtures are written by hand.
+- `crates/obdkit-cli`: the `obdkit` command-line tool, on the public APIs of the three
+  crates above. All logic is in its library and tested against the scripted adapter in
+  `src/fake.rs`. Every command reads, and output that can hold a VIN or a serial number goes
+  through `src/privacy.rs`; keep both.
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
 - A change to what the driver sends during initialisation or a target setup makes the
   replay tests fail until the fixtures are recorded again from a real adapter with

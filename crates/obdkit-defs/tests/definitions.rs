@@ -799,3 +799,787 @@ fn numbers_load_as_the_nearest_floating_point_value() {
     let again = Definitions::from_json(&definitions.to_json().unwrap()).unwrap();
     assert_eq!(again, definitions);
 }
+
+/// Whether `text` can be printed as it stands: nothing in it breaks a line, drives a
+/// terminal or changes the direction of text.
+fn prints_as_written(text: &str) -> bool {
+    !text.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Puts the text into one string of the example.
+type Change = fn(&mut Value, &str);
+
+#[test]
+fn a_control_character_is_refused_in_every_string_with_the_entry_and_the_field() {
+    let cases: [(Change, &str, &str); 23] = [
+        (|json, bad| json["title"] = json!(bad), "the file", "title"),
+        (
+            |json, bad| json["sources"]["bench"]["name"] = json!(bad),
+            "source `bench`",
+            "name",
+        ),
+        (
+            |json, bad| json["sources"]["bench"]["reference"] = json!(bad),
+            "source `bench`",
+            "reference",
+        ),
+        (
+            |json, bad| json["sources"]["bench"]["licence"] = json!(bad),
+            "source `bench`",
+            "licence",
+        ),
+        (
+            |json, bad| json["sources"]["bench"]["retrieved"] = json!(bad),
+            "source `bench`",
+            "retrieved",
+        ),
+        (
+            |json, bad| json["sources"]["bench"]["note"] = json!(bad),
+            "source `bench`",
+            "note",
+        ),
+        (
+            |json, bad| json["sources"][bad] = json["sources"]["bench"].clone(),
+            "a source",
+            "<key>",
+        ),
+        (
+            |json, bad| json["control_units"][1]["id"] = json!(bad),
+            "control unit number 2",
+            "id",
+        ),
+        (
+            |json, bad| json["control_units"][0]["name"] = json!(bad),
+            "control unit `battery`",
+            "name",
+        ),
+        (
+            |json, bad| json["control_units"][1]["provenance"]["note"] = json!(bad),
+            "control unit `charger`",
+            "provenance.note",
+        ),
+        (
+            |json, bad| json["control_units"][0]["provenance"]["source"] = json!(bad),
+            "control unit `battery`",
+            "provenance.source",
+        ),
+        (
+            |json, bad| json["values"][2]["id"] = json!(bad),
+            "value number 3",
+            "id",
+        ),
+        (
+            |json, bad| json["values"][0]["name"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "name",
+        ),
+        (
+            |json, bad| json["values"][0]["description"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "description",
+        ),
+        (
+            |json, bad| json["values"][0]["control_unit"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "control_unit",
+        ),
+        (
+            |json, bad| json["values"][0]["interpretation"]["unit"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "interpretation.unit",
+        ),
+        (
+            |json, bad| json["values"][2]["interpretation"]["labels"]["1"]["label"] = json!(bad),
+            "value `CHARGE_STATE`",
+            "interpretation.labels.1.label",
+        ),
+        (
+            |json, bad| {
+                json["values"][2]["interpretation"]["labels"]["1"]["description"] = json!(bad)
+            },
+            "value `CHARGE_STATE`",
+            "interpretation.labels.1.description",
+        ),
+        (
+            |json, bad| json["values"][0]["provenance"]["note"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "provenance.note",
+        ),
+        (
+            |json, bad| json["trouble_codes"][0]["code"] = json!(bad),
+            "trouble code number 1",
+            "code",
+        ),
+        (
+            |json, bad| json["trouble_codes"][0]["text"] = json!(bad),
+            "trouble code `P0A80`",
+            "text",
+        ),
+        (
+            |json, bad| json["trouble_codes"][1]["control_unit"] = json!(bad),
+            "trouble code `U0111`",
+            "control_unit",
+        ),
+        (
+            |json, bad| json["trouble_codes"][0]["provenance"]["note"] = json!(bad),
+            "trouble code `P0A80`",
+            "provenance.note",
+        ),
+    ];
+    for (change, entry, field) in cases {
+        let error = refusal(|json| change(json, "first\nsecond"));
+        assert_eq!(
+            error,
+            DefinitionError::UnsafeCharacter {
+                entry: entry.into(),
+                field: field.into(),
+                character: '\n'
+            },
+            "{entry} {field}"
+        );
+        assert!(prints_as_written(&error.to_string()), "{error:?}");
+    }
+    let error = refusal(|json| json["values"][0]["name"] = json!("first\nsecond"));
+    assert_eq!(
+        error.to_string(),
+        "value `PACK_VOLTAGE`: `name` holds the character U+000A, which is not allowed there"
+    );
+}
+
+#[test]
+fn every_control_separator_and_direction_character_is_refused() {
+    for character in [
+        '\0', '\u{7}', '\u{8}', '\t', '\n', '\u{B}', '\u{C}', '\r', '\u{1B}', '\u{7F}', '\u{80}',
+        '\u{85}', '\u{9B}', '\u{9F}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}',
+        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}',
+    ] {
+        // At the start, in the middle and at the end, in a short name and in longer text.
+        for text in [
+            format!("{character}volts"),
+            format!("vo{character}lts"),
+            format!("volts{character}"),
+        ] {
+            for field in ["name", "description"] {
+                let error = refusal(|json| json["values"][0][field] = json!(text));
+                assert_eq!(
+                    error,
+                    DefinitionError::UnsafeCharacter {
+                        entry: "value `PACK_VOLTAGE`".into(),
+                        field: field.into(),
+                        character
+                    },
+                    "U+{:04X}",
+                    u32::from(character)
+                );
+            }
+        }
+    }
+    let error = refusal(|json| json["values"][0]["interpretation"]["unit"] = json!("V\u{1B}[2J"));
+    assert!(error.to_string().contains("U+001B"), "{error}");
+    let error = refusal(|json| json["title"] = json!("a\u{202E}b"));
+    assert!(error.to_string().contains("U+202E"), "{error}");
+}
+
+#[test]
+fn a_control_character_is_refused_before_any_other_error_can_repeat_it() {
+    // Each of these files is wrong in a second way whose error would quote the text.
+    for change in [
+        (|json| json["format"] = json!("obdkit\u{1B}[2J")) as fn(&mut Value),
+        |json| json["extra\u{1B}"] = json!(1),
+        |json| json["values"][0]["wri\rte"] = json!("2E"),
+        |json| json["values"][0]["request"]["service"] = json!("2\u{1B}"),
+        |json| json["values"][0]["request"]["identifier"] = json!("1E\n3B"),
+        |json| json["values"][0]["interpretation"]["kind"] = json!("sca\u{1B}led"),
+        |json| json["values"][2]["interpretation"]["labels"]["1\n"] = json!({"label": "X"}),
+        |json| json["values"][0]["provenance"]["verification"] = json!("un\u{202E}verified"),
+        |json| json["control_units"][0]["request_id"] = json!("7E5\n"),
+        |json| json["control_units"][0]["protocol"] = json!("k-line\u{7}"),
+        |json| json["sources"]["bench"]["retrieved"] = json!("2026-02-01\n"),
+        |json| json["values"][0]["control_unit"] = json!("motor\u{1B}"),
+        |json| json["values"][0]["provenance"]["source"] = json!("some\u{1B}where"),
+        |json| {
+            json["values"][0]["id"] = json!("PACK\nVOLTAGE");
+            json["values"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("provenance");
+        },
+        |json| {
+            json["values"][0]["id"] = json!("PACK\nVOLTAGE");
+            json["values"][0]["request"]["service"] = json!("2E");
+        },
+        |json| {
+            json["values"][1]["id"] = json!("SAME\u{1B}");
+            json["values"][0]["id"] = json!("SAME\u{1B}");
+        },
+    ] {
+        let error = refusal(change);
+        assert!(
+            matches!(error, DefinitionError::UnsafeCharacter { .. }),
+            "{error:?}"
+        );
+        assert!(prints_as_written(&error.to_string()), "{error:?}");
+    }
+    // A key that appears twice is found before the file is read as anything else, and is
+    // not repeated either.
+    let text = EXAMPLE.replacen(
+        r#""version": 1,"#,
+        r#""ver\u001bsion": 1, "ver\u001bsion": 1,"#,
+        1,
+    );
+    assert_ne!(text, EXAMPLE);
+    let error = Definitions::from_json(&text).unwrap_err();
+    assert!(
+        matches!(&error, DefinitionError::Json(message) if message.contains("appears twice")),
+        "{error:?}"
+    );
+    assert!(prints_as_written(&error.to_string()), "{error:?}");
+}
+
+#[test]
+fn text_that_is_not_a_definitions_file_is_refused_without_being_repeated() {
+    for character in [
+        '\n', '\r', '\u{1B}', '\u{85}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}',
+        '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+    ] {
+        let bad = format!("a{character}b");
+        for root in [
+            json!(bad),
+            json!([bad]),
+            json!([bad, bad, bad, bad, bad, bad, bad]),
+            json!(["obdkit-definitions", bad]),
+            json!(["obdkit-definitions", 1, bad, {}, [bad], [], []]),
+            json!(["obdkit-definitions", 1, bad, {}, [], [], []]),
+        ] {
+            let error = load(&root).expect_err("not a definitions file");
+            assert!(prints_as_written(&error.to_string()), "{root}: {error:?}");
+        }
+    }
+}
+
+#[test]
+fn definitions_built_in_memory_are_checked_for_control_characters_too() {
+    let example = || Definitions::from_json(EXAMPLE).unwrap();
+    let refused = |definitions: &Definitions, entry: &str, field: &str| {
+        let expected = DefinitionError::UnsafeCharacter {
+            entry: entry.into(),
+            field: field.into(),
+            character: '\r',
+        };
+        assert_eq!(definitions.validate(), Err(expected.clone()));
+        assert_eq!(definitions.to_json(), Err(expected));
+    };
+
+    let mut definitions = example();
+    definitions.title = "one\rtwo".into();
+    refused(&definitions, "the file", "title");
+
+    let mut definitions = example();
+    definitions.format = "obdkit\rdefinitions".into();
+    refused(&definitions, "the file", "format");
+
+    let mut definitions = example();
+    definitions.control_units[0].name = "one\rtwo".into();
+    refused(&definitions, "control unit `battery`", "name");
+
+    let mut definitions = example();
+    definitions.values[1].id = "one\rtwo".into();
+    refused(&definitions, "value number 2", "id");
+
+    let mut definitions = example();
+    if let Interpretation::Scaled { unit, .. } = &mut definitions.values[0].interpretation {
+        *unit = "V\r".into();
+    }
+    refused(&definitions, "value `PACK_VOLTAGE`", "interpretation.unit");
+
+    let mut definitions = example();
+    if let Interpretation::Enumeration { labels } = &mut definitions.values[2].interpretation {
+        labels.get_mut(&0).unwrap().label = "IDLE\r".into();
+    }
+    refused(
+        &definitions,
+        "value `CHARGE_STATE`",
+        "interpretation.labels.0.label",
+    );
+
+    let mut definitions = example();
+    definitions.trouble_codes[1].text = "one\rtwo".into();
+    refused(&definitions, "trouble code `U0111`", "text");
+
+    let mut definitions = example();
+    let source = definitions.sources["bench"].clone();
+    definitions.sources.insert("ben\rch".into(), source);
+    refused(&definitions, "a source", "<key>");
+}
+
+#[test]
+fn ordinary_text_in_any_script_is_accepted() {
+    let mut json = example();
+    json["title"] = json!("Véhicule électrique d'exemple (バッテリー)");
+    json["sources"]["bench"]["name"] = json!("Messungen mit obdkit, Prüfstand");
+    json["sources"]["bench"]["note"] = json!("Größen bestätigt: 25 °C, 50 % Ladung.");
+    json["control_units"][0]["name"] = json!("Batteriemanagement (BMS), Hochvolt");
+    json["control_units"][1]["name"] = json!("شاحن");
+    json["values"][0]["name"] = json!("Напряжение батареи");
+    json["values"][0]["description"] = json!("Sum of all cells; ±0.25 V per step. 100% = 500 V 🔋");
+    json["values"][0]["interpretation"]["unit"] = json!("µV");
+    json["values"][1]["interpretation"]["unit"] = json!("Ω");
+    json["values"][2]["interpretation"]["labels"]["1"]["label"] = json!("LÄDT");
+    json["values"][2]["interpretation"]["labels"]["1"]["description"] = json!("מטען פעיל");
+    json["trouble_codes"][0]["text"] = json!("Remplacer la batterie hybride\u{A0}!");
+    // A joiner between two letters is part of how some scripts are written.
+    json["trouble_codes"][1]["text"] = json!("می\u{200C}خواهم");
+    let definitions = load(&json).unwrap();
+    assert_eq!(definitions.values[0].name, "Напряжение батареи");
+    assert_eq!(definitions.control_units[1].name, "شاحن");
+    let again = Definitions::from_json(&definitions.to_json().unwrap()).unwrap();
+    assert_eq!(again, definitions);
+}
+
+/// The example with a third control unit, `motor`, at the given identifiers.
+fn with_a_third_unit(request: &str, response: Value) -> Value {
+    let mut json = example();
+    json["control_units"].as_array_mut().unwrap().push(json!({
+        "id": "motor", "name": "Motor control", "protocol": "iso15765-can-11bit",
+        "bit_rate": null, "request_id": request, "response_id": response,
+        "provenance": { "source": "handbook", "verification": "unverified" }
+    }));
+    json
+}
+
+#[test]
+fn two_control_units_that_answer_from_one_identifier_are_refused() {
+    // The battery is asked on 7E5 and answers from 7ED. The charger is asked on 744.
+    let mut json = example();
+    json["control_units"][1]["response_id"] = json!("7AE");
+    json["control_units"].as_array_mut().unwrap().push(json!({
+        "id": "motor", "name": "Motor control", "protocol": "iso15765-can-11bit",
+        "bit_rate": null, "request_id": "745", "response_id": "7AE",
+        "provenance": { "source": "handbook", "verification": "unverified" }
+    }));
+    let error = load(&json).unwrap_err();
+    assert_eq!(
+        error,
+        DefinitionError::SharedResponseId {
+            entry: "control unit `motor`".into(),
+            other: "control unit `charger`".into(),
+            response_id: 0x7AE
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "control unit `motor` answers from 7AE, as control unit `charger` does, so an answer \
+         could be either unit's"
+    );
+
+    // The same request and response identifiers under two names are refused the same way.
+    let error = load(&with_a_third_unit("7E5", json!("7ED"))).unwrap_err();
+    assert_eq!(
+        error,
+        DefinitionError::SharedResponseId {
+            entry: "control unit `motor`".into(),
+            other: "control unit `battery`".into(),
+            response_id: 0x7ED
+        }
+    );
+
+    // The check is made on definitions built in memory as well.
+    let mut definitions = Definitions::from_json(EXAMPLE).unwrap();
+    let mut copy = definitions.control_units[0].clone();
+    copy.id = "copy".into();
+    copy.request_id = 0x7A0;
+    copy.response_id = Some(0x7B1);
+    definitions.control_units[0].request_id = 0x7A1;
+    definitions.control_units[0].response_id = Some(0x7B1);
+    definitions.control_units.push(copy);
+    assert!(matches!(
+        definitions.validate(),
+        Err(DefinitionError::SharedResponseId { .. })
+    ));
+    assert!(definitions.to_json().is_err());
+}
+
+#[test]
+fn two_control_units_with_one_request_identifier_and_no_response_identifier_are_refused() {
+    // The charger is asked on 744 and its answering identifier is not known.
+    let error = load(&with_a_third_unit("744", Value::Null)).unwrap_err();
+    assert_eq!(
+        error,
+        DefinitionError::Invalid {
+            entry: "control unit `motor`".into(),
+            problem: "it has the request identifier 744 and no response identifier, as \
+                      control unit `charger` does"
+                .into()
+        }
+    );
+}
+
+#[test]
+fn control_units_that_differ_in_what_they_answer_from_are_accepted() {
+    // Other identifiers altogether.
+    let definitions = load(&with_a_third_unit("745", json!("7AF"))).unwrap();
+    assert_eq!(definitions.control_units.len(), 3);
+    // Neighbouring OBD pairs.
+    assert!(load(&with_a_third_unit("7E4", json!("7EC"))).is_ok());
+    // Several units whose answering identifier is not known, each asked on its own.
+    assert!(load(&with_a_third_unit("745", Value::Null)).is_ok());
+    // A unit that answers from the identifier another unit is asked on.
+    assert!(load(&with_a_third_unit("7A0", json!("744"))).is_ok());
+    // The same request identifier, stated once with the answering identifier and once
+    // without, is what an imported signalset can hold.
+    assert!(load(&with_a_third_unit("7E5", Value::Null)).is_ok());
+    assert!(load(&with_a_third_unit("744", json!("7AE"))).is_ok());
+}
+
+/// The example written as a list of its top-level fields, in the order of the format.
+fn as_a_list(json: &Value) -> Value {
+    json!([
+        json["format"],
+        json["version"],
+        json["title"],
+        json["sources"],
+        json["control_units"],
+        json["values"],
+        json["trouble_codes"]
+    ])
+}
+
+#[test]
+fn a_file_whose_top_level_is_a_list_is_refused_and_no_error_repeats_its_text() {
+    // The fields in order would otherwise be read as the fields by name.
+    let error = load(&as_a_list(&example())).unwrap_err();
+    assert_eq!(
+        error,
+        DefinitionError::Json("the top level is not an object".into())
+    );
+
+    for change in [
+        (|json| json["control_units"][0]["protocol"] = json!("k-line\u{1B}[2J")) as fn(&mut Value),
+        |json| json["control_units"][0]["evil\u{1B}[2J"] = json!(1),
+        |json| json["control_units"][0]["request_id"] = json!("7E5\u{202E}"),
+        |json| json["values"][0]["request"]["service"] = json!("2\u{1B}"),
+        |json| json["values"][2]["interpretation"]["labels"]["1\u{1B}"] = json!({"label": "X"}),
+        |json| json["values"][0]["interpretation"]["kind"] = json!("sca\u{1B}led"),
+        |json| json["values"][0]["provenance"]["verification"] = json!("un\nverified"),
+        |json| json["values"][0]["name"] = json!("first\nsecond"),
+        |json| json["sources"]["ben\rch"] = json!({}),
+        |json| json["title"] = json!("a\u{2066}b"),
+    ] {
+        let mut json = example();
+        change(&mut json);
+        let error = load(&as_a_list(&json)).unwrap_err();
+        assert!(
+            matches!(&error, DefinitionError::UnsafeCharacter { entry, .. } if entry == "the file"),
+            "{error:?}"
+        );
+        assert!(prints_as_written(&error.to_string()), "{error:?}");
+    }
+    let mut json = example();
+    json["values"][0]["name"] = json!("first\nsecond");
+    assert_eq!(
+        load(&as_a_list(&json)).unwrap_err(),
+        DefinitionError::UnsafeCharacter {
+            entry: "the file".into(),
+            field: "6.1.name".into(),
+            character: '\n'
+        }
+    );
+    assert_eq!(
+        load(&json!("first\nsecond")).unwrap_err(),
+        DefinitionError::UnsafeCharacter {
+            entry: "the file".into(),
+            field: "<top level>".into(),
+            character: '\n'
+        }
+    );
+}
+
+#[test]
+fn an_entry_written_as_a_list_of_its_fields_is_refused() {
+    let invalid = |change: fn(&mut Value), entry: &str, field: &str| {
+        let error = refusal(change);
+        assert_eq!(
+            error,
+            DefinitionError::Invalid {
+                entry: entry.into(),
+                problem: format!("`{field}` is a list, not an object with named fields")
+            }
+        );
+    };
+    invalid(
+        |json| json["sources"]["bench"] = json!(["n", "r", "l", "2026-02-01"]),
+        "the file",
+        "sources.bench",
+    );
+    invalid(
+        |json| {
+            json["control_units"][1] = json!([
+                "charger", "On-board charger", "iso15765-can-11bit", null, "744", null,
+                { "source": "handbook", "verification": "unverified" }
+            ])
+        },
+        "the file",
+        "control_units.2",
+    );
+    invalid(
+        |json| json["control_units"][0]["provenance"] = json!(["bench", "observed-on-vehicle"]),
+        "control unit `battery`",
+        "provenance",
+    );
+    invalid(
+        |json| json["values"][0]["request"] = json!(["22", "1E3B"]),
+        "value `PACK_VOLTAGE`",
+        "request",
+    );
+    invalid(
+        |json| json["values"][0]["bits"] = json!([0, 16]),
+        "value `PACK_VOLTAGE`",
+        "bits",
+    );
+    invalid(
+        |json| json["values"][1]["model_years"] = json!([2017]),
+        "value `PACK_CURRENT`",
+        "model_years",
+    );
+    invalid(
+        |json| json["values"][2]["interpretation"]["labels"]["1"] = json!(["CHARGING"]),
+        "value `CHARGE_STATE`",
+        "interpretation.labels.1",
+    );
+    invalid(
+        |json| json["values"][0]["interpretation"] = json!(["scaled", 1, 4, 0, "V"]),
+        "value `PACK_VOLTAGE`",
+        "interpretation",
+    );
+    invalid(
+        |json| json["values"][2]["interpretation"]["labels"] = json!([{ "label": "IDLE" }]),
+        "value `CHARGE_STATE`",
+        "interpretation.labels",
+    );
+    invalid(
+        |json| json["trouble_codes"][0]["provenance"] = json!(["handbook", "unverified"]),
+        "trouble code `P0A80`",
+        "provenance",
+    );
+    // A list where the format has a single value is not that value.
+    for change in [
+        (|json| json["title"] = json!(["Example"])) as fn(&mut Value),
+        |json| json["values"][1]["model_years"]["years"] = json!([[2017]]),
+        |json| json["values"][0]["name"] = json!(["Pack voltage"]),
+    ] {
+        let error = refusal(change);
+        assert!(matches!(error, DefinitionError::Json(_)), "{error:?}");
+    }
+
+    // The lists the format has are still lists.
+    let mut json = example();
+    json["values"][1]["model_years"] = json!({ "from": 2019, "years": [2015, 2016] });
+    let definitions = load(&json).unwrap();
+    assert!(definitions.values[1]
+        .model_years
+        .as_ref()
+        .unwrap()
+        .includes(2016));
+    assert_eq!(definitions.control_units.len(), 2);
+}
+
+#[test]
+fn the_same_address_without_a_response_identifier_is_refused_in_memory_too() {
+    let mut definitions = Definitions::from_json(EXAMPLE).unwrap();
+    let mut copy = definitions.control_units[1].clone();
+    copy.id = "copy".into();
+    definitions.control_units.push(copy);
+    let expected = DefinitionError::Invalid {
+        entry: "control unit `copy`".into(),
+        problem: "it has the request identifier 744 and no response identifier, as control \
+                  unit `charger` does"
+            .into(),
+    };
+    assert_eq!(definitions.validate(), Err(expected.clone()));
+    assert_eq!(definitions.to_json(), Err(expected));
+}
+
+#[test]
+fn a_control_unit_id_that_appears_twice_is_reported_as_that_before_its_address() {
+    // The second entry repeats the id and the address of the first.
+    for unit in [0, 1] {
+        let error = refusal(|json| {
+            let copy = json["control_units"][unit].clone();
+            json["control_units"].as_array_mut().unwrap().push(copy);
+        });
+        assert!(
+            matches!(error, DefinitionError::Duplicate { .. }),
+            "{error:?}"
+        );
+    }
+    // A different id at the same address is reported by its address.
+    let error = refusal(|json| {
+        let mut copy = json["control_units"][0].clone();
+        copy["id"] = json!("copy");
+        json["control_units"].as_array_mut().unwrap().push(copy);
+    });
+    assert!(
+        matches!(error, DefinitionError::SharedResponseId { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_identifier_may_hold_no_character_that_cannot_be_seen() {
+    let places: [(Change, &str, &str); 9] = [
+        (
+            |json, bad| json["values"][0]["id"] = json!(bad),
+            "value number 1",
+            "id",
+        ),
+        (
+            |json, bad| json["control_units"][0]["id"] = json!(bad),
+            "control unit number 1",
+            "id",
+        ),
+        (
+            |json, bad| json["values"][0]["control_unit"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "control_unit",
+        ),
+        (
+            |json, bad| json["values"][0]["provenance"]["source"] = json!(bad),
+            "value `PACK_VOLTAGE`",
+            "provenance.source",
+        ),
+        (
+            |json, bad| json["trouble_codes"][1]["control_unit"] = json!(bad),
+            "trouble code `U0111`",
+            "control_unit",
+        ),
+        (
+            |json, bad| json["sources"][bad] = json["sources"]["bench"].clone(),
+            "a source",
+            "<key>",
+        ),
+        (
+            |json, bad| json["values"][0][bad] = json!(1),
+            "value `PACK_VOLTAGE`",
+            "<key>",
+        ),
+        (
+            |json, bad| json["control_units"][0]["request_id"] = json!(bad),
+            "control unit `battery`",
+            "request_id",
+        ),
+        (
+            |json, bad| json["sources"]["bench"]["retrieved"] = json!(bad),
+            "source `bench`",
+            "retrieved",
+        ),
+    ];
+    for character in [
+        '\u{00AD}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200C}',
+        '\u{200D}',
+        '\u{2060}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{FEFF}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0041}',
+        '\u{FDD0}',
+        '\u{FFFE}',
+        '\u{1FFFF}',
+    ] {
+        for (change, entry, field) in places {
+            let bad = format!("PACK{character}VOLTAGE");
+            let error = refusal(|json| change(json, &bad));
+            assert_eq!(
+                error,
+                DefinitionError::UnsafeCharacter {
+                    entry: entry.into(),
+                    field: field.into(),
+                    character
+                },
+                "U+{:04X} {entry} {field}",
+                u32::from(character)
+            );
+        }
+    }
+    // Two identifiers that would print the same cannot both be in a file.
+    let error = refusal(|json| json["values"][1]["id"] = json!("PACK_VOLTAGE\u{200B}"));
+    assert!(matches!(error, DefinitionError::UnsafeCharacter { .. }));
+    // A repeated key is not quoted when it holds such a character.
+    let text = EXAMPLE.replacen(
+        r#""version": 1,"#,
+        r#""ver\u200bsion": 1, "ver\u200bsion": 1,"#,
+        1,
+    );
+    let error = Definitions::from_json(&text).unwrap_err();
+    assert!(error.to_string().contains("U+200B"), "{error}");
+    assert!(!error.to_string().contains('\u{200B}'), "{error:?}");
+}
+
+#[test]
+fn free_text_may_hold_format_characters_other_than_the_refused_ones() {
+    let places: [Change; 9] = [
+        |json, text| json["title"] = json!(text),
+        |json, text| json["sources"]["bench"]["name"] = json!(text),
+        |json, text| json["sources"]["bench"]["note"] = json!(text),
+        |json, text| json["control_units"][0]["name"] = json!(text),
+        |json, text| json["values"][0]["name"] = json!(text),
+        |json, text| json["values"][0]["description"] = json!(text),
+        |json, text| json["values"][0]["interpretation"]["unit"] = json!(text),
+        |json, text| json["values"][2]["interpretation"]["labels"]["1"]["label"] = json!(text),
+        |json, text| json["trouble_codes"][0]["text"] = json!(text),
+    ];
+    for character in [
+        '\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}',
+    ] {
+        for change in places {
+            let mut json = example();
+            change(&mut json, &format!("می{character}خواهم"));
+            assert!(load(&json).is_ok(), "U+{:04X}", u32::from(character));
+        }
+    }
+    // U+206A to U+206F are refused in free text as well.
+    for character in [
+        '\u{206A}', '\u{206B}', '\u{206C}', '\u{206D}', '\u{206E}', '\u{206F}',
+    ] {
+        for change in places {
+            let error = refusal(|json| change(json, &format!("a{character}b")));
+            assert!(
+                matches!(error, DefinitionError::UnsafeCharacter { character: found, .. }
+                    if found == character),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn text_made_only_of_characters_that_cannot_be_seen_is_empty() {
+    for text in ["\u{200B}", "\u{200B} \u{FEFF}", "\u{2060}\u{00AD}"] {
+        for change in [
+            (|json, text| json["values"][0]["name"] = json!(text)) as fn(&mut Value, &str),
+            |json, text| json["control_units"][0]["name"] = json!(text),
+            |json, text| json["title"] = json!(text),
+            |json, text| json["values"][0]["interpretation"]["unit"] = json!(text),
+            |json, text| json["trouble_codes"][0]["text"] = json!(text),
+            |json, text| json["sources"]["bench"]["name"] = json!(text),
+        ] {
+            let error = refusal(|json| change(json, text));
+            assert!(
+                matches!(&error, DefinitionError::Invalid { problem, .. } if problem.ends_with("is empty")),
+                "{text:?}: {error:?}"
+            );
+        }
+    }
+}

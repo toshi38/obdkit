@@ -3,10 +3,13 @@
 //!
 //! The tool and the replay tests both include this file with `#[path]`, so the calls a
 //! fixture was recorded with are the calls its test makes. Whoever includes it brings
-//! `Adapter`, `CanId`, `CanTarget`, `Error`, `Protocol` and `ReadRequest` into the
-//! including module.
+//! `Adapter`, `CanId`, `CanTarget`, `Ended`, `Error`, `IdFilter`, `Listen`,
+//! `ListenLimits`, `Protocol`, `RawProtocol` and `ReadRequest` into the including module.
 
-use super::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest};
+use super::{
+    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
+    ReadRequest,
+};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Scenario {
@@ -17,11 +20,12 @@ pub(crate) enum Scenario {
     Unit29Bit,
     Timing,
     Reset,
+    Listen,
 }
 
 impl Scenario {
     /// Every scenario, by the name the tool and the fixtures know it by.
-    pub(crate) const ALL: [(&'static str, Scenario); 7] = [
+    pub(crate) const ALL: [(&'static str, Scenario); 8] = [
         ("info", Scenario::Info),
         ("probe", Scenario::Probe),
         ("probe-29bit", Scenario::Probe29Bit),
@@ -29,6 +33,7 @@ impl Scenario {
         ("unit-29bit", Scenario::Unit29Bit),
         ("timing", Scenario::Timing),
         ("reset", Scenario::Reset),
+        ("listen", Scenario::Listen),
     ];
 
     pub(crate) fn named(name: &str) -> Option<Scenario> {
@@ -122,7 +127,45 @@ pub(crate) fn play(
             let voltage = adapter.voltage().map(|volts| format!("{volts:.1} V"));
             said("supply voltage", voltage);
         }
+        Scenario::Listen => {
+            let selected = done(adapter.set_protocol(Protocol::HsCan500Kbps));
+            said("select 500 kbps CAN", selected);
+            said(
+                "listen on 500 kbps raw CAN with 29-bit identifiers for one second",
+                hear(adapter),
+            );
+            // The read path afterwards, on the protocol that was selected before.
+            said(
+                "request 01 00 to everyone",
+                ask(adapter, &CanTarget::obd_functional()),
+            );
+        }
     }
+}
+
+/// Listens for one identifier and for a range of them, for at most a hundred frames or
+/// one second, and says how many frames were heard and what ended it. The frames
+/// themselves are not shown: they are data from a vehicle.
+fn hear(adapter: &mut Adapter) -> Result<String, Error> {
+    let one = CanId::extended(0x0120_0021).expect("an identifier in range");
+    let range = CanId::extended(0x18DA_F100).expect("an identifier in range");
+    let listen = Listen::new(
+        RawProtocol::HsCan500Kbps29Bit,
+        &[
+            IdFilter::exactly(one),
+            IdFilter::masked(range, 0x1FFF_FF00)?,
+        ],
+    )?;
+    let limits = ListenLimits::new(100, std::time::Duration::from_secs(1))?;
+    let capture = adapter.listen(&listen, limits)?;
+    Ok(format!(
+        "{} frames, ended by the {}",
+        capture.frames.len(),
+        match capture.ended {
+            Ended::FrameLimit => "frame limit",
+            Ended::TimeLimit => "time limit",
+        }
+    ))
 }
 
 /// Asks `target` which PIDs of service 01 it supports, and gives the answers as text.

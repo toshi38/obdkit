@@ -1,0 +1,812 @@
+//! The command line: which command, with which options.
+//!
+//! Parsing opens nothing and sends nothing. Every argument is either understood or
+//! refused: an option given twice, an option that does not apply to the command and a
+//! value that is not what the option takes are all errors.
+
+use crate::device::PROTOCOLS;
+use crate::failure::Failure;
+use crate::reader::Selection;
+use obdkit_diag::obd::CodeKind;
+use obdkit_stn::{CanId, Protocol};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::hash::Hash;
+
+pub const USAGE: &str = "usage: obdkit COMMAND [ARGUMENTS] [OPTIONS]
+
+Every command only reads. Commands other than `adapter` send requests on a CAN bus and
+need --protocol.
+Do not connect the adapter to a vehicle yet: see the Status section of docs/cli.md.
+
+  adapter               the adapter's identity, supply voltage and selected protocol
+  obd-pids              the parameters (PIDs) each control unit supports (OBD service 01)
+  obd-data PID...       current data for PIDs, two hex digits each (OBD service 01)
+  obd-codes [KIND...]   trouble codes: stored, pending, permanent (OBD services 03, 07, 0A;
+                        default: all three)
+  obd-info              VIN, calibration identifications and verification numbers, ECU
+                        names (OBD service 09)
+  uds-data DID...       read data by identifier from one control unit, four hex digits
+                        each (UDS service 22); needs --request and --response
+  uds-dtcs              trouble codes with their status from one control unit (UDS service
+                        19, sub-function 02); needs --request and --response
+  values FILE [ID...]   read values described by a definitions file: the named ones, or
+                        all values of one control unit with --unit
+
+  --port DEVICE         serial device (default: the only /dev/cu.usbserial-* device)
+  --baud RATE           baud rate the adapter is set to (default 115200)
+  --protocol NAME       the bus to use. It is never detected by trying. One of:
+                        hs-can-500, hs-can-250, ms-can-125 (11-bit identifiers),
+                        hs-can-500-29bit, hs-can-250-29bit (29-bit identifiers)
+  --request ID          identifier a control unit takes requests on: three hex digits, or
+                        eight for a 29-bit identifier (uds-data, uds-dtcs)
+  --response ID         identifier it answers from (uds-data, uds-dtcs)
+  --mask BYTE           status mask, two hex digits (uds-dtcs; default FF)
+  --unit ID             read every value of this control unit (values)
+  --model-year YEAR     the vehicle's model year: values defined for other years are not
+                        read (values)
+  --timeout MS          how long the adapter waits for answers (default: the adapter's own)
+  --interval MS         shortest pause between two requests (default 100)
+  --json                print JSON instead of text
+  --show-identifiers    print VINs and serial numbers in full. They are masked otherwise.
+                        Keep saved output that contains them under local/
+  --help                print this";
+
+/// The pause between requests when `--interval` is not given, in milliseconds.
+pub const DEFAULT_INTERVAL_MS: u64 = 100;
+const MAX_INTERVAL_MS: u64 = 60_000;
+const DEFAULT_BAUD: u32 = 115_200;
+
+/// What to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Help,
+    Adapter,
+    ObdPids,
+    ObdData(Vec<u8>),
+    /// `named`: the kinds were given on the command line, not taken as all three.
+    ObdCodes {
+        kinds: Vec<CodeKind>,
+        named: bool,
+    },
+    ObdInfo,
+    UdsData {
+        request: CanId,
+        response: CanId,
+        identifiers: Vec<u16>,
+    },
+    UdsDtcs {
+        request: CanId,
+        response: CanId,
+        mask: u8,
+    },
+    Values {
+        file: String,
+        selection: Selection,
+        model_year: Option<u16>,
+    },
+}
+
+/// A parsed command line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    pub command: Command,
+    pub port: Option<String>,
+    pub baud: u32,
+    /// Present for every command that sends requests to a vehicle.
+    pub protocol: Option<Protocol>,
+    pub timeout_ms: Option<u16>,
+    pub interval_ms: u64,
+    pub json: bool,
+    pub show_identifiers: bool,
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Failure> {
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| Failure::usage(format!("the argument {arg:?} is not Unicode text")))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut given = Given::default();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--help" | "-h" => given.help = true,
+            "--json" => set_flag(&mut given.json, word)?,
+            "--show-identifiers" => set_flag(&mut given.show_identifiers, word)?,
+            option if option.starts_with('-') && option.len() > 1 => {
+                let Some(known) = OPTIONS.iter().find(|known| **known == option) else {
+                    return Err(Failure::usage(format!(
+                        "unknown option `{option}`\n{USAGE}"
+                    )));
+                };
+                let value = words
+                    .next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| Failure::usage(format!("{option} needs a value")))?;
+                if given.options.iter().any(|(name, _)| name == known) {
+                    return Err(Failure::usage(format!("{option} is given twice")));
+                }
+                given.options.push((known, value.clone()));
+            }
+            _ => given.words.push(word.clone()),
+        }
+    }
+    given.into_invocation()
+}
+
+/// The options that take a value.
+const OPTIONS: [&str; 10] = [
+    "--port",
+    "--baud",
+    "--protocol",
+    "--request",
+    "--response",
+    "--mask",
+    "--unit",
+    "--model-year",
+    "--timeout",
+    "--interval",
+];
+
+fn set_flag(flag: &mut bool, name: &str) -> Result<(), Failure> {
+    if *flag {
+        return Err(Failure::usage(format!("{name} is given twice")));
+    }
+    *flag = true;
+    Ok(())
+}
+
+/// The command line sorted into flags, options with their values and other words.
+#[derive(Default)]
+struct Given {
+    help: bool,
+    json: bool,
+    show_identifiers: bool,
+    options: Vec<(&'static str, String)>,
+    words: Vec<String>,
+}
+
+impl Given {
+    /// Takes the value of `option`, if it was given.
+    fn take(&mut self, option: &str) -> Option<String> {
+        let at = self.options.iter().position(|(name, _)| *name == option)?;
+        Some(self.options.remove(at).1)
+    }
+
+    /// Takes the value of `option` and reads it with `read`.
+    fn take_as<V>(
+        &mut self,
+        option: &str,
+        what: &str,
+        read: impl Fn(&str) -> Option<V>,
+    ) -> Result<Option<V>, Failure> {
+        match self.take(option) {
+            None => Ok(None),
+            Some(text) => read(&text)
+                .map(Some)
+                .ok_or_else(|| Failure::usage(format!("{option} takes {what}, not `{text}`"))),
+        }
+    }
+
+    fn into_invocation(mut self) -> Result<Invocation, Failure> {
+        if self.help {
+            return Ok(Invocation {
+                command: Command::Help,
+                port: None,
+                baud: DEFAULT_BAUD,
+                protocol: None,
+                timeout_ms: None,
+                interval_ms: DEFAULT_INTERVAL_MS,
+                json: false,
+                show_identifiers: false,
+            });
+        }
+        let mut words = std::mem::take(&mut self.words).into_iter();
+        let name = words.next().ok_or_else(|| Failure::usage(USAGE))?;
+        let words: Vec<String> = words.collect();
+        let nothing_more = |words: &[String]| match words.first() {
+            None => Ok(()),
+            Some(extra) => Err(Failure::usage(format!(
+                "unexpected argument `{extra}` after {name}"
+            ))),
+        };
+        let command = match name.as_str() {
+            "adapter" => {
+                nothing_more(&words)?;
+                Command::Adapter
+            }
+            "obd-pids" => {
+                nothing_more(&words)?;
+                Command::ObdPids
+            }
+            "obd-info" => {
+                nothing_more(&words)?;
+                Command::ObdInfo
+            }
+            "obd-data" => Command::ObdData(list(&words, "a PID", "two hex digits", |word| {
+                hex(word, 2).map(|pid| pid as u8)
+            })?),
+            "obd-codes" => {
+                let kinds = if words.is_empty() {
+                    vec![CodeKind::Stored, CodeKind::Pending, CodeKind::Permanent]
+                } else {
+                    list(
+                        &words,
+                        "a kind",
+                        "stored, pending or permanent",
+                        |word| match word {
+                            "stored" => Some(CodeKind::Stored),
+                            "pending" => Some(CodeKind::Pending),
+                            "permanent" => Some(CodeKind::Permanent),
+                            _ => None,
+                        },
+                    )?
+                };
+                Command::ObdCodes {
+                    kinds,
+                    named: !words.is_empty(),
+                }
+            }
+            "uds-data" => {
+                let identifiers = list(&words, "a data identifier", "four hex digits", |word| {
+                    hex(word, 4).map(|identifier| identifier as u16)
+                })?;
+                let (request, response) = self.control_unit(&name)?;
+                Command::UdsData {
+                    request,
+                    response,
+                    identifiers,
+                }
+            }
+            "uds-dtcs" => {
+                nothing_more(&words)?;
+                let (request, response) = self.control_unit(&name)?;
+                let mask = self
+                    .take_as("--mask", "two hex digits", |text| {
+                        hex(text, 2).map(|mask| mask as u8)
+                    })?
+                    .unwrap_or(0xFF);
+                Command::UdsDtcs {
+                    request,
+                    response,
+                    mask,
+                }
+            }
+            "values" => {
+                let (file, ids) = words
+                    .split_first()
+                    .ok_or_else(|| Failure::usage("values needs a definitions file"))?;
+                let selection = match (self.take("--unit"), ids.is_empty()) {
+                    (Some(unit), true) => Selection::ControlUnit(unit),
+                    (Some(_), false) => {
+                        return Err(Failure::usage("name values or give --unit, not both"))
+                    }
+                    (None, false) => Selection::Values(list(ids, "a value", "a name", |word| {
+                        Some(word.to_owned())
+                    })?),
+                    (None, true) => {
+                        return Err(Failure::usage(
+                            "values needs the names of values, or --unit with a control unit",
+                        ))
+                    }
+                };
+                let model_year =
+                    self.take_as("--model-year", "a year from 1980 to 2100", |text| {
+                        text.parse::<u16>()
+                            .ok()
+                            .filter(|year| (1980..=2100).contains(year))
+                    })?;
+                Command::Values {
+                    file: file.clone(),
+                    selection,
+                    model_year,
+                }
+            }
+            other => {
+                return Err(Failure::usage(format!(
+                    "unknown command `{other}`\n{USAGE}"
+                )))
+            }
+        };
+
+        let port = self.take("--port");
+        let baud = self
+            .take_as("--baud", "a baud rate above zero", |text| {
+                text.parse::<u32>().ok().filter(|baud| *baud > 0)
+            })?
+            .unwrap_or(DEFAULT_BAUD);
+        let (protocol, timeout_ms, interval_ms) = if command == Command::Adapter {
+            (None, None, DEFAULT_INTERVAL_MS)
+        } else {
+            let names: Vec<&str> = PROTOCOLS.iter().map(|(name, _)| *name).collect();
+            let protocol = self
+                .take_as(
+                    "--protocol",
+                    &format!("one of {}", names.join(", ")),
+                    |text| {
+                        PROTOCOLS
+                            .iter()
+                            .find(|(name, _)| *name == text)
+                            .map(|(_, protocol)| *protocol)
+                    },
+                )?
+                .ok_or_else(|| {
+                    Failure::usage(format!(
+                        "{name} sends requests to a vehicle and needs --protocol: one of {}. \
+                         The protocol is never detected by trying.",
+                        names.join(", ")
+                    ))
+                })?;
+            let timeout = self.take_as("--timeout", "milliseconds from 1 to 65535", |text| {
+                text.parse::<u16>().ok().filter(|timeout| *timeout > 0)
+            })?;
+            let interval = self
+                .take_as(
+                    "--interval",
+                    &format!("milliseconds from 0 to {MAX_INTERVAL_MS}"),
+                    |text| {
+                        text.parse::<u64>()
+                            .ok()
+                            .filter(|interval| *interval <= MAX_INTERVAL_MS)
+                    },
+                )?
+                .unwrap_or(DEFAULT_INTERVAL_MS);
+            (Some(protocol), timeout, interval)
+        };
+        if let Some((option, _)) = self.options.first() {
+            return Err(Failure::usage(format!("{option} does not apply to {name}")));
+        }
+        Ok(Invocation {
+            command,
+            port,
+            baud,
+            protocol,
+            timeout_ms,
+            interval_ms,
+            json: self.json,
+            show_identifiers: self.show_identifiers,
+        })
+    }
+
+    /// The identifiers of one control unit from `--request` and `--response`.
+    fn control_unit(&mut self, command: &str) -> Result<(CanId, CanId), Failure> {
+        let mut id = |option: &str| {
+            self.take_as(
+                option,
+                "three hex digits, or eight for a 29-bit identifier",
+                can_id,
+            )?
+            .ok_or_else(|| {
+                Failure::usage(format!(
+                    "{command} reads from one control unit and needs --request and --response"
+                ))
+            })
+        };
+        Ok((id("--request")?, id("--response")?))
+    }
+}
+
+/// Reads every word with `read`. No word may be missing, unreadable or given twice.
+fn list<V: Clone + Eq + Hash>(
+    words: &[String],
+    one: &str,
+    form: &str,
+    read: impl Fn(&str) -> Option<V>,
+) -> Result<Vec<V>, Failure> {
+    if words.is_empty() {
+        return Err(Failure::usage(format!("give at least {one} ({form})")));
+    }
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for word in words {
+        let item =
+            read(word).ok_or_else(|| Failure::usage(format!("`{word}` is not {one} ({form})")))?;
+        if !seen.insert(item.clone()) {
+            return Err(Failure::usage(format!("`{word}` is given twice")));
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
+/// A number written as exactly `digits` hex digits.
+fn hex(text: &str, digits: usize) -> Option<u32> {
+    (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(text, 16).ok())
+        .flatten()
+}
+
+/// An identifier: three hex digits for an 11-bit one, eight for a 29-bit one.
+fn can_id(text: &str) -> Option<CanId> {
+    match text.len() {
+        3 => CanId::new(hex(text, 3)?),
+        8 => CanId::extended(hex(text, 8)?),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::failure::Kind;
+
+    fn parse_words(words: &[&str]) -> Result<Invocation, Failure> {
+        parse(words.iter().map(OsString::from))
+    }
+
+    fn command(words: &[&str]) -> Command {
+        parse_words(words).unwrap().command
+    }
+
+    const HS: [&str; 2] = ["--protocol", "hs-can-500"];
+
+    fn with_protocol<'w>(words: &[&'w str]) -> Vec<&'w str> {
+        words.iter().copied().chain(HS).collect()
+    }
+
+    #[test]
+    fn the_adapter_command_takes_only_the_port_options_and_the_output_flags() {
+        assert_eq!(
+            parse_words(&["adapter"]).unwrap(),
+            Invocation {
+                command: Command::Adapter,
+                port: None,
+                baud: 115_200,
+                protocol: None,
+                timeout_ms: None,
+                interval_ms: DEFAULT_INTERVAL_MS,
+                json: false,
+                show_identifiers: false,
+            }
+        );
+        let full = parse_words(&[
+            "--json",
+            "adapter",
+            "--port",
+            "/dev/x",
+            "--show-identifiers",
+            "--baud",
+            "500000",
+        ])
+        .unwrap();
+        assert_eq!(full.port.as_deref(), Some("/dev/x"));
+        assert_eq!(full.baud, 500_000);
+        assert!(full.json && full.show_identifiers);
+        for option in ["--protocol", "--timeout", "--interval"] {
+            let error = parse_words(&["adapter", option, "hs-can-500"]).unwrap_err();
+            assert!(
+                error.message.contains("does not apply to adapter"),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_that_sends_needs_an_explicit_protocol() {
+        for words in [
+            &["obd-pids"][..],
+            &["obd-data", "0C"],
+            &["obd-codes"],
+            &["obd-info"],
+            &["uds-data", "F187", "--request", "7E0", "--response", "7E8"],
+            &["uds-dtcs", "--request", "7E0", "--response", "7E8"],
+            &["values", "file.json", "X"],
+        ] {
+            let error = parse_words(words).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage);
+            assert!(error.message.contains("needs --protocol"), "{words:?}");
+            assert!(parse_words(&with_protocol(words)).is_ok(), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn every_protocol_name_is_understood_and_nothing_else() {
+        let all = [
+            ("hs-can-500", Protocol::HsCan500Kbps),
+            ("hs-can-250", Protocol::HsCan250Kbps),
+            ("ms-can-125", Protocol::MsCan125Kbps),
+            ("hs-can-500-29bit", Protocol::HsCan500Kbps29Bit),
+            ("hs-can-250-29bit", Protocol::HsCan250Kbps29Bit),
+        ];
+        for (name, protocol) in all {
+            let invocation = parse_words(&["obd-pids", "--protocol", name]).unwrap();
+            assert_eq!(invocation.protocol, Some(protocol));
+        }
+        for bad in ["auto", "0", "HS-CAN-500", "can", ""] {
+            let error = parse_words(&["obd-pids", "--protocol", bad]).unwrap_err();
+            assert!(error.message.contains("--protocol takes one of"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn obd_commands_parse_their_arguments() {
+        assert_eq!(command(&with_protocol(&["obd-pids"])), Command::ObdPids);
+        assert_eq!(command(&with_protocol(&["obd-info"])), Command::ObdInfo);
+        assert_eq!(
+            command(&with_protocol(&["obd-data", "0c", "0D", "5E"])),
+            Command::ObdData(vec![0x0C, 0x0D, 0x5E])
+        );
+        assert_eq!(
+            command(&with_protocol(&["obd-codes"])),
+            Command::ObdCodes {
+                kinds: vec![CodeKind::Stored, CodeKind::Pending, CodeKind::Permanent],
+                named: false,
+            }
+        );
+        assert_eq!(
+            command(&with_protocol(&["obd-codes", "permanent", "stored"])),
+            Command::ObdCodes {
+                kinds: vec![CodeKind::Permanent, CodeKind::Stored],
+                named: true,
+            }
+        );
+    }
+
+    #[test]
+    fn uds_commands_parse_their_arguments() {
+        let unit = ["--request", "7E0", "--response", "7E8"];
+        let words: Vec<&str> = ["uds-data", "F187", "f18b"]
+            .into_iter()
+            .chain(unit)
+            .collect();
+        assert_eq!(
+            command(&with_protocol(&words)),
+            Command::UdsData {
+                request: CanId::new(0x7E0).unwrap(),
+                response: CanId::new(0x7E8).unwrap(),
+                identifiers: vec![0xF187, 0xF18B],
+            }
+        );
+        let words: Vec<&str> = ["uds-dtcs"].into_iter().chain(unit).collect();
+        assert_eq!(
+            command(&with_protocol(&words)),
+            Command::UdsDtcs {
+                request: CanId::new(0x7E0).unwrap(),
+                response: CanId::new(0x7E8).unwrap(),
+                mask: 0xFF,
+            }
+        );
+        assert_eq!(
+            command(&[
+                "uds-dtcs",
+                "--mask",
+                "08",
+                "--request",
+                "18DA10F1",
+                "--response",
+                "18DAF110",
+                "--protocol",
+                "hs-can-500-29bit"
+            ]),
+            Command::UdsDtcs {
+                request: CanId::extended(0x18DA_10F1).unwrap(),
+                response: CanId::extended(0x18DA_F110).unwrap(),
+                mask: 0x08,
+            }
+        );
+    }
+
+    #[test]
+    fn the_values_command_takes_names_or_a_control_unit() {
+        assert_eq!(
+            command(&with_protocol(&["values", "defs.json", "A", "B"])),
+            Command::Values {
+                file: "defs.json".into(),
+                selection: Selection::Values(vec!["A".into(), "B".into()]),
+                model_year: None,
+            }
+        );
+        assert_eq!(
+            command(&with_protocol(&[
+                "values",
+                "defs.json",
+                "--unit",
+                "battery",
+                "--model-year",
+                "2019"
+            ])),
+            Command::Values {
+                file: "defs.json".into(),
+                selection: Selection::ControlUnit("battery".into()),
+                model_year: Some(2019),
+            }
+        );
+    }
+
+    #[test]
+    fn timing_options_are_parsed_and_bounded() {
+        let invocation = parse_words(&with_protocol(&[
+            "obd-pids",
+            "--timeout",
+            "500",
+            "--interval",
+            "0",
+        ]))
+        .unwrap();
+        assert_eq!(invocation.timeout_ms, Some(500));
+        assert_eq!(invocation.interval_ms, 0);
+        for bad in [
+            &["--timeout", "0"][..],
+            &["--timeout", "65536"],
+            &["--timeout", "soon"],
+            &["--interval", "60001"],
+            &["--interval", "-1"],
+            &["--baud", "0"],
+            &["--baud", "fast"],
+        ] {
+            let words: Vec<&str> = ["obd-pids"]
+                .into_iter()
+                .chain(bad.iter().copied())
+                .collect();
+            let error = parse_words(&with_protocol(&words)).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_bad_arguments() {
+        let bad: &[&[&str]] = &[
+            &[],
+            &["flash"],
+            &["clear-codes"],
+            &["--port", "/dev/x"],
+            &["adapter", "extra"],
+            &["adapter", "--port"],
+            &["adapter", "--port", "--json"],
+            &["adapter", "--speed", "9600"],
+            &["adapter", "-x"],
+            &["obd-pids", "0C"],
+            &["obd-info", "02"],
+            &["obd-data"],
+            &["obd-data", "C"],
+            &["obd-data", "0CC"],
+            &["obd-data", "0G"],
+            &["obd-data", "+C"],
+            &["obd-data", "0C", "0c"],
+            &["obd-codes", "cleared"],
+            &["obd-codes", "stored", "stored"],
+            &["obd-pids", "--request", "7E0"],
+            &["obd-pids", "--mask", "FF"],
+            &["obd-pids", "--unit", "x"],
+            &["obd-pids", "--model-year", "2019"],
+            &["uds-data", "F187"],
+            &["uds-data", "F187", "--request", "7E0"],
+            &["uds-data", "--request", "7E0", "--response", "7E8"],
+            &["uds-data", "F18", "--request", "7E0", "--response", "7E8"],
+            &[
+                "uds-data",
+                "F187",
+                "F187",
+                "--request",
+                "7E0",
+                "--response",
+                "7E8",
+            ],
+            &["uds-data", "F187", "--request", "7E", "--response", "7E8"],
+            &["uds-data", "F187", "--request", "07E0", "--response", "7E8"],
+            &["uds-data", "F187", "--request", "FFF", "--response", "7E8"],
+            &[
+                "uds-data",
+                "F187",
+                "--request",
+                "FFFFFFFF",
+                "--response",
+                "7E8",
+            ],
+            &[
+                "uds-data",
+                "F187",
+                "--mask",
+                "FF",
+                "--request",
+                "7E0",
+                "--response",
+                "7E8",
+            ],
+            &["uds-dtcs", "02", "--request", "7E0", "--response", "7E8"],
+            &[
+                "uds-dtcs",
+                "--mask",
+                "1FF",
+                "--request",
+                "7E0",
+                "--response",
+                "7E8",
+            ],
+            &["values"],
+            &["values", "defs.json"],
+            &["values", "defs.json", "A", "--unit", "battery"],
+            &["values", "defs.json", "A", "A"],
+            &["values", "defs.json", "A", "--model-year", "19"],
+            &["values", "defs.json", "A", "--model-year", "soon"],
+            &["values", "defs.json", "A", "--request", "7E0"],
+        ];
+        for words in bad {
+            // The adapter command takes no protocol, so it is not given one here.
+            let error = if words.first() == Some(&"adapter") {
+                parse_words(words).unwrap_err()
+            } else {
+                parse_words(&with_protocol(words)).unwrap_err()
+            };
+            assert_eq!(error.kind, Kind::Usage, "{words:?}");
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn refuses_repeated_options_and_flags() {
+        for (repeated, value) in [
+            ("--port", Some("/dev/x")),
+            ("--baud", Some("115200")),
+            ("--protocol", Some("hs-can-500")),
+            ("--timeout", Some("100")),
+            ("--interval", Some("100")),
+            ("--request", Some("7E0")),
+            ("--response", Some("7E8")),
+            ("--mask", Some("FF")),
+            ("--json", None),
+            ("--show-identifiers", None),
+        ] {
+            let mut words = vec!["uds-dtcs"];
+            for _ in 0..2 {
+                words.push(repeated);
+                words.extend(value);
+            }
+            let error = parse_words(&words).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("{repeated} is given twice"),
+                "{repeated}"
+            );
+        }
+        for repeated in ["--unit", "--model-year"] {
+            let error =
+                parse_words(&["values", "f", repeated, "2019", repeated, "2019"]).unwrap_err();
+            assert_eq!(error.message, format!("{repeated} is given twice"));
+        }
+    }
+
+    #[test]
+    fn help_wins_wherever_it_stands_and_prints_every_command() {
+        for words in [
+            &["--help"][..],
+            &["-h"],
+            &["obd-data", "--help"],
+            &["nonsense", "-h"],
+        ] {
+            assert_eq!(command(words), Command::Help);
+        }
+        for name in [
+            "adapter",
+            "obd-pids",
+            "obd-data",
+            "obd-codes",
+            "obd-info",
+            "uds-data",
+            "uds-dtcs",
+            "values",
+        ] {
+            assert!(USAGE.contains(&format!("\n  {name} ")), "{name}");
+        }
+        for option in OPTIONS.iter().chain(&["--json", "--show-identifiers"]) {
+            assert!(USAGE.contains(&format!("\n  {option} ")), "{option}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_unicode_is_refused_without_a_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let error = parse([
+            OsString::from("adapter"),
+            OsString::from_vec(vec![0xFF, 0xFE]),
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind, Kind::Usage);
+        assert!(error.message.contains("not Unicode"));
+    }
+}

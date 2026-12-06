@@ -13,7 +13,7 @@ use crate::model::{
     ModelYears, Provenance, Request, RequestError, Source, ValueDefinition, Verification,
     MAX_BIT_LENGTH,
 };
-use crate::{address, hex, service, strict_json};
+use crate::{address, hex, service, strict_json, text};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -97,6 +97,13 @@ pub enum SkipReason {
     DuplicateId,
     /// A signal computed from other signals. Only signals read from an answer are imported.
     Computed,
+    /// A string or field name of the command or signal holds a character that a
+    /// definitions file may not hold there. `field` is the path to it.
+    UnsafeCharacter { field: String, character: char },
+    /// The command's answers come from an identifier that a control unit with another
+    /// request identifier, imported from an earlier command, already answers from. The
+    /// first one is kept.
+    SharedResponseId { response_id: u16, request_id: u16 },
     /// The entry does not follow the schema.
     Malformed(String),
 }
@@ -154,6 +161,17 @@ impl fmt::Display for SkipReason {
             }
             SkipReason::DuplicateId => write!(f, "a signal with this id was already imported"),
             SkipReason::Computed => write!(f, "computed from other signals"),
+            SkipReason::UnsafeCharacter { field, character } => {
+                write!(f, "`{field}` {}", holds(*character))
+            }
+            SkipReason::SharedResponseId {
+                response_id,
+                request_id,
+            } => write!(
+                f,
+                "answers from {response_id:03X}, as the control unit at {request_id:03X} \
+                 that was already imported does"
+            ),
             SkipReason::Malformed(problem) => write!(f, "does not follow the schema: {problem}"),
         }
     }
@@ -345,6 +363,12 @@ pub fn import(json: &str, origin: &Origin) -> Result<Import, ImportError> {
     let root = root
         .as_object()
         .ok_or_else(|| ImportError::NotASignalset("the top level is not an object".into()))?;
+    if let Some(character) = root.keys().find_map(|key| text::refused_in_identifier(key)) {
+        return Err(ImportError::NotASignalset(format!(
+            "a top-level field name {}",
+            holds(character)
+        )));
+    }
     if let Some(field) = unknown_field(root, TOP_LEVEL_FIELDS) {
         return Err(ImportError::NotASignalset(format!(
             "unknown top-level field `{field}`"
@@ -359,6 +383,25 @@ pub fn import(json: &str, origin: &Origin) -> Result<Import, ImportError> {
     // change first.
     let session_for_all = root.contains_key("diagnosticLevel");
 
+    for (field, value) in [
+        ("name", &origin.name),
+        ("reference", &origin.reference),
+        ("licence", &origin.licence),
+        ("retrieved", &origin.retrieved),
+    ] {
+        let character = if field == "retrieved" {
+            text::refused_in_identifier(value)
+        } else {
+            text::refused_character(value)
+        };
+        if let Some(character) = character {
+            return Err(ImportError::Invalid(DefinitionError::UnsafeCharacter {
+                entry: format!("source `{SOURCE_KEY}`"),
+                field: field.into(),
+                character,
+            }));
+        }
+    }
     if !is_date(&origin.retrieved) {
         return Err(ImportError::Invalid(DefinitionError::Invalid {
             entry: format!("source `{SOURCE_KEY}`"),
@@ -409,10 +452,27 @@ pub fn import(json: &str, origin: &Origin) -> Result<Import, ImportError> {
             Some(response) => format!("{:03X}-{response:03X}", command.request_id),
             None => format!("{:03X}", command.request_id),
         };
+        // Two control units that answer from one identifier cannot be told apart by their
+        // answers, and a definitions file with both is refused. The first is kept.
+        let earlier = units.keys().find(|(request_id, response_id)| {
+            response_id.is_some()
+                && *response_id == command.response_id
+                && *request_id != command.request_id
+        });
+        if let (Some((request_id, _)), Some(response_id)) = (earlier, command.response_id) {
+            report.skipped.push(Skipped {
+                item,
+                reason: SkipReason::SharedResponseId {
+                    response_id,
+                    request_id: *request_id,
+                },
+            });
+            continue;
+        }
         for (index, signal) in command.signals.iter().enumerate() {
             let item = match signal.get("id").and_then(Value::as_str) {
-                Some(id) => format!("signal {id}"),
-                None => format!("{item} signal number {}", index + 1),
+                Some(id) if text::refused_in_identifier(id).is_none() => format!("signal {id}"),
+                _ => format!("{item} signal number {}", index + 1),
             };
             let signal = match read_signal(signal) {
                 Ok(signal) => signal,
@@ -460,8 +520,10 @@ pub fn import(json: &str, origin: &Origin) -> Result<Import, ImportError> {
     if let Some(synthetics) = root.get("synthetics").and_then(Value::as_array) {
         for (index, synthetic) in synthetics.iter().enumerate() {
             let item = match synthetic.get("id").and_then(Value::as_str) {
-                Some(id) => format!("synthetic {id}"),
-                None => format!("synthetic number {}", index + 1),
+                Some(id) if text::refused_in_identifier(id).is_none() => {
+                    format!("synthetic {id}")
+                }
+                _ => format!("synthetic number {}", index + 1),
             };
             report.skipped.push(Skipped {
                 item,
@@ -484,20 +546,46 @@ fn unknown_field<'a>(object: &'a Map<String, Value>, known: &[&str]) -> Option<&
         .find(|key| !known.contains(key))
 }
 
-/// A name for a command in the report, built from whatever of it can be read.
+/// What an error or a skip reason says about a character that is refused where it is.
+fn holds(character: char) -> String {
+    format!(
+        "holds the character U+{:04X}, which is not allowed there",
+        u32::from(character)
+    )
+}
+
+/// Whether the string at `path` in a command, a signal or an `ecu` entry is text for
+/// people: a name, a description, a label of a `map`, the kind of a control unit. Every
+/// other string is an identifier or is read as something else.
+fn is_free_text(path: &[String]) -> bool {
+    let step = |back: usize| {
+        path.len()
+            .checked_sub(back)
+            .map(|index| path[index].as_str())
+    };
+    matches!(step(1), Some("name" | "description" | "value" | "type")) || step(2) == Some("map")
+}
+
+/// A name for a command in the report, built from whatever of it can be read. A command
+/// whose name would hold a character that an identifier may not hold is named by its
+/// position.
 fn command_label(command: &Value, index: usize) -> String {
-    let text = |field: &str| command.get(field).and_then(Value::as_str);
-    let Some(hdr) = text("hdr") else {
-        return format!("command number {}", index + 1);
+    let numbered = format!("command number {}", index + 1);
+    let field = |field: &str| command.get(field).and_then(Value::as_str);
+    let Some(hdr) = field("hdr") else {
+        return numbered;
     };
     let mut label = format!("command {hdr}");
-    if let Some(rax) = text("rax") {
+    if let Some(rax) = field("rax") {
         label.push_str(&format!(".{rax}"));
     }
     if let Some(cmd) = command.get("cmd").and_then(Value::as_object) {
         for (service, parameter) in cmd {
             label.push_str(&format!(".{service}{}", parameter.as_str().unwrap_or("?")));
         }
+    }
+    if text::refused_in_identifier(&label).is_some() {
+        return numbered;
     }
     label
 }
@@ -549,6 +637,14 @@ fn read_command(command: &Value, session_for_all: bool) -> Result<Command<'_>, S
         return Err(SkipReason::NeedsDiagnosticSession);
     }
 
+    // Before any check whose reason would repeat text from the command. The signals are
+    // looked at one by one, so that one of them does not take the others with it.
+    if let Some(found) = text::find_in_fields(command, |field| field != "signals", &is_free_text) {
+        return Err(SkipReason::UnsafeCharacter {
+            field: found.field,
+            character: found.character,
+        });
+    }
     if let Some(field) = unknown_field(command, COMMAND_FIELDS) {
         return Err(SkipReason::UnknownField(field.into()));
     }
@@ -692,6 +788,13 @@ fn read_signal(signal: &Value) -> Result<Signal, SkipReason> {
     let signal = signal
         .as_object()
         .ok_or_else(|| malformed("the signal is not an object"))?;
+    // Before any check whose reason would repeat text from the signal.
+    if let Some(found) = text::find_in_fields(signal, |_| true, &is_free_text) {
+        return Err(SkipReason::UnsafeCharacter {
+            field: found.field,
+            character: found.character,
+        });
+    }
     if let Some(field) = unknown_field(signal, SIGNAL_FIELDS) {
         return Err(SkipReason::UnknownField(field.into()));
     }
@@ -699,7 +802,7 @@ fn read_signal(signal: &Value) -> Result<Signal, SkipReason> {
         signal
             .get(field)
             .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
+            .filter(|field| !text::is_blank(field))
             .map(str::to_owned)
             .ok_or_else(|| malformed(format!("`{field}` is not a string with text in it")))
     };
@@ -882,7 +985,7 @@ fn read_map(map: &Value, length: u32) -> Result<BTreeMap<u64, Label>, SkipReason
                 )))
             }
         };
-        if label.label.trim().is_empty() {
+        if text::is_blank(&label.label) {
             return Err(malformed(format!("map entry {key} has an empty label")));
         }
         labels.insert(raw, label);
@@ -932,6 +1035,13 @@ fn unit_names(ecu: Option<&Value>) -> Result<UnitNames, ImportError> {
         let entry = entry
             .as_object()
             .ok_or_else(|| ImportError::NotASignalset("an `ecu` entry is not an object".into()))?;
+        if let Some(found) = text::find_in_fields(entry, |_| true, &is_free_text) {
+            return Err(ImportError::NotASignalset(format!(
+                "`{}` of an `ecu` entry {}",
+                found.field,
+                holds(found.character)
+            )));
+        }
         if let Some(field) = unknown_field(entry, ECU_FIELDS) {
             return Err(ImportError::NotASignalset(format!(
                 "unknown field `{field}` in an `ecu` entry"
@@ -943,7 +1053,7 @@ fn unit_names(ecu: Option<&Value>) -> Result<UnitNames, ImportError> {
                 "an `ecu` entry lacks `hdr` or `type`".into(),
             ));
         };
-        if entry.contains_key("eax") || entry.contains_key("filter") || kind.trim().is_empty() {
+        if entry.contains_key("eax") || entry.contains_key("filter") || text::is_blank(kind) {
             continue;
         }
         let Some(request_id) = hex::can_id::parse(hdr) else {

@@ -1,0 +1,226 @@
+//! Why a command did not succeed, in words for the person who ran it.
+
+use crate::privacy::Privacy;
+use obdkit_stn::Fault;
+
+/// The kind of a [`Failure`], which decides the exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The arguments do not make a command.
+    Usage,
+    /// A file could not be read, or a request cannot be built from what was asked.
+    Input,
+    /// The serial port could not be found or opened.
+    Port,
+    /// The adapter restarted and lost its settings.
+    AdapterRestart,
+    /// The adapter could not use the CAN bus.
+    CanError,
+    /// The adapter did not answer the host in time.
+    Timeout,
+    /// The driver failed in another way.
+    Driver,
+    /// A control unit refused, or its answer could not be used.
+    Answer,
+    /// Nothing answered.
+    NoAnswer,
+    /// Some of the reads failed. The report was printed and says which.
+    Partial,
+    /// The output could not be written.
+    Output,
+}
+
+/// A command that did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: Kind,
+    /// One or more lines for standard error, without the leading `error: `.
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(kind: Kind, message: impl Into<String>) -> Failure {
+        Failure {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Failure {
+        Failure::new(Kind::Usage, message)
+    }
+
+    pub fn input(message: impl Into<String>) -> Failure {
+        Failure::new(Kind::Input, message)
+    }
+
+    /// The process exit code: 2 for arguments that do not make a command, 1 for everything
+    /// else.
+    pub fn exit_code(&self) -> u8 {
+        match self.kind {
+            Kind::Usage => 2,
+            _ => 1,
+        }
+    }
+
+    /// A failure of the driver. A restart, a CAN error and a timeout each have their own
+    /// wording, because each calls for something different from the person at the keyboard.
+    pub fn driver(error: &obdkit_stn::Error, privacy: &Privacy) -> Failure {
+        match error {
+            obdkit_stn::Error::AdapterReset => Failure::new(
+                Kind::AdapterRestart,
+                "the adapter restarted and lost its settings (its supply voltage dipped, or \
+                 it was unplugged). Nothing more was sent. Run the command again.",
+            ),
+            obdkit_stn::Error::Fault {
+                fault: Fault::CanError,
+                command,
+            } => Failure::new(
+                Kind::CanError,
+                format!(
+                    "CAN error on `{command}`: the adapter could not use the bus. That is \
+                     what it says with no bus connected or powered, and when --protocol \
+                     names another bus or bit rate. Before connecting it to a vehicle, \
+                     read \"Status\" in docs/cli.md."
+                ),
+            ),
+            obdkit_stn::Error::Timeout { command } => Failure::new(
+                Kind::Timeout,
+                format!(
+                    "timeout: the adapter did not finish `{command}` in time. Check --port \
+                     and --baud, and unplug and replug the adapter if it stays silent."
+                ),
+            ),
+            // What the error quotes of the adapter is left out.
+            other => Failure::new(Kind::Driver, privacy.driver_error(other)),
+        }
+    }
+
+    /// A failure reported by the diagnostic services layer for a whole command.
+    pub fn diag(error: &obdkit_diag::Error, privacy: &Privacy) -> Failure {
+        match error {
+            obdkit_diag::Error::Driver(error) => Failure::driver(error, privacy),
+            obdkit_diag::Error::NoAnswer { .. } => Failure::no_answer(),
+            other => Failure::new(Kind::Answer, privacy.diag_error(other)),
+        }
+    }
+
+    pub fn no_answer() -> Failure {
+        Failure::new(
+            Kind::NoAnswer,
+            "no control unit answered. Either none is awake on the bus, or --protocol \
+             names a bus the control unit is not on.",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_a_can_error_and_a_timeout_each_have_their_own_wording() {
+        let privacy = Privacy::new(false);
+        let restart = Failure::driver(&obdkit_stn::Error::AdapterReset, &privacy);
+        let can = Failure::driver(
+            &obdkit_stn::Error::Fault {
+                command: "0100".into(),
+                fault: Fault::CanError,
+            },
+            &privacy,
+        );
+        let timeout = Failure::driver(
+            &obdkit_stn::Error::Timeout {
+                command: "STP 33".into(),
+            },
+            &privacy,
+        );
+        assert_eq!(restart.kind, Kind::AdapterRestart);
+        assert!(restart.message.contains("restarted") && restart.message.contains("again"));
+        assert_eq!(can.kind, Kind::CanError);
+        assert!(can.message.contains("CAN error") && can.message.contains("no bus connected"));
+        assert_eq!(timeout.kind, Kind::Timeout);
+        assert!(timeout.message.contains("timeout") && timeout.message.contains("STP 33"));
+        for failure in [&restart, &can, &timeout] {
+            assert_eq!(failure.exit_code(), 1);
+        }
+        assert_ne!(restart.message, can.message);
+        assert_ne!(can.message, timeout.message);
+    }
+
+    #[test]
+    fn no_hint_tells_the_person_to_connect_a_vehicle() {
+        let privacy = Privacy::new(false);
+        let can = Failure::driver(
+            &obdkit_stn::Error::Fault {
+                command: "STPX h:7DF, d:0100".into(),
+                fault: Fault::CanError,
+            },
+            &privacy,
+        );
+        for message in [can.message, Failure::no_answer().message] {
+            assert!(!message.contains("ignition"), "{message}");
+            assert!(!message.contains("plugged into"), "{message}");
+        }
+        assert!(crate::args::USAGE.contains("Do not connect the adapter to a vehicle yet"));
+        assert!(crate::args::USAGE.contains("docs/cli.md"));
+        assert!(!crate::args::USAGE.contains("send requests to a vehicle"));
+    }
+
+    #[test]
+    fn other_driver_errors_keep_the_driver_wording_and_usage_exits_with_2() {
+        let privacy = Privacy::new(false);
+        let busy = Failure::driver(
+            &obdkit_stn::Error::Fault {
+                command: "0100".into(),
+                fault: Fault::BusBusy,
+            },
+            &privacy,
+        );
+        assert_eq!(busy.kind, Kind::Driver);
+        assert_eq!(busy.message, "`0100`: bus busy");
+        assert_eq!(Failure::usage("x").exit_code(), 2);
+        assert_eq!(Failure::input("x").exit_code(), 1);
+    }
+
+    #[test]
+    fn a_bad_reply_to_the_serial_number_command_is_withheld() {
+        let error = obdkit_stn::Error::UnexpectedReply {
+            command: "STSN".into(),
+            reply: "000000000000 extra".into(),
+        };
+        let masked = Failure::driver(&error, &Privacy::new(false));
+        assert!(!masked.message.contains('0'), "{}", masked.message);
+        assert!(masked.message.contains("withheld"));
+        let shown = Failure::driver(&error, &Privacy::new(true));
+        assert!(shown.message.contains("000000000000 extra"));
+    }
+
+    #[test]
+    fn frames_quoted_by_the_driver_are_withheld_unless_identifiers_are_shown() {
+        let error = obdkit_stn::Error::Reassembly("`7E8 21 5A 5A 5A 46 41 4B 45`: bad".into());
+        let privacy = Privacy::new(false);
+        let masked = Failure::driver(&error, &privacy);
+        assert_eq!(masked.kind, Kind::Driver);
+        assert!(!masked.message.contains("5A 5A"), "{}", masked.message);
+        assert!(privacy.masked_anything());
+        let shown = Failure::driver(&error, &Privacy::new(true));
+        assert!(shown.message.contains("5A 5A"));
+    }
+
+    #[test]
+    fn a_diagnostic_failure_is_sorted_by_what_it_is() {
+        let privacy = Privacy::new(false);
+        let driver = obdkit_diag::Error::Driver(obdkit_stn::Error::AdapterReset);
+        assert_eq!(Failure::diag(&driver, &privacy).kind, Kind::AdapterRestart);
+        let silent = obdkit_diag::Error::NoAnswer { service: 0x22 };
+        assert_eq!(Failure::diag(&silent, &privacy).kind, Kind::NoAnswer);
+        let refused = obdkit_diag::Error::Negative {
+            service: 0x22,
+            code: obdkit_diag::NegativeResponseCode::RequestOutOfRange,
+        };
+        let failure = Failure::diag(&refused, &privacy);
+        assert_eq!(failure.kind, Kind::Answer);
+        assert!(failure.message.contains("request out of range"));
+    }
+}

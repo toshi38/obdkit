@@ -5,10 +5,11 @@
 
 use obdkit_stn::isotp::reassemble;
 use obdkit_stn::{
-    Adapter, CanFrame, CanId, CanTarget, Error, Fault, IdBits, Message, Protocol, ReadRequest,
-    Responders,
+    Adapter, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, IdBits, IdFilter, Listen,
+    ListenLimits, Message, Protocol, RawFrame, RawProtocol, ReadRequest, Responders,
 };
 use std::collections::HashSet;
+use std::path::Path;
 
 const READ_ONLY: [u8; 17] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
@@ -545,6 +546,21 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "set_adaptive_timing",
             "close_protocol",
             "can_request",
+            "listen",
+        ]
+    );
+    // What to listen to and for how long. None of these reaches an adapter.
+    assert_eq!(
+        public_functions(include_str!("../src/raw.rs")),
+        [
+            "preset",
+            "id_bits",
+            "exactly",
+            "masked",
+            "everything",
+            "accepts",
+            "new",
+            "new"
         ]
     );
     assert_eq!(
@@ -555,6 +571,125 @@ fn the_adapter_module_exposes_exactly_these_functions() {
     assert_eq!(
         public_functions(include_str!("../src/isotp.rs")),
         ["format_id", "parse_line", "reassemble"]
+    );
+}
+
+/// Every `.rs` file under `directory`, with its path below it and its text.
+fn source_files(directory: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, directory: &Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(directory).expect("a source directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let name: Vec<_> = path
+                    .strip_prefix(root)
+                    .expect("a path under the root")
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect();
+                let text = std::fs::read_to_string(&path).expect("a source file");
+                found.push((name.join("/"), text));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(directory, directory, &mut found);
+    found.sort();
+    found
+}
+
+/// `source` up to the module of tests at its end, if it has one: a `mod tests` that is
+/// not inside another module and is compiled only for tests.
+fn without_test_module(source: &str) -> &str {
+    let Some(module) = source.find("\nmod tests {\n") else {
+        return source;
+    };
+    let before = &source[..module];
+    let attribute = before.rfind('\n').map_or(0, |at| at + 1);
+    let condition = &before[attribute..];
+    assert!(
+        condition == "#[cfg(test)]" || condition.starts_with("#[cfg(all(test, "),
+        "a module named tests that is compiled outside tests: {condition}"
+    );
+    &source[..attribute]
+}
+
+#[test]
+fn every_line_is_written_in_one_place_that_checks_its_shape_first() {
+    // The channel writes to the link twice: a line, and the single space that starts a
+    // resynchronisation. A third write would be a way past the check of a line's shape.
+    let channel = include_str!("../src/channel.rs");
+    assert_eq!(channel.matches("link.write_all(").count(), 2);
+    assert_eq!(channel.matches("self.link.write_all(b\" \")").count(), 1);
+    let start = channel.find("fn write_line(").expect("the function");
+    let body = &channel[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    let checked = body.find("check_shape(line, self.shaped)?;");
+    let written = body.find("self.link.write_all(&bytes)?;");
+    assert!(
+        matches!((checked, written), (Some(checked), Some(written)) if checked < written),
+        "{body}"
+    );
+    // The check: with batching on, exactly one command and the no-op. Before that, only
+    // the lines listed.
+    assert!(channel.contains("const NO_OPERATION: &str = \"ATSS\";"));
+    assert!(channel.contains("const SEPARATOR: char = '|';"));
+    assert!(channel.contains("const UNSHAPED_LINES: [&str; 3] = [\"ATI\", \"ATWS\", BATCHING_ON];"));
+    assert!(channel.contains("pub(crate) const BATCHING_ON: &str = \"STBC 1\";"));
+    // Nothing else in the crate writes to a link. Every source file is read, so a file
+    // added later is covered too. Calls are counted in what is compiled outside tests.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = source_files(&root);
+    let source = |name: &str| -> &str {
+        let found = sources.iter().find(|(file, _)| file == name);
+        &found.unwrap_or_else(|| panic!("{name} was not read")).1
+    };
+    for name in [
+        "adapter.rs",
+        "bin/obdkit-adapter.rs",
+        "recording/replay.rs",
+        "recording/scenarios.rs",
+    ] {
+        source(name);
+    }
+    for (name, text) in &sources {
+        let allowed = match name.as_str() {
+            // A line and the space of a resynchronisation, as counted above.
+            "channel.rs" => 2,
+            // The recorder hands the channel's writes on to the link it wraps, from the
+            // two branches of its own `Link::write_all`.
+            "recording/record.rs" => 2,
+            // The serial port itself, under the `Link` trait.
+            "link.rs" => 1,
+            // A file of tests, which writes to simulated adapters, if it is compiled
+            // for tests only.
+            _ if name.ends_with("_tests.rs") => {
+                let (parent, module) = match name.rsplit_once('/') {
+                    Some((directory, file)) => (format!("{directory}/mod.rs"), file),
+                    None => ("lib.rs".to_string(), name.as_str()),
+                };
+                let module = module.trim_end_matches(".rs");
+                assert!(
+                    source(&parent).contains(&format!("#[cfg(test)]\nmod {module};")),
+                    "{name} is not compiled for tests only"
+                );
+                continue;
+            }
+            _ => 0,
+        };
+        let calls = without_test_module(text).matches(".write_all(").count();
+        assert_eq!(calls, allowed, "{name}");
+    }
+    let recorder = without_test_module(source("recording/record.rs"));
+    assert_eq!(recorder.matches("self.inner.write_all(bytes)").count(), 2);
+    let serial = without_test_module(source("link.rs"));
+    assert_eq!(serial.matches("self.port.write_all(bytes)").count(), 1);
+    // A request is composed in one place, as a message with its identifier.
+    let adapter = include_str!("../src/adapter.rs");
+    assert_eq!(
+        adapter.matches("format!(\"STPX h:{}, d:{bytes}\"").count(),
+        1
     );
 }
 
@@ -724,6 +859,13 @@ fn the_signatures_that_carry_requests_take_the_checked_types() {
     let _: fn(&mut Adapter, bool) -> Result<(), Error> = Adapter::set_adaptive_timing;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::close_protocol;
     let _: fn(&mut Adapter) -> Result<(), Error> = Adapter::reinitialise;
+    // Listening takes what to listen to and when to stop, and nothing that could be sent.
+    let _: fn(&mut Adapter, &Listen, ListenLimits) -> Result<Capture, Error> = Adapter::listen;
+    let _: fn(RawProtocol, &[IdFilter]) -> Result<Listen, Error> = Listen::new;
+    let _: fn(u16, std::time::Duration) -> Result<ListenLimits, Error> = ListenLimits::new;
+    let _: fn(CanId) -> IdFilter = IdFilter::exactly;
+    let _: fn(CanId, u32) -> Result<IdFilter, Error> = IdFilter::masked;
+    let _: fn(IdBits) -> IdFilter = IdFilter::everything;
 }
 
 #[test]
@@ -734,6 +876,277 @@ fn opening_a_port_that_does_not_exist_is_an_io_error() {
         Err(other) => panic!("expected an I/O error, got {other:?}"),
         Ok(_) => panic!("opened a port that does not exist"),
     }
+}
+
+// ---- listening
+
+#[test]
+fn the_raw_presets_are_the_four_iso_11898_ones_and_no_protocol_for_requests() {
+    let presets: Vec<(u8, IdBits)> = [
+        RawProtocol::HsCan500Kbps11Bit,
+        RawProtocol::HsCan500Kbps29Bit,
+        RawProtocol::MsCan125Kbps11Bit,
+        RawProtocol::MsCan125Kbps29Bit,
+    ]
+    .iter()
+    .map(|protocol| (protocol.preset(), protocol.id_bits()))
+    .collect();
+    assert_eq!(
+        presets,
+        [
+            (31, IdBits::Eleven),
+            (32, IdBits::TwentyNine),
+            (51, IdBits::Eleven),
+            (52, IdBits::TwentyNine),
+        ]
+    );
+    // No raw preset is among the presets a request can be sent on.
+    let for_requests = [
+        Protocol::HsCan500Kbps,
+        Protocol::HsCan250Kbps,
+        Protocol::MsCan125Kbps,
+        Protocol::HsCan500Kbps29Bit,
+        Protocol::HsCan250Kbps29Bit,
+    ]
+    .map(|protocol| protocol.preset());
+    assert!(presets
+        .iter()
+        .all(|(preset, _)| !for_requests.contains(preset)));
+}
+
+/// An identifier of `bits` from the low bits of `value`.
+fn identifier(bits: IdBits, value: u32) -> CanId {
+    match bits {
+        IdBits::Eleven => CanId::new(value & 0x7FF),
+        IdBits::TwentyNine => CanId::extended(value & 0x1FFF_FFFF),
+    }
+    .unwrap()
+}
+
+#[test]
+fn a_filter_is_built_only_from_a_mask_and_a_pattern_that_fit_and_accepts_what_they_say() {
+    // Written out from `docs/driver.md`: the mask has no bit outside the identifier's
+    // length, the pattern has no bit outside the mask, and the filter accepts the
+    // identifiers of the same length that equal the pattern in the bits of the mask.
+    let mut random = Random(0x0BD0_0012);
+    let (mut built, mut refused) = (0, 0);
+    for _ in 0..20_000 {
+        let bits = [IdBits::Eleven, IdBits::TwentyNine][random.below(2)];
+        let highest = match bits {
+            IdBits::Eleven => 0x7FF,
+            IdBits::TwentyNine => 0x1FFF_FFFF,
+        };
+        let pattern = identifier(bits, random.next() as u32);
+        // Masks of every kind: any 32 bits, in range, and with the pattern's bits in.
+        let mask = match random.below(3) {
+            0 => random.next() as u32,
+            1 => random.next() as u32 & highest,
+            _ => (random.next() as u32 & highest) | pattern.raw(),
+        };
+        let allowed = mask <= highest && pattern.raw() & !mask == 0;
+        match IdFilter::masked(pattern, mask) {
+            Ok(filter) => {
+                assert!(allowed, "{pattern} under {mask:X} was built");
+                built += 1;
+                for _ in 0..8 {
+                    let same = identifier(bits, random.next() as u32);
+                    assert_eq!(
+                        filter.accepts(same),
+                        same.raw() & mask == pattern.raw(),
+                        "{same} against {pattern} under {mask:X}"
+                    );
+                    let near = identifier(bits, pattern.raw() ^ (1 << random.below(29)));
+                    assert_eq!(filter.accepts(near), near.raw() & mask == pattern.raw());
+                }
+                assert!(filter.accepts(pattern));
+                // An identifier of the other length never passes, whatever its value.
+                let other = match bits {
+                    IdBits::Eleven => CanId::extended(pattern.raw()).unwrap(),
+                    IdBits::TwentyNine => identifier(IdBits::Eleven, pattern.raw()),
+                };
+                assert!(!filter.accepts(other));
+            }
+            Err(Error::RequestRefused(_)) => {
+                assert!(!allowed, "{pattern} under {mask:X} was refused");
+                refused += 1;
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        built > 5000 && refused > 5000,
+        "{built} built, {refused} refused"
+    );
+    for bits in [IdBits::Eleven, IdBits::TwentyNine] {
+        let everything = IdFilter::everything(bits);
+        for _ in 0..1000 {
+            let value = random.next() as u32;
+            assert!(everything.accepts(identifier(bits, value)));
+        }
+        let one = identifier(bits, 0x0120_0021);
+        assert_eq!(
+            IdFilter::exactly(one),
+            IdFilter::masked(
+                one,
+                match bits {
+                    IdBits::Eleven => 0x7FF,
+                    IdBits::TwentyNine => 0x1FFF_FFFF,
+                }
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+fn what_to_listen_to_and_for_how_long_are_refused_outside_their_limits() {
+    let raw = [
+        RawProtocol::HsCan500Kbps11Bit,
+        RawProtocol::HsCan500Kbps29Bit,
+        RawProtocol::MsCan125Kbps11Bit,
+        RawProtocol::MsCan125Kbps29Bit,
+    ];
+    // One to eight filters, each for identifiers as long as the preset's.
+    for protocol in raw {
+        for count in 0..=12u32 {
+            for odd_one in [None, Some(0), Some(count.saturating_sub(1))] {
+                let filters: Vec<IdFilter> = (0..count)
+                    .map(|index| {
+                        let bits = match (odd_one == Some(index), protocol.id_bits()) {
+                            (false, bits) => bits,
+                            (true, IdBits::Eleven) => IdBits::TwentyNine,
+                            (true, IdBits::TwentyNine) => IdBits::Eleven,
+                        };
+                        IdFilter::exactly(identifier(bits, 0x100 + index))
+                    })
+                    .collect();
+                let allowed = (1..=8).contains(&count) && odd_one.is_none();
+                match Listen::new(protocol, &filters) {
+                    Ok(_) => assert!(allowed, "{protocol:?} with {count} filters"),
+                    Err(Error::RequestRefused(_)) => {
+                        assert!(!allowed || count == 0, "{protocol:?} with {count} filters")
+                    }
+                    Err(other) => panic!("{other:?}"),
+                }
+                if count == 0 {
+                    assert!(Listen::new(protocol, &filters).is_err());
+                }
+            }
+        }
+    }
+    // 1 to 32767 frames, 100 ms to 10 minutes. There is no way to leave either out.
+    let second = std::time::Duration::from_secs(1);
+    for frames in 0..=u16::MAX {
+        assert_eq!(
+            ListenLimits::new(frames, second).is_ok(),
+            (1..=32_767).contains(&frames),
+            "{frames}"
+        );
+    }
+    for (microseconds, allowed) in [
+        (0, false),
+        (1, false),
+        (1000, false),
+        (99_999, false),
+        (100_000, true),
+        (100_001, true),
+        (600_000_000, true),
+        (600_000_001, false),
+        (3_600_000_000, false),
+    ] {
+        let time = std::time::Duration::from_micros(microseconds);
+        assert_eq!(ListenLimits::new(1, time).is_ok(), allowed, "{time:?}");
+    }
+    assert!(ListenLimits::new(1, std::time::Duration::MAX).is_err());
+}
+
+#[test]
+fn a_capture_is_plain_data_about_what_was_heard() {
+    let frame = RawFrame {
+        id: CanId::extended(0x0120_0021).unwrap(),
+        data: vec![0x11, 0x22],
+        at: std::time::Duration::from_millis(5),
+    };
+    let capture = Capture {
+        frames: vec![frame.clone()],
+        ended: Ended::TimeLimit,
+    };
+    assert_eq!(capture.frames, [frame]);
+    assert_ne!(Ended::TimeLimit, Ended::FrameLimit);
+}
+
+#[test]
+fn listening_adds_no_way_to_send_bytes_or_commands() {
+    // The module of the listen types reaches neither the link nor the channel, and
+    // writes nothing: it builds one command, a pass filter, out of an identifier and a
+    // mask that it has checked.
+    let raw = without_test_module(include_str!("../src/raw.rs"));
+    for reach in [
+        "crate::channel",
+        "crate::link",
+        "write_all",
+        "dyn Link",
+        "Channel",
+    ] {
+        assert!(!raw.contains(reach), "raw.rs uses {reach}");
+    }
+    assert_eq!(raw.matches("\"STFPA {}, {}\"").count(), 1);
+    assert_eq!(
+        raw.matches("\"ST").count(),
+        2,
+        "one command and one message"
+    );
+    assert_eq!(raw.matches("\"AT").count(), 0);
+    // Nothing that a caller could put text or bytes into is public there.
+    for line in raw.lines().map(str::trim_start) {
+        if line.starts_with("pub fn ") {
+            assert!(
+                !line.contains("&str") && !line.contains("String") && !line.contains("u8]"),
+                "`{line}` takes text or bytes"
+            );
+        }
+    }
+    // In the adapter, listening writes fixed commands, a preset number from a list, the
+    // filters, and one monitoring command with a count. It never opens the protocol,
+    // never monitors in a mode that acknowledges, and composes no message.
+    let adapter = without_test_module(include_str!("../src/adapter.rs"));
+    let start = adapter.find("pub fn listen(").expect("the function");
+    let end = adapter.find("    /// How long the adapter is waited for during `request`.");
+    let listening = &adapter[start..end.expect("the function after")];
+    let written: Vec<&str> = listening
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|text| text.starts_with("ST") || text.starts_with("AT"))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "STPC",
+            "STP {}",
+            "STCMM 0",
+            "ATCM {open}",
+            "ATCF {open}",
+            "STFAC",
+            "STM {}",
+            "STFAC",
+            "ATCRA",
+            "STPC",
+            "STP {}"
+        ]
+    );
+    for never in ["STPX", "STPO", "STMA", "ATMA", "STCMM 1", "STCMM 2", "ATSH"] {
+        assert!(!listening.contains(never), "listening writes {never}");
+    }
+    // The count and the time come from limits that were checked when they were built.
+    assert!(listening.contains("format!(\"STM {}\", limits.frames())"));
+    // The crate still has one place that composes a message for the bus.
+    assert_eq!(adapter.matches("\"STPX h:").count(), 1);
+    let library = include_str!("../src/lib.rs");
+    assert!(library.contains("\npub mod raw;\n"));
+    assert!(library.contains(
+        "pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};"
+    ));
 }
 
 // ---- errors

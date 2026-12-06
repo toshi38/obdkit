@@ -1,7 +1,10 @@
 //! Talks to an OBDLink adapter: `info` prints what it is, `probe` sends one OBD request.
 
 use obdkit_stn::recording::scrub;
-use obdkit_stn::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest};
+use obdkit_stn::{
+    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
+    ReadRequest,
+};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -23,6 +26,8 @@ const USAGE: &str =
             unit-29bit   the same to the control unit at 18DA10F1
             timing       the probe with a longer response timeout and adaptive timing off
             reset        select a protocol, initialise again, ask what is selected
+            listen       listen on 500 kbps raw CAN without transmitting for one second,
+                         then the probe
   scrub   make a fixture that can be published out of the raw recording RAW
 
   Each call is printed with how it ended. The exit status is 1 if any call failed.

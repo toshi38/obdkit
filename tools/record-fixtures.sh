@@ -13,9 +13,10 @@
 # pre-commit hook reads. See docs/driver.md, "Recording and replay".
 #
 # Run it with no vehicle attached: the fixtures expect every request to end in the
-# adapter's CAN error. It opens the serial port, so nothing else may be using it. Before
-# recording, it runs the probe once without recording, so that every fixture starts from
-# an initialised adapter (echo off, preset 33), whatever the adapter was doing before.
+# adapter's CAN error and nothing to be heard when the adapter listens. It opens the
+# serial port, so nothing else may be using it. Before recording, it runs the probe once
+# without recording, so that every fixture starts from an initialised adapter (echo off,
+# batched commands on, preset 33), whatever the adapter was doing before.
 set -eu
 
 root=$(git rev-parse --show-toplevel)
@@ -112,7 +113,7 @@ if [ "${1:-}" = "--replugged" ]; then
 fi
 
 # Every other fixture starts from the same state: an adapter that the driver has
-# initialised (echo off) with the 500 kbps 11-bit preset selected. A probe that is not
+# initialised (echo off, batched commands on) with the 500 kbps 11-bit preset selected. A probe that is not
 # recorded puts it there, whatever state it was left in.
 echo "== putting the adapter in its starting state"
 play warm-up probe
@@ -122,6 +123,8 @@ record timing
 record unit
 record unit-29bit
 record probe-29bit
+# Listens on a raw preset, which the adapter stores, and selects preset 33 again.
+record listen
 # Last, so that the adapter is left in the starting state again.
 record probe
 

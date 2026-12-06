@@ -10,7 +10,10 @@ use super::format::{quote, Direction, Recording};
 use super::replay::{ReplayLink, WRITE_TOLERANCE};
 use super::RecordingLink;
 use crate::link::Link;
-use crate::{Adapter, CanId, CanTarget, Error, Protocol, ReadRequest};
+use crate::{
+    Adapter, CanId, CanTarget, Ended, Error, IdFilter, Listen, ListenLimits, Protocol, RawProtocol,
+    ReadRequest,
+};
 use std::cell::RefCell;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -31,7 +34,7 @@ macro_rules! fixture {
 }
 
 /// Every fixture in `tests/fixtures`.
-pub(crate) const FIXTURES: [Fixture; 7] = [
+pub(crate) const FIXTURES: [Fixture; 8] = [
     fixture!("info", info),
     fixture!("probe", probe),
     fixture!("probe-29bit", probe_29bit),
@@ -39,6 +42,7 @@ pub(crate) const FIXTURES: [Fixture; 7] = [
     fixture!("unit-29bit", unit_29bit),
     fixture!("timing", timing),
     fixture!("reset", reset),
+    fixture!("listen", listen),
 ];
 
 #[path = "scenarios.rs"]
@@ -59,13 +63,17 @@ fn said(adapter: &mut Adapter, scenario: Scenario) -> Vec<String> {
 }
 
 const PROTOCOL: &str = "selected protocol: HS CAN (ISO 15765, 500K/11B)";
-/// With no bus attached, the adapter answers a request with `CAN ERROR`.
-const CAN_ERROR: &str = "error: `0100`: CAN error (is the adapter connected to a powered bus?)";
+/// With no bus attached, the adapter answers a request with `CAN ERROR`. The error names
+/// the command the request was sent with, which names the identifier it went to.
+const CAN_ERROR: &str = "CAN error (is the adapter connected to a powered bus?)";
 
-fn expect(adapter: &mut Adapter, scenario: Scenario, expected: &[&str]) {
+/// Checks what the calls of `scenario` said. `{CAN_ERROR}` in an expected line stands for
+/// the error of a request for `01 00` sent to `identifier` with no bus attached.
+fn expect(adapter: &mut Adapter, scenario: Scenario, identifier: &str, expected: &[&str]) {
+    let error = format!("error: `STPX h:{identifier}, d:0100`: {CAN_ERROR}");
     let expected: Vec<String> = expected
         .iter()
-        .map(|line| line.replace("{CAN_ERROR}", CAN_ERROR))
+        .map(|line| line.replace("{CAN_ERROR}", &error))
         .collect();
     assert_eq!(said(adapter, scenario), expected, "{scenario:?}");
 }
@@ -75,6 +83,7 @@ fn info(adapter: &mut Adapter) {
     expect(
         adapter,
         Scenario::Info,
+        "",
         &[
             // The scrubber's stand-in for the twelve characters of the serial number.
             "identity: OBDLink EX r2.7.1, STN2232 v5.13.1 [2026.07.08], serial number XXXXXXXXXXXX",
@@ -89,6 +98,7 @@ fn probe(adapter: &mut Adapter) {
     expect(
         adapter,
         Scenario::Probe,
+        "7DF",
         &[
             "select 500 kbps CAN: done",
             "request 01 00 to everyone: {CAN_ERROR}",
@@ -101,6 +111,7 @@ fn probe_29bit(adapter: &mut Adapter) {
     expect(
         adapter,
         Scenario::Probe29Bit,
+        "18DB33F1",
         &[
             "select 500 kbps CAN with 29-bit identifiers: done",
             "request 01 00 to everyone: {CAN_ERROR}",
@@ -116,11 +127,11 @@ const UNIT: [&str; 3] = [
 ];
 
 fn unit(adapter: &mut Adapter) {
-    expect(adapter, Scenario::Unit, &UNIT);
+    expect(adapter, Scenario::Unit, "7E0", &UNIT);
 }
 
 fn unit_29bit(adapter: &mut Adapter) {
-    expect(adapter, Scenario::Unit29Bit, &UNIT);
+    expect(adapter, Scenario::Unit29Bit, "18DA10F1", &UNIT);
 }
 
 /// `obdkit-adapter run timing`.
@@ -128,6 +139,7 @@ fn timing(adapter: &mut Adapter) {
     expect(
         adapter,
         Scenario::Timing,
+        "7DF",
         &[
             "select 500 kbps CAN: done",
             "response timeout 1000 ms: done",
@@ -145,6 +157,7 @@ fn reset(adapter: &mut Adapter) {
     expect(
         adapter,
         Scenario::Reset,
+        "",
         &[
             "select 500 kbps CAN: done",
             PROTOCOL,
@@ -152,6 +165,22 @@ fn reset(adapter: &mut Adapter) {
             // The preset is still selected after the warm reset.
             PROTOCOL,
             "supply voltage: 0.0 V",
+        ],
+    );
+}
+
+/// `obdkit-adapter run listen`. With no bus attached the adapter hears nothing, the host
+/// stops it when the second is up, and the request that follows ends as it always does.
+fn listen(adapter: &mut Adapter) {
+    expect(
+        adapter,
+        Scenario::Listen,
+        "7DF",
+        &[
+            "select 500 kbps CAN: done",
+            "listen on 500 kbps raw CAN with 29-bit identifiers for one second: 0 frames, \
+             ended by the time limit",
+            "request 01 00 to everyone: {CAN_ERROR}",
         ],
     );
 }
@@ -218,7 +247,7 @@ fn the_driver_does_again_what_it_did_with_the_real_adapter() {
 }
 
 #[test]
-fn every_fixture_starts_with_an_initialisation_and_a_warm_reset_banner() {
+fn every_fixture_starts_with_an_initialisation_that_turns_batching_on_after_the_reset() {
     for (name, text, _) in FIXTURES {
         let recording = Recording::parse(text).unwrap();
         let written: Vec<u8> = recording
@@ -228,9 +257,18 @@ fn every_fixture_starts_with_an_initialisation_and_a_warm_reset_banner() {
             .flat_map(|entry| entry.bytes.clone())
             .collect();
         let written = String::from_utf8(written).unwrap();
+        // Three lines without the terminator, and no other without it, here or in a
+        // second initialisation.
         assert!(
-            written.starts_with(" ATI\rATWS\rATE0\r"),
+            written.starts_with(" ATI\rATWS\rSTBC 1\rSTSLCS|ATSS\rATE0|ATSS\rATL0|ATSS\r"),
             "{name}: {written:?}"
+        );
+        let lines: Vec<&str> = written.trim_end_matches('\r').split('\r').collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.ends_with("|ATSS") || [" ATI", "ATWS", "STBC 1"].contains(line)),
+            "{name}: {lines:?}"
         );
         let read: Vec<u8> = recording
             .entries
@@ -239,8 +277,16 @@ fn every_fixture_starts_with_an_initialisation_and_a_warm_reset_banner() {
             .flat_map(|entry| entry.bytes.clone())
             .collect();
         let read = String::from_utf8(read).unwrap();
+        // The banner, then batching turned on, echoed. The PowerSave summary is the first
+        // line that the adapter runs as a batch: echoed whole, and answered with the `OK`
+        // of the terminator after it.
         assert!(
-            read.contains("\r\rELM327 v1.4b\r\r>ATE0\rOK\r\r>"),
+            read.contains("\r\rELM327 v1.4b\r\r>STBC 1\rOK\r\r>STSLCS|ATSS\rCTRL MODE:"),
+            "{name}"
+        );
+        // Echo turned off, echoed for the last time, and the next setting not echoed.
+        assert!(
+            read.contains(" ms\r\r|OK\r\r>ATE0|ATSS\rOK\r\r|OK\r\r>OK\r\r|OK\r\r>"),
             "{name}"
         );
     }
@@ -261,14 +307,14 @@ fn every_fixture_starts_from_an_adapter_with_echo_off() {
 fn a_driver_that_writes_something_else_fails_with_both_sides_shown() {
     let (name, text, calls) = fixture("probe");
     // The recording now has headers turned off where the driver turns them on.
-    let altered = text.replace("tx \"ATH1\\r\"", "tx \"ATH0\\r\"");
+    let altered = text.replace("tx \"ATH1|ATSS\\r\"", "tx \"ATH0|ATSS\\r\"");
     assert_ne!(altered, text);
     let message = failure(|| calls(&mut replay(name, &altered)));
     for part in [
         "replay of probe, ",
         "the driver did not write what was recorded",
-        "recorded: \"ATH0\\r\"",
-        "written:  \"ATH1\\r\"",
+        "recorded: \"ATH0|ATSS\\r\"",
+        "written:  \"ATH1|ATSS\\r\"",
         "the first difference is at byte 3: recorded \"0\", written \"1\"",
         "next, line ",
     ] {
@@ -286,7 +332,8 @@ fn a_request_other_than_the_recorded_one_fails() {
         let _ = adapter.can_request(&CanTarget::obd_functional(), &other);
     });
     assert!(
-        message.contains("recorded: \"0100\\r\"") && message.contains("written:  \"0120\\r\""),
+        message.contains("recorded: \"STPX h:7DF, d:0100|ATSS\\r\"")
+            && message.contains("written:  \"STPX h:7DF, d:0120|ATSS\\r\""),
         "{message}"
     );
 }
@@ -296,7 +343,7 @@ fn a_driver_that_stops_early_fails() {
     let (name, text, _) = fixture("info");
     let recording = Recording::parse(text).unwrap();
     // Everything from the voltage request on is left.
-    let left = recording.entries.len() - position(&recording, Direction::Written, b"ATRV\r");
+    let left = recording.entries.len() - position(&recording, Direction::Written, b"ATRV|ATSS\r");
     let message = failure(|| {
         let mut adapter = replay(name, text);
         adapter.identity().unwrap();
@@ -305,7 +352,7 @@ fn a_driver_that_stops_early_fails() {
         message.contains(&format!(
             "the driver stopped before the end of the recording, with {left} entries to go"
         )) && message.contains("next, line ")
-            && message.contains("tx \"ATRV\\r\""),
+            && message.contains("tx \"ATRV|ATSS\\r\""),
         "{message}"
     );
 }
@@ -315,11 +362,11 @@ fn a_recording_that_ends_early_fails() {
     let (name, text, calls) = fixture("info");
     // Without the last command and its reply, however many reads that took.
     let recording = Recording::parse(text).unwrap();
-    let last = position(&recording, Direction::Written, b"STPRS\r");
+    let last = position(&recording, Direction::Written, b"STPRS|ATSS\r");
     let shortened = without(text, last..recording.entries.len());
     let message = failure(|| calls(&mut replay(name, &shortened)));
     assert!(
-        message.contains("the driver wrote \"STPRS\\r\" after the end of the recording")
+        message.contains("the driver wrote \"STPRS|ATSS\\r\" after the end of the recording")
             && message.contains("next: the end of the recording"),
         "{message}"
     );
@@ -331,8 +378,8 @@ fn a_reply_missing_from_the_recording_is_a_timeout_on_the_clock_of_the_replay() 
     // Every read between the voltage request and the next command, in however many
     // pieces the reply came.
     let recording = Recording::parse(text).unwrap();
-    let asked = position(&recording, Direction::Written, b"ATRV\r");
-    let next = position(&recording, Direction::Written, b"STPRS\r");
+    let asked = position(&recording, Direction::Written, b"ATRV|ATSS\r");
+    let next = position(&recording, Direction::Written, b"STPRS|ATSS\r");
     let removed = &recording.entries[asked + 1..next];
     assert!(removed
         .iter()
@@ -341,7 +388,7 @@ fn a_reply_missing_from_the_recording_is_a_timeout_on_the_clock_of_the_replay() 
         .iter()
         .flat_map(|entry| entry.bytes.clone())
         .collect();
-    assert_eq!(reply, b"0.0V\r\r>");
+    assert_eq!(reply, b"0.0V\r\r|OK\r\r>");
     let without = without(text, asked + 1..next);
     let mut adapter = replay(name, &without);
     adapter.identity().unwrap();
@@ -352,7 +399,7 @@ fn a_reply_missing_from_the_recording_is_a_timeout_on_the_clock_of_the_replay() 
     });
     assert!(
         message.contains("replay of info, ")
-            && message.contains("recorded: \"STPRS\\r\"")
+            && message.contains("recorded: \"STPRS|ATSS\\r\"")
             && message.contains("written:  \" \""),
         "{message}"
     );
@@ -840,7 +887,7 @@ fn nothing_more_reaches_the_adapter(adapter: &mut Adapter, calls: &Rc<RefCell<us
 
 #[test]
 fn a_write_that_cannot_be_recorded_is_not_sent_and_nothing_follows_it() {
-    let (mut adapter, tape, calls, written) = recorded_until_it_fails("", "tx \"STSN\\r\"");
+    let (mut adapter, tape, calls, written) = recorded_until_it_fails("", "tx \"STSN|ATSS\\r\"");
     match adapter.identity() {
         Err(Error::Io(error)) => assert_eq!(error.to_string(), "the disk is full"),
         other => panic!("expected the recording's error, got {other:?}"),
@@ -848,7 +895,7 @@ fn a_write_that_cannot_be_recorded_is_not_sent_and_nothing_follows_it() {
     // The adapter never had the command, and the recording ends before it.
     let sent = String::from_utf8(written.borrow().clone()).unwrap();
     assert!(
-        sent.ends_with("STIX\r") && !sent.contains("STSN"),
+        sent.ends_with("STIX|ATSS\r") && !sent.contains("STSN"),
         "{sent:?}"
     );
     assert!(!tape.text().contains("STSN"));
@@ -860,13 +907,18 @@ fn a_write_that_cannot_be_recorded_is_not_sent_and_nothing_follows_it() {
 
 #[test]
 fn a_read_that_cannot_be_recorded_fails_and_nothing_follows_it() {
-    let (mut adapter, tape, calls, written) = recorded_until_it_fails("tx \"STDI\\r\"", " rx \"");
+    let (mut adapter, tape, calls, written) =
+        recorded_until_it_fails("tx \"STDI|ATSS\\r\"", " rx \"");
     assert!(matches!(adapter.identity(), Err(Error::Io(_))));
     // The reply was taken from the adapter and lost with the recording: the driver
     // neither resynchronises nor asks again.
     let sent = String::from_utf8(written.borrow().clone()).unwrap();
-    assert!(sent.ends_with("STDI\r"), "{sent:?}");
-    assert!(tape.text().ends_with("tx \"STDI\\r\"\n"), "{}", tape.text());
+    assert!(sent.ends_with("STDI|ATSS\r"), "{sent:?}");
+    assert!(
+        tape.text().ends_with("tx \"STDI|ATSS\\r\"\n"),
+        "{}",
+        tape.text()
+    );
     nothing_more_reaches_the_adapter(&mut adapter, &calls);
     assert_eq!(*written.borrow(), sent.as_bytes());
 }

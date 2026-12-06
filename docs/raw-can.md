@@ -1,34 +1,26 @@
-# Raw CAN: receive and transmit (design)
-
-**Status: a design. The driver has no raw CAN today.** No type, function or command
-sequence described here exists in the code. The lines of raw receive have been typed on
-a real adapter with no bus attached, and each was answered as this document says (#12).
-No frame has been received. Section 7 lists what was measured and what is still to
-confirm, and section 9 says what each statement rests on. The Rust in this document is
-illustrative.
+# Raw CAN: receive and transmit
 
 Raw CAN means frames as they are on the bus (ISO 11898), without the ISO 15765-2
-transport that `Adapter::can_request` uses. It is split in two:
+transport that `Adapter::can_request` uses. It has two halves:
 
-- **Raw receive** (#12): listen-only monitoring. The adapter transmits nothing and does
-  not acknowledge. It is the safe half, it is built first, and section 3 is written to be
-  implemented from.
-- **Raw transmit** (#11): a first-class capability with a guard of its own, because it
-  removes the guarantee the read path gives. Sections 4 and 5.
+- **Raw receive** is built: `Adapter::listen`. Its description, its line sequences and
+  its status are in `docs/driver.md` ("Listening on a raw preset"), which is the one
+  source for it. Section 3 here only points there and adds the manual's sections.
+- **Raw transmit** (#11) is not built. Sections 4 to 6 are its design. Nothing in the
+  driver can send a raw frame, and no raw transmit line has been sent to an adapter.
 
 Related: `docs/write-gate.md` designs how a write to a vehicle is performed. A raw
-transmit whose payload is a write goes through that gate.
+payload that is not a read goes through that gate.
 
 Sources: the OBDLink Family Reference and Programming Manual, revision F
-(<https://www.obdlink.com/frpm/>), cited by section; `docs/driver.md`; and for the line
-terminator, the design and the measurements in #86. What was measured for raw receive is
-in a comment on #12, on an OBDLink EX (STN2232, firmware 5.13.1) with nothing connected
-to its OBD plug.
+(<https://www.obdlink.com/frpm/>), cited by section; `docs/driver.md`; the measurements
+in #86 and #12, made on an OBDLink EX (STN2232, firmware 5.13.1) with nothing connected
+to its OBD plug. The Rust in this document is illustrative.
 
 ## 1. The problem
 
 The read-only guarantee of `obdkit-stn` rests on two things: `ReadRequest` is the only
-path to the bus, and it admits only services on a list of read services
+way to send, and it admits only services on a list of read services
 (`crates/obdkit-stn/src/request.rs`). The driver can keep that promise because on ISO
 15765 with UDS, KWP2000 or OBD the first byte of a request is the service, and the
 standards say which services read.
@@ -39,22 +31,19 @@ know, or periodic traffic that a control unit takes for another unit's. The driv
 judge a raw frame safe by its shape. So raw transmit needs a guard that does not pretend
 to: an explicit statement by the caller of what may be sent, checked by the driver.
 
-Raw receive has no such problem. It needs a different kind of care: that listening really
-is silent, that the adapter's buffer does not overflow unnoticed, and that the stream is
-stopped cleanly.
-
-Why it is needed at all: some control units do not speak ISO 15765-2. The case that
-drives this design is the Volvo P1 platform, whose diagnostics use Volvo's own framing on
-29-bit CAN (public descriptions are cited in #4): every request is one 8 byte frame on
-the identifier `000FFFFE`, with a length marker in byte 0, the control unit's address in
+Why it is needed at all: some control units do not speak ISO 15765-2. The first case is
+the Volvo P1 platform, whose diagnostics use Volvo's own framing on 29-bit CAN (public
+descriptions are cited in #4 and in section 5): every request is one 8 byte frame on the
+identifier `000FFFFE`, with a length marker in byte 0, the control unit's address in
 byte 1 and the service in byte 2, and each unit answers on an identifier of its own, in
 several frames for a long answer, with no flow control. Reading such a unit takes raw
-transmit and raw receive. Watching one takes raw receive only.
+transmit. Watching one takes `Adapter::listen` only.
 
 ## 2. What both halves share
 
-**Presets.** The manual's `STP` table (8.6) has ISO 11898 presets, where frames are not
-treated as ISO 15765:
+**Presets.** The manual's `STP` table (8.6) has four ISO 11898 presets, where frames are
+not treated as ISO 15765. They are `RawProtocol` in the driver, and an OBDLink EX
+accepts each:
 
 | Preset | Transceiver and pins | Bit rate | Identifier length for transmit |
 | ------ | -------------------- | -------- | ------------------------------ |
@@ -69,403 +58,103 @@ treated as ISO 15765:
 - On the Volvo P1 platform the high speed bus is 500 kbps on pins 6 and 14 and the low
   speed bus 125 kbps on pins 3 and 11 (#4), so presets 32 and 52 are the ones its
   diagnostics need.
-- There is no ISO 11898 preset at 250 kbps. `STPBR` (8.6) changes the bit rate of the
-  current protocol. It is left out of this design: a bit rate that is one more thing to
-  get wrong belongs in a change of its own.
-- Single wire CAN (presets 61 and 62) is not part of this design.
-- An OBDLink EX accepts all four (#12). It describes them as
-  `HS CAN (ISO 11898, 500K/11B)`, `HS CAN (ISO 11898, 500K/29B)`,
-  `MS CAN (ISO 11898, 125K/11B)` and `MS CAN (ISO 11898, 125K/29B)`, in the order of the
-  table.
-- `STP` stores the preset (measured in #86 for preset 34). After raw CAN has been used,
-  the stored preset is an ISO 11898 one until another is selected. What that means for
-  an adapter that restarts is part of #97.
+- Other bit rates and single wire CAN are not part of this (#114).
+- `STP` stores its preset in the adapter, and a restarted adapter comes back on the
+  stored preset. So raw CAN is only entered with a `Protocol` selected, and leaving
+  selects that protocol again, which stores it. While the adapter is on a raw preset the
+  stored preset is the raw one (`docs/driver.md`, "The stored preset", and #97).
 
-**Every line is terminated.** Raw CAN adds lines to what the driver writes, and they obey
-the rule of #86 like every other line: once batched commands are on, a line is one
-command, a `|` and the no-op `ATSS`, written by the channel, which refuses any other
-shape. A restarted adapter has batched commands off and refuses a line with a `|` in it,
-and no end of such a line is hex digits. The table in section 3 gives every line with its
-ends.
+**Every line is terminated.** Raw CAN lines obey the rule every line of the driver obeys
+(`docs/driver.md`, "Line tails and the terminator"): a line is one command, a `|` and the
+no-op `ATSS`, written by the channel, which refuses any other shape. A restarted adapter
+refuses a line with a `|` in it, and no end of such a line is hex digits.
 
-**No setting the read path depends on is changed.** Initialisation sets echo off,
-headers on, the length digit on, spaces off and CAN formatting on, and
-`Adapter::can_request` depends on each. Raw CAN leaves them as they are. This matters
-most for CAN formatting: with `ATCAF0` the adapter stops adding the length byte of a
-single frame (7.2), and a read request sent in that state would be other bytes on the
-bus than the ones `ReadRequest` checked. If the adapter turns out to need `ATCAF0` for
-raw frames (section 7), then leaving raw CAN is a full `reinitialise`, never a single
-command that sets it back.
+**Characters lost from the middle of a line** are outside that rule (#100), and a raw
+frame is exposed to it like a request: a transmit line that loses two digits of its data
+is another frame, one byte shorter, to the same identifier.
 
-**Raw CAN uses its own type for the protocol.** `Protocol` stays the list of ISO 15765
-presets, and `can_request` keeps refusing to run without one. A raw preset is a
-`RawProtocol`, which `can_request` does not accept.
+**No setting the read path depends on is changed without being put back.**
+Initialisation sets echo off, headers on, the length digit on, spaces off and CAN
+formatting on, and `Adapter::can_request` depends on each. Raw CAN leaves them as they
+are. This matters most for CAN formatting: with `ATCAF0` the adapter stops adding the
+length byte of a single frame (7.2), and a read request sent in that state would be other
+bytes on the bus than the ones `ReadRequest` checked. If raw frames turn out to need
+`ATCAF0` (sections 4 and 7), then leaving raw CAN is a full `reinitialise`, never a
+single command that sets it back.
 
-## 3. Raw receive (#12)
+**Raw CAN has its own type for the protocol.** `Protocol` is the list of ISO 15765
+presets, and `can_request` runs only with one selected. A raw preset is a `RawProtocol`,
+which `can_request` does not accept.
 
-### What it promises
+## 3. Raw receive
 
-- The adapter transmits nothing while listening: no frame, no acknowledgement, no flow
-  control frame. The manual: monitoring mode 0 is "Receive only" with "no CAN ACKs", the default
-  (8.8, `STCMM`), and "OBDLink never sends flow control frames while monitoring" (7.2,
-  `ATCFC`).
-- The caller gets only frames whose identifier it asked for, each a whole frame, or an
-  error. A capture that lost frames to a full buffer is an error, not a shorter list.
-- When the call returns, the adapter is out of monitoring and has proven that it did not
-  restart.
+`Adapter::listen` is described in `docs/driver.md`, "Listening on a raw preset": the
+lines for entering and leaving, how it is stopped, what the adapter prints, the limits,
+overflow, the stored preset, and its tests. In short, as built:
 
-What the manual does not settle about silence: whether an adapter in mode 0 can still
-put an error flag on the bus when it sees a frame it cannot decode, for example at the
-wrong bit rate. A CAN controller in a true listen-only mode cannot. That has to be seen
-on the bench rig (#4) with a second interface watching, at the right and at a wrong bit
-rate, before raw receive is used on a vehicle at a bit rate that is not known. Until
-then: listen only at the bit rate the bus is known to use.
+- A `Protocol` must be selected first. Leaving selects it again.
+- One to eight filters, 1 to 32767 frames, 100 ms to 10 minutes.
+- A frame that no filter of the call accepts, or one with an identifier of the other
+  length, fails the whole call (#113 is open on whether to drop such frames).
+- A fault message (`BUFFER FULL`, `<RX ERROR`, `OUT OF MEMORY`) is an error with no
+  frames, and the adapter is stopped 200 ms after it if it has not ended by itself.
+- The reply to the monitoring line must end with the `OK` of the terminator, after
+  `STOPPED` as well. That the adapter prints it there is known for firmware 5.13.1.
+- An unconfirmed leave makes the driver refuse everything until `reinitialise`.
 
-### Entering
+The manual sections behind it:
 
-Each row is one line, written with the terminator. The adapter has been initialised by
-the driver (batched commands on, echo off, headers on, length digit on, spaces off).
+| Subject | Section |
+| ------- | ------- |
+| The presets, `STPC`, "does not actually open the communication channel" | 8.6 |
+| `STCMM`: mode 0 is "Receive only" with "no CAN ACKs", the default, set by programmable parameter 21. Mode 2 is "Receive all frames, including frames with errors" | 8.8 |
+| `STM` and `STMA`, the count, stopping with a character, `STOPPED` | 8.9, 9.0 |
+| `STFAC`, `STFPA`, filter memory and `OUT OF MEMORY` | 8.10 |
+| `ATCM`, `ATCF`, `ATCRA`, and "OBDLink never sends flow control frames while monitoring" (`ATCFC`) | 7.2 |
+| How a frame passes the hardware filter and the pass filters on each kind of preset | 11.2 |
+| Monitoring inside a batch | 16.1 |
+| `BUFFER FULL`, `<RX ERROR` | 9.0 |
 
-| # | Line | Manual | What it does | Ends of the line, as a restarted adapter reads them |
-| - | ---- | ------ | ------------ | --------------------------------------------------- |
-| 1 | `STPC\|ATSS` | 8.6 | "Close current protocol." The adapter stops being a node that acknowledges, if an earlier request opened the bus. | With the `\|`: refused. `ATSS`: no-op. `TSS`, `SS`, `S`, the carriage return: `?`. The same holds for every row. |
-| 2 | `STP 32\|ATSS` (or 31, 51, 52) | 8.6 | Selects the raw preset. "This command does not actually open the communication channel." | as row 1 |
-| 3 | `STCMM 0\|ATSS` | 8.8 | Monitoring mode: receive only, no acknowledgements. It is the default, but "the default setting is controlled by PP 21", a programmable parameter, so it is set. (On the adapter tried, parameter 21 is at its default.) | as row 1 |
-| 4 | `ATCM 00000000\|ATSS` (`ATCM 000` on an 11-bit preset) | 7.2 | CAN hardware filter mask: no bit is compared. | as row 1 |
-| 5 | `ATCF 00000000\|ATSS` (`ATCF 000`) | 7.2 | CAN hardware filter pattern. With rows 4 and 5 the hardware filter passes every frame, and the pass filters of row 7 select. | as row 1 |
-| 6 | `STFAC\|ATSS` | 8.10 | "Clear all filters": pass, block and flow control filters. | as row 1 |
-| 7 | `STFPA 01200021, 1FFFFFFF\|ATSS`, one line for each filter | 8.10 | "Add a pass filter." Pattern and mask, eight digits each for a 29-bit identifier, three for an 11-bit one. | as row 1 |
-| 8 | `STM 2000\|ATSS` | 8.9 | "Monitor OBD bus using current filters", for at most that many frames. | as row 1 |
-
-The adapter answered every one of these lines `OK` and the `OK` of the terminator, on
-presets 31 and 32, and after `ATWS` it echoed the monitoring line, a filter line and the
-mode line and answered each `?` (#12).
-
-Why each choice:
-
-- **`STM`, not `STMA`.** "For CAN protocols, all messages will be treated as ISO 15765.
-  To monitor raw CAN messages, use the STM command" (8.9, `STMA`). `STMA` also replaces
-  the filters with "pass all" for as long as it runs (11.2). "The STM command uses the
-  filters 'as-set': it does not modify them in any way."
-- **An ISO 11898 preset.** "If the protocol is set to ISO 11898, all incoming frames are
-  treated as ISO 11898 frames, and are sent straight through to the pass filters"
-  (11.2). On an ISO 15765 preset a frame is first compared with the flow control filters
-  and may be read as ISO 15765.
-- **The hardware filter is set.** A frame "must first go through the CAN hardware
-  filter" (11.2), which `STP` sets "depending on the protocol" (7.2, `ATCF`). The manual
-  does not say what it is for an ISO 11898 preset, so rows 4 and 5 open it. `STMA` opens
-  it itself and `STM` does not.
-- **`STM` with a count.** The manual's advice for a batch: "use STMA n or STM n instead,
-  which allow you to specify a finite number of messages (n) to capture before the batch
-  continues" (16.1). With a count, the adapter leaves monitoring by itself when the count
-  is reached, runs `ATSS` and prints its `OK`. The count is "any decimal number between
-  1 and 32,767" (8.9).
-- **No `STPO`.** `STM` and `STM n` enter monitoring on a closed protocol by
-  themselves: with no bus they print nothing and wait, with no error and no prompt
-  (#12). The manual's own monitoring example (14.0) also goes from `STP` and the filters
-  straight to `STM`.
-
-Ambiguous in the manual, to confirm on a bus:
-
-- That a hardware filter mask of all zeros passes every frame of both identifier
-  lengths.
-- What `STM n` counts on a raw preset: frames, presumably ("the number of responses").
-- Whether CAN formatting (`ATCAF1`, on since initialisation) changes how a frame is
-  printed on an ISO 11898 preset. The manual describes it for ISO 15765: it omits PCI
-  and padding bytes, though "ATH1 will override much of the ATCAF1 formatting". The
-  design takes it that on an ISO 11898 preset with headers on every data byte of a frame
-  is printed.
-
-### What the adapter prints
-
-No frame line of any kind has been seen from a real adapter by this project
-(`docs/driver.md`, Status), so everything here about frame lines is unconfirmed. How a
-stopped monitoring line ends is measured.
-
-- A frame is one line: the identifier (three hex digits for 11-bit, eight for 29-bit),
-  one digit with the data length code, and that many data bytes, with no spaces. For
-  example `0120002180011223344556677` is identifier `01200021`, length 8 and eight data
-  bytes. This is the format `docs/driver.md` describes under "Frame lines carry their
-  own length", with two differences below.
-- **Length 0 to 8.** A raw frame can have no data. The length digit is 0 to 8, where
-  `CanFrame::parse_line` requires 1 to 8. How the adapter prints a remote frame is not
-  in the manual. A line that does not read as a frame is an error.
-- **Both identifier lengths can appear.** A pass filter is compared with the first bytes
-  of a frame: "For 29-bit CAN, the first four bytes are CAN ID; for 11-bit CAN, the
-  first two bytes are CAN ID" (8.10). An eight digit filter for `01200021` therefore
-  also matches an 11-bit frame with identifier `120` whose data starts `00 21` (#47 is
-  the same question for the read path). With the length digit on and whole bytes, an
-  11-bit line has an even number of digits and a 29-bit line an odd number, and that
-  decides how a line is read. Every frame is then compared on the host with the filters
-  of the call, as an identifier of its own length. A frame that only the adapter's byte
-  comparison let through is dropped and counted, not returned.
-- **The end when stopped.** `STOPPED`, an empty line, `|OK`, an empty line and the
-  prompt: `STOPPED\r\r|OK\r\r>`, starting about 14 ms after the stop character (#12).
-  The batch goes on after `STOPPED`, so the `OK` of the terminator follows it. The driver
-  requires that `OK`: it is the proof, in the reply to the monitoring line itself, that
-  the adapter which monitored is the one the driver set up. `STOPPED` with no `OK` after
-  it is an error.
-- **The end when the count is reached.** Not seen, since it needs frames. The adapter
-  is expected to print an empty line, then `|OK`, then the prompt, as for a request in
-  a batch. The `OK` is required here as well.
-- **Times.** The adapter prints no time. The driver stamps each frame with the time the
-  host read its line, measured from the start of the call. That is later than the frame
-  by the serial and USB delays, and frames read in one burst get nearly the same time.
-
-The channel reads a reply up to the prompt today. Raw receive needs it to hand over
-lines as they arrive, with the same scanning for a restart banner as any reply.
-
-### Stopping, and what a character does during monitoring
-
-The manual (8.9): "To manually stop monitoring, send any single character or carriage
-return, then wait for the 'STOPPED' message and command prompt. That character will not
-be printed and will be discarded without affecting subsequent commands." And (9.0)
-`STOPPED`: "A character received on UART interrupted the execution of an OBD command.
-The current version of firmware ignores line feed characters (0x0A)".
-
-The call ends in one of three ways:
-
-1. **The frame limit is reached.** The adapter leaves monitoring by itself. Nothing is
-   written.
-2. **The time limit is reached first.** The host writes exactly one space (0x20) and
-   nothing else, then reads until the prompt, for at most two seconds. Frames that were
-   on their way are still read and returned.
-3. **A fault message or a restart** (below).
-
-Measured with no bus (#12):
-
-- One space stops monitoring. The reply is `STOPPED`, the `|OK` of the terminator and
-  the prompt, and the space is discarded.
-- A space at an idle prompt prints nothing and changes nothing: the next line is
-  answered as usual.
-- A line feed does not stop monitoring.
-- A carriage return during monitoring stops it and is discarded. Monitoring does not
-  start again.
-
-Why a space, and never a carriage return:
-
-- The adapter may reach its count at the moment the host gives up. The character then
-  arrives at an idle prompt. A space there does nothing. A carriage return at an idle
-  prompt repeats the last command (6.0), which is the monitoring line. That a carriage
-  return is harmless while the adapter monitors does not help, because the host cannot
-  know which of the two states its character will meet. The race itself has not been
-  produced on the adapter.
-- A restarted adapter does nothing with a space either.
-- It is the character the channel's resynchronisation already uses to interrupt a
-  running command.
-
-Nothing else is written to the adapter while it monitors. The call borrows the adapter
-for its whole length.
-
-### Leaving
-
-After the monitoring line has ended, by itself or stopped, each of these is one line
-with the terminator:
-
-| # | Line | Manual | What it does |
-| - | ---- | ------ | ------------ |
-| 1 | `STFAC\|ATSS` | 8.10 | Clears the pass filters. |
-| 2 | `ATCRA\|ATSS` | 7.2 | With no parameter: "reset the CAN hardware filter to its default state", in which `STP` sets it again. |
-| 3 | `STPC\|ATSS` | 8.6 | Closes the protocol. |
-| 4 | `STP nn\|ATSS` | 8.6 | Only if an ISO 15765 protocol was selected before the call: selects it again, so the stored preset is the one the caller chose. |
-
-- The reply to each of these lines must end with the `OK` of `ATSS`, like every reply,
-  and so must the reply to the monitoring line. A restarted adapter echoes a line and
-  cannot print that `OK`. The frames are returned only after the whole leaving sequence
-  has succeeded.
-- The adapter accepted each of these lines, and a request on preset 33 afterwards
-  behaved as before: `CAN ERROR` and the terminator's `OK`, with no bus (#12).
-- The target setup of the read path is forgotten, so the next `can_request` sets its
-  target up afresh, filters included.
-- If no protocol was selected before, none is selected after, and `can_request` refuses
-  as it does today until `set_protocol` is called.
-- If leaving fails, the call returns the error and the driver is in the state any failed
-  command leaves it in: resynchronise before the next command, set up afresh. A program
-  that dies while the adapter monitors leaves it streaming. The next `Adapter::open`
-  finds it so and stops it, as `docs/driver.md` describes under "Resynchronising".
-
-### Filters and limits
-
-- A filter is a pattern and a mask over the identifier: `STFPA pattern, mask`, "MSB
-  first", both the same length (8.10). The driver sends eight digits each for 29-bit
-  identifiers and three for 11-bit ones (the manual: an odd number of digits gets a
-  leading zero, so `7E8, 7FF` is `07E8, 07FF`).
-- For a 29-bit identifier "the first 3 bits ... should be don't care (0s in mask) and/or
-  0s in pattern" (8.10). An identifier is at most `1FFFFFFF`, so the pattern's first
-  three bits are always 0.
-- The filter covers the identifier only. The manual allows a fifth byte, which would
-  reach the first data byte. It is left out: the host can select on data, and every
-  filter the adapter holds costs it memory.
-- **How many.** Each filter "dynamically allocates a block of RAM", shared with the
-  buffer for messages, and a filter that does not fit is answered `OUT OF MEMORY`
-  (8.10). The manual gives no number. The design allows 1 to 8 filters in a call and
-  treats `OUT OF MEMORY` as an error that ends the call (after the leaving sequence).
-  An OBDLink EX took 16 filters with an empty message buffer, and `OUT OF MEMORY` did
-  not appear (#12). How many fit while the buffer holds messages is not known, so the
-  limit stays at 8.
-- **Everything.** A filter with an all-zero mask passes every frame. It is allowed, as
-  an explicit constructor, because finding out which identifiers a bus uses (#90) needs
-  it. It will overflow on a busy bus at the default serial rate, see below.
-- **Frames.** 1 to 32767, the range of `STM n`.
-- **Time.** 1 ms to 10 minutes. The limit is the host's.
-
-### Buffer overflow
-
-`BUFFER FULL` (9.0): "The IC ran out of memory to store incoming OBD messages ...
-consider increasing UART baud rate, turning off headers and spaces, or use OBD message
-filters." Section 16.1 counts it among the ways monitoring ends ("terminated
-automatically (BUFFER FULL)").
-
-- The arithmetic. At 115200 baud the serial line carries 11520 characters a second. A
-  29-bit frame of eight bytes is a line of 26 characters with its carriage return, an
-  11-bit one 21. So the adapter can deliver about 440 29-bit frames or 550 11-bit frames
-  a second. A 500 kbps bus can carry several thousand frames a second and a 125 kbps
-  bus about a thousand. Unfiltered monitoring of a busy bus overflows at this serial
-  rate. Filters are what make raw receive work, and a higher serial rate (#14) is what
-  makes wide filters work.
-- `BUFFER FULL` anywhere in the output is `Error::Fault` with `Fault::BufferFull`. No
-  frames are returned: frames were lost, and a capture with a hole in an unknown place
-  is not evidence of what was on the bus. The error is how the caller learns to narrow
-  the filters. Decision R1 is whether to return the frames up to the overflow as well.
-- Taken from 16.1 and not confirmed: that the adapter leaves monitoring and prints a
-  prompt after `BUFFER FULL`. If it goes on streaming, the driver stops it with the
-  space, as for a time limit.
-- `<RX ERROR` (9.0: "CAN peripheral detected an error in the received message. Incorrect
-  baud rate is the most likely cause") is `Fault::RxError` and ends the call the same
-  way. It is the sign of a wrong bit rate.
-
-### Is every frame of a long message seen?
-
-- On an ISO 11898 preset every frame is a frame: the first frame, the consecutive frames
-  and the flow control frames of an ISO 15765-2 exchange between two other nodes are
-  each printed as they are, if the filters pass their identifiers. Nothing is
-  reassembled (`STCSEGR` is off by default, 8.8, and the driver never turns it on).
-- A frame is missed only if the buffer overflows, which is an error, or if a filter
-  excludes it. To see both sides of an exchange, the filters must cover the request and
-  the response identifiers.
-- This is what the manual's flowchart says (11.2). It is the point #12 asks to have
-  checked, and it needs a bus with a multi-frame exchange on it (section 7).
-
-### Public interface
-
-In the style of the crate: a method on `Adapter` that takes typed values, returns
-`Result`, and returns nothing partial.
-
-```rust
-/// A raw CAN (ISO 11898) preset: transceiver, bit rate, and the identifier length the
-/// preset transmits with. Not a `Protocol`: `can_request` does not accept it.
-pub enum RawProtocol {
-    HsCan500Kbps11Bit,   // STP 31
-    HsCan500Kbps29Bit,   // STP 32
-    MsCan125Kbps11Bit,   // STP 51
-    MsCan125Kbps29Bit,   // STP 52
-}
-
-impl RawProtocol {
-    pub fn preset(self) -> u8;
-    pub fn id_bits(self) -> IdBits;
-}
-
-/// Which identifiers to let through: those equal to `pattern` in the bits set in `mask`.
-pub struct IdFilter { /* pattern: CanId, mask: u32 */ }
-
-impl IdFilter {
-    /// One identifier.
-    pub fn exactly(id: CanId) -> IdFilter;
-    /// Refused if the mask has bits outside the identifier's length, or the pattern has
-    /// bits outside the mask.
-    pub fn masked(pattern: CanId, mask: u32) -> Result<IdFilter>;
-    /// Every identifier of that length. Overflows on a busy bus.
-    pub fn everything(bits: IdBits) -> IdFilter;
-    pub fn accepts(&self, id: CanId) -> bool;
-}
-
-/// What to listen to. Refused when built: no filter, more than 8, or a filter whose
-/// identifier length is not the protocol's.
-pub struct Listen { /* protocol: RawProtocol, filters: Vec<IdFilter> */ }
-
-impl Listen {
-    pub fn new(protocol: RawProtocol, filters: &[IdFilter]) -> Result<Listen>;
-}
-
-/// When to stop. Refused when built: frames outside 1 to 32767, a time outside 1 ms to
-/// 10 minutes.
-pub struct ListenLimits { /* frames: u16, time: Duration */ }
-
-/// A frame as it was on the bus.
-pub struct RawFrame {
-    pub id: CanId,          // carries its own length, 11 or 29 bits
-    pub data: Vec<u8>,      // 0 to 8 bytes
-    pub at: Duration,       // when the host read the line, from the start of the call
-}
-
-pub struct Capture {
-    pub frames: Vec<RawFrame>,
-    pub ended: Ended,
-    /// Frames the adapter printed whose identifier no filter of the call accepts.
-    pub dropped: usize,
-}
-
-pub enum Ended { FrameLimit, TimeLimit }
-
-impl Adapter {
-    /// Listens without transmitting and without acknowledging, and returns the frames
-    /// whose identifiers the filters accept.
-    pub fn listen(&mut self, listen: &Listen, limits: ListenLimits) -> Result<Capture>;
-}
-```
-
-What the shapes hold:
-
-- **Nothing here transmits.** `listen` takes no bytes and no identifier to send to. The
-  only things the caller chooses that reach the adapter are a preset number from four,
-  patterns and masks that are hex digits by construction, and a count. The lines are
-  built by the driver and written by the channel under its shape rule.
-- **It does not widen what can be sent.** `ReadRequest`, `CanTarget` and `can_request`
-  are untouched. `RawProtocol` is not a `Protocol`, so no read request can be sent on a
-  raw preset. `link` and `channel` stay private.
-- **Bounded.** There is no call that listens without a limit, so there is no state in
-  which the adapter is left monitoring by a caller that forgot to stop it.
-- **No partial data.** An error returns no frames.
-
-Errors, all existing variants:
-
-| Situation | Error |
-| --------- | ----- |
-| `BUFFER FULL`, `<RX ERROR`, `OUT OF MEMORY` for a filter, or any other fault message | `Error::Fault` with the fault |
-| A line that is not a frame: not hex, a length digit above 8, a number of bytes that differs from the digit | `Error::Reassembly`, as for a frame line of a request |
-| The reply ends without the terminator's `OK`: `STOPPED` and then the prompt, or neither | `Error::UnexpectedReply` |
-| No prompt within two seconds of the stop character | `Error::Timeout` |
-| A restart banner or an echoed line, at any point | `Error::AdapterReset` |
-| The adapter is not ready (an earlier restart) | `Error::AdapterReset`, before anything is written |
-
-Frame lines of a capture are data from a vehicle. The errors above quote lines today
-(#94). A capture belongs under `local/captures/` and is not printed by default.
-
-### Tests
-
-- The lines: for every `Listen` the type can express, every line written has the
-  terminator, and the model of a restarted adapter in `api_guarantees.rs` transmits
-  nothing for any end of any of them.
-- On the simulated adapter, a restart at every byte of every line of entering and
-  leaving, and during monitoring: nothing is transmitted, and the call ends in
-  `Error::AdapterReset` with no frames.
-- Each way of ending: count reached, time reached with frames still arriving, time
-  reached at the moment the count is reached (the space arrives at an idle prompt),
-  `BUFFER FULL` with and without a prompt after it, `<RX ERROR`. `STOPPED` with no `OK`
-  after it is an error with no frames.
-- Frames of the other identifier length that the adapter's filter lets through are
-  dropped and counted. A line that lost characters is an error.
-- After `listen`, a `can_request` sets its target up afresh and behaves as before. With
-  no protocol selected before, it is refused.
-- The exhaustive tests of the read path still pass unchanged: no new way to transmit
-  exists.
+What remains to confirm on a bus is listed in #111: the format of a frame line, that
+mode 0 is silent on a live bus at the right and at a wrong bit rate, the hardware filter,
+which frames a pass filter lets through, what `STM n` counts and how its reply ends,
+`BUFFER FULL`, and that every frame of a multi-frame exchange is printed. Until mode 0
+has been seen to be silent, listen only at the bit rate the bus is known to use.
 
 ## 4. Raw transmit (#11)
 
-Raw transmit is a first-class capability: part of the driver's public interface, usable
-without a build switch. Its guard is that nothing is sent unless the caller has
-sanctioned it, explicitly, for this session.
+Raw transmit is a first-class capability: part of the driver's public interface, with no
+build switch. Its guard is that nothing is sent unless the caller has sanctioned it,
+explicitly, for this session, and that what a session can send on a vehicle is a read of
+a known framing.
+
+### Not connected to a vehicle until the frame has been seen
+
+Raw transmit is not connected to a vehicle until a second interface on a bench bus (#4)
+has shown the exact frame the adapter sends for 1, 7 and 8 data bytes: the identifier,
+the data length code, the bytes, no PCI byte, no padding, one frame. This is the same
+gate the read path has (#99), and #116 tracks it.
+
+What the manual supports:
+
+- `STPX` turns segmentation on for its one message and puts it back (8.6).
+- With segmentation, "Raw CAN: Messages are split into frames and sent without PCI
+  bytes" (8.8).
+- The ISO 11898 presets are "var DLC" (8.6).
+
+What it does not say: that CAN formatting, which is on (`ATCAF1`), leaves a request on
+an ISO 11898 preset alone. Its description of `ATCAF1` is "Automatically generate
+Protocol Control Information (PCI) byte for requests" (7.2), with no word on which
+presets. If the adapter adds a length byte or padding on a raw preset, the frame on the
+bus is not the one that was sanctioned. `CAN ERROR` with no bus shows that the adapter
+tried to transmit. It shows nothing about the bytes.
+
+Two more preconditions for a vehicle:
+
+- That monitoring in mode 0 puts no error flag on a bus whose bit rate is not the
+  adapter's (#111). The check before the first frame listens at the sanctioned bit rate,
+  and a caller can be wrong about it.
+- The decisions of section 8.
 
 ### The sanction
 
@@ -474,377 +163,420 @@ A **sanction** is a value the caller builds that names:
 - the raw protocol, which fixes the transceiver, the bit rate and the identifier length.
   There is no default and no automatic selection. The driver never starts a protocol
   search, which transmits on several buses and at several bit rates;
-- the identifiers that may be transmitted on;
-- the identifiers answers are expected from (the pass filters);
-- for each transmit identifier, what may be sent to it: a framing with a read list, or
-  byte patterns (section 5).
+- the identifiers that may be transmitted on, each with the framing its frames belong to
+  and the unit addresses inside that framing that may be addressed;
+- the identifiers answers are expected from (the pass filters).
 
-The sanction is per session. Starting a raw session takes the sanction and borrows the
-adapter, the session ends when the borrow does, and nothing is stored. A frame to an
-identifier that is not in the sanction, on a protocol other than the sanction's, or with
-bytes the sanction does not cover, is refused before anything is written.
+The sanction lasts for one session. Starting a raw session takes the sanction and
+borrows the adapter, and nothing is stored by the library. A frame to an identifier that
+is not in the sanction, with an identifier of another length than the protocol's, or
+that the framing does not accept, is refused before anything is written.
 
 Said plainly, because the difference matters:
 
-- A raw transmit of a **read** payload still needs the sanction. The driver cannot prove
-  that the bytes are a read. Where it knows the framing it can check the service byte
-  against that framing's read list, but the list comes from descriptions of one
-  manufacturer's protocol, not from a standard. The sanction is the caller saying: on
-  this bus, these identifiers carry this framing.
-- A raw transmit of a **write** payload is a write. It is not sent through the raw
-  session at all. It goes through the gate in `docs/write-gate.md`, whose executor is
-  the only code that sends it, and the gate's plan is the sanction for it.
+- A raw transmit of a **read** still needs the sanction. The driver cannot prove that
+  the bytes are a read. It checks the frame against the framing's read list, but that
+  list comes from descriptions of one manufacturer's protocol, not from a standard. The
+  sanction is the caller saying: on this bus, these identifiers carry this framing.
+- A raw payload that is **not a read** is not sent through the raw session at all. It
+  goes through the gate in `docs/write-gate.md`, whose executor is the only code that
+  sends it, and the gate's plan is the sanction for it.
 
-### How a frame is sent
+### Entering a session
 
-The manual's raw transmit is a line of hex digits on an ISO 11898 preset, with the
-identifier from `ATSH`. The rule of #86 rules that out: a line of hex digits cannot be
-terminated. The driver sends a raw frame the way it sends every request:
+A `Protocol` must be selected, as for `listen`, or the call is refused before anything
+is written. Each row is one line with the terminator, answered `OK`.
+
+| # | Line | Manual | What it is for |
+| - | ---- | ------ | -------------- |
+| 1 | `STPC` | 8.6 | Closes the protocol. |
+| 2 | `STP 32` (or 31, 51, 52) | 8.6 | Selects the raw preset. Selecting does not open the bus. |
+| 3 | `STCMM 0` | 8.8 | Monitoring mode: receive only, no acknowledgements. For rows 7 and 8. |
+| 4 | `ATCM 00000000` (`ATCM 000`) | 7.2 | CAN hardware filter mask: no bit is compared. |
+| 5 | `ATCF 00000000` (`ATCF 000`) | 7.2 | CAN hardware filter pattern. |
+| 6 | `STFAC` | 8.10 | Clears every filter. |
+| 7 | `STFPA 00000000, 00000000` (`STFPA 000, 000`) | 8.10 | A pass filter with an all-zero mask: every frame. |
+| 8 | `STM 3` | 8.9 | The bit rate check: monitors for at most three frames. |
+| 9 | `STPC` | 8.6 | Closes the protocol again. From here to the first frame the adapter is not a node on the bus. |
+| 10 | `STFAC` | 8.10 | Clears the filter of row 7. |
+| 11 | `STFPA 01200021, 1FFFFFFF`, one line for each identifier answers are expected from | 8.10 | The pass filters for answers. |
+| 12 | `ATSH 000FFFFE` | 7.2 | The transmit identifier. Nothing transmitted depends on it: every frame names its identifier. It is set so that a transmit line which lost its beginning on the way, and is run as hex digits, goes to the same identifier (`docs/driver.md`, "Per-target setup"). Sent again when a frame goes to another sanctioned identifier. |
+| 13 | `ATAT0` | 7.2 | Adaptive timing off, so that the response window is the fixed one of the transmit line. |
+
+Rows 1 to 6 and the stop of row 8 are the lines `listen` writes, and have been typed on
+the adapter (#12). `STFPA 000, 000`, `STM 3` with frames arriving, and `ATSH` and `ATAT0`
+on a raw preset have not.
+
+**The bit rate check (rows 7 to 9).** Transmitting at the wrong bit rate puts error
+frames on the bus and disturbs every unit on it. So the bus must be heard at the
+sanctioned bit rate before the first frame goes out:
+
+- The filter passes everything, the count is three, and the time limit is 500 ms. With a
+  count that small the adapter leaves monitoring before its buffer can fill.
+- Any whole frame line counts as hearing the bus, with an identifier of either length:
+  the check is about the bit rate, not about whose frame it was. Which length a line has
+  is read from its number of digits, even for an 11-bit identifier and odd for a 29-bit
+  one. The frames are not returned to anyone.
+- This is a mode of its own inside the driver, not `Adapter::listen` with
+  `IdFilter::everything`: `listen` fails a capture that holds a frame of the other
+  identifier length (#113), which on a mixed bus would be every capture.
+- No frame within the time is a refusal. In mode 0 a bus at another bit rate most
+  likely shows as silence: the manual has the adapter print frames with errors only in
+  mode 2. `<RX ERROR`, if it is printed, is a refusal too.
+- A bus that is silent because nothing on it speaks (a bench with one control unit that
+  only answers) needs the override of decision R5.
+- The reply to the monitoring line must end with the `OK` of the terminator, as for
+  `listen`.
+
+### Sending a frame
 
 ```
-STPX h:000FFFFE, d:0011223344556677|ATSS
+STPX h:000FFFFE, d:0011223344556677, t:200|ATSS
 ```
 
-- `STPX` (8.6): "Transmit arbitrary message on OBD bus", with the identifier in `h:` and
-  the data in `d:`. The identifier travels in the same line as the data.
-- The line has the terminator, so no end of it is hex digits, and a restarted adapter
+- `STPX` (8.6): "Transmit arbitrary message on OBD bus", with the identifier in `h:`,
+  the data in `d:` and the response timeout in `t:`. The identifier travels in the same
+  line as the data. A line of hex digits, which is the manual's other way to send a raw
+  frame, cannot be terminated and is never written.
+- The line has the terminator, so no end of it is hex digits and a restarted adapter
   refuses it whole. The reply must end with the `OK` of `ATSS`.
-- One frame is 1 to 8 data bytes. The driver never sends more than 8 in one `STPX` on a
-  raw preset: with more, the adapter would segment by a rule of its own ("Raw CAN:
-  Messages are split into frames and sent without PCI bytes", 8.8). A message of several
-  frames is several lines, each built by the host under the framing's rules.
-- `ATSH` is set to the same identifier in the session's setup, although nothing
-  transmitted depends on it, so that a line which lost its beginning on the way and is
-  run as hex digits goes to the same identifier (the reasoning of `docs/driver.md`,
-  "Per-target setup").
-- Answers are the frames that pass the session's pass filters before the adapter stops
-  listening (`STPTO`). They are read as in section 3, and a long answer is put together
-  by the host.
-- Sending makes the adapter a normal node: it acknowledges frames while the protocol is
-  open. Ending the session closes the protocol.
+- The identifier in `h:` has the length of the preset. The driver refuses any other
+  before writing, because the adapter does not: it answers `OK` to a header of the other
+  length (`docs/driver.md`, "What it will and will not send").
+- One frame is 1 to 8 data bytes, and a session sends single frames only.
+- **The response window is fixed.** `t:` "overrides value, set by STPTO command. ATAT
+  setting is still obeyed" (8.6), which is why row 13 turns adaptive timing off. The
+  window is the time in `t:`, from the framing, and nothing a fast earlier answer could
+  shorten. `docs/write-gate.md` requires the same of a write (G9.6). That `t:` and
+  `ATAT0` together give a fixed window is the manual's wording and has not been timed.
+- **The adapter is a node.** `STCMM` affects monitoring only. `STPX` opens the protocol,
+  and from the first frame until `STPC` the adapter is a normal node that acknowledges
+  every frame on the bus, whoever sent it. The session never sets `STCMM 1`. The
+  consequence: for the whole session the adapter takes part in the bus, and a bus that
+  loses its other acknowledging nodes while the session is open still sees its frames
+  acknowledged.
 
-What the manual does not settle, to confirm before a vehicle:
+### Answers
 
-- That `STPX` on an ISO 11898 preset puts exactly the given bytes in one frame of
-  exactly that length, with CAN formatting on. If the adapter adds a length byte or
-  padding there, the frame is not the one that was sanctioned. This cannot be seen
-  without a bus: it needs the bench rig (#4) with a second interface.
-- What the adapter waits for after a raw frame, and whether adaptive timing applies.
-- Whether a pass filter is needed for the answers at all on a raw preset after a
-  transmit, or whether automatic filtering interferes.
-- How long a line takes (about 15 ms, #83) against what a framing allows between the
-  frames of one message.
+Answers arrive in the response window of `STPX`, not in monitoring, so what is known
+about monitoring does not carry over. With CAN formatting on, the manual has the adapter
+(7.2):
 
-### Bit rate safety
+- "Ignore messages with invalid PCI (except when monitoring ...)",
+- "Omit PCI bytes from responses" and "Omit padding bytes from responses",
+- "Ignore Remote Transfer Request (RTR) frames".
 
-Transmitting at the wrong bit rate puts error frames on the bus and disturbs every unit
-on it. So:
+If any of that applies to an answer on an ISO 11898 preset, the frames of a
+manufacturer framing, whose first byte is not an ISO 15765 PCI byte, could be dropped or
+printed with bytes missing. The manual's filtering section says that on an ISO 11898
+preset all frames "are sent straight through to the pass filters" (11.2), and that
+"ATH1 will override much of the ATCAF1 formatting", which reads the other way. It is to
+be confirmed on the bench (#116) with answers whose first byte is every kind of PCI
+byte and none. The driver's side:
 
-- Nothing is transmitted until a `RawProtocol` has been named in a sanction. There is no
-  way to transmit "on whatever is selected".
-- Before the first frame of a session the driver listens (section 3) on that preset for
-  a short time and goes on only if it heard at least one whole frame and no `<RX ERROR`.
-  A bus that is heard at that bit rate is a bus at that bit rate. A silent bus proves
-  nothing, and the session then refuses to transmit unless the sanction says that the
-  bus is known to be quiet (a bench with one silent control unit). Decision R5.
+- An answer line is read as a raw frame line: identifier, length digit 0 to 8, that many
+  bytes. Anything else is `Error::Reassembly`. A frame from an identifier outside the
+  session's answer filters, or of the other length, is `Error::UnexpectedReply`.
+- A long answer is put together by the host under the framing's rules, from the frames
+  of one window. An incomplete one is an error with no partial answer.
+- If the bench shows that answers need `ATCAF0`, the session sends it on entering and
+  leaving becomes a full `reinitialise` (section 2).
 
-### Interface sketch
+### Messages of several frames
+
+A session sends single frames. A message of several frames exists only as a write, sent
+by the gate's executor (`docs/write-gate.md`, G9.10). Two ways to send one:
+
+| | Several lines, one frame each | One `STPX` with all the bytes |
+| - | ----------------------------- | ----------------------------- |
+| What the adapter does | Sends each frame as given. | Segments: "split into frames and sent without PCI bytes", 1 ms apart by default, adjustable with `STCSTM` (8.8). |
+| Gap between frames | About 15 ms for the line (#83) plus the response window of the frame before, unless that window can be made empty with `r:0` or a minimal `t:`, which is not confirmed. | The adapter's own, 1 ms. |
+| A restart or a host stall in the middle | Leaves part of the message on the bus with the rest unsent for as long as the host takes to notice. | The line is refused whole by a restarted adapter, or runs whole. One terminator `OK` covers the message. |
+| What it rests on | Nothing beyond a single frame. | That the adapter cuts the bytes into frames of exactly eight, with nothing added, which the manual implies and does not state. |
+
+The rule: a message of several frames is one `STPX` whose data is the frames the host
+built, laid end to end, each exactly eight bytes, so that the adapter's cut falls on the
+host's frame boundaries. The reason is that it is atomic with respect to the terminator
+and keeps the frames a millisecond apart, where the other way leaves a half-sent write
+on the bus across a gap of 15 ms or more that any stall lengthens. It applies only to a
+framing whose frames are all eight bytes long, which the P1 framing's are. It is gated
+on the bench like a single frame: #116 has to show the frames of a 16 and a 24 byte
+message, and the nine-byte line of section 7 shows on the adapter alone only that the
+line is accepted. If the bench shows another cut, several-frame messages are sent as
+several lines with the gap stated in the operation definition.
+
+A restart between the frames of a message ends in `Error::AdapterReset` with no partial
+answer. For a write, G9.10 says what happens next.
+
+### Leaving
+
+`RawSession::close` leaves and reports. Each row is one line with the terminator:
+
+| # | Line | What it is for |
+| - | ---- | -------------- |
+| 1 | `ATAT1` | Adaptive timing as initialisation set it, or `ATAT0` if the caller had turned it off before the session. |
+| 2 | `STFAC` | Clears the answer filters. |
+| 3 | `ATCRA` | Gives the CAN hardware filter back to the protocol. |
+| 4 | `STPC` | Closes the protocol. The adapter stops acknowledging. |
+| 5 | `STP nn` | Selects the ISO 15765 protocol that was selected before, which also makes it the stored preset again. |
+
+- The target setup of the read path is forgotten. The session set a header and pass
+  filters, and the next `can_request` must not depend on either.
+- If a line of leaving is not confirmed, the driver does not know which preset, header
+  and filters the adapter has. It refuses every call with `Error::AdapterReset`, writing
+  nothing, until `Adapter::reinitialise` has succeeded, as after an unconfirmed leave of
+  `listen`.
+- `Drop` cannot report a failure and writes nothing. A session that is dropped without
+  `close` marks the driver not ready, so everything is refused until `reinitialise`,
+  whose reset closes the protocol and puts the settings back.
+
+### How long a session lasts, and what is exposed during it
+
+A session has a time limit, given when it starts, of at most ten minutes. After it,
+`exchange` refuses, and `close` is all that is left.
+
+For the whole session the stored preset is the raw one. An adapter that restarts in
+that time comes back on it, and the two ends of `STBC 1` that are hex digits would,
+during the next initialisation, go out as one raw frame of one byte on that bus on the
+adapter's default header (#97, `docs/driver.md`, "The stored preset"). The same holds
+after a session whose leaving was not confirmed and after a program that died in one.
+
+### Interface
 
 ```rust
 /// What the caller has sanctioned for one raw session. No Default, no Deserialize.
-pub struct RawSanction { /* protocol, transmit entries, receive filters */ }
+pub struct RawSanction { /* protocol, transmit entries, answer filters */ }
 
 impl RawSanction {
     pub fn new(protocol: RawProtocol) -> RawSanction;
-    /// Frames of a known framing whose service is on that framing's read list.
-    pub fn reads(self, id: CanId, framing: Framing) -> Result<RawSanction>;
-    /// Frames whose first bytes equal one of the patterns. Named for what it is.
-    pub fn unclassified(self, id: CanId, patterns: &[BytePattern]) -> Result<RawSanction>;
+    /// Reads of a known framing, on `id`, to the unit addresses given.
+    pub fn reads(self, id: CanId, framing: Framing, units: &[u8]) -> Result<RawSanction>;
     pub fn answers_from(self, filter: IdFilter) -> Result<RawSanction>;
+    /// The bus is known to be quiet: skip the refusal for a silent bus (decision R5).
+    pub fn on_a_quiet_bus(self) -> RawSanction;
+    /// Whole frames, each given with its exact length and bytes. Only with the cargo
+    /// feature `bench` (decision R4).
+    #[cfg(feature = "bench")]
+    pub fn unclassified(self, id: CanId, frames: &[&[u8]]) -> Result<RawSanction>;
 }
 
 impl Adapter {
-    pub fn raw_session(&mut self, sanction: RawSanction) -> Result<RawSession<'_>>;
+    /// Refused unless a `Protocol` is selected. Hears the bus, then sets the session up.
+    pub fn raw_session(&mut self, sanction: RawSanction, limit: Duration)
+        -> Result<RawSession<'_>>;
 }
 
 impl RawSession<'_> {
-    /// Sends one frame and returns the frames heard until the adapter stops listening.
-    /// Refused unless the sanction covers the identifier and the bytes.
+    /// Sends one frame and returns the frames heard in the response window.
+    /// Refused unless the sanction covers the identifier and the framing accepts the
+    /// frame as a read.
     pub fn exchange(&mut self, id: CanId, data: &[u8]) -> Result<Vec<RawFrame>>;
+    /// Leaves the raw preset and selects the earlier protocol again.
+    pub fn close(self) -> Result<()>;
 }
 ```
 
+What this changes in the crate's stated guarantee: `AGENTS.md` and `docs/driver.md` say
+that the public API sends only read-only diagnostic services to diagnostic identifiers.
+Raw transmit changes that sentence, and for the second time after the write module
+(`docs/write-gate.md`, section 4): the identifiers stop being diagnostic identifiers
+only. The pull request that builds raw transmit changes those invariants and the tour of
+`src/api_guarantees.rs` together with the code.
+
 ## 5. Framings: telling a read from a write on raw CAN
 
-A **framing** is the driver's knowledge of one manufacturer's protocol on raw CAN: where
-the service byte is in a frame, which services read, and how a long message is split.
-It is to a raw frame what the read-only list is to a `ReadRequest`.
+A **framing** is the driver's knowledge of one manufacturer's protocol on raw CAN. It is
+to a raw frame what the read-only list is to a `ReadRequest`, and it accepts a frame
+only if all of this holds:
 
-- The first framing is the Volvo P1 one. From the public descriptions cited in #4, byte
-  0 of a request carries a marker and a length, byte 1 the control unit's address, byte
-  2 the service, and a positive answer is the service plus 0x40. The same sources list
-  services that read (data by identifier, data blocks, trouble codes) and services that
-  do not (clear trouble codes, security access, write data block, input/output control,
-  routines, starting periodic transmission).
-- A framing's read list is written out in the code with its provenance, and pinned by a
-  test of the kind `exactly_these_services_are_accepted` is for `ReadRequest`. A
-  service that is not known to read is not on it.
-- Some reads are refused although the service reads: a block that holds an immobiliser
-  code is on the "never" list of `docs/write-gate.md`.
-- Everything not on the read list is a write for the purposes of the gate: it is built
-  by an operation, previewed, and sent by the gate's executor.
-- `unclassified` is for a bus where no framing is known, on a bench: the caller lists
-  byte patterns, and the session sends only frames that match one. It gives no
-  protection beyond "exactly what was listed", and its name says so. Decision R4 is
-  whether it exists at all outside test builds.
+- the frame has exactly the length the framing's frames have (eight bytes for P1);
+- the length marker in the frame agrees with the bytes that follow it, and the rest is
+  the framing's padding;
+- the unit address is one the sanction lists;
+- the service, together with the identifier or the block it names, is on the framing's
+  read list.
 
-None of the P1 framing has been seen on a vehicle by this project. Raw receive is the
-tool to see it with: a capture of the identifiers in use and of a known tool's exchange,
-kept under `local/captures/`, is the observed trace that the provenance rules of the
-write gate (G7) ask for, and the source for record-and-replay fixtures from a vehicle
-once the scrubbing of frames is settled (#81).
+The read list is not a list of services alone. It is service plus identifier or block
+ranges, because some reads are refused although the service reads: a block that holds an
+immobiliser code is on the "never" list of `docs/write-gate.md`. The list is written out
+in the code with its provenance and pinned by an exhaustive test of the kind
+`exactly_these_services_are_accepted` is for `ReadRequest`: over every service byte and
+every identifier or block, the accepted set equals a list written out in the test. A
+service that is not known to read is not on it.
+
+The first framing is the Volvo P1 one. From public descriptions (the sources cited in
+#4, and the protocol notes of
+<https://github.com/MarvinParanoid/VolvoDiagToolkit>, `docs/volvo-protocol.md`): byte 0
+of a request carries a marker and a length, byte 1 the control unit's address, byte 2
+the service, and a positive answer is the service plus 0x40. The same sources list
+services that read (data by identifier, data blocks, trouble codes) and services that do
+not (clear trouble codes, security access, write data block, input/output control,
+routines, starting periodic transmission). None of it has been seen on a vehicle by
+this project.
+
+How a non-read is kept out of the session:
+
+- `RawSession::exchange` builds nothing. It checks the frame with the framing and passes
+  it to one private function of the channel that writes a raw transmit line. A frame
+  that is not a read never reaches that function from the session.
+- The write gate's executor calls the same private function, with frames that an
+  operation built. It is the only other caller.
+- Tests: the exhaustive read list test above; a test over every public function of the
+  crate showing that the only ones that write a transmit line are `can_request`,
+  `RawSession::exchange` and the gate's `execute`; and a compile-fail test that the
+  private function and the executor's frame type cannot be named outside the crate.
+
+Whole-frame patterns (`unclassified`) are for a bus where no framing is known: the
+caller lists frames, each with its exact length and bytes, and the session sends only a
+frame that equals one of them. A prefix is not a pattern. They exist only with the cargo
+feature `bench` (decision R4).
+
+`Adapter::listen` is the tool to see a framing with: a capture of the identifiers in
+use and of a known tool's exchange, kept under `local/captures/`, is the observed trace
+that the provenance rules of the write gate (G7) ask for, and the source for
+record-and-replay fixtures from a vehicle once the scrubbing of frames is settled (#81).
 
 ## 6. What the simulated adapter needs
 
-Design only: `sim.rs` is being rewritten for #86, and nothing here is written against
-its present form. It stays written from the manual and the measurements and shares no
-code with the driver.
+The simulated adapter (`src/sim.rs`) has the ISO 11898 presets, `STCMM`, the hardware
+filter commands, pass filters compared with the first bytes of a frame, and monitoring
+with a count, a stop character, `BUFFER FULL` and injected traffic on its own clock. It
+is written from the manual and the measurements and shares no code with the driver. Raw
+transmit adds:
 
-For raw receive:
-
-- The ISO 11898 presets, with the rule that every frame goes to the pass filters and is
-  printed whole, length 0 to 8.
-- `STCMM`, with a bus model that records whether the adapter acknowledged, so a test
-  can assert that it did not.
-- `ATCM`, `ATCF` and `ATCRA` for the hardware filter, and `STFPA` compared with the
-  first bytes of a frame, so that a frame of the other identifier length passes when its
-  bytes fit.
-- `STM` with and without a count: traffic injected by the test with times on the link's
-  clock, lines printed as frames arrive, the count ending monitoring and the batch
-  going on, a space or a carriage return stopping it with `STOPPED` and the `OK` of
-  the terminator after it, the character discarded, a line feed ignored, a space ignored
-  at an idle prompt and a carriage return at an idle prompt repeating the last line.
-- A serial rate and a buffer size, so that injected traffic faster than the line
-  produces `BUFFER FULL`. Both ways of ending after it (a prompt, or streaming on) as a
-  setting, since the manual does not settle it.
-- A setting that leaves the `OK` out after `STOPPED`, which the real adapter does not
-  do, so a test can show that the driver refuses such a reply.
-- `OUT OF MEMORY` after a set number of filters.
-- A restart during monitoring: the stream ends, the banner is printed, echo is on.
-
-For raw transmit:
-
-- `STPX` on an ISO 11898 preset: one frame with the given bytes and length on the
-  simulated bus, the adapter acknowledging while the protocol is open.
+- `STPX` on an ISO 11898 preset with `h:`, `d:` and `t:`: one frame with the given bytes
+  and length on the simulated bus, the adapter acknowledging from then until `STPC`, and
+  a record of whether it acknowledged, so a test can assert when it did.
+- The response window: fixed by `t:` with `ATAT0`, shortened by adaptive timing with
+  `ATAT1`, so a test can show the driver never leaves the second in place.
+- Answers in the window on a raw preset, as raw frame lines. A setting for each reading
+  of the manual that the bench has not settled: a length byte added to the request or
+  not, padding added or not, answers with an invalid PCI byte dropped or printed, PCI
+  and padding bytes left off an answer or not. The driver's result under each is pinned.
+- `STPX` with more than eight bytes on a raw preset: frames of eight bytes, 1 ms apart,
+  with `STCSTM`. A setting for another cut.
+- `r:0`, as the manual describes it, for the fallback of section 4.
+- A header of the other identifier length accepted with `OK`, as the real adapter does,
+  so a test shows the driver never writes one.
 - Control units that answer raw frames on other identifiers, in several frames without
   flow control, so a framing can be tested end to end.
-- A setting for each open question of section 4 (a length byte added or not), so the
-  driver's result under either is pinned.
+- A restart at every byte of every line of entering, sending and leaving, with a raw
+  preset stored: nothing is transmitted beyond the two ends of `STBC 1`.
 
 ## 7. What to confirm
 
-### Measured on the adapter, with nothing connected to its OBD plug
+### On the adapter, with nothing connected to its OBD plug (#116)
 
-On an OBDLink EX (STN2232, firmware 5.13.1) after the driver's initialisation (batched
-commands on, echo off). The replies are in a comment on #12. "OK, OK" is the reply
-`OK\r\r|OK\r\r>`.
-
-The presets and the setup lines are accepted:
-
-```
-STPC|ATSS                              OK, OK
-STP 32|ATSS, then STPRS|ATSS           OK, OK, then HS CAN (ISO 11898, 500K/29B)
-STP 31|ATSS, then STPRS|ATSS           OK, OK, then HS CAN (ISO 11898, 500K/11B)
-STP 51|ATSS, then STPRS|ATSS           OK, OK, then MS CAN (ISO 11898, 125K/11B)
-STP 52|ATSS, then STPRS|ATSS           OK, OK, then MS CAN (ISO 11898, 125K/29B)
-on preset 32:
-STCMM 0|ATSS                           OK, OK
-ATCM 00000000|ATSS                     OK, OK
-ATCF 00000000|ATSS                     OK, OK
-STFAC|ATSS                             OK, OK
-STFPA 01200021, 1FFFFFFF|ATSS          OK, OK
-STFPA 00000000, 00000000|ATSS          OK, OK      (an all-zero mask is accepted)
-on preset 31:
-ATCM 000|ATSS                          OK, OK
-ATCF 000|ATSS                          OK, OK
-STFAC|ATSS                             OK, OK
-STFPA 7E8, 7FF|ATSS                    OK, OK
-ATPPS|ATSS                             every parameter at its default, 00 and 21 among them
-```
-
-Monitoring with no bus, on preset 32 with the filter `01200021, 1FFFFFFF`:
-
-```
-STM|ATSS                               nothing for 2 s: no error, no prompt
-  then one space                       STOPPED, |OK and the prompt, starting 14 ms after the space
-ATCS|ATSS                              T:00 R:00   (nothing was sent)
-STM 1|ATSS, one space after 2 s        nothing for 2 s, then STOPPED, |OK
-STM|ATSS, a line feed after 1 s        nothing
-  then one space                       STOPPED, |OK
-STM|ATSS, a carriage return after 1 s  STOPPED, |OK, then nothing for 3 s: monitoring did not start again
-STM|ATSS, one space after 1 s          STOPPED, |OK
-  a second space at the prompt         nothing
-ATSS|ATSS                              OK, OK
-```
-
-Leaving, and the read path afterwards:
-
-```
-STFAC|ATSS                             OK, OK
-ATCRA|ATSS                             OK, OK      (accepted with no parameter)
-STPC|ATSS                              OK, OK
-STP 33|ATSS                            OK, OK
-STPX h:7DF, d:0100|ATSS                CAN ERROR, OK
-```
-
-How many filters fit, on preset 32 after `STFAC|ATSS`: sixteen lines
-`STFPA 012000xx, 1FFFFFFF|ATSS`, with xx from 20 to 2F, were each answered OK, OK.
-`OUT OF MEMORY` did not appear.
-
-A restarted adapter (after `ATWS`: echo on, batched commands off):
-
-```
-STM|ATSS                               echoed, ?
-STM 5|ATSS                             echoed, ?
-STFPA 01200021, 1FFFFFFF|ATSS          echoed, ?
-STCMM 0|ATSS                           echoed, ?
-```
-
-The sweep of #86 with the monitoring line: `ATZ`, a wait of 600 to 1000 ms in steps of
-1 ms, then `STM|ATSS`, with preset 32 stored. A trial may end in no reply, in `?`, or in
-`OK` if the adapter reads only the end `ATSS`, which does nothing. It must never leave
-the adapter monitoring. In 401 trials the line was dropped whole 267 times and echoed
-whole and answered `?` 134 times. No trial read part of the line, so `OK` did not occur
-and the ends of this line were not exercised (the ends of a terminated line were seen
-answered `?` in #86), and the adapter was never left monitoring.
-
-### Still to try on the adapter, with nothing connected to its OBD plug
-
-Each line is typed after the driver's initialisation, and the raw bytes of the reply are
-kept. With no bus a transmitted frame ends in `CAN ERROR`, which is how a transmission
-shows.
-
-Raw transmit is accepted (not run). These lines make the adapter try to transmit, so run
-them only with nothing on the plug. The data is all zeros and means nothing. After the
-driver's initialisation, on preset 32:
+These lines make the adapter try to transmit, so they are typed only with nothing on
+the plug. The data is all zeros and means nothing. With no bus a transmitted frame ends
+in `CAN ERROR`, which shows that the adapter tried and nothing about the bytes. After
+the driver's initialisation, on preset 32:
 
 ```
 ATSH 000FFFFE|ATSS                              OK, OK
-STPX h:000FFFFE, d:0000000000000000|ATSS        CAN ERROR, OK
-STPX h:000FFFFE, d:00|ATSS                      CAN ERROR, OK   (a frame of one byte)
-STPX h:7E0, d:00|ATSS                           record: an 11-bit identifier on a 29-bit preset
-STPX h:000FFFFE, d:000000000000000000|ATSS      record: nine bytes (the driver never sends this)
+ATAT0|ATSS                                      OK, OK
+STPX h:000FFFFE, d:0000000000000000, t:200|ATSS CAN ERROR, OK
+STPX h:000FFFFE, d:00, t:200|ATSS               CAN ERROR, OK   (a frame of one byte)
+STPX h:000FFFFE, d:00, r:0|ATSS                 record: is r:0 accepted, and how soon the reply comes
+STPX h:7E0, d:00, t:200|ATSS                    record: the adapter is expected to accept an 11-bit
+                                                identifier on a 29-bit preset. The driver refuses it
+                                                before writing, and this line is the reason.
+STPX h:000FFFFE, d:000000000000000000|ATSS      record: nine bytes, which the adapter segments into
+                                                two frames. With no bus only acceptance shows.
+STFPA 000, 000|ATSS (on preset 31)              OK, OK
 ATCS|ATSS                                       record the counts
+ATAT1|ATSS                                      OK, OK
 STPC|ATSS                                       OK, OK
 ```
 
-### On a bus (the bench rig, #4), before a vehicle
+And a restarted adapter (after `ATWS`): each of the `STPX` lines above echoed and
+answered `?`.
 
-- The format of a frame line on an ISO 11898 preset with headers on, the length digit on
-  and CAN formatting on: 11-bit and 29-bit, lengths 0 to 8, and a remote frame.
-- That monitoring in mode 0 is silent: a second interface sees no acknowledgement from
-  the adapter and no error flag, at the right bit rate and at a wrong one.
-- That an all-zero hardware filter mask passes both identifier lengths, and which
-  frames a pass filter lets through, including frames of the other length.
-- What `STM n` counts, and what the end of the reply looks like when the count is
-  reached.
-- Whether a carriage return that arrives just as the count is reached repeats the
-  monitoring line. The driver never sends one.
-- `BUFFER FULL`: traffic faster than the serial line, what the adapter prints and
-  whether it returns to the prompt. Also how many filters fit while the buffer holds
-  messages.
-- A restart during monitoring, and a restarting adapter that reads part of the
-  monitoring line.
-- Every frame of a multi-frame exchange between two other nodes is printed, flow
-  control frames included.
-- For raw transmit: the frame `STPX` puts on the bus on an ISO 11898 preset (bytes and
-  length), what the adapter waits for afterwards, and the answers.
+### On a bench bus with a second interface (#116, #4), before a vehicle
+
+- The frame `STPX` puts on the bus on an ISO 11898 preset with CAN formatting on, for
+  1, 7 and 8 data bytes: identifier, data length code, bytes, no PCI byte, no padding,
+  one frame. For 11-bit and 29-bit presets.
+- The frames of one `STPX` with 16 and with 24 bytes: how many, where they are cut, how
+  far apart, and whether anything is added.
+- Answers in the response window: frames whose first byte reads as each kind of ISO
+  15765 PCI byte and as none, frames with padding, and a remote frame. Which are
+  printed, and with which bytes.
+- The response window with `t:` and `ATAT0`: that it is the time given, after fast and
+  after slow answers. What `r:0` does.
+- That the adapter acknowledges from the first `STPX` to `STPC`, and not before or
+  after.
+- The bit rate check: `STM 3` with an all-zero filter on a bus with traffic of both
+  identifier lengths, and on a bus at another bit rate (silence or `<RX ERROR`, and no
+  error flag from the adapter, #111).
+- That leaving puts the read path back: a request on the ISO 15765 preset afterwards is
+  the same frame as before the session.
 
 ### On a vehicle
 
-- Which identifiers a bus carries, at which rate, and so which filters keep a capture
-  below the serial rate.
+- Which identifiers a bus carries, at which rate, and so which filters a capture needs.
 - The Volvo P1 framing as described in section 5.
 
-## 8. Decisions for the owner
+## 8. Decisions
 
-Decided: raw receive is built first and on its own; raw transmit is first-class and
-guarded by a per-session sanction; the protocol is always chosen, never searched for.
-Still open, each with options and a recommendation:
+**R1. A capture that overflowed is an error with no frames.** `BUFFER FULL` returns
+nothing. The crate returns nothing partial anywhere else, and a trace with a hole in an
+unknown place is the wrong thing to build an operation's evidence on. The error is how
+the caller learns to narrow the filters.
 
-**R1. A capture that overflowed: error only, or the frames up to the overflow as well?**
-Options: (a) an error and no frames, as in section 3; (b) an error that carries the
-frames received before `BUFFER FULL`, for the caller to use knowing they are incomplete.
-Recommendation: (a). The crate returns nothing partial anywhere else, and a trace with a
-hole is the wrong thing to build an operation's evidence on. Revisit if narrowing
-filters proves impractical on a real bus.
+**A frame outside the filters, or of the other identifier length, fails the call.**
+That is how `listen` is built: a caller cannot mistake a filtered capture for
+everything that passed the adapter. Whether to drop such frames instead stays open in
+#113 until a bus has shown what the adapter lets through. The bit rate check of section
+4 is the one exception, because it asks only whether the bus can be heard.
 
-**R2. The shape of the transmit sanction.**
-Options: (a) per identifier: anything may be sent to a sanctioned identifier; (b) per
-identifier and framing: only frames the framing's read list accepts, with writes going
-through the gate; (c) per identifier and byte pattern: only frames that match a listed
-pattern; (d) (b) for known framings and (c), under the name `unclassified`, for buses
-with none.
-Recommendation: (d), with `unclassified` kept to patterns the caller writes out in
-full. (a) turns one sanctioned identifier into a general write interface: on the Volvo
-P1 platform every request to every unit goes to the same identifier, so (a) would
-sanction everything at once.
+**R2. A sanction names a framing's read list, and patterns are whole frames.** A
+transmit entry is an identifier, a framing and the unit addresses, and the session
+sends only what that framing accepts as a read (section 5). A sanction for an
+identifier alone does not exist: on the Volvo P1 platform every request to every unit
+goes to the same identifier, so it would sanction everything at once. Patterns for a
+bus with no framing are whole frames with exact length and bytes, because a prefix
+leaves the rest of the frame to the caller.
 
-**R3. Per session, or persisted?**
-Options: (a) the sanction lives only as long as the session and is built by the calling
-code each time; (b) a file under `local/` lists sanctions per vehicle, and the tool
-loads the one for the VIN it reads; (c) (a) in the library and (b) in the command-line
-tool.
-Recommendation: (c). The library should not read a sanction from disk: a file that
-grants transmission is easy to leave behind. The tool needs somewhere to keep what the
-owner has decided for a car, and `local/vehicles.yaml` is where the car is already
-described.
+**R3. The library keeps no sanction. The tool keeps a file.** In the library a sanction
+lives for one session and is built by the calling code: a stored grant to transmit is
+easy to leave behind. The command-line tool reads its sanctions from a file under
+`local/`, keyed by the VIN it reads from the bus, because the owner's decision for a car
+has to be written down somewhere. That file can name framings and unit addresses. It
+can never grant unclassified frames.
 
-**R4. Does a raw transmit of a payload that is not a read always go through the write
-gate?**
-Options: (a) always: the raw session refuses anything a framing does not know as a read,
-and `unclassified` exists only in test builds and for the bench rig's fake control unit;
-(b) always for known framings, with `unclassified` available on any bus to a caller who
-asks for it by name; (c) the gate is for operations with a plan, and the raw session may
-send any sanctioned frame.
-Recommendation: (a) for anything connected to a vehicle. Exploring an unknown control
-unit by sending it frames is how a unit gets changed by accident, and raw receive
-already covers exploring by watching. (b) for the bench.
+**R4. On a vehicle a raw payload that is not a read always goes through the write
+gate.** The raw session refuses anything a framing does not accept as a read. Exploring
+an unknown control unit by sending it frames is how a unit gets changed by accident, and
+listening covers exploring by watching. Unclassified whole-frame patterns exist only
+behind the cargo feature `bench`, for tests and the bench rig. A run-time check for "this
+is a bench" is not possible, since a bench bus and a vehicle bus look the same to the
+adapter, so the line is drawn at build time, and the tool that is used on a vehicle is
+built without the feature.
 
-**R5. Bit rate safety: what must be true before the first frame of a session is sent?**
-Options: (a) a protocol named in the sanction, nothing more; (b) (a), and the bus heard
-at that bit rate first, with an explicit override for a bus known to be quiet; (c) (b)
-with no override: a silent bus is never transmitted on.
-Recommendation: (b). It costs a fraction of a second per session and catches the
-mistake that disturbs a whole bus. (c) would rule out a bench with one control unit
-that speaks only when spoken to.
+**R5. The bus must be heard before the first frame.** A session listens at the
+sanctioned bit rate first and refuses on silence (section 4). It costs half a second at
+most and catches the mistake that disturbs a whole bus. The override for a bus known to
+be quiet is `RawSanction::on_a_quiet_bus`, a call in code. It is never a command-line
+flag and never an entry in a file, so it cannot be left switched on.
 
-**R6. Which raw presets the first build offers.**
-Options: (a) all four of section 2; (b) only the 29-bit ones, 32 and 52, which the
-driving case needs; (c) (a) plus other bit rates through `STPBR`.
-Recommendation: (a) for raw receive, where a wrong choice costs nothing but an empty
-capture, and (b) for raw transmit until a second case exists. Not (c) yet.
+**R6. All four presets for receive. Transmit only where a framing exists.** A wrong
+preset costs a listener an empty capture. For transmit, a `RawSanction` can only be
+built for a preset that some framing in the code is defined on, which for the P1 framing
+is 32 and 52.
 
 ## 9. Status
 
-- Nothing in this document is implemented, and none of it has run against the simulated
-  adapter, a bench or a vehicle.
-- Sent to a real adapter with no bus (an OBDLink EX, firmware 5.13.1, #12): the ISO
-  11898 presets 31, 32, 51 and 52; every line of entering and leaving raw receive;
-  `STM` and `STM n` entering monitoring on a closed protocol; stopping with a space,
-  with the terminator's `OK` after `STOPPED`; a line feed, a carriage return and a space
-  at an idle prompt; 16 pass filters; the error counters at zero after monitoring; the
-  read path behaving as before afterwards; and a restarted adapter refusing each of the
-  lines, with the sweep after `ATZ`. All of it matched this document.
-- Still needing a bus: the format of a frame line, that mode 0 is silent on a live bus,
-  what an all-zero hardware filter mask passes, what `STM n` counts and how its reply
-  ends, `BUFFER FULL`, and that every frame of a multi-frame exchange is printed.
-- Not sent to an adapter: the raw transmit lines of section 7. `STPX` on ISO 15765
-  presets has been (`docs/driver.md`).
-- The terminated line is the mechanism of #86, measured on a real OBDLink EX (firmware
-  5.13.1) with no bus. This design assumes it and adds no line that is outside it.
-- The format of a frame line is the driver's reading of the manual and has never been
-  seen from a real adapter, for any protocol.
-- The serial arithmetic in section 3 is computed, not measured.
-- The Volvo P1 framing is from public descriptions (#4). The bus speeds and pins are
-  from the same sources.
+- Raw receive is built and has its status in `docs/driver.md`: every line of it has
+  been sent to a real adapter with no bus, and no frame has been received (#111).
+- Raw transmit is not built. Sections 4 to 6 have run against nothing: no simulator, no
+  adapter, no bench, no vehicle.
+- No raw transmit line has been sent to an adapter. `STPX` on ISO 15765 presets has, and
+  the adapter has accepted the four raw presets, the filter lines and `STPC` (#12).
+- Raw transmit is not to be connected to a vehicle until #116 (the frame on a bench
+  bus), #111 (mode 0 at a wrong bit rate) and the read path's own gate (#99) are done.
+- From the manual and not confirmed: everything in section 4 about `t:`, `ATAT0`, `r:0`,
+  segmentation on a raw preset, acknowledging, and what CAN formatting does to a raw
+  request and to answers.
+- The Volvo P1 framing is from public descriptions. The bus speeds and pins are from
+  the same sources.

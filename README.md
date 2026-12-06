@@ -9,17 +9,22 @@ OBDLink ST command set at 115200 baud by default.
 ## Contents
 
 - `crates/obdkit-stn`: Rust driver for the adapter. It sends read-only diagnostic requests
-  over CAN and reassembles the answers. See `docs/driver.md`.
+  over CAN and reassembles the answers, and it can listen on a CAN bus without
+  transmitting. See `docs/driver.md`.
 - `crates/obdkit-diag`: Rust library of read-only diagnostic services on top of the driver:
   OBD-II, UDS and KWP2000 requests with decoded answers, and discovery of the control units
   on a bus. See `docs/diagnostics.md`.
 - `crates/obdkit-defs`: vehicle definitions as data (control units, readable values with
   scaling, trouble code text), each entry with its provenance, and an importer for OBDb
   signalsets. See `docs/definitions.md`.
-- `docs/write-gate.md`: design for writing to a vehicle: how a write is typed, previewed,
-  checked, sent and read back. Nothing writes today.
-- `docs/raw-can.md`: design for raw CAN: listen-only receive, and transmit under an
-  explicit sanction. Not built yet.
+- `crates/obdkit-cli`: the `obdkit` command-line tool. It reads OBD-II and UDS data and the
+  values of a definitions file, and masks VINs and serial numbers in its output. It is
+  not to be connected to a vehicle yet, for the reason in the "Status" section of
+  `docs/driver.md`. See `docs/cli.md`.
+- `docs/write-gate.md`: the design for writing to a vehicle: how a write is typed,
+  previewed, checked, sent and read back. Nothing in the repository writes.
+- `docs/raw-can.md`: raw CAN. Listening is built (`Adapter::listen`, described in
+  `docs/driver.md`). Transmitting is a design and not built.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.

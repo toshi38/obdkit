@@ -4,7 +4,9 @@
 //! to compile, what code outside the crate cannot write. Each one is paired with a twin
 //! that does compile and differs only in the offending line, so a typo cannot make a
 //! `compile_fail` test pass for the wrong reason. Its unit tests drive an [`Adapter`]
-//! through a recording link and check every byte written to it.
+//! through a recording link and check every byte written to it: that each line is a
+//! known command or a read-only request, that each has the ending the driver gives its
+//! lines, and that no end of any line is something a restarted adapter would transmit.
 //!
 //! [`Adapter`]: crate::Adapter
 //!
@@ -44,6 +46,76 @@
 //! use obdkit_stn::{Adapter, CanTarget};
 //! fn ask(adapter: &mut Adapter, target: &CanTarget, request: &[u8]) {
 //!     let _ = adapter.can_request(target, request);
+//! }
+//! ```
+//!
+//! # Listening takes nothing that could be sent
+//!
+//! ```
+//! use obdkit_stn::{Adapter, Listen, ListenLimits};
+//! fn hear(adapter: &mut Adapter, listen: &Listen, limits: ListenLimits) {
+//!     let _ = adapter.listen(listen, limits);
+//! }
+//! ```
+//!
+//! It takes no bytes:
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, Listen, ListenLimits};
+//! fn hear(adapter: &mut Adapter, listen: &Listen, limits: ListenLimits) {
+//!     let _ = adapter.listen(listen, limits, &[0x00u8; 8]);
+//! }
+//! ```
+//!
+//! and a raw preset is not a protocol that a request can be sent on:
+//!
+//! ```
+//! use obdkit_stn::{Adapter, Protocol};
+//! fn select(adapter: &mut Adapter) {
+//!     let _ = adapter.set_protocol(Protocol::HsCan500Kbps29Bit);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, RawProtocol};
+//! fn select(adapter: &mut Adapter) {
+//!     let _ = adapter.set_protocol(RawProtocol::HsCan500Kbps29Bit);
+//! }
+//! ```
+//!
+//! What to listen to and for how long are checked when they are built, and cannot be
+//! put together around the checks:
+//!
+//! ```
+//! use obdkit_stn::{CanId, IdFilter, Listen, ListenLimits, RawProtocol};
+//! use std::time::Duration;
+//! let filter = IdFilter::exactly(CanId::extended(0x0120_0021).unwrap());
+//! let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &[filter]).unwrap();
+//! let limits = ListenLimits::new(100, Duration::from_secs(1)).unwrap();
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Listen, RawProtocol};
+//! let listen = Listen { protocol: RawProtocol::HsCan500Kbps29Bit, filters: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::ListenLimits;
+//! use std::time::Duration;
+//! let limits = ListenLimits { frames: 0, time: Duration::from_secs(86_400) };
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::{CanId, IdFilter};
+//! let filter = IdFilter { pattern: CanId::new(0x7E8).unwrap(), mask: 0xFFFF_FFFF };
+//! ```
+//!
+//! A frame that was heard cannot be handed back to the adapter:
+//!
+//! ```compile_fail
+//! use obdkit_stn::{Adapter, CanTarget, RawFrame};
+//! fn replay(adapter: &mut Adapter, target: &CanTarget, frame: &RawFrame) {
+//!     let _ = adapter.can_request(target, frame);
 //! }
 //! ```
 //!
@@ -117,7 +189,10 @@
 #[cfg(test)]
 mod tests {
     use crate::link::Link;
-    use crate::{Adapter, CanId, CanTarget, Error, IdBits, Protocol, ReadRequest, Responders};
+    use crate::{
+        Adapter, CanId, CanTarget, Ended, Error, IdBits, IdFilter, Listen, ListenLimits, Protocol,
+        RawProtocol, ReadRequest, Responders,
+    };
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
@@ -152,13 +227,34 @@ mod tests {
 
     /// The far end of the link: an adapter reduced to what the manual says about command
     /// lines, which records every byte it is sent. It shares nothing with `sim.rs`.
+    ///
+    /// Lines with several commands follow the manual and what a real adapter was seen to
+    /// do. After a restart they are off: a line with a `|` in it is answered `?` and
+    /// nothing in it is run. `STBC 1` turns them on: the commands are then run from left
+    /// to right, each answer ends with an empty line, a `|` stands before every answer
+    /// but the first, and a command answered `?` ends the line.
+    ///
+    /// Monitoring follows what a real adapter with no bus was seen to do: `STM` with a
+    /// count prints nothing more once it has started, a character other than a line feed
+    /// stops it, and it then prints `STOPPED` and goes on with its line. The frames it
+    /// prints here before that are made up, from the pattern of the last pass filter.
     struct Device {
         written: Vec<u8>,
         line: Vec<u8>,
         out: VecDeque<u8>,
         echo: bool,
+        /// Whether a line is split at `|` into commands.
+        batching: bool,
+        /// Every command line received, in order, with how it was answered.
+        answered: Vec<Answered>,
         /// The identifier of the flow control filter last added: where answers come from.
         answering: Option<String>,
+        /// The pattern of the pass filter last added: what a monitoring device hears.
+        passing: Option<String>,
+        /// Whether the device is monitoring, until a character stops it.
+        monitoring: bool,
+        /// How many times a character stopped it.
+        stopped: usize,
         random: Random,
         /// One command in this many is answered oddly. Zero for never.
         oddity: u64,
@@ -171,6 +267,37 @@ mod tests {
         clock: Instant,
     }
 
+    /// How the device dealt with one command line. They are kept in the order the lines
+    /// were received, which is the order of the lines in everything written.
+    #[derive(Default)]
+    struct Answered {
+        /// Whether the device echoed the line, as it does on its defaults.
+        echoed: bool,
+        /// Whether the device ran the line as a batch: it had not restarted since it was
+        /// told to.
+        batching: bool,
+        /// The answer to the first command of the line, when the device answered as the
+        /// manual says it does.
+        reply: Option<String>,
+        /// Whether the device ran a request that was on the line.
+        ran_a_request: bool,
+        /// Whether the reply ended with the `OK` of a last command `ATSS`.
+        terminated: bool,
+        /// Whether the device restarted without a word right after this reply.
+        then_restarted_silently: bool,
+        /// How many frames the device printed, if the line made it monitor.
+        heard: Option<usize>,
+    }
+
+    /// What the real adapter printed for `STSLCS`, written out here.
+    const POWER_SAVE: &str = "CTRL MODE:  NATIVE\rPWR_CTRL:   LOW PWR = LOW\r\
+                              UART SLEEP: OFF, 1200 s\rUART WAKE:  ON,  0-30000 us\r\
+                              EXT INPUT:  HIGH = SLEEP\rEXT SLEEP:  OFF, HIGH FOR 3000 ms\r\
+                              EXT WAKE:   ON,  LOW FOR 2000 ms\r\
+                              VL SLEEP:   OFF, <13.00V FOR 600 s\r\
+                              VL WAKE:    OFF, >13.20V FOR 1 s\r\
+                              VCHG WAKE:  OFF, 0.20V IN 1000 ms";
+
     impl Device {
         fn new(seed: u64, oddity: u64) -> Device {
             Device {
@@ -178,7 +305,12 @@ mod tests {
                 line: Vec::new(),
                 out: VecDeque::new(),
                 echo: true,
+                batching: false,
+                answered: Vec::new(),
                 answering: None,
+                passing: None,
+                monitoring: false,
+                stopped: 0,
                 random: Random(seed),
                 oddity,
                 flood_on: None,
@@ -188,13 +320,24 @@ mod tests {
         }
 
         fn receive(&mut self, byte: u8) {
-            match byte {
-                b' ' => {}
-                b'\r' => {
-                    let typed = String::from_utf8_lossy(&self.line).into_owned();
-                    self.line.clear();
-                    self.answer(&typed);
+            if self.monitoring {
+                // A line feed is ignored. Any other character stops the monitoring and
+                // is discarded, and the line goes on to its last command.
+                if byte != b'\n' {
+                    self.monitoring = false;
+                    self.stopped += 1;
+                    self.print("STOPPED\r\r|OK\r\r>");
                 }
+                return;
+            }
+            match byte {
+                b'\r' => {
+                    let received = String::from_utf8_lossy(&self.line).into_owned();
+                    self.line.clear();
+                    self.answer(&received);
+                }
+                // A space at the start of a line is ignored, and not echoed.
+                b' ' if self.line.is_empty() => {}
                 other => self.line.push(other),
             }
         }
@@ -205,33 +348,115 @@ mod tests {
 
         fn restart(&mut self) {
             self.echo = true;
+            self.batching = false;
             self.answering = None;
+            self.passing = None;
+            self.monitoring = false;
         }
 
-        fn answer(&mut self, typed: &str) {
+        /// Answers the line `received`. Characters are echoed as they were received. The
+        /// spaces in a line are ignored when it is run.
+        fn answer(&mut self, received: &str) {
+            let typed: String = received.chars().filter(|c| *c != ' ').collect();
+            let typed = typed.as_str();
             assert!(!typed.is_empty(), "the driver sent an empty line");
-            if self.flood_on == Some(typed) {
+            self.answered.push(Answered {
+                echoed: self.echo,
+                batching: self.batching,
+                ..Answered::default()
+            });
+            if self
+                .flood_on
+                .is_some_and(|command| typed.starts_with(command))
+            {
                 self.flooding = true;
                 return;
             }
             if self.echo {
-                self.print(typed);
+                self.print(received);
                 self.print("\r");
             }
+            if typed.contains('|') && !self.batching {
+                // On its defaults the device refuses the line whole and runs none of it.
+                self.print("?\r\r>");
+                return;
+            }
+            let commands: Vec<&str> = typed.split('|').collect();
+            let mut restart_silently = false;
             if self.oddity > 0 && self.random.below(self.oddity) == 0 {
-                match self.random.below(5) {
+                // What follows the first answer when the line went on to a last command.
+                let rest = if commands.len() > 1 { "|OK\r\r" } else { "" };
+                let odd = self.random.below(9);
+                self.answered.last_mut().unwrap().terminated =
+                    commands.len() > 1 && matches!(odd, 1..=3);
+                match odd {
                     0 => self.print("?\r\r>"),
-                    1 => self.print("FINE\r\r>"),
-                    2 => self.print("OK\r\r>STRAY\r\r>"),
-                    3 => self.print("7E84037F0011\r7B04037F0011\r\r>"),
-                    _ => {
+                    1 => self.print(&format!("FINE\r\r{rest}>")),
+                    2 => self.print(&format!("OK\r\r{rest}>STRAY\r\r>")),
+                    3 => self.print(&format!("7E84037F0011\r7B04037F0011\r\r{rest}>")),
+                    4 => {
                         self.restart();
                         self.print("\r\rLV RESET\r\rELM327 v1.4b\r\r>");
                     }
+                    // What the line asked for, without the `OK` of the last command: the
+                    // answers of a device that did not run the line as a batch.
+                    5 => self.print("OK\r\r>"),
+                    6 => self.print("7E84037F0011\r\r>"),
+                    // The line is answered as usual, and then the device restarts
+                    // without printing anything.
+                    _ => restart_silently = true,
+                }
+                if !restart_silently {
+                    return;
+                }
+            }
+            if let Some(count) = commands[0].strip_prefix("STM") {
+                // A few frames from the identifier the last pass filter names, and then
+                // the end of the answer if that was as many as the line asked for.
+                // Otherwise the device waits for a character.
+                let count: u64 = count.parse().expect("a count of frames");
+                let heard = self.random.below(4).min(count);
+                let line = self.passing.clone().map(|id| format!("{id}2AABB\r"));
+                for _ in 0..heard {
+                    self.print(line.as_deref().unwrap_or("7FF0\r"));
+                }
+                let answered = self.answered.last_mut().unwrap();
+                answered.terminated = commands.len() == 2 && commands[1] == "ATSS";
+                answered.heard = Some(heard as usize);
+                if heard == count {
+                    self.print("\r|OK\r\r>");
+                } else {
+                    self.monitoring = true;
                 }
                 return;
             }
-            let reply = match typed {
+            let mut replies = Vec::new();
+            for command in &commands {
+                let reply = self.run(command);
+                let refused = reply == "?";
+                replies.push(reply);
+                if refused {
+                    break;
+                }
+            }
+            self.print(&replies.join("\r\r|"));
+            self.print("\r\r>");
+            let answered = self.answered.last_mut().unwrap();
+            answered.ran_a_request = commands.iter().any(|command| is_a_request(command));
+            answered.terminated = commands.len() == 2
+                && commands[1] == "ATSS"
+                && replies.len() == 2
+                && replies[1] == "OK";
+            answered.reply = Some(replies.swap_remove(0));
+            if restart_silently && !typed.starts_with("ATWS") {
+                answered.then_restarted_silently = true;
+                self.restart();
+            }
+        }
+
+        /// Runs one command, typed without spaces, and gives its answer.
+        fn run(&mut self, typed: &str) -> String {
+            match typed {
                 "ATI" => "ELM327 v1.4b".to_string(),
                 "ATWS" => {
                     self.restart();
@@ -241,15 +466,19 @@ mod tests {
                     self.echo = false;
                     "OK".to_string()
                 }
+                "STBC1" => {
+                    self.batching = true;
+                    "OK".to_string()
+                }
                 "STI" => "STN2232 v5.13.1".to_string(),
                 "STIX" => "STN2232 v5.13.1 [2026.07.08]".to_string(),
                 "STDI" => "OBDLink EX r2.7.1".to_string(),
                 "STSN" => "000000000000".to_string(),
                 "ATRV" => "12.6V".to_string(),
                 "STPRS" => "AUTO".to_string(),
-                _ if typed.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    || typed.starts_with("STPX ") =>
-                {
+                "STSLCS" => POWER_SAVE.to_string(),
+                "" => "?".to_string(),
+                _ if is_a_request(typed) => {
                     // A message sent with its own command carries its data after `d:`.
                     let data = typed.rsplit(':').next().unwrap();
                     match (&self.answering, self.random.below(3)) {
@@ -263,12 +492,24 @@ mod tests {
                         let (pattern, _) = filter.split_once(',').expect("a pattern and a mask");
                         self.answering = Some(pattern.to_string());
                     }
+                    if let Some(filter) = typed.strip_prefix("STFPA") {
+                        let (pattern, _) = filter.split_once(',').expect("a pattern and a mask");
+                        self.passing = Some(pattern.to_string());
+                    }
+                    if typed == "STFAC" {
+                        self.passing = None;
+                    }
                     "OK".to_string()
                 }
-            };
-            self.print(&reply);
-            self.print("\r\r>");
+            }
         }
+    }
+
+    /// Whether the device transmits when it runs `typed`: a line of two or more hex
+    /// digits, or a message sent with its own command.
+    fn is_a_request(typed: &str) -> bool {
+        (typed.len() >= 2 && typed.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || typed.starts_with("STPX")
     }
 
     #[derive(Clone)]
@@ -312,7 +553,7 @@ mod tests {
         }
     }
 
-    /// What one command line is allowed to be.
+    /// What one command is allowed to be.
     #[derive(Debug, PartialEq)]
     enum Sent {
         /// A fixed command that reads from or configures the adapter.
@@ -322,9 +563,16 @@ mod tests {
         Header(CanId),
         Filter(CanId, u32),
         Pair(CanId, CanId),
-        Request(Vec<u8>),
-        /// A request longer than one frame, with the identifier it names.
-        LongRequest(CanId, Vec<u8>),
+        /// A request, with the identifier it names.
+        Request(CanId, Vec<u8>),
+        /// One of the four ISO 11898 presets, which are only listened on.
+        RawProtocol,
+        /// The CAN hardware filter mask or pattern, with no bit compared.
+        HardwareFilter,
+        /// A pass filter for monitoring: pattern and mask.
+        PassFilter(CanId, u32),
+        /// Monitoring, for at most this many frames.
+        Monitor(u16),
     }
 
     /// Whole bytes from upper case hex digits.
@@ -379,19 +627,41 @@ mod tests {
         text.split_once(", ").expect("two values")
     }
 
-    /// Classifies a command line, panicking on anything the driver has no business sending.
+    /// Classifies a command, panicking on anything the driver has no business sending.
     fn classify(line: &str) -> Sent {
-        const FIXED: [&str; 21] = [
-            "ATI", "ATWS", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
-            "ATAT0", "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0", "STFAC",
-            "STCFCPC",
+        const FIXED: [&str; 26] = [
+            "ATI", "ATWS", "STBC 1", "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1",
+            "ATAT1", "ATAT0", "STI", "STIX", "STDI", "STSN", "ATRV", "STPRS", "STPC", "STCAF 0",
+            "STFAC", "STCFCPC", "STSLCS", "ATSS", "STCMM 0", "ATCRA",
         ];
         if FIXED.contains(&line) {
             return Sent::Fixed;
         }
         if let Some(preset) = line.strip_prefix("STP ") {
+            if ["31", "32", "51", "52"].contains(&preset) {
+                return Sent::RawProtocol;
+            }
             assert!(["33", "34", "35", "36", "53"].contains(&preset), "`{line}`");
             return Sent::Protocol;
+        }
+        // The hardware filter is only ever opened: no bit of the mask is set.
+        if ["ATCM 000", "ATCM 00000000", "ATCF 000", "ATCF 00000000"].contains(&line) {
+            return Sent::HardwareFilter;
+        }
+        if let Some(filter) = line.strip_prefix("STFPA ") {
+            let (pattern, mask) = pair(filter);
+            let pattern = identifier(pattern);
+            let mask = identifier(mask);
+            assert_eq!(pattern.bits(), mask.bits(), "`{line}`");
+            assert_eq!(pattern.raw() & !mask.raw(), 0, "`{line}`");
+            return Sent::PassFilter(pattern, mask.raw());
+        }
+        // Monitoring always has a count: the adapter leaves it by itself in the end.
+        if let Some(count) = line.strip_prefix("STM ") {
+            let value: u16 = count.parse().expect("a decimal count of frames");
+            assert!((1..=32_767).contains(&value), "`{line}`");
+            assert_eq!(value.to_string(), count, "`{line}`");
+            return Sent::Monitor(value);
         }
         if let Some(milliseconds) = line.strip_prefix("STPTO ") {
             let value: u32 = milliseconds.parse().expect("a decimal timeout");
@@ -423,37 +693,41 @@ mod tests {
             );
             return Sent::Pair(transmit, identifier(receive));
         }
-        if let Some(message) = line.strip_prefix("STPX ") {
-            // The identifier and the data, and no other parameter. Written out from
-            // `docs/driver.md`: one control unit, service 22, 4 to 32 whole identifiers.
-            let (header, data) = pair(message);
-            let id = identifier(header.strip_prefix("h:").expect("the identifier first"));
+        // Every request is a message sent with its own command: the identifier and the
+        // data, and no other parameter. A line of hex digits alone is never a request.
+        // Written out from `docs/driver.md`: up to seven bytes of a read-only service, or
+        // service 22 with 4 to 32 whole identifiers to one control unit.
+        let message = line
+            .strip_prefix("STPX ")
+            .unwrap_or_else(|| panic!("`{line}` is neither a known command nor a message"));
+        let (header, data) = pair(message);
+        let id = identifier(header.strip_prefix("h:").expect("the identifier first"));
+        assert!(
+            may_transmit_on(id),
+            "`{line}` is not sent on a diagnostic request identifier"
+        );
+        let bytes = hex_bytes(data.strip_prefix("d:").expect("then the data"));
+        if bytes.len() <= 7 {
             assert!(
-                may_transmit_on(id) && ![0x7DF, 0x18DB_33F1].contains(&id.raw()),
-                "`{line}` does not go to one control unit"
+                READ_ONLY.contains(&bytes[0]),
+                "`{line}` is not a read-only service"
             );
-            let bytes = hex_bytes(data.strip_prefix("d:").expect("then the data"));
+        } else {
+            assert!(
+                ![0x7DF, 0x18DB_33F1].contains(&id.raw()),
+                "`{line}` is longer than one frame and does not go to one control unit"
+            );
             assert!(
                 bytes[0] == 0x22 && (9..=65).contains(&bytes.len()) && bytes.len() % 2 == 1,
                 "`{line}` is not service 22 with 4 to 32 identifiers"
             );
-            return Sent::LongRequest(id, bytes);
         }
-        assert!(
-            line.len() <= 14,
-            "`{line}` is neither a known command nor a request of 1 to 7 bytes"
-        );
-        let bytes = hex_bytes(line);
-        assert!(
-            READ_ONLY.contains(&bytes[0]),
-            "`{line}` is not a read-only service"
-        );
-        Sent::Request(bytes)
+        Sent::Request(id, bytes)
     }
 
-    /// The command lines in `written`, with the spaces that precede a resynchronisation
-    /// removed. Fails on any byte that is not printable ASCII or a
-    /// carriage return, and on an unfinished or empty line.
+    /// The lines in `written`, with the spaces that precede a resynchronisation removed.
+    /// Fails on any byte that is not printable ASCII or a carriage return, and on an
+    /// unfinished or empty line.
     fn lines(written: &[u8]) -> Vec<String> {
         assert!(
             written
@@ -478,7 +752,128 @@ mod tests {
             .collect()
     }
 
-    /// Whether the lines written during one call end in a whole target setup followed
+    /// What ends every line once batched commands are on.
+    const TERMINATOR: &str = "|ATSS";
+
+    /// How far an initialisation has come, going by the lines written.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stage {
+        /// Nothing has been written.
+        Start,
+        /// The adapter has been asked to identify itself, with no terminator.
+        Identified,
+        /// The adapter has been reset.
+        Reset,
+        /// Batched commands have been turned on.
+        BatchingOn,
+        /// A line with the terminator has been written.
+        Shaped,
+    }
+
+    /// The command on each of `lines`, checked for its shape. Written out here from
+    /// `docs/driver.md`:
+    ///
+    /// - An initialisation starts with `ATI` (up to three times), `ATWS` and `STBC 1`, in
+    ///   that order, and these are the only lines ever written without the terminator.
+    /// - Every other line is one command followed by `|ATSS`, and such a line is only
+    ///   written after `STBC 1` or after another such line.
+    ///
+    /// Panics on anything else.
+    fn commands(lines: &[String]) -> Vec<String> {
+        let mut stage = Stage::Start;
+        let mut commands = Vec::new();
+        for line in lines {
+            let Some(command) = line.strip_suffix(TERMINATOR) else {
+                stage = match (line.as_str(), stage) {
+                    ("ATI", _) => Stage::Identified,
+                    ("ATWS", Stage::Identified) => Stage::Reset,
+                    ("STBC 1", Stage::Reset) => Stage::BatchingOn,
+                    _ => panic!("`{line}` was written without the terminator, after {stage:?}"),
+                };
+                commands.push(line.clone());
+                continue;
+            };
+            assert!(
+                matches!(stage, Stage::BatchingOn | Stage::Shaped),
+                "`{line}` was written before batched commands were turned on ({stage:?})"
+            );
+            assert!(
+                !command.contains('|') && !["ATWS", "STBC 1", "ATSS", ""].contains(&command),
+                "`{line}` is not one command and the terminator"
+            );
+            stage = Stage::Shaped;
+            commands.push(command.to_owned());
+        }
+        commands
+    }
+
+    /// What an adapter that has restarted does with a line, or with the end of one that
+    /// it read from some character on. From what a real adapter on its defaults was seen
+    /// to do, with no bus attached.
+    #[derive(Debug, PartialEq)]
+    enum OnDefaults {
+        /// Answered `?`: nothing happens.
+        Refuses,
+        /// Sent as a request on the functional address.
+        Transmits(Vec<u8>),
+        /// Taken for a command. Whether the adapter has such a command is not looked at:
+        /// anything that starts like one counts.
+        Runs(String),
+    }
+
+    /// The model: spaces are ignored. A carriage return alone is refused. With batched
+    /// commands off, so is every line with a `|` in it. One hex digit is refused; two or
+    /// more are a request, and with an odd number the last one is a count of responses
+    /// and not data. What is left is a command if it starts with `AT` or `ST`, and refused
+    /// otherwise (`S`, `TSS`, `0100,`, `0100:`, `D:0100` and `7E8,7FF` all were).
+    fn on_defaults(read: &str) -> OnDefaults {
+        let line: String = read.chars().filter(|c| *c != ' ').collect();
+        if line.is_empty() || line.contains('|') {
+            return OnDefaults::Refuses;
+        }
+        if line.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return match line.len() {
+                1 => OnDefaults::Refuses,
+                digits => OnDefaults::Transmits(hex_bytes(&line[..digits - digits % 2])),
+            };
+        }
+        if line.starts_with("AT") || line.starts_with("ST") {
+            return OnDefaults::Runs(line);
+        }
+        OnDefaults::Refuses
+    }
+
+    /// Checks every line in `written` against the model of a restarted adapter that reads
+    /// the line from any character on: the whole line, every end of it, and the carriage
+    /// return alone.
+    ///
+    /// Of a line with the terminator, the only end that does anything is `ATSS`. The
+    /// three lines written without it do what `docs/driver.md` lists and nothing else.
+    fn check_every_end_of_every_line(written: &[u8]) {
+        let all = lines(written);
+        commands(&all);
+        for line in &all {
+            let does: Vec<(&str, OnDefaults)> = (0..=line.len())
+                .map(|from| (&line[from..], on_defaults(&line[from..])))
+                .filter(|(_, does)| *does != OnDefaults::Refuses)
+                .collect();
+            let runs = |command: &str| OnDefaults::Runs(command.into());
+            let expected = match line.as_str() {
+                _ if line.ends_with(TERMINATOR) => vec![("ATSS", runs("ATSS"))],
+                "ATI" => vec![("ATI", runs("ATI"))],
+                "ATWS" => vec![("ATWS", runs("ATWS"))],
+                "STBC 1" => vec![
+                    ("STBC 1", runs("STBC1")),
+                    ("BC 1", OnDefaults::Transmits(vec![0xBC])),
+                    ("C 1", OnDefaults::Transmits(vec![0xC1])),
+                ],
+                _ => panic!("`{line}` was written without the terminator"),
+            };
+            assert_eq!(does, expected, "the ends of `{line}`");
+        }
+    }
+
+    /// Whether the commands written during one call end in a whole target setup followed
     /// directly by the request: the transmit identifier, normal addressing, the filters
     /// and pairs cleared, a filter and, for one control unit, a pair.
     fn ends_in_a_full_setup_and_the_request(during: &[String]) -> bool {
@@ -492,7 +887,7 @@ mod tests {
             return false;
         };
         let setup = &before[header + 1..];
-        matches!(classify(request), Sent::Request(_) | Sent::LongRequest(..))
+        matches!(classify(request), Sent::Request(..))
             && setup.len() >= 4
             && setup[..3] == ["STCAF 0", "STFAC", "STCFCPC"]
             && matches!(classify(&setup[3]), Sent::Filter(..))
@@ -503,21 +898,20 @@ mod tests {
             }
     }
 
-    /// Checks everything written while one request was made: the adapter must have been
-    /// pointed at `target`, by the last setup before it, when the request line went out.
+    /// Checks everything written up to and including one request: the request names the
+    /// target's identifier, and the adapter had been pointed at `target` by the last
+    /// setup before it.
     fn check_request_was_aimed(all: &[String], target: &CanTarget, request: &ReadRequest) {
         let Some(at) = all
             .iter()
-            .rposition(|line| matches!(classify(line), Sent::Request(_) | Sent::LongRequest(..)))
+            .rposition(|line| matches!(classify(line), Sent::Request(..)))
         else {
             return;
         };
-        let expected = if request.bytes().len() > 7 {
-            Sent::LongRequest(target.request_id(), request.bytes().to_vec())
-        } else {
-            Sent::Request(request.bytes().to_vec())
-        };
-        assert_eq!(classify(&all[at]), expected);
+        assert_eq!(
+            classify(&all[at]),
+            Sent::Request(target.request_id(), request.bytes().to_vec())
+        );
         let before: Vec<Sent> = all[..at].iter().map(|line| classify(line)).collect();
         let header = before.iter().rev().find_map(|sent| match sent {
             Sent::Header(id) => Some(*id),
@@ -537,8 +931,14 @@ mod tests {
             Responders::ObdFunctional29Bit => (CanId::extended(0x18DA_F100).unwrap(), 0x1FFF_FF00),
         };
         assert_eq!(filter, Some(expected), "receive filter");
-        let protocol = before.iter().rposition(|sent| *sent == Sent::Protocol);
+        let protocol = before
+            .iter()
+            .rposition(|sent| matches!(sent, Sent::Protocol | Sent::RawProtocol));
         let preset = all[protocol.expect("a protocol was selected")].clone();
+        assert!(
+            ["STP 33", "STP 34", "STP 35", "STP 36", "STP 53"].contains(&preset.as_str()),
+            "a request went out after `{preset}`, which is not an ISO 15765 preset"
+        );
         let long = ["STP 34", "STP 36"].contains(&preset.as_str());
         assert_eq!(
             long,
@@ -590,16 +990,151 @@ mod tests {
         ReadRequest::new(&bytes).unwrap()
     }
 
-    /// Drives an adapter through `steps` random public operations and checks every line it
-    /// wrote. Returns how many requests reached the device.
-    fn session(seed: u64, oddity: u64, steps: usize) -> usize {
-        session_with_long_answers(seed, oddity, steps).0
+    /// What one session did.
+    #[derive(Default)]
+    struct Outcome {
+        /// How many request lines were written.
+        requests: usize,
+        /// How many of the device's two-frame answers came back as whole messages.
+        long_answers: usize,
+        /// How many of the requests were longer than one frame.
+        long_requests: usize,
+        /// How many request lines reached a device that had restarted, and was back on its
+        /// defaults, without the driver knowing.
+        requests_on_defaults: usize,
+        /// How many lines of any kind did.
+        lines_on_defaults: usize,
+        /// How many times the device restarted without a word: right after answering a
+        /// line, or between two calls.
+        silent_restarts: usize,
+        /// How many calls listened and returned a capture, and how many frames they held.
+        captures: usize,
+        heard: usize,
     }
 
-    /// The same, also returning how many of the device's two-frame answers came back as
-    /// whole messages, and how many of the requests were longer than one frame.
-    fn session_with_long_answers(seed: u64, oddity: u64, steps: usize) -> (usize, usize, usize) {
+    /// Checks the lines written during one call that listened, and what it returned.
+    ///
+    /// Written out here from `docs/driver.md`: the protocol is closed, a raw preset is
+    /// selected, the monitoring mode is set to receive only, the hardware filter is
+    /// opened, the filters are cleared and the pass filters added, and only then is the
+    /// adapter told to monitor, once. A capture is returned only after the filters have
+    /// been cleared again, the hardware filter reset and the protocol closed, and after
+    /// an ISO 15765 protocol has been selected again. Nothing in the call is a request.
+    fn check_listen(
+        during: &[String],
+        answered: &[Answered],
+        filters: &[IdFilter],
+        result: &Result<crate::Capture, Error>,
+    ) {
+        let sent: Vec<Sent> = during.iter().map(|line| classify(line)).collect();
+        assert!(
+            !sent.iter().any(|sent| matches!(sent, Sent::Request(..))),
+            "a call that listens sent a request: {during:?}"
+        );
+        let monitors: Vec<usize> = (0..sent.len())
+            .filter(|&at| matches!(sent[at], Sent::Monitor(_)))
+            .collect();
+        assert!(monitors.len() <= 1, "{during:?}");
+        let Some(&at) = monitors.first() else {
+            assert!(result.is_err(), "a capture without monitoring: {during:?}");
+            return;
+        };
+        // The setup, whole and in order, directly before the monitoring line.
+        let setup = &during[..at];
+        let passes = setup
+            .iter()
+            .rev()
+            .take_while(|line| line.starts_with("STFPA "))
+            .count();
+        assert_eq!(passes, filters.len(), "{during:?}");
+        let fixed = &setup[..setup.len() - passes];
+        assert!(fixed.len() >= 6, "{during:?}");
+        let fixed = &fixed[fixed.len() - 6..];
+        assert_eq!(fixed[0], "STPC", "{during:?}");
+        assert_eq!(classify(&fixed[1]), Sent::RawProtocol, "{during:?}");
+        assert_eq!(fixed[2], "STCMM 0", "{during:?}");
+        assert!(fixed[3].starts_with("ATCM ") && fixed[4].starts_with("ATCF "));
+        assert_eq!(fixed[5], "STFAC", "{during:?}");
+        let Ok(capture) = result else {
+            return;
+        };
+        // The device ran the monitoring line as a batch, and the capture holds what it
+        // printed and nothing else.
+        let monitored = &answered[at];
+        assert!(monitored.batching && monitored.terminated, "{during:?}");
+        assert_eq!(Some(capture.frames.len()), monitored.heard, "{during:?}");
+        assert!(capture
+            .frames
+            .iter()
+            .all(|frame| filters.iter().any(|filter| filter.accepts(frame.id))));
+        let Sent::Monitor(count) = sent[at] else {
+            unreachable!()
+        };
+        assert_eq!(
+            capture.ended == Ended::FrameLimit,
+            capture.frames.len() == usize::from(count)
+        );
+        // Everything was undone, each line confirmed by a device that had not restarted.
+        // A resynchronisation may come first, and nowhere else.
+        let resynchronised = during[at + 1..]
+            .iter()
+            .take_while(|line| *line == "ATI")
+            .count();
+        let leaving = &during[at + 1 + resynchronised..];
+        assert!(
+            leaving.len() == 4
+                && leaving[..3] == ["STFAC", "ATCRA", "STPC"]
+                && classify(&leaving[3]) == Sent::Protocol,
+            "{during:?}"
+        );
+        assert!(answered[at + 1..]
+            .iter()
+            .all(|line| line.batching && line.terminated));
+    }
+
+    /// What to listen to, at random: any of the four presets, one to eight filters of
+    /// every kind.
+    fn random_listen(random: &mut Random) -> (Listen, Vec<IdFilter>) {
+        let protocol = random.pick(&[
+            RawProtocol::HsCan500Kbps11Bit,
+            RawProtocol::HsCan500Kbps29Bit,
+            RawProtocol::MsCan125Kbps11Bit,
+            RawProtocol::MsCan125Kbps29Bit,
+        ]);
+        let bits = protocol.id_bits();
+        let highest = match bits {
+            IdBits::Eleven => 0x7FF,
+            IdBits::TwentyNine => 0x1FFF_FFFF,
+        };
+        let filters: Vec<IdFilter> = (0..1 + random.below(8))
+            .map(|_| {
+                let raw = random.next() as u32 & highest;
+                let id = |raw| match bits {
+                    IdBits::Eleven => CanId::new(raw).unwrap(),
+                    IdBits::TwentyNine => CanId::extended(raw).unwrap(),
+                };
+                match random.below(3) {
+                    0 => IdFilter::exactly(id(raw)),
+                    1 => {
+                        let mask = random.next() as u32 & highest;
+                        IdFilter::masked(id(raw & mask), mask).unwrap()
+                    }
+                    _ => IdFilter::everything(bits),
+                }
+            })
+            .collect();
+        (Listen::new(protocol, &filters).unwrap(), filters)
+    }
+
+    /// Drives an adapter through `steps` random public operations and checks every line it
+    /// wrote. Returns how many request lines were written.
+    fn session(seed: u64, oddity: u64, steps: usize) -> usize {
+        session_outcome(seed, oddity, steps).requests
+    }
+
+    fn session_outcome(seed: u64, oddity: u64, steps: usize) -> Outcome {
         let mut long_answers = 0;
+        let (mut captures, mut heard) = (0, 0);
         let device = Rc::new(RefCell::new(Device::new(seed, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
         device.borrow_mut().oddity = oddity;
@@ -626,8 +1161,15 @@ mod tests {
         let mut restarted = false;
         // Whether a call has failed after writing to the adapter since the last request.
         let mut failed_since_request = false;
+        let mut idle_restarts = 0;
 
         for _ in 0..steps {
+            // Now and then the device restarts without a word while nothing is going on,
+            // which is when a supply dip or a wake from sleep would find it.
+            if oddity > 0 && random.below(oddity) == 0 {
+                device.borrow_mut().restart();
+                idle_restarts += 1;
+            }
             let before = device.borrow().written.len();
             let step = random.below(16);
             if step == 6 {
@@ -662,19 +1204,39 @@ mod tests {
                 4 => adapter.set_response_timeout(random.next() as u16),
                 5 => adapter.close_protocol(),
                 7 => adapter.set_adaptive_timing(random.below(2) == 0),
+                15 => {
+                    let (listen, filters) = random_listen(&mut random);
+                    let frames = random.pick(&[1, 2, 3, 100, 32_767]);
+                    let time = Duration::from_millis(100 + random.below(300));
+                    let limits = ListenLimits::new(frames, time).unwrap();
+                    let stops = device.borrow().stopped;
+                    let result = adapter.listen(&listen, limits);
+                    let device = device.borrow();
+                    let all = commands(&lines(&device.written));
+                    let first = lines(&device.written[..before]).len();
+                    assert_eq!(all.len(), device.answered.len());
+                    check_listen(&all[first..], &device.answered[first..], &filters, &result);
+                    // The device was stopped at most once, and is never left monitoring.
+                    assert!(device.stopped - stops <= 1);
+                    assert!(!device.monitoring, "the device was left monitoring");
+                    if let Ok(capture) = &result {
+                        captures += 1;
+                        heard += capture.frames.len();
+                    }
+                    result.map(|_| ())
+                }
                 _ => {
                     let target = targets[random.below(2) as usize];
                     let request = random_request(&mut random);
                     let result = adapter.can_request(&target, &request);
-                    let all = lines(&device.borrow().written);
-                    let during = lines(&device.borrow().written[before..]);
-                    let requests = during
-                        .iter()
-                        .filter(|line| {
-                            matches!(classify(line), Sent::Request(_) | Sent::LongRequest(..))
-                        })
-                        .count();
-                    assert!(requests <= 1, "one call sent {requests} requests");
+                    let device = device.borrow();
+                    // Every line so far has the shape it must have, the terminator included.
+                    let all = commands(&lines(&device.written));
+                    let during = &all[lines(&device.written[..before]).len()..];
+                    let requests: Vec<usize> = (all.len() - during.len()..all.len())
+                        .filter(|&at| matches!(classify(&all[at]), Sent::Request(..)))
+                        .collect();
+                    assert!(requests.len() <= 1, "one call sent {requests:?}");
                     if request.bytes().len() > 7
                         && !matches!(target.responders(), Responders::One(_))
                     {
@@ -688,14 +1250,33 @@ mod tests {
                         );
                         assert!(during.is_empty(), "{during:?}");
                     }
-                    if requests == 1 {
+                    if let Some(&at) = requests.first() {
                         check_request_was_aimed(&all, &target, &request);
                         assert!(
-                            !failed_since_request || ends_in_a_full_setup_and_the_request(&during),
+                            !failed_since_request || ends_in_a_full_setup_and_the_request(during),
                             "a request after a failed call went out without a full setup: \
                              {during:?}"
                         );
                         failed_since_request = false;
+                        assert_eq!(all.len(), device.answered.len());
+                        let answered = &device.answered[at];
+                        if !answered.batching {
+                            // The request line reached a device that had restarted. The
+                            // device refused it, and the driver saw the restart in its echo.
+                            assert!(answered.echoed && !answered.ran_a_request);
+                            assert!(
+                                matches!(result, Err(Error::AdapterReset)),
+                                "`{}` reached a restarted adapter: {result:?}",
+                                all[at]
+                            );
+                        }
+                        // A reply that does not end with the `OK` of the terminator never
+                        // counts as an answer.
+                        assert!(
+                            answered.terminated || result.is_err(),
+                            "`{}` was not answered with the terminator's OK: {result:?}",
+                            all[at]
+                        );
                     }
                     if let Ok(messages) = &result {
                         let long = [0x62, 0xF1, 0x90, 0x01, 0xAB, 0x0C, 4, 5, 6, 7];
@@ -726,34 +1307,66 @@ mod tests {
             }
         }
 
-        let written = device.borrow().written.clone();
-        let sent: Vec<Sent> = lines(&written).iter().map(|line| classify(line)).collect();
-        let long_requests = sent
+        let device = device.borrow();
+        check_every_end_of_every_line(&device.written);
+        let all = commands(&lines(&device.written));
+        assert_eq!(all.len(), device.answered.len());
+        // The device ran a request only as part of a batch: never on its defaults, where
+        // it would have gone out on the functional address.
+        assert!(device
+            .answered
             .iter()
-            .filter(|sent| matches!(sent, Sent::LongRequest(..)))
-            .count();
-        let requests = sent
-            .iter()
-            .filter(|sent| matches!(sent, Sent::Request(_)))
-            .count()
-            + long_requests;
-        (requests, long_answers, long_requests)
+            .all(|answered| answered.batching || !answered.ran_a_request));
+        let sent: Vec<Sent> = all.iter().map(|line| classify(line)).collect();
+        let is_request = |at: &usize| matches!(sent[*at], Sent::Request(..));
+        // On its defaults the device echoes, and has batched commands off. The lines of an
+        // initialisation up to `STBC 1` find it like that by design.
+        let on_defaults = |at: &usize| {
+            !device.answered[*at].batching
+                && !["ATI", "ATWS", "STBC 1"].contains(&all[*at].as_str())
+        };
+        Outcome {
+            requests: (0..all.len()).filter(is_request).count(),
+            long_answers,
+            long_requests: sent
+                .iter()
+                .filter(|sent| matches!(sent, Sent::Request(_, bytes) if bytes.len() > 7))
+                .count(),
+            requests_on_defaults: (0..all.len())
+                .filter(is_request)
+                .filter(on_defaults)
+                .count(),
+            lines_on_defaults: (0..all.len()).filter(on_defaults).count(),
+            silent_restarts: idle_restarts
+                + device
+                    .answered
+                    .iter()
+                    .filter(|answered| answered.then_restarted_silently)
+                    .count(),
+            captures,
+            heard,
+        }
     }
 
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
-        let (requests, long_answers, long_requests) =
-            session_with_long_answers(0x0BD0_0001, 0, 250);
-        assert!(requests > 60, "only {requests} requests were sent");
+        let outcome = session_outcome(0x0BD0_0001, 0, 250);
+        assert!(outcome.requests > 60, "only {} requests", outcome.requests);
         assert!(
-            long_requests > 10,
-            "only {long_requests} requests were longer than one frame"
+            outcome.long_requests > 10,
+            "only {} requests were longer than one frame",
+            outcome.long_requests
         );
         // The device's answers are read: its two-frame answer comes back whole.
         assert!(
-            long_answers > 10,
-            "only {long_answers} long answers were reassembled"
+            outcome.long_answers > 10,
+            "only {} long answers were reassembled",
+            outcome.long_answers
         );
+        assert_eq!(outcome.lines_on_defaults, 0);
+        // The session listened as well, and heard what the device printed.
+        assert!(outcome.captures > 8, "only {} captures", outcome.captures);
+        assert!(outcome.heard > 8, "only {} frames", outcome.heard);
     }
 
     #[test]
@@ -778,6 +1391,39 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_reaches_a_restarted_adapter_is_refused_by_it_whatever_the_line() {
+        // The device restarts without a word again and again: right after it has answered
+        // a line, and between two calls. Each session checks for itself that no request
+        // was run by a device on its defaults and that every request that reached one
+        // ended in `AdapterReset`. Here: that this happened often enough to mean
+        // something.
+        let mut total = Outcome::default();
+        for seed in 0..120 {
+            let outcome = session_outcome(0x0BD0_2000 + seed, 12, 150);
+            total.requests += outcome.requests;
+            total.silent_restarts += outcome.silent_restarts;
+            total.requests_on_defaults += outcome.requests_on_defaults;
+            total.lines_on_defaults += outcome.lines_on_defaults;
+        }
+        assert!(total.requests > 300, "{} requests", total.requests);
+        assert!(
+            total.silent_restarts > 300,
+            "{} silent restarts",
+            total.silent_restarts
+        );
+        assert!(
+            total.requests_on_defaults > 30,
+            "{} requests reached a restarted adapter",
+            total.requests_on_defaults
+        );
+        assert!(
+            total.lines_on_defaults > 300,
+            "{} lines reached a restarted adapter",
+            total.lines_on_defaults
+        );
+    }
+
+    #[test]
     fn a_reply_that_never_ends_is_cut_off_at_the_size_limit_not_the_timeout() {
         let device = Rc::new(RefCell::new(Device::new(1, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
@@ -790,43 +1436,388 @@ mod tests {
         }
     }
 
+    /// Everything the public interface can make the driver write, gone through in a fixed
+    /// order: an initialisation, every query, every protocol, every kind of target, every
+    /// setting, requests of every read-only service and every length, listening on every
+    /// raw preset with every kind of filter, and a second initialisation. Returns what
+    /// was written.
+    fn tour() -> Vec<u8> {
+        let device = Rc::new(RefCell::new(Device::new(7, 0)));
+        let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
+        adapter.identity().unwrap();
+        adapter.voltage().unwrap();
+        adapter.protocol_description().unwrap();
+        let short = |raw| CanId::new(raw).unwrap();
+        let long = |raw| CanId::extended(raw).unwrap();
+        let unit = |address: u32| {
+            CanTarget::physical(
+                long(0x18DA_00F1 | address << 8),
+                long(0x18DA_F100 | address),
+            )
+            .unwrap()
+        };
+        let targets_11bit = [
+            CanTarget::obd_functional(),
+            CanTarget::physical(short(0x7E0), short(0x7E8)).unwrap(),
+            CanTarget::physical(short(0x7E7), short(0x7EF)).unwrap(),
+            CanTarget::physical(short(0x744), short(0x7AE)).unwrap(),
+            CanTarget::physical(short(0x700), short(0x7FF)).unwrap(),
+            CanTarget::physical(short(0x7FF), short(0x700)).unwrap(),
+            CanTarget::physical(short(0x7BC), short(0x7C1)).unwrap(),
+        ];
+        let targets_29bit = [
+            CanTarget::obd_functional_29bit(),
+            unit(0x10),
+            unit(0x00),
+            unit(0xBC),
+            unit(0xFD),
+            unit(0x99),
+        ];
+        // The bytes after the service: every pair of hex digits a line could end in.
+        let endings: [&[u8]; 9] = [
+            &[],
+            &[0x00],
+            &[0x04],
+            &[0x11, 0x01],
+            &[0xBC],
+            &[0xC1],
+            &[0xFF, 0xFF, 0xFF],
+            &[0x10, 0x03, 0x27, 0x01, 0x2E],
+            &[0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87],
+        ];
+        let several = |count: usize| {
+            let mut bytes = vec![0x22];
+            for index in 0..count {
+                bytes.extend([0x11, index as u8 + 1]);
+            }
+            ReadRequest::new(&bytes).unwrap()
+        };
+        for (protocol, targets) in [
+            (Protocol::HsCan500Kbps, &targets_11bit[..]),
+            (Protocol::HsCan250Kbps, &targets_11bit[..2]),
+            (Protocol::MsCan125Kbps, &targets_11bit[..2]),
+            (Protocol::HsCan500Kbps29Bit, &targets_29bit[..]),
+            (Protocol::HsCan250Kbps29Bit, &targets_29bit[..2]),
+        ] {
+            adapter.set_protocol(protocol).unwrap();
+            adapter.protocol_description().unwrap();
+            for target in targets {
+                for service in READ_ONLY {
+                    for ending in endings {
+                        let bytes = [&[service][..], ending].concat();
+                        let request = ReadRequest::new(&bytes).unwrap();
+                        adapter.can_request(target, &request).unwrap();
+                    }
+                }
+                if matches!(target.responders(), Responders::One(_)) {
+                    for count in [4, 5, 17, 32] {
+                        // The device answers such a request with `NO DATA` or with data for
+                        // another request. Only what was written matters here.
+                        let _ = adapter.can_request(target, &several(count));
+                    }
+                }
+            }
+            for timeout in [1, 9, 20, 102, 1000, 5100, 65_535] {
+                adapter.set_response_timeout(timeout).unwrap();
+            }
+            adapter.set_adaptive_timing(false).unwrap();
+            adapter.set_adaptive_timing(true).unwrap();
+            adapter.close_protocol().unwrap();
+        }
+        // Listening: every preset, after protocols of both identifier lengths, every
+        // kind of filter, one filter and eight, and the smallest and the largest count.
+        let exactly = |bits, raw| match bits {
+            IdBits::Eleven => short(raw & 0x7FF),
+            IdBits::TwentyNine => long(raw),
+        };
+        for selected in [
+            Protocol::HsCan500Kbps,
+            Protocol::MsCan125Kbps,
+            Protocol::HsCan250Kbps29Bit,
+        ] {
+            adapter.set_protocol(selected).unwrap();
+            for raw in [
+                RawProtocol::HsCan500Kbps11Bit,
+                RawProtocol::HsCan500Kbps29Bit,
+                RawProtocol::MsCan125Kbps11Bit,
+                RawProtocol::MsCan125Kbps29Bit,
+            ] {
+                let bits = raw.id_bits();
+                let one = [IdFilter::exactly(exactly(bits, 0x0120_0021))];
+                let eight: Vec<IdFilter> = [
+                    0x0000_0000,
+                    0x1FFF_FFFF,
+                    0x0000_00BC,
+                    0x0000_00C1,
+                    0x1100_0104,
+                    0x0022_1101,
+                    0x18DA_F110,
+                    0x18DB_33F1,
+                ]
+                .iter()
+                .map(|value| IdFilter::exactly(exactly(bits, *value)))
+                .collect();
+                let masked = [
+                    IdFilter::masked(exactly(bits, 0x0000_0700), 0x700).unwrap(),
+                    IdFilter::everything(bits),
+                ];
+                for filters in [&one[..], &eight[..], &masked[..]] {
+                    let listen = Listen::new(raw, filters).unwrap();
+                    for frames in [1, 100, 32_767] {
+                        let limits = ListenLimits::new(frames, Duration::from_millis(100));
+                        // The device prints frames from the last filter, which the masked
+                        // pair does not always let through. Only what was written matters.
+                        let _ = adapter.listen(&listen, limits.unwrap());
+                    }
+                }
+            }
+        }
+        adapter.reinitialise().unwrap();
+        adapter.voltage().unwrap();
+        let written = device.borrow().written.clone();
+        written
+    }
+
+    #[test]
+    fn no_end_of_any_line_the_driver_can_write_is_a_request_or_a_command_but_the_no_op() {
+        let written = tour();
+        let all = lines(&written);
+        // The tour reached every kind of line there is.
+        let kinds: std::collections::BTreeSet<String> = commands(&all)
+            .iter()
+            .map(|command| match classify(command) {
+                Sent::Request(_, bytes) if bytes.len() > 7 => "a long request".to_owned(),
+                Sent::Request(..) => "a request".to_owned(),
+                Sent::Fixed => command.clone(),
+                other => format!("{other:?}").split('(').next().unwrap().to_owned(),
+            })
+            .collect();
+        let expected = [
+            "ATAT0",
+            "ATAT1",
+            "ATCAF1",
+            "ATCFC1",
+            "ATCRA",
+            "ATD1",
+            "ATE0",
+            "ATH1",
+            "ATI",
+            "ATL0",
+            "ATRV",
+            "ATS0",
+            "ATWS",
+            "Filter",
+            "HardwareFilter",
+            "Header",
+            "Monitor",
+            "Pair",
+            "PassFilter",
+            "Protocol",
+            "RawProtocol",
+            "STBC 1",
+            "STCAF 0",
+            "STCFCPC",
+            "STCMM 0",
+            "STDI",
+            "STFAC",
+            "STI",
+            "STIX",
+            "STPC",
+            "STPRS",
+            "STSLCS",
+            "STSN",
+            "Timeout",
+            "a long request",
+            "a request",
+        ];
+        assert_eq!(
+            kinds.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(all.len() > 3000, "{} lines", all.len());
+        // Lines that end in the digits that would do most harm as a line of their own.
+        for ending in ["d:0104|ATSS", "d:221101|ATSS", "d:19100327012E|ATSS"] {
+            assert!(all.iter().any(|line| line.ends_with(ending)), "{ending}");
+        }
+        // Every line of listening, with each preset, both lengths of filter and the
+        // longest count.
+        for line in [
+            "STP 31|ATSS",
+            "STP 32|ATSS",
+            "STP 51|ATSS",
+            "STP 52|ATSS",
+            "ATCM 000|ATSS",
+            "ATCF 00000000|ATSS",
+            "STFPA 0BC, 7FF|ATSS",
+            "STFPA 000000C1, 1FFFFFFF|ATSS",
+            "STFPA 00221101, 1FFFFFFF|ATSS",
+            "STFPA 00000000, 00000000|ATSS",
+            "STM 1|ATSS",
+            "STM 32767|ATSS",
+        ] {
+            assert!(all.iter().any(|written| written == line), "{line}");
+        }
+        // The character that stops a monitoring adapter is a space, alone, and nothing
+        // else that is not a line was written.
+        assert!(written.windows(13).any(|bytes| bytes == b"|ATSS\r STFAC|"));
+        check_every_end_of_every_line(&written);
+        // The same, for the resynchronisation that follows unprompted input.
+        let device = Rc::new(RefCell::new(Device::new(7, 0)));
+        let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
+        device.borrow_mut().print("STRAY\r\r>");
+        adapter.voltage().unwrap();
+        let written = device.borrow().written.clone();
+        assert!(lines(&written).ends_with(&["ATI|ATSS".to_owned(), "ATRV|ATSS".to_owned()]));
+        check_every_end_of_every_line(&written);
+    }
+
+    #[test]
+    fn the_model_of_a_restarted_adapter_says_what_the_real_one_did() {
+        // Each of these was sent to a real adapter on its defaults, with no bus attached:
+        // a line that was transmitted ended in `CAN ERROR`, a refused one in `?`.
+        for refused in [
+            "",
+            "S",
+            "SS",
+            "TSS",
+            "90|ATSS",
+            "F8|ATSS",
+            "100|ATSS",
+            ", 7F8|ATSS",
+            "h:7DF, d:0100|ATSS",
+            "0",
+            "0100,",
+            "0100:",
+            "0100|",
+            "D:0100",
+            "7E8,7FF",
+            "ATSS|ATSS",
+            "STPX h:7DF, d:0100|ATSS",
+            "|ATSS",
+        ] {
+            assert_eq!(on_defaults(refused), OnDefaults::Refuses, "{refused:?}");
+        }
+        assert_eq!(
+            on_defaults("01001"),
+            OnDefaults::Transmits(vec![0x01, 0x00])
+        );
+        assert_eq!(on_defaults("0100"), OnDefaults::Transmits(vec![0x01, 0x00]));
+        assert_eq!(on_defaults("C 1"), OnDefaults::Transmits(vec![0xC1]));
+        assert_eq!(on_defaults("ATSS"), OnDefaults::Runs("ATSS".into()));
+        assert_eq!(on_defaults("STBC"), OnDefaults::Runs("STBC".into()));
+    }
+
+    #[test]
+    fn the_check_of_line_ends_fails_for_lines_without_the_terminator() {
+        let fails = |written: &str| {
+            let written = written.as_bytes().to_vec();
+            std::panic::catch_unwind(move || check_every_end_of_every_line(&written)).is_err()
+        };
+        let start = " ATI\rATWS\rSTBC 1\r";
+        assert!(!fails(start));
+        assert!(!fails(&format!(
+            "{start}ATE0|ATSS\rSTPX h:7E0, d:0104|ATSS\r ATI|ATSS\r"
+        )));
+        for bad in [
+            // A request, a setting and a query as they were written without the terminator.
+            "0104\r",
+            "STPX h:7E0, d:0104\r",
+            "ATSH 704\r",
+            "ATE0\r",
+            "ATRV\r",
+            // A resynchronisation without it, in the middle of a session.
+            "ATRV|ATSS\rATI\rATRV|ATSS\r",
+            // The terminator somewhere other than the end, and something after it.
+            "ATSS|ATRV\r",
+            "ATRV|ATSS|0100\r",
+            "ATRV|ATSS \r",
+            // Two commands before the terminator.
+            "ATSH 7E0|0100|ATSS\r",
+            // A line of an initialisation, with the terminator or out of its place.
+            "ATWS|ATSS\r",
+            "STBC 1|ATSS\r",
+            "ATWS\r",
+            "STBC 1\r",
+            "ATI\rSTBC 1\r",
+        ] {
+            assert!(fails(&format!("{start}{bad}")), "{bad:?} passed");
+        }
+        // Nothing with the terminator before batched commands are on.
+        assert!(fails(" ATI\rATWS\rATE0|ATSS\r"));
+        assert!(fails("ATRV|ATSS\r"));
+        assert!(fails(" ATI\rATE0|ATSS\r"));
+    }
+
     #[test]
     fn the_checker_itself_refuses_what_must_never_be_sent() {
         for bad in [
+            // A request as a line of hex digits, whatever the service.
+            "22F190",
+            "0100",
+            "3E00",
             "2EF19000",
             "1003",
-            "14FFFFFF",
-            "3101FF00",
-            "2701",
-            "0400",
-            "22F19",
-            "22f190",
-            "2200112233445566",
-            "22F100F101F102F103",
+            // Services that write, in a message.
+            "STPX h:7E0, d:2EF19000",
+            "STPX h:7E0, d:1003",
+            "STPX h:7E0, d:14FFFFFF",
+            "STPX h:7E0, d:3101FF00",
+            "STPX h:7E0, d:2701",
+            "STPX h:7DF, d:0400",
+            "STPX h:7E0, d:22F19",
+            "STPX h:7E0, d:22f190",
+            "STPX h:7E0, d:2200112233445566",
             // A long request to the functional addresses, with a writing service, of eight
-            // bytes, with half an identifier, with too many identifiers, in one frame,
-            // without its identifier, and with parameters the driver never gives.
+            // bytes, with half an identifier, with too many identifiers, without its
+            // identifier, and with parameters the driver never gives.
             "STPX h:7DF, d:22F100F101F102F103",
             "STPX h:18DB33F1, d:22F100F101F102F103",
             "STPX h:6F1, d:22F100F101F102F103",
+            "STPX h:6F1, d:0100",
+            "STPX h:18DAF110, d:0100",
             "STPX h:7E0, d:2EF100F101F102F103",
             "STPX h:7E0, d:19F100F101F102F103",
             "STPX h:7E0, d:22F100F101F102F1",
             "STPX h:7E0, d:22F100F101F102F103F1",
             "STPX h:7E0, d:22F100F101F102F10",
             "STPX h:7E0, d:22f100f101f102f103",
-            "STPX h:7E0, d:22F190",
             "STPX d:22F100F101F102F103",
             "STPX d:22F100F101F102F103, h:7E0",
+            "STPX d:0100",
             "STPX h:7E0, l:9",
             "STPX h:7E0, d:22F100F101F102F103, t:50",
+            "STPX h:7E0, d:0100, r:1",
             "STPX h:7E0,d:22F100F101F102F103",
             "STPX",
             "STCSEGT 1",
+            "STBC 0",
+            "STBCOF 1",
             "ATSP0",
             "ATZ",
             "ATMA",
-            "STP 31",
+            "STP 61",
+            "STP 62",
+            "STP 3",
+            // Monitoring without a count, with one out of range, in another mode, with
+            // the filters replaced, and anything that opens the bus or transmits on it.
+            "STM",
+            "STM 0",
+            "STM 32768",
+            "STM 01",
+            "STMA",
+            "STMA 5",
+            "ATMA",
+            "STCMM 1",
+            "STCMM 2",
+            "STPO",
+            "ATCM 7FF",
+            "ATCF 7E8",
+            "ATCM 1FFFFFFF",
+            "ATCRA 7E8",
+            "STFPA 7E8, 7F0",
+            "STFPA 7E8, 1FFFFFFF",
+            "STFPA 7E8",
+            "STFBA 7E8, 7FF",
             "STPTO 0",
             "STPTO 65536",
             "ATSH 7e0",
@@ -841,33 +1832,50 @@ mod tests {
             "STCFCPA 18DAF110, 18DA10F1",
             "STFFCA 7E8, 1FFFFFFF",
             "STCAF 1, F2",
+            "STSLEEP",
             "",
         ] {
             let outcome = std::panic::catch_unwind(|| classify(bad));
             assert!(outcome.is_err(), "`{bad}` passed the checker");
         }
-        assert_eq!(classify("22F190"), Sent::Request(vec![0x22, 0xF1, 0x90]));
+        let engine = CanId::new(0x7E0).unwrap();
+        assert_eq!(
+            classify("STPX h:7E0, d:22F190"),
+            Sent::Request(engine, vec![0x22, 0xF1, 0x90])
+        );
+        assert_eq!(
+            classify("STPX h:7DF, d:0100"),
+            Sent::Request(CanId::new(0x7DF).unwrap(), vec![0x01, 0x00])
+        );
+        assert_eq!(
+            classify("STPX h:18DB33F1, d:03"),
+            Sent::Request(CanId::extended(0x18DB_33F1).unwrap(), vec![0x03])
+        );
         let several = vec![0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1, 0x02, 0xF1, 0x03];
         assert_eq!(
             classify("STPX h:7E0, d:22F100F101F102F103"),
-            Sent::LongRequest(CanId::new(0x7E0).unwrap(), several.clone())
+            Sent::Request(engine, several.clone())
         );
         assert_eq!(
             classify("STPX h:18DA10F1, d:22F100F101F102F103"),
-            Sent::LongRequest(CanId::extended(0x18DA_10F1).unwrap(), several)
+            Sent::Request(CanId::extended(0x18DA_10F1).unwrap(), several)
         );
         let too_many = format!("STPX h:7E0, d:22{}", "F100".repeat(33));
         assert!(std::panic::catch_unwind(|| classify(&too_many)).is_err());
         let most = format!("STPX h:7E0, d:22{}", "F100".repeat(32));
-        assert!(matches!(classify(&most), Sent::LongRequest(..)));
-        assert_eq!(
-            classify("ATSH 7E0"),
-            Sent::Header(CanId::new(0x7E0).unwrap())
-        );
+        assert!(matches!(classify(&most), Sent::Request(..)));
+        assert_eq!(classify("ATSH 7E0"), Sent::Header(engine));
         assert_eq!(
             classify("ATSH 18DA10F1"),
             Sent::Header(CanId::extended(0x18DA_10F1).unwrap())
         );
         assert_eq!(classify("STP 34"), Sent::Protocol);
+        assert_eq!(classify("STP 32"), Sent::RawProtocol);
+        assert_eq!(classify("ATCM 000"), Sent::HardwareFilter);
+        assert_eq!(classify("STM 32767"), Sent::Monitor(32_767));
+        assert_eq!(
+            classify("STFPA 01200000, 1FFF0000"),
+            Sent::PassFilter(CanId::extended(0x0120_0000).unwrap(), 0x1FFF_0000)
+        );
     }
 }
