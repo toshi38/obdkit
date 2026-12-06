@@ -128,6 +128,19 @@
 //! byte ignored, and the first byte left off a printed answer while the length digit
 //! stays. `l:`, `x:` and `f:` are not modelled and are answered `?`.
 //!
+//! On an ISO 15765 preset the adapter generates the protocol control bytes of a message:
+//! the manual says so for a line of hex digits with CAN formatting on ("Automatically
+//! generate Protocol Control Information (PCI) byte for requests") and for a segmented
+//! message ("Messages are split into frames and multi-frame PCI bytes inserted"). It does
+//! not say that `STPX` generates the length byte of a message of up to seven bytes. A
+//! test can have the adapter generate none: the bytes then go out as the manual
+//! describes for formatting off and for raw CAN, as they are given, eight to a frame, a
+//! millisecond apart, each frame filled up with a padding byte or left as long as its
+//! data. A control unit reads every frame of a request as ISO 15765-2 has a receiver
+//! read it: a single frame of 1 to 7 bytes that the frame holds is a message, a first
+//! frame draws a flow control frame from a unit addressed by its own identifier, and
+//! everything else is ignored. What the units took is kept for the tests.
+//!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
 //! a while: bytes that arrive in that time are lost, so a line that straddles the end of
@@ -399,6 +412,24 @@ enum SegmentedEnd {
 
 /// How long the adapter waits for a flow control frame (`STCTOR`, first value).
 const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_millis(75);
+/// What the adapter makes of a message on an ISO 15765 preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFraming {
+    /// The protocol control bytes are generated: the length byte of a message of up to
+    /// seven bytes ("Automatically generate Protocol Control Information (PCI) byte for
+    /// requests", the manual on `ATCAF1`) and the bytes of a segmented one ("Messages
+    /// are split into frames and multi-frame PCI bytes inserted", on `STCSEGT`).
+    ControlBytes,
+    /// None is generated, which is what the manual describes for CAN formatting off
+    /// ("OBDLink will not automatically generate the PCI byte for requests") and for
+    /// raw CAN ("Messages are split into frames and sent without PCI bytes. Default
+    /// inter-frame delay is 1 millisecond"). The bytes go out as they are given, eight
+    /// to a frame. With formatting off the manual has the adapter fill a frame up
+    /// ("OBDLink still adds padding bytes to requests") unless the variable length
+    /// setting is on: `padding` is the byte it fills with, if it does.
+    None { padding: Option<u8> },
+}
+
 /// The longest message `STPX` takes on an OBDLink EX, from the manual's table ("2k").
 const LONGEST_MESSAGE: usize = 2048;
 /// The power-on response timeout (programmable parameter 03).
@@ -506,6 +537,13 @@ pub struct Sim {
     /// restart.
     node: bool,
 
+    /// What the adapter makes of a message on an ISO 15765 preset. Whether `STPX`
+    /// generates the length byte of a message of up to seven bytes is not in the
+    /// manual, so a test can have it generate none.
+    pub request_framing: RequestFraming,
+    /// Every message a control unit took from the frames of a request, read as ISO
+    /// 15765-2 has a receiver read them, with the identifier the unit answers on.
+    pub taken_by_units: Vec<(u32, Vec<u8>)>,
     /// How many times the adapter became a node on the bus.
     pub node_opened: usize,
     /// Control units that speak a framing of their own on raw CAN.
@@ -703,6 +741,8 @@ impl Sim {
             node: false,
             node_opened: 0,
             raw_units: Vec::new(),
+            request_framing: RequestFraming::ControlBytes,
+            taken_by_units: Vec::new(),
             raw_transmit_adds_pci: false,
             raw_transmit_pads: false,
             raw_answers: RawAnswers::AsOnTheBus,
@@ -2141,11 +2181,37 @@ impl Sim {
         let mut output: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
         // When the request is on the bus in full.
         let mut sent = started;
-        if payload.len() <= 7 {
+        // The messages a control unit reads from the frames, and how many of the frames
+        // it reads as the first frame of a longer message.
+        let mut heard: Vec<Vec<u8>> = Vec::new();
+        let mut first_frames = 0;
+        if let RequestFraming::None { padding } = self.request_framing {
+            let gap = Duration::from_millis(1);
+            for (index, chunk) in payload.chunks(8).enumerate() {
+                let mut frame = chunk.to_vec();
+                if let Some(padding) = padding {
+                    frame.resize(8, padding);
+                }
+                // What ISO 15765-2 has a receiver make of the first byte.
+                let length = usize::from(frame[0] & 0x0F);
+                match frame[0] >> 4 {
+                    0 if (1..=7).contains(&length) && frame.len() > length => {
+                        heard.push(frame[1..=length].to_vec());
+                    }
+                    1 if frame.len() == 8 && (length << 8 | usize::from(frame[1])) >= 8 => {
+                        first_frames += 1;
+                    }
+                    _ => {}
+                }
+                sent = started + gap * index as u32;
+                transmissions.push((sent, header, frame));
+            }
+        } else if payload.len() <= 7 {
             let mut on_the_wire = vec![payload.len() as u8];
             on_the_wire.extend_from_slice(&payload);
             on_the_wire.resize(8, 0x00);
             transmissions.push((started, header, on_the_wire));
+            heard.push(payload.clone());
         } else {
             let segmented = self.segment(header, &payload);
             transmissions.extend(
@@ -2188,24 +2254,22 @@ impl Sim {
                 self.transmit_due(self.clock);
                 return Vec::new();
             }
+            heard.push(payload.clone());
         }
 
         // Each control unit's frames with the time each one arrives. Frames arriving at the
         // same time are interleaved round-robin, as on a real bus.
         let mut per_sender: Vec<Vec<Arrival>> = Vec::new();
+        let mut taken: Vec<(u32, Vec<u8>)> = Vec::new();
         for ecu in self.bus.as_ref().unwrap() {
             // With extended addressing on, the frame carries an address byte no unit expects.
             let addressed = !self.extended_addressing
                 && ecu.extended == self.extended()
                 && (ecu.request_id == header
                     || (ecu.functional && header == self.default_header()));
-            let answer = ecu
-                .answers
-                .iter()
-                .find(|(prefix, _)| payload.starts_with(prefix));
-            let (true, Some((_, response))) = (addressed, answer) else {
+            if !addressed {
                 continue;
-            };
+            }
             let arrival = |at: Duration, data: Vec<u8>, flow_control: Option<u32>| Arrival {
                 at,
                 extended: ecu.extended,
@@ -2213,46 +2277,68 @@ impl Sim {
                 data,
                 flow_control,
             };
-            let mut frames = Vec::new();
-            for at in &ecu.pending_at {
-                let mut data = vec![0x03, 0x7F, payload[0], 0x78];
+            // A unit addressed by its own identifier answers what it reads as a first
+            // frame with a flow control frame, and waits for frames that never come.
+            if ecu.request_id == header {
+                let mut data = vec![0x30, ecu.block_size, ecu.separation];
                 data.resize(8, 0x55);
-                frames.push(arrival(*at, data, None));
+                per_sender.push(
+                    (0..first_frames)
+                        .map(|_| arrival(Duration::ZERO, data.clone(), None))
+                        .collect(),
+                );
             }
-            let at = ecu.answers_after;
-            if response.is_empty() {
-                // The answer never comes.
-            } else if response.len() <= 7 {
-                let mut data = vec![response.len() as u8];
-                data.extend_from_slice(response);
-                data.resize(8, 0x55);
-                frames.push(arrival(at, data, None));
-            } else {
-                let mut data = vec![0x10 | (response.len() >> 8) as u8, response.len() as u8];
-                data.extend_from_slice(&response[..6]);
-                // The control unit goes on only if a flow control frame reaches it, and the
-                // adapter sends one only for a first frame its filters let through.
-                let flow_control_id = if self.accepts(ecu.extended, ecu.response_id, &data) {
-                    self.flow_control_id(ecu.extended, ecu.response_id)
-                } else {
-                    None
+            for payload in &heard {
+                taken.push((ecu.response_id, payload.clone()));
+                let answer = ecu
+                    .answers
+                    .iter()
+                    .find(|(prefix, _)| payload.starts_with(prefix));
+                let Some((_, response)) = answer else {
+                    continue;
                 };
-                frames.push(arrival(at, data, flow_control_id));
-                if flow_control_id == Some(ecu.request_id) {
-                    for (index, chunk) in response[6..].chunks(7).enumerate() {
-                        if self.drop_consecutive == Some(index) {
-                            continue;
+                let mut frames = Vec::new();
+                for at in &ecu.pending_at {
+                    let mut data = vec![0x03, 0x7F, payload[0], 0x78];
+                    data.resize(8, 0x55);
+                    frames.push(arrival(*at, data, None));
+                }
+                let at = ecu.answers_after;
+                if response.is_empty() {
+                    // The answer never comes.
+                } else if response.len() <= 7 {
+                    let mut data = vec![response.len() as u8];
+                    data.extend_from_slice(response);
+                    data.resize(8, 0x55);
+                    frames.push(arrival(at, data, None));
+                } else {
+                    let mut data = vec![0x10 | (response.len() >> 8) as u8, response.len() as u8];
+                    data.extend_from_slice(&response[..6]);
+                    // The control unit goes on only if a flow control frame reaches it, and the
+                    // adapter sends one only for a first frame its filters let through.
+                    let flow_control_id = if self.accepts(ecu.extended, ecu.response_id, &data) {
+                        self.flow_control_id(ecu.extended, ecu.response_id)
+                    } else {
+                        None
+                    };
+                    frames.push(arrival(at, data, flow_control_id));
+                    if flow_control_id == Some(ecu.request_id) {
+                        for (index, chunk) in response[6..].chunks(7).enumerate() {
+                            if self.drop_consecutive == Some(index) {
+                                continue;
+                            }
+                            let mut data = vec![0x20 | ((index + 1) & 0x0F) as u8];
+                            data.extend_from_slice(chunk);
+                            data.resize(8, 0x55);
+                            let at = at + ecu.frame_gap * (index as u32 + 1);
+                            frames.push(arrival(at, data, None));
                         }
-                        let mut data = vec![0x20 | ((index + 1) & 0x0F) as u8];
-                        data.extend_from_slice(chunk);
-                        data.resize(8, 0x55);
-                        let at = at + ecu.frame_gap * (index as u32 + 1);
-                        frames.push(arrival(at, data, None));
                     }
                 }
+                per_sender.push(frames);
             }
-            per_sender.push(frames);
         }
+        self.taken_by_units.extend(taken);
         // Traffic of both identifier lengths reaches the filters, whatever the preset.
         let short = self.chatter.iter().map(|(id, data)| (false, *id, data));
         let long = self
@@ -3227,6 +3313,63 @@ mod tests {
         assert_eq!(transmitted(&link), [(0x7E1, hex("100D22F100F101F1"))]);
         assert_eq!(run(&mut link, "22F100").0, [ANSWER]);
         assert_eq!(transmitted(&link)[0].0, 0x7E0);
+    }
+
+    #[test]
+    fn an_adapter_that_generates_no_control_bytes_sends_a_message_as_it_is_given() {
+        let mut link = adapter(&[], 0);
+        unit(&link).answers.push((vec![0x04], vec![0x44]));
+        for (padding, frame) in [
+            (None, vec![0x01, 0x04]),
+            (Some(0x00), vec![0x01, 0x04, 0, 0, 0, 0, 0, 0]),
+            (
+                Some(0xAA),
+                vec![0x01, 0x04, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA],
+            ),
+        ] {
+            link.0.borrow_mut().request_framing = RequestFraming::None { padding };
+            link.0.borrow_mut().transmitted.clear();
+            link.0.borrow_mut().taken_by_units.clear();
+            // The unit reads a single frame of one byte: service 04.
+            let (lines, _) = run(&mut link, "STPX h:7E0, d:0104");
+            assert_eq!(lines, ["7E8 01 44 55 55 55 55 55 55"]);
+            assert_eq!(transmitted(&link), [(0x7E0, frame)]);
+            assert_eq!(link.0.borrow().taken_by_units, [(0x7E8, vec![0x04])]);
+        }
+        // A first byte that is no single frame reaches no unit as a message. One that
+        // reads as a first frame draws a flow control frame from the unit addressed.
+        link.0.borrow_mut().taken_by_units.clear();
+        for request in ["0902", "0A", "22F190", "3E00", "2101"] {
+            let (lines, _) = run(&mut link, &format!("STPX h:7E0, d:{request}"));
+            assert_eq!(lines, ["NO DATA"], "{request}");
+        }
+        let (lines, _) = run(&mut link, "STPX h:7E0, d:1902FF");
+        assert_eq!(lines, [CONTINUE]);
+        assert!(link.0.borrow().taken_by_units.is_empty());
+        // A longer message is cut every eight bytes, with nothing put in front.
+        link.0.borrow_mut().transmitted.clear();
+        let (lines, _) = run(&mut link, &format!("STPX h:7E0, d:{SIX}"));
+        assert_eq!(lines, ["NO DATA"]);
+        let frames = transmitted(&link);
+        let bytes: Vec<u8> = frames.iter().flat_map(|(_, frame)| frame.clone()).collect();
+        assert_eq!(frames.len(), 2);
+        assert!(bytes.starts_with(&hex(SIX)));
+        assert!(bytes[hex(SIX).len()..].iter().all(|byte| *byte == 0xAA));
+        // The second frame starts with the `03` of identifier F103, which a unit reads
+        // as a single frame of three bytes.
+        assert_eq!(
+            std::mem::take(&mut link.0.borrow_mut().taken_by_units),
+            [(0x7E8, vec![0xF1, 0x04, 0xF1])]
+        );
+        // With the control bytes the same message is the request it was meant to be.
+        link.0.borrow_mut().request_framing = RequestFraming::ControlBytes;
+        link.0.borrow_mut().transmitted.clear();
+        run(&mut link, "STPX h:7E0, d:0104");
+        assert_eq!(
+            transmitted(&link),
+            [(0x7E0, vec![0x02, 0x01, 0x04, 0, 0, 0, 0, 0])]
+        );
+        assert_eq!(link.0.borrow().taken_by_units, [(0x7E8, vec![0x01, 0x04])]);
     }
 
     #[test]

@@ -10,6 +10,13 @@
 //! frame (up to 7 bytes), except UDS read data by identifier with 4 to 32 identifiers, which
 //! the adapter segments and which goes to one control unit only.
 //!
+//! Nothing here has run on a vehicle. The first connection to one follows
+//! `docs/first-vehicle.md` in order, and the driver enforces the first proof of that
+//! procedure: until an answer has shown that the adapter puts the ISO 15765-2 protocol
+//! control bytes in front of a request, [`Adapter::can_request`] sends only a request
+//! that would do nothing without them ([`ReadRequest::inert_if_unframed`]) and refuses
+//! every other with [`Error::FramingUnproven`]. `01 00` is the request that proves it.
+//!
 //! An [`Adapter`] can also listen: [`Adapter::listen`] puts the adapter in its
 //! receive-only monitoring mode on a raw CAN preset and returns the frames whose
 //! identifiers the caller asked for. It sends nothing on the bus and takes nothing that
@@ -29,9 +36,10 @@
 //! sanction names, for an identifier or block the sanction names for that unit. Whole-frame patterns for a bus with no framing, and starting on
 //! a bus where nothing is heard, exist only with the cargo feature `bench`, which a
 //! build that is used on a vehicle does not have. Nothing in the crate sends a frame
-//! that writes to a control unit. Raw transmit is not to be connected to a vehicle
-//! until the frames it puts on a bus have been seen there and what a framing's reads
-//! reach is known for the unit (#116, #111, #99 and #119): `docs/raw-can.md`.
+//! that writes to a control unit. On a vehicle a raw session is step 5 of
+//! `docs/first-vehicle.md`, after an answered request has proven the bit rate of the
+//! bus and a listen has run on it, and its first frame is one read of one unit
+//! (#116, #119): `docs/raw-can.md`.
 //!
 //! Inside:
 //!
@@ -97,6 +105,8 @@ pub use transmit::{RawSanction, RawSession};
 
 #[cfg(test)]
 mod driver_tests;
+#[cfg(test)]
+mod framing_proof_tests;
 #[cfg(test)]
 mod listen_tests;
 #[cfg(test)]

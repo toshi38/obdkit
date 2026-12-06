@@ -669,6 +669,18 @@ None of this has run against a vehicle, a control unit or a real bus. Every test
 against a scripted transport inside the crate, which plays back answers written by hand
 from the standards as its author understands them.
 
+The first connection to a vehicle follows `docs/first-vehicle.md` in order. The driver
+refuses a request that could be another request without its ISO 15765-2 length byte
+(OBD services 01 other than `01 00`, 02, 03, 05, 06 and 07) until an answer has shown
+that the adapter adds the byte (`docs/driver.md`, "The framing proof"). This crate
+sends what it is asked to and makes no proving request of its own: on an adapter with
+the framing unproven, `Obd::current_data`, `Obd::trouble_codes` for stored and pending
+codes and the other reads of those services end in `Error::Driver` with
+`obdkit_stn::Error::FramingUnproven`, and nothing is sent. `Obd::supported_pids`
+starts with `01 00`, and a positive answer to it is the proof. Discovery sends nothing
+that needs the proof, and reports the refusal as `StopKind::FramingUnproven` if a
+transport gives it. The scripted transports of the tests never refuse this way.
+
 - Discovery has run against the crate's scripted transports only. Nothing in it has been
   sent to a vehicle. Not confirmed anywhere: that control units answer `22 F1 86` with one
   frame or refuse it, how a unit that speaks only KWP2000 treats service 22, that answers

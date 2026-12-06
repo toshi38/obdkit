@@ -49,6 +49,63 @@ fn a_request_exists(service: u8, length: usize) -> bool {
     READ_ONLY.contains(&service) && (one_frame || several_identifiers)
 }
 
+/// Whether a request would do nothing if it went out without the ISO 15765-2 protocol
+/// control bytes. Written out from `docs/driver.md`, "The framing proof".
+fn does_nothing_unframed(request: &[u8]) -> bool {
+    if request.len() > 7 {
+        return request
+            .iter()
+            .all(|byte| !matches!(byte, 0x01..=0x07 | 0x10));
+    }
+    let first_byte_is_a_single_frame = request[0] >> 4 == 0 && matches!(request[0] & 0x0F, 1..=7);
+    !first_byte_is_a_single_frame || request == [0x01, 0x00]
+}
+
+#[test]
+fn a_request_is_inert_unframed_exactly_when_the_document_says_so() {
+    let mut random = Random(0x0BD0_1002);
+    let mut inert = 0;
+    let mut not_inert = 0;
+    for service in READ_ONLY {
+        for length in 1usize..=65 {
+            for _ in 0..64 {
+                let mut bytes = vec![service];
+                bytes.extend(random.bytes(length - 1));
+                if random.below(2) == 0 {
+                    for byte in bytes.iter_mut().skip(1) {
+                        *byte |= 0x80;
+                    }
+                }
+                let Ok(request) = ReadRequest::new(&bytes) else {
+                    continue;
+                };
+                assert_eq!(
+                    request.inert_if_unframed(),
+                    does_nothing_unframed(&bytes),
+                    "{bytes:02X?}"
+                );
+                if request.inert_if_unframed() {
+                    inert += 1;
+                } else {
+                    not_inert += 1;
+                }
+            }
+        }
+        // Every second byte of a request of two bytes.
+        for second in 0u8..=0xFF {
+            let request = ReadRequest::new(&[service, second]).unwrap();
+            let expected = ![0x01, 0x02, 0x03, 0x05, 0x06, 0x07].contains(&service)
+                || (service == 0x01 && second == 0x00);
+            assert_eq!(
+                request.inert_if_unframed(),
+                expected,
+                "{service:02X} {second:02X}"
+            );
+        }
+    }
+    assert!(inert > 1000 && not_inert > 1000, "{inert} and {not_inert}");
+}
+
 #[test]
 fn a_request_exists_only_for_a_read_only_service_in_one_frame_or_as_several_identifiers() {
     let mut random = Random(0x0BD0_1001);
@@ -548,6 +605,7 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "set_adaptive_timing",
             "close_protocol",
             "can_request",
+            "framing_proven_for",
             "listen",
             "raw_session",
         ]
@@ -599,7 +657,13 @@ fn the_adapter_module_exposes_exactly_these_functions() {
     );
     assert_eq!(
         public_functions(include_str!("../src/request.rs")),
-        ["new", "bytes", "service", "service_name"]
+        [
+            "new",
+            "bytes",
+            "service",
+            "inert_if_unframed",
+            "service_name"
+        ]
     );
     // These only read what the adapter printed.
     assert_eq!(
@@ -757,6 +821,7 @@ fn the_link_and_the_channel_stay_private() {
             "pub mod request;",
             "pub mod transmit;",
             "mod driver_tests;",
+            "mod framing_proof_tests;",
             "mod listen_tests;",
             "mod sim;",
             "mod transmit_tests;",
@@ -1633,6 +1698,7 @@ fn every_fault_and_error_describes_itself() {
             reply: "garbage".into(),
         },
         Error::RequestRefused("why".into()),
+        Error::FramingUnproven("why".into()),
         Error::Reassembly("why".into()),
         Error::FlowControlOverflow("which".into()),
         Error::LongRequestUnanswered("why".into()),

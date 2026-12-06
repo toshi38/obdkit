@@ -11,9 +11,9 @@ OBDLink ST command set at 115200 baud by default.
 - `crates/obdkit-stn`: Rust driver for the adapter. It sends read-only diagnostic requests
   over CAN and reassembles the answers, it can listen on a CAN bus without transmitting,
   and it can send raw CAN frames in a session that the caller has sanctioned, limited to
-  frames a known framing admits as reads and the sanction names. Raw transmit is not to
-  be connected to a vehicle until #116, #111, #99 and #119 are met. See
-  `docs/driver.md`.
+  frames a known framing admits as reads and the sanction names. Until an answer has
+  shown that the adapter frames requests as ISO 15765-2 requires, it sends only
+  requests that would do nothing unframed. See `docs/driver.md`.
 - `crates/obdkit-diag`: Rust library of read-only diagnostic services on top of the driver:
   OBD-II, UDS and KWP2000 requests with decoded answers, and discovery of the control units
   on a bus. See `docs/diagnostics.md`.
@@ -21,16 +21,18 @@ OBDLink ST command set at 115200 baud by default.
   scaling, trouble code text), each entry with its provenance, and an importer for OBDb
   signalsets. See `docs/definitions.md`.
 - `crates/obdkit-cli`: the `obdkit` command-line tool. It reads OBD-II and UDS data and the
-  values of a definitions file, and masks VINs and serial numbers in its output. It is
-  not to be connected to a vehicle yet, for the reason in the "Status" section of
-  `docs/driver.md`. See `docs/cli.md`.
+  values of a definitions file, and masks VINs and serial numbers in its output. See
+  `docs/cli.md`.
+- `docs/first-vehicle.md`: the procedure for the first connection to a vehicle, ordered
+  from the most passive step to the least, each step proving what the next relies on.
+  Nothing in this repository has run on a vehicle, and the first time follows it in
+  order.
 - `docs/write-gate.md`: the design for writing to a vehicle: how a write is typed,
   previewed, checked, sent and read back. Nothing in the repository writes.
 - `docs/raw-can.md`: raw CAN. Listening (`Adapter::listen`) and transmitting single
   frames in a sanctioned session (`Adapter::raw_session`) are built and described in
   `docs/driver.md`. This document has the reasons, what is still a design (messages of
-  several frames, which exist only as writes), and what has to be seen on a bench bus
-  before raw transmit is connected to a vehicle.
+  several frames, which exist only as writes), and what is still to be confirmed.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.

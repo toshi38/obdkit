@@ -18,6 +18,9 @@ pub enum Kind {
     CanError,
     /// The adapter did not answer the host in time.
     Timeout,
+    /// The driver refused a request because the framing is not proven, and the proving
+    /// read did not prove it.
+    FramingUnproven,
     /// The driver failed in another way.
     Driver,
     /// A control unit refused, or its answer could not be used.
@@ -80,8 +83,9 @@ impl Failure {
                 format!(
                     "CAN error on `{command}`: the adapter could not use the bus. That is \
                      what it says with no bus connected or powered, and when --protocol \
-                     names another bus or bit rate. Before connecting it to a vehicle, \
-                     read \"Status\" in docs/cli.md."
+                     names another bus or bit rate. On a vehicle this stops the \
+                     procedure of docs/first-vehicle.md: do not try another protocol to \
+                     see whether it works."
                 ),
             ),
             obdkit_stn::Error::Timeout { command } => Failure::new(
@@ -89,6 +93,16 @@ impl Failure {
                 format!(
                     "timeout: the adapter did not finish `{command}` in time. Check --port \
                      and --baud, and unplug and replug the adapter if it stays silent."
+                ),
+            ),
+            obdkit_stn::Error::FramingUnproven(why) => Failure::new(
+                Kind::FramingUnproven,
+                format!(
+                    "the framing is not proven, so the request was not sent: {why}.\n\
+                     The proving read `01 00` to the same target was not answered as \
+                     service 01. Either nothing there answers OBD service 01, or the \
+                     adapter does not put the length byte in front of a request. Stop \
+                     here and see docs/first-vehicle.md, step 2."
                 ),
             ),
             // What the error quotes of the adapter is left out.
@@ -162,8 +176,8 @@ mod tests {
             assert!(!message.contains("ignition"), "{message}");
             assert!(!message.contains("plugged into"), "{message}");
         }
-        assert!(crate::args::USAGE.contains("Do not connect the adapter to a vehicle yet"));
-        assert!(crate::args::USAGE.contains("docs/cli.md"));
+        assert!(crate::args::USAGE.contains("Nothing here has run on a vehicle"));
+        assert!(crate::args::USAGE.contains("docs/first-vehicle.md, step by step and in order"));
         assert!(!crate::args::USAGE.contains("send requests to a vehicle"));
     }
 

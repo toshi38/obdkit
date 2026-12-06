@@ -416,12 +416,12 @@ fn a_request_other_than_the_recorded_one_fails() {
     let message = failure(|| {
         let mut adapter = replay(name, text);
         adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
-        let other = ReadRequest::new(&[0x01, 0x20]).unwrap();
+        let other = ReadRequest::new(&[0x09, 0x00]).unwrap();
         let _ = adapter.can_request(&CanTarget::obd_functional(), &other);
     });
     assert!(
         message.contains("recorded: \"STPX h:7DF, d:0100|ATSS\\r\"")
-            && message.contains("written:  \"STPX h:7DF, d:0120|ATSS\\r\""),
+            && message.contains("written:  \"STPX h:7DF, d:0900|ATSS\\r\""),
         "{message}"
     );
 }

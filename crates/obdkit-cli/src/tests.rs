@@ -2534,3 +2534,146 @@ fn a_value_observed_on_a_vehicle_with_an_unverified_control_unit_is_unverified()
     assert_eq!(json["values"][0]["verification"], "unverified");
     assert_eq!(json["values"][0]["unverified"], json!(["control_unit"]));
 }
+
+// ---- the proving read
+
+/// The driver's refusal of a request while the framing is unproven.
+fn unproven() -> obdkit_stn::Error {
+    obdkit_stn::Error::FramingUnproven("`01 0C` to 7DF: no answer has shown yet".into())
+}
+
+const SUPPORTED: &[u8] = &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13];
+
+#[test]
+fn a_refused_request_is_preceded_by_the_proving_read_and_the_tool_says_so() {
+    let fake = Fake::new()
+        .fails(functional(), &[0x01, 0x0C], unproven())
+        .on(functional(), &[0x01, 0x00], &[(0x7E8, SUPPORTED)])
+        .on(
+            functional(),
+            &[0x01, 0x0C],
+            &[(0x7E8, &[0x41, 0x0C, 0x1A, 0xF8])],
+        )
+        .on(functional(), &[0x01, 0x0D], &[(0x7E8, &[0x41, 0x0D, 0x2D])]);
+    let outcome = obdkit(&with(&["obd-data", "0C", "0D"], &HS), fake);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.sent,
+        [
+            (0x7DF, vec![0x01, 0x0C]),
+            (0x7DF, vec![0x01, 0x00]),
+            (0x7DF, vec![0x01, 0x0C]),
+            (0x7DF, vec![0x01, 0x0D]),
+        ]
+    );
+    // What was read is the answer to what was asked: the proving read is not in it.
+    assert_eq!(
+        outcome.stdout,
+        "PID 0C (Engine speed)\n  7E8: 1726 rpm\nPID 0D (Vehicle speed)\n  7E8: 45 km/h\n"
+    );
+    // The tool says what it is about to send before it sends it, and how it ended.
+    let announced = outcome.at(
+        "stderr: obdkit: framing check: `01 0C` is not sent until an answer has shown that \
+         the adapter puts the ISO 15765-2 length byte in front of a request. Sending `01 00` \
+         to 7DF first.",
+    );
+    let proving = outcome.at("request 7DF [01, 00]");
+    let passed = outcome.at("stderr: obdkit: framing check passed: `01 00` to 7DF was answered");
+    assert!(announced < proving && proving < passed);
+    assert_eq!(outcome.stderr.matches("framing check").count(), 2);
+}
+
+#[test]
+fn a_proving_read_that_proves_nothing_ends_the_command_and_the_request_is_not_sent() {
+    for answers in [&[][..], &[(0x7E8u32, &[0x7F, 0x00, 0x11][..])]] {
+        let fake = Fake::new()
+            .fails(functional(), &[0x01, 0x0C], unproven())
+            .on(functional(), &[0x01, 0x00], answers)
+            .fails(functional(), &[0x01, 0x0C], unproven());
+        let outcome = obdkit(&with(&["obd-data", "0C", "0D"], &HS), fake);
+        assert_eq!(outcome.code, 1);
+        assert_eq!(outcome.stdout, "");
+        // The driver refused both times: nothing but the proving read reached the bus.
+        assert_eq!(outcome.sent.len(), 3);
+        assert!(outcome.stderr.contains(
+            "obdkit: framing check failed: `01 00` to 7DF was not answered with a response \
+             to service 01 PID 00. `01 0C` was not sent."
+        ));
+        assert!(
+            outcome
+                .stderr
+                .contains("error: the framing is not proven, so the request was not sent"),
+            "{}",
+            outcome.stderr
+        );
+        assert!(outcome.stderr.contains("docs/first-vehicle.md, step 2"));
+    }
+}
+
+#[test]
+fn a_proving_read_that_fails_ends_the_command_with_its_own_error() {
+    let fake = Fake::new().fails(functional(), &[0x03], unproven()).fails(
+        functional(),
+        &[0x01, 0x00],
+        obdkit_stn::Error::Fault {
+            command: driver_command(&functional(), &[0x01, 0x00]),
+            fault: Fault::CanError,
+        },
+    );
+    let outcome = obdkit(&with(&["obd-codes", "stored"], &HS), fake);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.stdout, "");
+    assert_eq!(
+        outcome.sent,
+        [(0x7DF, vec![0x03]), (0x7DF, vec![0x01, 0x00])]
+    );
+    assert!(outcome.stderr.contains(
+        "obdkit: framing check failed: `01 00` to 7DF ended in an error. `03` was not sent."
+    ));
+    assert!(outcome
+        .stderr
+        .contains("error: CAN error on `STPX h:7DF, d:0100`"));
+}
+
+#[test]
+fn the_proving_read_goes_to_the_control_unit_a_value_is_read_from() {
+    let file = TempFile::new("values-proving", DEFINITIONS);
+    let engine = engine();
+    let fake = Fake::new()
+        .fails(engine, &[0x01, 0x0C], unproven())
+        .on(engine, &[0x01, 0x00], &[(0x7E8, SUPPORTED)])
+        .on(engine, &[0x01, 0x0C], &[(0x7E8, &[0x41, 0x0C, 0x1A, 0xF8])]);
+    let outcome = obdkit(&with(&["values", file.path(), "ENGINE_SPEED"], &HS), fake);
+    assert!(outcome
+        .stdout
+        .starts_with("ENGINE_SPEED (Engine speed): 1726 rpm\n"));
+    assert!(outcome.stderr.contains("Sending `01 00` to 7E0 first."));
+    assert!(outcome
+        .stderr
+        .contains("framing check passed: `01 00` to 7E0 was answered"));
+    // Unproven at the control unit: the value has the failure in its place.
+    let fake = Fake::new()
+        .fails(engine, &[0x01, 0x0C], unproven())
+        .on(engine, &[0x01, 0x00], &[])
+        .fails(engine, &[0x01, 0x0C], unproven());
+    let outcome = obdkit(&with(&["values", file.path(), "ENGINE_SPEED"], &HS), fake);
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.stderr.contains("framing check failed"));
+    assert!(outcome
+        .stderr
+        .contains("error: the framing is not proven, so the request was not sent"));
+}
+
+#[test]
+fn nothing_is_said_or_sent_about_the_framing_when_the_driver_does_not_ask() {
+    // No PID above 20 is announced, so this is the only request.
+    let fake = Fake::new().on(
+        functional(),
+        &[0x01, 0x00],
+        &[(0x7E8, &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x12])],
+    );
+    let outcome = obdkit(&with(&["obd-pids"], &HS), fake);
+    assert_eq!(outcome.code, 0);
+    assert_eq!(outcome.sent, [(0x7DF, vec![0x01, 0x00])]);
+    assert!(!outcome.stderr.contains("framing"), "{}", outcome.stderr);
+}

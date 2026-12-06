@@ -11,8 +11,8 @@ transport that `Adapter::can_request` uses. It has two halves:
   `docs/driver.md` ("Raw sessions"), with its line sequences and its status. Sections 4
   to 6 here are the design it follows, and say where a part is not built: messages of
   several frames, which exist only as writes, and the joining of long answers. It has
-  run against the simulated adapter and against a real adapter with no bus, and it is
-  not to be connected to a vehicle yet (section 4).
+  run against the simulated adapter and against a real adapter with no bus. On a
+  vehicle it is step 5 of `docs/first-vehicle.md` (section 4).
 
 Related: `docs/write-gate.md` designs how a write to a vehicle is performed. A raw
 payload that is not a read goes through that gate.
@@ -136,8 +136,13 @@ The manual sections behind it:
 What remains to confirm on a bus is listed in #111: the format of a frame line, that
 mode 0 is silent on a live bus at the right and at a wrong bit rate, the hardware filter,
 which frames a pass filter lets through, what `STM n` counts and how its reply ends,
-`BUFFER FULL`, and that every frame of a multi-frame exchange is printed. Until mode 0
-has been seen to be silent, listen only at the bit rate the bus is known to use.
+`BUFFER FULL`, and that every frame of a multi-frame exchange is printed. Step 4 of
+`docs/first-vehicle.md` settles what can be seen from the adapter's side. That mode 0
+is silent cannot be seen from there, and the manual does not say whether an adapter in
+that mode can put an error flag on a bus whose frames it cannot decode. So on a
+vehicle a listen runs at a bit rate that an answered request has proven on that bus.
+A bus whose rate is known only from a public source for the platform is the riskier
+case and is listened to last.
 
 ## 4. Raw transmit (#11)
 
@@ -146,12 +151,40 @@ build switch. Its guard is that nothing is sent unless the caller has sanctioned
 explicitly, for this session, and that what a session can send on a vehicle is a read of
 a known framing.
 
-### Not connected to a vehicle until the frame has been seen
+### On a vehicle: one read of one unit, after the steps before it
 
-Raw transmit is not connected to a vehicle until a second interface on a bench bus (#4)
-has shown the exact frame the adapter sends for 1, 7 and 8 data bytes: the identifier,
-the data length code, the bytes, no PCI byte, no padding, one frame. This is the same
-gate the read path has (#99), and #116 tracks it.
+What the adapter puts on a bus for a raw transmit line has not been seen, and the
+driver cannot see it. On a vehicle, raw transmit is step 5 of `docs/first-vehicle.md`:
+
+- after the proving request of the read path has been answered on that bus (step 2),
+  which proves the bit rate, and after ordinary reads (step 3) and a listen (step 4);
+- first entering and leaving a session without sending;
+- then one frame: one read of one unit, under a sanction that names that unit, that
+  one identifier or block, and the one identifier the unit answers from.
+
+The proof that the frame went out as it was written is the answer: frames from the
+answer identifier the sanction names, well formed in the framing, with the unit's
+address, the service plus 0x40 and the identifier or block that was asked for. A unit
+gives that answer only to a frame it read as this request. #116 tracks it. What the
+answer does not show (padding, the data length code, that nothing else was sent, when
+the adapter acknowledges) needs a second interface on the bus and stays open there.
+
+What an altered frame would be, for the first read of the P1 framing
+(`CB 50 B9 FB 00 00 00 00`), read under the public description of section 5:
+
+- With an ISO 15765-2 length byte in front, as CAN formatting adds to a request on an
+  ISO 15765 preset, the frame would be nine bytes, which do not fit. Whether the adapter then
+  cut the frame short or made a first frame of it, byte 0 would not be the framing's
+  marker, and the byte where the service stands would be the marker `CB` or the unit
+  address `50`. The public descriptions put the framing's services in `A0` to `BF`.
+- Padding changes nothing in a frame of eight bytes.
+- A line that lost the two digits of the service (section 2) would have the block
+  number where the service stands. The blocks on the read list (`F5`, `FB`, `FC`) are
+  outside `A0` to `BF`, as is every identifier of `A6` the driver admits.
+
+In each case the byte in the place of the service is one the public description gives
+no meaning. That bounds the risk under that description. It is not evidence from a
+unit: what a unit does with a wrong marker or an unlisted service is not known.
 
 What the manual supports:
 
@@ -168,15 +201,17 @@ bus is not the one that was sanctioned. `CAN ERROR` with no bus shows that the a
 tried to transmit. It shows nothing about the bytes. That is all the real adapter has
 shown: every transmit line of section 7 ended in `CAN ERROR`.
 
-More preconditions for a vehicle:
+What else the procedure rests on:
 
-- That monitoring in mode 0 puts no error flag on a bus whose bit rate is not the
-  adapter's (#111). The check before the first frame listens at the sanctioned bit rate,
-  and a caller can be wrong about it.
-- That what a framing's reads reach is known for the unit they are sent to (#119). The
-  read list of section 5 is an outer limit from public descriptions. Which identifiers
-  and blocks a sanction may name for a unit needs evidence for that unit, and whether a
-  read by identifier can reach data that must not be read is open.
+- The check before the first frame listens at the sanctioned bit rate, and whether
+  monitoring in mode 0 can put an error flag on a bus at another rate is not known
+  (#111). So a session is entered only on a bus whose bit rate an answered request has
+  proven.
+- What a framing's reads reach on a unit (#119). The read list of section 5 is an
+  outer limit from public descriptions. The first read names one block that the public
+  description gives for that unit. What a sanction may name after it needs evidence
+  for that unit, and whether a read by identifier can reach data that must not be read
+  is open.
 - The decisions of section 8.
 
 ### The sanction
@@ -315,9 +350,10 @@ If any of that applies to an answer on an ISO 11898 preset, the frames of a
 manufacturer framing, whose first byte is not an ISO 15765 PCI byte, could be dropped or
 printed with bytes missing. The manual's filtering section says that on an ISO 11898
 preset all frames "are sent straight through to the pass filters" (11.2), and that
-"ATH1 will override much of the ATCAF1 formatting", which reads the other way. It is to
-be confirmed on the bench (#116) with answers whose first byte is every kind of PCI
-byte and none. The driver's side:
+"ATH1 will override much of the ATCAF1 formatting", which reads the other way. The
+first read on a vehicle shows it for the answers that read returns (#116). Answers
+whose first byte is every kind of PCI byte and none need a second node that sends
+them. The driver's side:
 
 - An answer line is read as a raw frame line: identifier, length digit 0 to 8, that many
   bytes. Anything else is `Error::Reassembly`. A frame from an identifier outside the
@@ -327,8 +363,8 @@ byte and none. The driver's side:
   of one window. An incomplete one is an error with no partial answer. This part is not
   built: `exchange` returns the frames of the window as they were printed, in order
   (#118).
-- If the bench shows that answers need `ATCAF0`, the session sends it on entering and
-  leaving becomes a full `reinitialise` (section 2).
+- If answers turn out to need `ATCAF0`, the session sends it on entering and leaving
+  becomes a full `reinitialise` (section 2).
 
 ### Messages of several frames
 
@@ -349,11 +385,12 @@ built, laid end to end, each exactly eight bytes, so that the adapter's cut fall
 host's frame boundaries. The reason is that it is atomic with respect to the terminator
 and keeps the frames a millisecond apart, where the other way leaves a half-sent write
 on the bus across a gap of 15 ms or more that any stall lengthens. It applies only to a
-framing whose frames are all eight bytes long, which the P1 framing's are. It is gated
-on the bench like a single frame: #116 has to show the frames of a 16 and a 24 byte
-message, and the nine-byte line of section 7 shows on the adapter alone only that the
-line is accepted. If the bench shows another cut, several-frame messages are sent as
-several lines with the gap stated in the operation definition.
+framing whose frames are all eight bytes long, which the P1 framing's are. Where the
+adapter cuts such a message cannot be shown by a read, since these messages exist only
+as writes: a second interface on a bus has to show the frames of a 16 and a 24 byte
+message first (#116, #4), and the nine-byte line of section 7 shows on the adapter
+alone only that the line is accepted. If the cut is another one, several-frame
+messages are sent as several lines with the gap stated in the operation definition.
 
 If an operation needs another gap between the frames than the adapter's 1 ms, the
 executor sets it with `STCSTM`. That is a setting like adaptive timing: set on a
@@ -534,8 +571,8 @@ What the list supports, and what it does not:
   it, is open (#119).
 - So the list is an outer limit and admits nothing by itself. A frame is sent only if
   the sanction names its identifier, its block or the trouble codes for the unit it
-  goes to (`UnitReads`), and #119 is part of the gate for a vehicle: what to name has
-  to be known for the unit first.
+  goes to (`UnitReads`). On a vehicle the first sanction names one block of one unit
+  that the public description gives for it, and what may be named after that is #119.
 - An identifier of `A6` whose first byte is `A0` to `BF` is refused whoever names it,
   because of what a line that loses characters becomes (section 2).
 
@@ -589,7 +626,7 @@ long message and `r:0`, which belong to messages of several frames.
 - The response window: fixed by `t:` with `ATAT0`, shortened by adaptive timing with
   `ATAT1`, so a test can show the driver never leaves the second in place.
 - Answers in the window on a raw preset, as raw frame lines. A setting for each reading
-  of the manual that the bench has not settled: a length byte added to the request or
+  of the manual that nothing has settled: a length byte added to the request or
   not, padding added or not, answers with an invalid PCI byte dropped or printed, PCI
   and padding bytes left off an answer or not. The driver's result under each is pinned.
 - `STPX` with more than eight bytes on a raw preset: frames of eight bytes, 1 ms apart,
@@ -648,7 +685,26 @@ Done, with these results (the log is on #116):
   `ATCRA`, `ATCM 00000000`, `ATCF 00000000`, `STP 32` and `STP 33`, each with the
   terminator, were echoed and answered `?`.
 
-### On a bench bus with a second interface (#116, #4), before a vehicle
+### On a vehicle, by `docs/first-vehicle.md`
+
+Seen from the adapter's side, in the order of that document:
+
+- Step 4 (listening at a proven bit rate): the format of a frame line on a raw preset,
+  what `STM n` counts and how its reply ends, `STOPPED` on a live bus, which frames
+  the filters let through (#111). Which identifiers a bus carries, and so which
+  filters a capture needs.
+- Step 5a (entering and leaving a session, nothing sent): the bit rate check
+  `STM 3` with an all-zero filter on a bus with traffic, and that leaving puts the
+  read path back: a request on the ISO 15765 preset afterwards is answered as before.
+- Step 5b (one read of one unit): that a frame of eight bytes goes out as written, by
+  the unit's answer in the framing, and how that answer is printed. The Volvo P1
+  framing as described in section 5, for that one read. No tool sends this read yet
+  (#124).
+
+### With a second interface on a bus (#116, #4)
+
+What no answer shows. A bench bus with a second interface would show these without a
+vehicle. It is not a condition for the steps above:
 
 - The frame `STPX` puts on the bus on an ISO 11898 preset with CAN formatting on, for
   1, 7 and 8 data bytes: identifier, data length code, bytes, no PCI byte, no padding,
@@ -662,11 +718,10 @@ Done, with these results (the log is on #116):
   after slow answers. What `r:0` does.
 - That the adapter acknowledges from the first `STPX` to `STPC`, and not before or
   after.
-- The bit rate check: `STM 3` with an all-zero filter on a bus with traffic of both
-  identifier lengths, and on a bus at another bit rate (silence or `<RX ERROR`, and no
-  error flag from the adapter, #111).
-- That leaving puts the read path back: a request on the ISO 15765 preset afterwards is
-  the same frame as before the session.
+- The bit rate check on a bus at another bit rate: silence or `<RX ERROR`, and no
+  error flag from the adapter (#111).
+- That a request on the ISO 15765 preset after leaving is the same frame as before the
+  session.
 - That the adapter transmits nothing of its own in the response window of a raw frame:
   in particular no flow control frame in answer to a frame whose first byte reads as an
   ISO 15765 first frame (`1x`), which some answers of a manufacturer framing will.
@@ -677,11 +732,6 @@ And on the adapter with nothing on the plug, still to do: a restarted adapter wi
 raw preset stored given tails of the form hex digits then `|ATSS` (`00|ATSS`,
 `0000, t:200|ATSS`), as `90|ATSS` and `F8|ATSS` were given to one with an ISO 15765
 preset stored. They are taken to be refused the same way.
-
-### On a vehicle
-
-- Which identifiers a bus carries, at which rate, and so which filters a capture needs.
-- The Volvo P1 framing as described in section 5.
 
 ## 8. Decisions
 
@@ -755,9 +805,13 @@ cargo feature `bench` allows two more things and nothing else: whole-frame patte
 - Not built: messages of several frames and everything else that writes
   (`docs/write-gate.md`), the joining of long answers (#118), and the command-line side
   (#121).
-- Raw transmit is not to be connected to a vehicle until #116 (the frame on a bench
-  bus), #111 (mode 0 at a wrong bit rate), the read path's own gate (#99) and #119
-  (what a framing's reads reach on the unit they are sent to) are done.
+- On a vehicle: nothing. The first time follows `docs/first-vehicle.md` in order.
+  Listening is its step 4, at a bit rate an answered request has proven. Raw transmit
+  is its step 5: a session entered and left, then one read of one unit, whose answer
+  in the framing is the proof that the frame went out as written (#116). The read
+  path's own proof (#99) is enforced by the driver before that, and what a sanction
+  may name beyond the first read is #119. What needs a second interface on the bus
+  stays open in #116 and #111.
 - From the manual and not confirmed: everything in section 4 about `t:`, `ATAT0`, `r:0`,
   segmentation on a raw preset, acknowledging, and what CAN formatting does to a raw
   request and to answers. The adapter accepts each of those lines, which is all that

@@ -262,13 +262,20 @@ fn hear(adapter: &mut Adapter) -> Result<String, Error> {
     ))
 }
 
-/// Asks `target` which PIDs of service 01 it supports, and gives the answers as text.
+/// Asks `target` which PIDs of service 01 it supports, and gives the answers as text,
+/// with whether they proved the framing: this is the request that does
+/// (`docs/first-vehicle.md`, step 2).
 fn ask(adapter: &mut Adapter, target: &CanTarget) -> Result<String, Error> {
     let supported_pids = ReadRequest::new(&[0x01, 0x00])?;
     let answers = adapter.can_request(target, &supported_pids)?;
     if answers.is_empty() {
-        return Ok("no answer".to_string());
+        return Ok("no answer; framing not proven".to_string());
     }
+    let proof = if adapter.framing_proven_for(&supported_pids) {
+        "framing proven"
+    } else {
+        "framing NOT proven: no answer is a response to service 01 PID 00"
+    };
     let lines: Vec<String> = answers
         .iter()
         .map(|answer| {
@@ -280,5 +287,5 @@ fn ask(adapter: &mut Adapter, target: &CanTarget) -> Result<String, Error> {
             format!("{:03X}: {}", answer.id, bytes.join(" "))
         })
         .collect();
-    Ok(lines.join(", "))
+    Ok(format!("{}; {proof}", lines.join(", ")))
 }

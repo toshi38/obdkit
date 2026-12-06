@@ -13,9 +13,10 @@
 //! A frame that is not a read is never sent through a session. Nothing in this crate
 //! sends one.
 //!
-//! **Not for a vehicle yet.** What the adapter puts on a bus for a raw transmit line has
-//! not been seen: `docs/raw-can.md`, "Not connected to a vehicle until the frame has
-//! been seen".
+//! **On a vehicle it is step 5 of `docs/first-vehicle.md`**, after the steps before
+//! it. What the adapter puts on a bus for a raw transmit line has not been seen: the
+//! first frame is one read of one unit, and an answer in the framing from that unit is
+//! what shows that the frame went out as written (`docs/raw-can.md`, section 4).
 //!
 //! [`Adapter::raw_session`]: crate::Adapter::raw_session
 
@@ -428,10 +429,11 @@ impl<'a> RawSession<'a> {
     /// Sends one frame on `id` and returns the frames heard in the response window, in
     /// the order the adapter printed them. No answer is an empty list, and only the
     /// adapter's `NO DATA` counts as that. An empty list does not prove that the unit
-    /// was asked and stayed silent: until a bench bus has shown otherwise, it can also
-    /// mean that the adapter put another frame on the bus than the one given, or
-    /// dropped the answers (`docs/raw-can.md`, section 4, and #116). The same goes for
-    /// an answer with frames missing.
+    /// was asked and stayed silent: until an answer in the framing has shown that the
+    /// adapter sends a frame as it is written, it can also mean that the adapter put
+    /// another frame on the bus than the one given, or dropped the answers
+    /// (`docs/raw-can.md`, section 4, and #116). The same goes for an answer with
+    /// frames missing.
     ///
     /// Refused, before anything is written, unless the sanction allows transmitting on
     /// `id`, the framing named there admits `data` as a read, and the sanction names

@@ -911,6 +911,10 @@ pub enum StopKind {
     Reassembly,
     /// The driver refused the request or the target.
     RequestRefused,
+    /// The driver refused the request because no answer has shown yet that the adapter
+    /// frames a request (`obdkit_stn::Error::FramingUnproven`). The requests of a plan
+    /// would do nothing unframed, so this kind is not expected.
+    FramingUnproven,
     /// The driver refused a command to the adapter.
     InvalidCommand,
     /// A request longer than one frame may not have reached the control unit: it had no
@@ -938,6 +942,10 @@ impl fmt::Display for StopKind {
             }
             StopKind::Reassembly => f.write_str("the frames received do not form valid messages"),
             StopKind::RequestRefused => f.write_str("the driver refused the request"),
+            StopKind::FramingUnproven => f.write_str(
+                "the driver refused the request until an answer has shown that the adapter \
+                 frames requests",
+            ),
             StopKind::InvalidCommand => f.write_str("the driver refused a command"),
             StopKind::LongRequest => {
                 f.write_str("a request longer than one frame may not have been delivered")
@@ -982,6 +990,7 @@ impl Stopped {
                 obdkit_stn::Error::UnexpectedReply { .. } => StopKind::UnexpectedReply,
                 obdkit_stn::Error::Reassembly(_) => StopKind::Reassembly,
                 obdkit_stn::Error::RequestRefused(_) => StopKind::RequestRefused,
+                obdkit_stn::Error::FramingUnproven(_) => StopKind::FramingUnproven,
                 obdkit_stn::Error::InvalidCommand(_) => StopKind::InvalidCommand,
                 obdkit_stn::Error::FlowControlOverflow(_)
                 | obdkit_stn::Error::LongRequestUnanswered(_) => StopKind::LongRequest,

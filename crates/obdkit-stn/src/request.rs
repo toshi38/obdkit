@@ -151,6 +151,37 @@ impl ReadRequest {
         self.bytes[0]
     }
 
+    /// Whether the request would change nothing if the adapter put its bytes on the bus
+    /// without the ISO 15765-2 protocol control bytes, so that a control unit read the
+    /// first byte of each frame as one. [`Adapter::can_request`](crate::Adapter::can_request)
+    /// sends only such requests until an answer has shown that the adapter adds those
+    /// bytes: see "The framing proof" in `docs/driver.md`.
+    ///
+    /// A request of one frame (up to 7 bytes) is inert when its first byte, read as a
+    /// protocol control byte, is not a single frame of 1 to 7 bytes: the high nibble is
+    /// not 0 (a first frame that is never completed, a consecutive frame, a flow control
+    /// frame or a reserved type), or the low nibble is 0 or more than 7 (a length the
+    /// standard has a receiver ignore). One request more is inert: exactly `01 00`, a
+    /// single frame of one byte carrying service 00, which no diagnostic protocol
+    /// defines. Of the services on the read-only list that leaves 01 (other than
+    /// `01 00`), 02, 03, 05, 06 and 07 as the ones that are not inert.
+    ///
+    /// A longer request is cut into frames, and without the control bytes a frame could
+    /// start at any of its bytes. It is inert when none of its bytes is 01 to 07 (a
+    /// single frame) or 10 (a first frame short enough for the frames after it to
+    /// complete).
+    pub fn inert_if_unframed(&self) -> bool {
+        if self.bytes.len() > MAX_SINGLE_FRAME {
+            return !self
+                .bytes
+                .iter()
+                .any(|byte| (0x01..=0x07).contains(byte) || *byte == 0x10);
+        }
+        let first = self.bytes[0];
+        let single_frame = first >> 4 == 0 && (1..=7).contains(&(first & 0x0F));
+        !single_frame || self.bytes == [0x01, 0x00]
+    }
+
     /// The name of a read-only service, if `service` is one.
     pub fn service_name(service: u8) -> Option<&'static str> {
         READ_ONLY_SERVICES
@@ -310,6 +341,169 @@ mod tests {
                 ReadRequest::new(&request_of(service, 8)).is_err(),
                 "0x{service:02X}"
             );
+        }
+    }
+
+    /// What a control unit takes from one CAN frame under ISO 15765-2 with normal
+    /// addressing, written from the standard and sharing nothing with the predicate.
+    #[derive(Debug, PartialEq)]
+    enum Read {
+        /// A single frame: the message.
+        Message(Vec<u8>),
+        /// A first frame announcing this many bytes.
+        First(usize),
+        /// A consecutive frame, a flow control frame, a reserved type or a length the
+        /// standard has a receiver ignore.
+        Nothing,
+    }
+
+    fn read_frame(frame: &[u8]) -> Read {
+        let Some(&pci) = frame.first() else {
+            return Read::Nothing;
+        };
+        match pci >> 4 {
+            0 => {
+                let length = usize::from(pci & 0x0F);
+                if (1..=7).contains(&length) && frame.len() > length {
+                    Read::Message(frame[1..=length].to_vec())
+                } else {
+                    Read::Nothing
+                }
+            }
+            1 if frame.len() == 8 => {
+                let length = usize::from(pci & 0x0F) << 8 | usize::from(frame[1]);
+                if length >= 8 {
+                    Read::First(length)
+                } else {
+                    Read::Nothing
+                }
+            }
+            _ => Read::Nothing,
+        }
+    }
+
+    /// The frames a request becomes if its bytes go out with no control bytes: as they
+    /// are, and filled up to eight bytes with each of a few padding bytes.
+    fn unframed(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = vec![bytes.to_vec()];
+        for padding in [0x00, 0x55, 0xAA, 0xCC, 0xFF] {
+            let mut frame = bytes.to_vec();
+            frame.resize(8, padding);
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn every_first_byte_is_inert_exactly_when_no_unit_would_read_a_message_from_it() {
+        for first in 0u8..=0xFF {
+            for length in 1..=7usize {
+                let mut bytes = request_of(first, length);
+                bytes[1..].fill(0x04);
+                let Ok(request) = ReadRequest::new(&bytes) else {
+                    continue;
+                };
+                let reads_as_a_message = unframed(&bytes)
+                    .iter()
+                    .any(|frame| matches!(read_frame(frame), Read::Message(_)));
+                assert_eq!(
+                    request.inert_if_unframed(),
+                    !reads_as_a_message,
+                    "{bytes:02X?}"
+                );
+                // A first frame is never completed by one frame.
+                for frame in unframed(&bytes) {
+                    if let Read::First(announced) = read_frame(&frame) {
+                        assert!(announced > 6, "{bytes:02X?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_services_that_are_not_inert_are_written_out() {
+        let hazardous = [0x01u8, 0x02, 0x03, 0x05, 0x06, 0x07];
+        let mut seen = 0;
+        for service in 0u8..=0xFF {
+            let Ok(request) = ReadRequest::new(&[service, 0x04]) else {
+                continue;
+            };
+            seen += 1;
+            assert_eq!(
+                request.inert_if_unframed(),
+                !hazardous.contains(&service),
+                "service 0x{service:02X}"
+            );
+        }
+        assert_eq!(seen, READ_ONLY_SERVICES.len());
+        // A service alone, with nothing after it.
+        for service in [0x03u8, 0x07] {
+            assert!(!ReadRequest::new(&[service]).unwrap().inert_if_unframed());
+        }
+        assert!(ReadRequest::new(&[0x0A]).unwrap().inert_if_unframed());
+    }
+
+    #[test]
+    fn of_service_01_only_the_exact_request_for_pid_00_is_inert() {
+        let proving = ReadRequest::new(&[0x01, 0x00]).unwrap();
+        assert!(proving.inert_if_unframed());
+        // What a unit reads from it without the length byte: service 00.
+        for frame in unframed(proving.bytes()) {
+            assert_eq!(read_frame(&frame), Read::Message(vec![0x00]));
+        }
+        for pid in 1u8..=0xFF {
+            assert!(
+                !ReadRequest::new(&[0x01, pid]).unwrap().inert_if_unframed(),
+                "PID {pid:02X}"
+            );
+        }
+        for bytes in [&[0x01][..], &[0x01, 0x00, 0x00], &[0x01, 0x00, 0x20]] {
+            assert!(
+                !ReadRequest::new(bytes).unwrap().inert_if_unframed(),
+                "{bytes:02X?}"
+            );
+        }
+        // The example the rule exists for: `01 04` unframed is service 04.
+        assert_eq!(
+            read_frame(&[0x01, 0x04, 0, 0, 0, 0, 0, 0]),
+            Read::Message(vec![0x04])
+        );
+    }
+
+    #[test]
+    fn a_long_request_is_inert_only_if_no_byte_of_it_could_start_a_message() {
+        let long = |identifiers: &[u16]| {
+            let mut bytes = vec![0x22];
+            for identifier in identifiers {
+                bytes.extend(identifier.to_be_bytes());
+            }
+            ReadRequest::new(&bytes).unwrap()
+        };
+        assert!(long(&[0xF190, 0xF18C, 0xF187, 0xF189]).inert_if_unframed());
+        for byte in 0u8..=0xFF {
+            let request = long(&[0xF190, 0xF18C, 0xF187, 0xF100 | u16::from(byte)]);
+            let starts_a_message = (0x01..=0x07).contains(&byte) || byte == 0x10;
+            assert_eq!(
+                request.inert_if_unframed(),
+                !starts_a_message,
+                "a byte {byte:02X}"
+            );
+            // Wherever the byte stands.
+            let request = long(&[u16::from(byte) << 8 | 0x90, 0xF18C, 0xF187, 0xF189]);
+            assert_eq!(request.inert_if_unframed(), !starts_a_message);
+        }
+        // Cut at any byte, an inert long request never reads as a single frame, nor as
+        // a first frame that the bytes after it could complete.
+        let request = long(&[0xF190; 32]);
+        let bytes = request.bytes();
+        for start in 0..bytes.len() {
+            let end = (start + 8).min(bytes.len());
+            match read_frame(&bytes[start..end]) {
+                Read::Message(message) => panic!("at {start}: {message:02X?}"),
+                Read::First(announced) => assert!(announced > bytes.len(), "at {start}"),
+                Read::Nothing => {}
+            }
         }
     }
 

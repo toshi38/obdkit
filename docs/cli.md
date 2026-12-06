@@ -6,11 +6,11 @@ describes. It only reads. It has no command that clears codes, changes a session
 anything, and it is built on layers that cannot send such a request
 (`docs/driver.md`, `docs/diagnostics.md`).
 
-**Do not connect it to a vehicle yet.** Every request the tool sends goes through the
-driver, and the driver must not be connected to a vehicle until a bench bus has shown
-what a request of one frame looks like on the wire (`docs/driver.md`, "Status", and #99).
-Until then the tool is for an adapter with no bus, or a bench bus with nothing on it that
-matters. See "Status" below.
+**Nothing in it has run on a vehicle.** The first connection to one follows
+`docs/first-vehicle.md`, step by step and in order: the adapter alone, then the one
+request that proves the framing, then the reads of this tool. The driver enforces that
+proof, and the tool makes the proving read where a command needs it ("The proving
+read"). See "Status" below.
 
 ```sh
 cargo run --bin obdkit -- adapter
@@ -75,6 +75,40 @@ protocol's. `uds-` commands go to the control unit named by `--request` and `--r
 which must be a pair the driver accepts and as long as the protocol's identifiers.
 `values` goes to the control units of the definitions file and lists every request it will
 send.
+
+## The proving read
+
+The driver sends no request that could be another request without its ISO 15765-2
+length byte until an answer has shown that the adapter adds that byte
+(`docs/driver.md`, "The framing proof"). Such a request is one of OBD services 01
+(other than `01 00`), 02, 03, 05, 06 and 07. Every run of the tool initialises the
+adapter, so every run starts without the proof.
+
+When the driver refuses a request for this reason, the tool sends `01 00` (service 01,
+PID 00) to the same target, and then the request again. It says so on standard error
+before the proving read is sent, and says how it ended:
+
+```text
+obdkit: framing check: `01 0C` is not sent until an answer has shown that the adapter puts the ISO 15765-2 length byte in front of a request. Sending `01 00` to 7DF first.
+obdkit: framing check passed: `01 00` to 7DF was answered as service 01.
+```
+
+- Which commands this is: `obd-data` always, `obd-codes` for stored and pending codes,
+  and `values` for a value read with service 01, where the proving read goes to that
+  value's control unit. `obd-pids` starts with `01 00` itself, and `obd-info`,
+  `uds-data` and `uds-dtcs` send nothing that needs the proof.
+- The answer to the proving read is not part of the report.
+- If the proving read is not answered with a response to service 01 PID 00, the
+  request is not sent, by the driver, and the command ends with exit code 1:
+  `framing check failed` and then `error: the framing is not proven, so the request
+  was not sent`. For `values`, what was read before is printed with the failure in
+  place. Either nothing at that target answers service 01, or the adapter does not add
+  the length byte. On a vehicle that stops the procedure of `docs/first-vehicle.md`.
+- If the proving read itself fails (a CAN error, a restart), the command ends with
+  that error.
+- The tool keeps no state about the proof and has no option to skip it. Whether a
+  request is sent is the driver's decision each time, so a proof that the driver has
+  lost (a protocol selected again) is asked for again.
 
 ## Output
 
@@ -304,9 +338,10 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 
 - A failure of the adapter or the bus ends the command with nothing on standard output,
   also when some requests had already been answered, except for `values`, which prints
-  what it read with the failure in place (see above). Three have their own wording: the
+  what it read with the failure in place (see above). Four have their own wording: the
   adapter restarted (run the command again), a CAN error (no bus connected or powered,
-  or the wrong protocol), and a timeout of the adapter itself (port, baud rate).
+  or the wrong protocol), a timeout of the adapter itself (port, baud rate), and a
+  framing that the proving read did not prove ("The proving read").
 - Every line of an error is written with the characters listed under "Values from a
   definitions file" as escapes and a backslash doubled, so nothing an error quotes (an
   argument, a file name, a reply of the adapter) can drive the terminal.
@@ -338,14 +373,17 @@ kind, the command fails with nothing on standard output.
 
 ## Status
 
-Nothing in this tool has run against a vehicle, a control unit or a real bus, and it
-must not be connected to a vehicle yet. The driver sends every request, those of one
-frame included, with the adapter's `STPX` command, and what such a request looks like on
-a bus has not been seen. If the adapter left out the length byte, a request such as
-`01 04` would reach the control units as service 04, which clears the stored trouble
-codes. `docs/driver.md` ("Status") says what has to be shown on a bench bus first (#99).
-The tool has no check of its own for this and cannot have one: the reply would look
-right.
+Nothing in this tool has run against a vehicle, a control unit or a real bus. The first
+connection to a vehicle follows `docs/first-vehicle.md` in order, and this tool is its
+step 3, after the adapter alone and the proving request.
+
+The driver sends every request, those of one frame included, with the adapter's `STPX`
+command, and what such a request looks like on a bus has not been seen. If the adapter
+left out the length byte, a request such as `01 04` would reach the control units as
+service 04, which clears the stored trouble codes, and the reply would look right. So
+the driver sends such a request only after an answer has shown that the byte is there,
+and the tool asks for that answer first ("The proving read"). That, too, has only run
+against the scripted adapter here and the simulated adapter of the driver.
 
 Nothing in this tool has run on a real adapter. Everything, the `adapter` command and
 the implementation of `Device` for `obdkit_stn::Adapter` included, has only run against
@@ -385,6 +423,11 @@ anything that writes.
 ```sh
 cargo test -p obdkit-cli
 ```
+
+The proving read is tested with the scripted adapter refusing as the driver does: the
+read announced before it is sent, the request sent after it and the report unchanged,
+a read that proves nothing and one that fails, each ending the command with the request
+unsent, and no word about framing when the driver does not refuse.
 
 The tool reaches a vehicle only through `obdkit_diag::Transport`, which takes a driver
 `ReadRequest`, so the driver's list of read-only services already rules out every service

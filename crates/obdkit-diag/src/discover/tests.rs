@@ -1835,6 +1835,11 @@ fn every_kind_of_failure_has_its_name() {
             "refused a command",
         ),
         (
+            kind(obdkit_stn::Error::FramingUnproven("x".into())),
+            StopKind::FramingUnproven,
+            "until an answer has shown that the adapter frames requests",
+        ),
+        (
             kind(obdkit_stn::Error::FlowControlOverflow("x".into())),
             StopKind::LongRequest,
             "may not have been delivered",
@@ -2573,6 +2578,29 @@ fn everything_answers() -> impl FnMut(usize, &CanTarget, &[u8]) -> Answers {
         };
         Ok(vec![(response.raw(), vec![0x62, *high, *low, 0x01])])
     }
+}
+
+#[test]
+fn discovery_sends_nothing_the_driver_refuses_before_the_framing_is_proven() {
+    // The driver sends a request before an answer has proven the framing only if it
+    // would do nothing without its ISO 15765-2 control bytes. Every request of a run
+    // is such a request, so a run never meets that refusal.
+    let mut sent = 0;
+    for (protocol, sweep) in [
+        (HS, Sweep::Requests(0x7E0..=0x7E7)),
+        (HS, Sweep::AllRequests),
+        (HS_29, Sweep::Addresses(0x00..=0xFF)),
+    ] {
+        let mut bus = Bus::new(everything_answers());
+        let plan = plan(protocol, &options(sweep));
+        discover(&mut bus, &plan, |_| {}).unwrap();
+        for (_, request) in bus.requests() {
+            let request = ReadRequest::new(&request).unwrap();
+            assert!(request.inert_if_unframed(), "{:02X?}", request.bytes());
+            sent += 1;
+        }
+    }
+    assert!(sent > 100, "only {sent} requests");
 }
 
 #[test]

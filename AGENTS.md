@@ -39,7 +39,14 @@
 - `crates/obdkit-stn`: the Rust adapter driver. Its public API can send two things and
   nothing else; keep it that way, and keep the `link` and `channel` modules private.
   - A request: only read-only diagnostic services, to diagnostic identifiers (11-bit
-    and 29-bit), on an ISO 15765 protocol (`src/request.rs`, `CanTarget`).
+    and 29-bit), on an ISO 15765 protocol (`src/request.rs`, `CanTarget`). Until an
+    answer has shown that the adapter puts the ISO 15765-2 control bytes in front of
+    a request, only a request that would do nothing without them
+    (`ReadRequest::inert_if_unframed`); every other is refused with
+    `Error::FramingUnproven` before anything is written. Keep that rule, keep the
+    places that forget the proof (initialisation, protocol selection, a listen, a raw
+    session), and never add a way to set the proof without an answer outside
+    `#[cfg(test)]`. `docs/driver.md`, "The framing proof".
   - A raw CAN frame, in a raw session (`Adapter::raw_session`, `src/transmit.rs`): only
     a frame that a framing admits as a read (`src/framing.rs`), on the identifier the
     caller's `RawSanction` names for that session, to a unit it names, and only an
@@ -53,7 +60,10 @@
     build used on a vehicle has. `docs/raw-can.md` is the design of record.
   - Nothing in the crate writes to a vehicle: no write service, no session change, no
     security access. `docs/write-gate.md` designs that, and nothing of it is built.
-  - Raw transmit is not connected to a vehicle until #116, #111, #99 and #119 are met.
+  - The first connection to a vehicle follows `docs/first-vehicle.md` in order: the
+    adapter alone, the proving request, ordinary reads, listening at a proven bit
+    rate, then one raw read of one unit. A later step is permitted on a vehicle once
+    the one before it has been shown on that vehicle. Nothing has run on one yet.
   - It can also listen (`Adapter::listen`, `src/raw.rs`), which sends nothing: it takes
     no identifier to send to and no data.
 - Every line the driver writes once batched commands are on ends with `|ATSS`, and a

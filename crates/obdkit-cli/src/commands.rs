@@ -5,7 +5,7 @@
 //! through the diagnostic services layer and collects what comes back.
 
 use crate::args::Command;
-use crate::device::{describe_protocol, Device, Paced};
+use crate::device::{describe_protocol, Device, Paced, Proving};
 use crate::failure::Failure;
 use crate::privacy::Privacy;
 use crate::reader::Plan;
@@ -159,11 +159,16 @@ impl<'d> Job<'d> {
 
     /// Runs the job on `device`. `bus` is present for every job but [`Job::Adapter`];
     /// its protocol must already be selected on the device.
+    ///
+    /// When the driver refuses a request until the framing is proven, the proving read
+    /// `01 00` is made to the same target first, and `notes` is told before it is sent
+    /// and how it ended ([`Proving`]).
     pub fn run<D: Device>(
         self,
         device: &mut D,
         bus: Option<Bus>,
         privacy: &Privacy,
+        notes: &mut dyn std::io::Write,
     ) -> Result<Report<'d>, Failure> {
         let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
         let Some(bus) = bus else {
@@ -183,6 +188,7 @@ impl<'d> Job<'d> {
         };
         let diag = |error: obdkit_diag::Error| Failure::diag(&error, privacy);
         let mut paced = Paced::new(device, bus.interval);
+        let mut paced = Proving::new(&mut paced, notes);
         let mut strays = Vec::new();
         let mut stopped = None;
         let body = match self {

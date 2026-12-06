@@ -437,6 +437,9 @@ fn settings_restored_by_a_reset_do_not_break_answers() {
 #[test]
 fn a_frame_line_must_carry_as_many_data_bytes_as_its_length_digit_says() {
     let (link, mut adapter) = vehicle();
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
     let answer_to = |link: &SimLink, lines: &[&str]| {
         let mut sim = link.0.borrow_mut();
         sim.overrides.clear();
@@ -2866,12 +2869,16 @@ fn upper_hex(bytes: &[u8]) -> String {
 
 /// The vehicle, with an engine that answers a request for the identifiers from F100.
 fn vehicle_reading_several(prepare: impl FnOnce(&mut Sim)) -> (SimLink, Adapter) {
-    vehicle_with(|sim| {
+    let (link, mut adapter) = vehicle_with(|sim| {
         sim.bus.as_mut().unwrap()[0]
             .answers
             .push((vec![0x22, 0xF1, 0x00], SEVERAL_ANSWER.to_vec()));
         prepare(sim);
-    })
+    });
+    // These tests are about how a long request is sent and answered, with identifiers
+    // that count up from F100. The framing proof has tests of its own.
+    adapter.take_framing_as_proven();
+    (link, adapter)
 }
 
 /// The engine of the simulated vehicle.
@@ -3106,6 +3113,7 @@ fn a_control_unit_that_sends_no_flow_control_frame_is_a_fault_of_its_own() {
 #[test]
 fn a_long_request_to_an_identifier_nobody_listens_on_is_a_flow_control_timeout() {
     let (link, mut adapter) = vehicle();
+    adapter.take_framing_as_proven();
     let nobody = CanTarget::physical(id(0x700), id(0x708)).unwrap();
     assert!(matches!(
         adapter.can_request(&nobody, &identifiers(0xF100, 4)),
@@ -3288,6 +3296,7 @@ fn an_adapter_restart_part_way_through_a_long_request_stops_everything() {
 
         adapter.reinitialise().unwrap();
         adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+        adapter.take_framing_as_proven();
         let from = mark(&link);
         let messages = adapter.can_request(&engine_target(), &request).unwrap();
         assert_eq!(messages[0].data, SEVERAL_ANSWER);
@@ -3350,6 +3359,7 @@ fn a_long_request_is_not_sent_on_a_line_that_is_not_idle_or_a_stale_setup() {
 #[test]
 fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
     let (link, mut adapter) = vehicle();
+    adapter.take_framing_as_proven();
     let request = identifiers(0xF100, 4);
     let command = "STPXH:7E0,D:22F100F101F102F103";
     let answer_with = |link: &SimLink, lines: &[&str]| {
@@ -3899,7 +3909,15 @@ fn session_call(
         8 => ask(adapter, &other, &read(&[0x01, 0x00])),
         9 => ask(adapter, &unit, &read(&[0x22, 0x11, 0x01])),
         // A request longer than one frame.
-        10 => ask(adapter, &unit, &identifiers(0xF100, 5)),
+        // No byte of it could start a message of its own, so it is sent before a long
+        // request has been answered.
+        10 => ask(
+            adapter,
+            &unit,
+            &read(&[
+                0x22, 0xF1, 0x00, 0xF1, 0x80, 0xF1, 0x81, 0xF1, 0x82, 0xF1, 0x83,
+            ]),
+        ),
         11 => {
             // Unprompted input, so that the next command is preceded by a
             // resynchronisation.

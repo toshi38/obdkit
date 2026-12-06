@@ -118,6 +118,13 @@ pub enum Error {
     UnexpectedReply { command: String, reply: String },
     /// The request is not one this crate sends: not a read-only service, or the wrong size.
     RequestRefused(String),
+    /// The request was not sent, because nothing has shown yet that the adapter puts the
+    /// ISO 15765-2 protocol control bytes in front of a request on the selected
+    /// protocol, and this request would be another one without them. A request that
+    /// would do nothing without them has to be answered first: `01 00`, or any request
+    /// for which [`ReadRequest::inert_if_unframed`](crate::ReadRequest::inert_if_unframed)
+    /// holds. The text names the request and says which.
+    FramingUnproven(String),
     /// The frames received do not form valid ISO 15765-2 messages.
     Reassembly(String),
     /// A control unit answered the first frame of a long request with a flow control frame
@@ -145,6 +152,7 @@ impl fmt::Display for Error {
                 write!(f, "`{command}`: unexpected reply `{reply}`")
             }
             Error::RequestRefused(why) => write!(f, "request refused: {why}"),
+            Error::FramingUnproven(why) => write!(f, "request not sent: {why}"),
             Error::Reassembly(why) => write!(f, "bad response framing: {why}"),
             Error::FlowControlOverflow(which) => {
                 write!(f, "the control unit has no room for the request: {which}")
