@@ -21,6 +21,10 @@ OBDLink ST command set at 115200 baud by default.
   values of a definitions file, and masks VINs and serial numbers in its output. It is
   not to be connected to a vehicle yet, for the reason in the "Status" section of
   `docs/driver.md`. See `docs/cli.md`.
+- `docs/write-gate.md`: the design for writing to a vehicle: how a write is typed,
+  previewed, checked, sent and read back. Nothing in the repository writes.
+- `docs/raw-can.md`: raw CAN. Listening is built (`Adapter::listen`, described in
+  `docs/driver.md`). Transmitting is a design and not built.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
