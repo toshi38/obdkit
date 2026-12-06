@@ -67,7 +67,16 @@ impl<'de> Visitor<'de> for Walk {
         let mut seen = BTreeSet::new();
         while let Some(key) = fields.next_key::<String>()? {
             if seen.contains(&key) {
-                return Err(A::Error::custom(format!("the key `{key}` appears twice")));
+                // A key that cannot be printed as it stands is not repeated in the error.
+                return Err(A::Error::custom(
+                    match crate::text::refused_character(&key) {
+                        None => format!("the key `{key}` appears twice"),
+                        Some(character) => format!(
+                            "a key that holds the character U+{:04X} appears twice",
+                            u32::from(character)
+                        ),
+                    },
+                ));
             }
             fields.next_value_seed(Walk)?;
             seen.insert(key);
@@ -91,6 +100,16 @@ mod tests {
             let error = check_no_duplicate_keys(text).unwrap_err();
             assert!(error.contains("appears twice"), "{text}: {error}");
         }
+    }
+
+    #[test]
+    fn a_repeated_key_that_cannot_be_printed_is_not_repeated_in_the_error() {
+        let error = check_no_duplicate_keys(r#"{"a\u001b[2J": 1, "a\u001b[2J": 2}"#).unwrap_err();
+        assert!(
+            error.contains("a key that holds the character U+001B appears twice"),
+            "{error}"
+        );
+        assert!(!error.contains('\u{1B}'), "{error:?}");
     }
 
     #[test]

@@ -87,6 +87,37 @@ misspelt field cannot be silently ignored. A key that appears twice in one objec
 too, wherever it is, so a second `mul` cannot quietly replace the first. Numbers load as
 the nearest 64-bit floating point value.
 
+### Text
+
+Text from a definitions file ends up on a terminal and in reports, so some characters are
+refused in every string of a file and in every field name: identifiers, names,
+descriptions, units, labels, notes, source keys, the title, and the strings that are read
+as something else, such as `request_id`. A file that holds one is refused when it is
+loaded and when it is written, with an error that names the entry, the field and the
+character. Nothing is cleaned out or escaped.
+
+```text
+value `PACK_VOLTAGE`: `name` holds the character U+000A, which text in a definitions file may not hold
+```
+
+Refused:
+
+- Control characters (Unicode category Cc): U+0000 to U+001F, U+007F, and U+0080 to
+  U+009F. Tab, line feed and carriage return are among them, and they are refused in
+  descriptions and notes as they are in names. A line break can print a line of its own,
+  and an escape character can drive a terminal.
+- The line separator U+2028 and the paragraph separator U+2029, which break a line too.
+- Characters that mark or change the direction of text: U+061C, U+200E, U+200F, U+202A to
+  U+202E and U+2066 to U+2069. They can make a line show something other than what the
+  file says.
+
+Everything else is text: letters of any script, accents, symbols such as `°` and `µ`, the
+no-break space, the joiners some scripts are written with (U+200C, U+200D) and emoji.
+
+The check runs before every other check, so no other error repeats such a character. An
+entry whose own identifier holds one is named by its position (`value number 3`), and a
+field name that holds one is written `<key>`.
+
 ### Top level
 
 | Field | Meaning |
@@ -133,6 +164,15 @@ is per entry, because values are confirmed one at a time.
 | `request_id` | The identifier requests are sent to, three hexadecimal digits, 700 to 7FF and not 7DF or 7E8 to 7EF. |
 | `response_id` | The identifier the unit answers from: 700 to 7FF, not 7DF or 7E0 to 7E7, and different from `request_id`. If either identifier is in 7E0 to 7EF the two are a pair 8 apart, such as 7E0 and 7E8. `null` when the source does not say. It must be present. A unit with `null` cannot be queried until the identifier is known. |
 | `provenance` | As above. |
+
+No two control units answer from the same identifier. A file in which two entries have
+the same `response_id` is refused, whether their request identifiers differ or not, with
+an error that names both. When both are asked the same request, an answer from that
+identifier, a late one included, could be either unit's and would be decoded for the wrong
+one. Two entries with the same `request_id` and a `null` `response_id` are refused as
+well: nothing tells them apart. Entries that differ in what they answer from are accepted,
+including one request identifier stated once with its answering identifier and once with
+`null`, which is what an imported signalset can hold.
 
 ### Values
 
@@ -244,15 +284,28 @@ Left out, and listed in the import report with the reason:
   file is imported and each later one is reported. OBDb's reference decoder keeps them
   apart by command, and where two commands compete it prefers the later one, so check the
   report before relying on such a value.
+- A command whose `rax` is the answering identifier of a control unit that an earlier
+  command brought in under another `hdr`. A definitions file with both is refused, so the
+  first is kept and each later command is reported.
+- A command or a signal with a character that text in a definitions file may not hold
+  (see "Text"), in any string or field name. The report gives the field. A signal is left
+  out on its own, without the other signals of its command, and a character in the rest of
+  a command leaves the command out. Nothing is cleaned: a description with a line break is
+  a reason to leave the signal out. A command or signal whose own identifier holds such a
+  character is named by its position in the report, so the report never repeats one.
+  A command that would write is still reported as that.
 - `synthetics`, which are computed from other signals.
 - Any command, signal, format or filter with a field the importer does not know, and any
   entry that does not follow the schema.
 
-An unknown field at the top level of the signalset refuses the whole import.
+An unknown field at the top level of the signalset refuses the whole import. So does a
+character that text may not hold in a top-level field name, in any entry of the `ecu`
+list, or in the name, reference, licence or date given for the origin.
 
 Ignored, because they do not change what a value means: `notice`, `signalGroups`, `freq`,
 `tmo`, `fcm1`, `dbg`, `dbgfilter`, `path`, `hidden`, `suggestedMetric`, `omin`, `omax`,
-`oval`, and `min`, `max` and `unit` on an enumeration.
+`oval`, and `min`, `max` and `unit` on an enumeration. `notice` and `signalGroups` are not
+read at all, so their text is not checked.
 
 Entries of the `ecu` list that carry a `filter` or an `eax`, or whose identifiers are not
 11-bit, are passed over: they name nothing the importer brings in. A control unit that no
@@ -297,7 +350,11 @@ Nothing in this crate has been checked against a vehicle or a real control unit.
   other and with the reading of the OBDb schema they share. It does not run OBDb's own
   decoder.
 - Real OBDb signalsets are not part of the test suite. `tests/obdb_real.rs` imports and
-  checks whatever signalsets it is pointed at, and does nothing otherwise.
+  checks whatever signalsets it is pointed at, and does nothing otherwise. How many
+  signals of real signalsets hold a line break or another refused character, and so are
+  left out, has not been measured.
+- Whether a real vehicle has two control units that answer from one identifier (a gateway
+  answering for several units could look like this) is not known. Such a file is refused.
 - No imported value has been compared with what a vehicle reports. Whether OBDb's
   definitions are right for a given vehicle is exactly what `verification` records, and
   everything imported starts as `unverified`.

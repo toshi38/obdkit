@@ -2,7 +2,8 @@
 
 use obdkit_defs::obdb::{import, Import, ImportError, Origin, SkipReason};
 use obdkit_defs::{
-    BitField, ByteOrder, DecodeError, Decoded, Definitions, Interpretation, Verification,
+    BitField, ByteOrder, DecodeError, Decoded, DefinitionError, Definitions, Interpretation,
+    Verification,
 };
 use serde_json::{json, Value};
 
@@ -758,6 +759,20 @@ fn every_skip_reason_says_what_it_is() {
         (SkipReason::DuplicateId, "already"),
         (SkipReason::Computed, "computed"),
         (
+            SkipReason::UnsafeCharacter {
+                field: "name".into(),
+                character: '\u{1B}',
+            },
+            "`name` holds the character U+001B",
+        ),
+        (
+            SkipReason::SharedResponseId {
+                response_id: 0x77A,
+                request_id: 0x710,
+            },
+            "answers from 77A, as the control unit at 710",
+        ),
+        (
             SkipReason::Malformed("`div` is zero".into()),
             "`div` is zero",
         ),
@@ -947,4 +962,366 @@ fn ecu_entries_for_a_model_year_or_an_extended_address_name_nothing() {
     });
     let result = import(&signalset.to_string(), &origin()).unwrap();
     assert_eq!(result.definitions.control_units[0].name, "Control unit 7E5");
+}
+
+/// Whether `text` can be printed as it stands: nothing in it breaks a line, drives a
+/// terminal or changes the direction of text.
+fn prints_as_written(text: &str) -> bool {
+    !text.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Whether a report is its summary line and one line for each of `skipped` entries, each
+/// of which prints as written.
+fn one_line_per_entry(report: &str, skipped: usize) -> bool {
+    report.lines().count() == skipped + 1
+        && report.split('\n').all(prints_as_written)
+        && report.ends_with('\n')
+}
+
+fn unsafe_character(field: &str, character: char) -> SkipReason {
+    SkipReason::UnsafeCharacter {
+        field: field.into(),
+        character,
+    }
+}
+
+#[test]
+fn a_signal_with_a_control_character_in_its_text_is_skipped_and_its_neighbours_kept() {
+    let signalset = json!({ "commands": [{
+        "hdr": "7E5", "rax": "7ED", "cmd": {"22": "1234"}, "freq": 1,
+        "signals": [
+            { "id": "A", "name": "Volts\nvalue FAKE", "fmt": plain_fmt() },
+            { "id": "B", "name": "B", "description": "one\r\ntwo", "fmt": plain_fmt() },
+            { "id": "C\u{1B}[2J", "name": "C", "fmt": plain_fmt() },
+            { "id": "D", "name": "D", "fmt": { "len": 8, "map": { "1": "ON\u{202E}" } } },
+            { "id": "E", "name": "E", "fmt": { "len": 8, "map": {
+                "1": { "value": "ON", "description": "a\tb" } } } },
+            { "id": "F", "name": "F", "fmt": { "len": 8, "max": 255, "unit": "volts\u{7}" } },
+            { "id": "G", "name": "G", "path": "Battery\u{2028}", "fmt": plain_fmt() },
+            { "id": "H", "name": "H", "fmt": plain_fmt(), "extra\n": 1 },
+            { "id": "KEPT", "name": "Kept", "fmt": plain_fmt() }
+        ]
+    }]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    let ids: Vec<_> = result
+        .definitions
+        .values
+        .iter()
+        .map(|value| value.id.as_str())
+        .collect();
+    assert_eq!(ids, ["KEPT"]);
+    let reasons: Vec<_> = result
+        .report
+        .skipped
+        .iter()
+        .map(|skipped| (skipped.item.as_str(), skipped.reason.clone()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            ("signal A", unsafe_character("name", '\n')),
+            ("signal B", unsafe_character("description", '\r')),
+            (
+                "command 7E5.7ED.221234 signal number 3",
+                unsafe_character("id", '\u{1B}')
+            ),
+            ("signal D", unsafe_character("fmt.map.1", '\u{202E}')),
+            ("signal E", unsafe_character("fmt.map.1.description", '\t')),
+            ("signal F", unsafe_character("fmt.unit", '\u{7}')),
+            ("signal G", unsafe_character("path", '\u{2028}')),
+            ("signal H", unsafe_character("<key>", '\n')),
+        ]
+    );
+    let report = result.report.to_string();
+    assert!(
+        one_line_per_entry(&report, 8),
+        "the report repeats a character it refused: {report:?}"
+    );
+    assert!(report.contains(
+        "skipped signal A: `name` holds the character U+000A, which text in a definitions \
+         file may not hold"
+    ));
+    Definitions::from_json(&result.definitions.to_json().unwrap()).unwrap();
+}
+
+#[test]
+fn a_command_with_a_control_character_is_skipped_and_named_by_its_position() {
+    for (command, field, character) in [
+        (json!({ "hdr": "7E5\n" }), "hdr", '\n'),
+        (json!({ "rax": "7ED\u{1B}" }), "rax", '\u{1B}'),
+        (json!({ "proto": "15765-4-11bit\r" }), "proto", '\r'),
+        (json!({ "mask\n": "FF" }), "<key>", '\n'),
+        (json!({ "cmd": { "22": "12\n34" } }), "cmd.22", '\n'),
+        (
+            json!({ "cmd": { "2\u{202E}2": "1234" } }),
+            "cmd.<key>",
+            '\u{202E}',
+        ),
+        (
+            json!({ "filter": { "fr\tom": 2015 } }),
+            "filter.<key>",
+            '\t',
+        ),
+        (
+            json!({ "dbgfilter": { "note": "a\nb" } }),
+            "dbgfilter.note",
+            '\n',
+        ),
+    ] {
+        let text = one_signal(command.clone(), plain_fmt());
+        let result = import(&text, &origin()).unwrap();
+        assert!(result.definitions.values.is_empty(), "{command}");
+        assert_eq!(result.report.skipped.len(), 1, "{command}");
+        let skipped = &result.report.skipped[0];
+        assert_eq!(
+            skipped.reason,
+            unsafe_character(field, character),
+            "{command}"
+        );
+        assert!(prints_as_written(&skipped.item), "{:?}", skipped.item);
+        assert!(
+            one_line_per_entry(&result.report.to_string(), 1),
+            "{command}"
+        );
+    }
+    // Text in the label of a command is what names it in the report.
+    let result = import(
+        &one_signal(json!({ "hdr": "7E5\n" }), plain_fmt()),
+        &origin(),
+    )
+    .unwrap();
+    assert_eq!(result.report.skipped[0].item, "command number 1");
+    let result = import(
+        &one_signal(json!({ "mask\n": "FF" }), plain_fmt()),
+        &origin(),
+    )
+    .unwrap();
+    assert_eq!(result.report.skipped[0].item, "command 7E5.7ED.221234");
+}
+
+#[test]
+fn a_command_that_would_write_is_reported_as_a_write_despite_a_control_character() {
+    let reason = skip_reason(
+        json!({ "cmd": { "2E": "12\n34" }, "hdr": "7E5\u{1B}" }),
+        plain_fmt(),
+    );
+    assert_eq!(reason, SkipReason::NotReadOnly { service: 0x2E });
+    let reason = skip_reason(json!({ "cmd": { "2E\n": "1234" } }), plain_fmt());
+    assert_eq!(reason, SkipReason::NotReadOnly { service: 0x2E });
+    let reason = skip_reason(json!({ "din": "a\nb" }), plain_fmt());
+    assert_eq!(reason, SkipReason::NeedsDiagnosticSession);
+
+    let text = one_signal(json!({ "cmd": { "2E\n": "1234" } }), plain_fmt());
+    let result = import(&text, &origin()).unwrap();
+    assert_eq!(result.report.write_capable().count(), 1);
+    assert_eq!(result.report.skipped[0].item, "command number 1");
+    assert!(one_line_per_entry(&result.report.to_string(), 1));
+}
+
+#[test]
+fn control_characters_outside_the_commands_refuse_the_signalset_or_name_by_position() {
+    let mut signalset: Value = serde_json::from_str(SIGNALSET).unwrap();
+    signalset["over\u{1B}rides"] = json!([]);
+    let error = import(&signalset.to_string(), &origin()).unwrap_err();
+    assert_eq!(
+        error,
+        ImportError::NotASignalset(
+            "a top-level field name holds the character U+001B, which text in a definitions \
+             file may not hold"
+                .into()
+        )
+    );
+
+    for (field, bad, path) in [
+        ("type", "battery\nvalue FAKE", "type"),
+        ("hdr", "7E5\r", "hdr"),
+        ("ty\u{202E}pe", "battery", "<key>"),
+    ] {
+        let mut signalset: Value = serde_json::from_str(SIGNALSET).unwrap();
+        signalset["ecu"][0][field] = json!(bad);
+        let error = import(&signalset.to_string(), &origin()).unwrap_err();
+        assert!(
+            matches!(&error, ImportError::NotASignalset(message)
+                if message.starts_with(&format!("`{path}` of an `ecu` entry holds the character U+"))),
+            "{error:?}"
+        );
+        assert!(prints_as_written(&error.to_string()), "{error:?}");
+    }
+
+    let mut signalset: Value = serde_json::from_str(SIGNALSET).unwrap();
+    signalset["synthetics"] = json!([{ "id": "EX\nPOWER" }, { "id": "EX_OTHER" }]);
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    let items: Vec<_> = result
+        .report
+        .skipped
+        .iter()
+        .map(|skipped| skipped.item.as_str())
+        .collect();
+    assert_eq!(items, ["synthetic number 1", "synthetic EX_OTHER"]);
+
+    // Fields the importer does not read are not a reason to refuse anything.
+    let mut signalset: Value = serde_json::from_str(SIGNALSET).unwrap();
+    signalset["notice"] = json!("Line one.\nLine two.");
+    signalset["signalGroups"] = json!([{ "id": "G", "name": "a\tb" }]);
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    assert_eq!(result.report.skipped, []);
+    assert_eq!(result.definitions.values.len(), 8);
+}
+
+#[test]
+fn an_origin_with_a_control_character_is_refused() {
+    let with = |change: fn(&mut Origin)| {
+        let mut origin = origin();
+        change(&mut origin);
+        import(SIGNALSET, &origin)
+    };
+    for (result, field) in [
+        (with(|origin| origin.name = "OBDb\nExample".into()), "name"),
+        (
+            with(|origin| origin.reference = "https://example.org/\u{1B}[2J".into()),
+            "reference",
+        ),
+        (
+            with(|origin| origin.licence = "CC-BY-SA-4.0\r".into()),
+            "licence",
+        ),
+        (
+            with(|origin| origin.retrieved = "2026-03-04\n".into()),
+            "retrieved",
+        ),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, ImportError::Invalid(DefinitionError::UnsafeCharacter {
+                entry, field: found, ..
+            }) if entry == "source `obdb`" && found == field),
+            "{field}: {error:?}"
+        );
+        assert!(prints_as_written(&error.to_string()), "{error:?}");
+    }
+}
+
+#[test]
+fn ordinary_text_in_any_script_is_imported_as_it_stands() {
+    let signalset = json!({
+        "ecu": [{ "hdr": "7E5", "rax": "7ED", "type": "Batterie (Hochvolt)" }],
+        "commands": [{
+            "hdr": "7E5", "rax": "7ED", "cmd": {"22": "1234"}, "freq": 1,
+            "signals": [
+                { "id": "A", "name": "Kühlmitteltemperatur", "description": "Température d'eau, ±1 °C",
+                  "fmt": plain_fmt() },
+                { "id": "B", "name": "バッテリー電圧", "fmt": { "len": 8, "map": {
+                    "0": "AUS", "1": { "value": "LÄDT", "description": "شحن" } } } }
+            ]
+        }]
+    });
+    let mut origin = origin();
+    origin.name = "OBDb Beispiel (Škoda)".into();
+    let result = import(&signalset.to_string(), &origin).unwrap();
+    assert_eq!(result.report.skipped, []);
+    let definitions = result.definitions;
+    assert_eq!(definitions.title, "OBDb Beispiel (Škoda)");
+    assert_eq!(definitions.control_units[0].name, "Batterie (Hochvolt)");
+    assert_eq!(definitions.values[0].name, "Kühlmitteltemperatur");
+    assert_eq!(
+        definitions.values[0].description.as_deref(),
+        Some("Température d'eau, ±1 °C")
+    );
+    assert_eq!(definitions.values[1].name, "バッテリー電圧");
+    let Interpretation::Enumeration { labels } = &definitions.values[1].interpretation else {
+        panic!("enumeration");
+    };
+    assert_eq!(labels[&1].label, "LÄDT");
+    assert_eq!(labels[&1].description.as_deref(), Some("شحن"));
+}
+
+#[test]
+fn a_command_answered_from_an_identifier_another_unit_has_is_skipped_and_the_first_kept() {
+    let signalset = json!({ "commands": [
+        { "hdr": "710", "rax": "77A", "cmd": {"22": "1111"}, "freq": 1,
+          "signals": [{ "id": "FIRST", "name": "First", "fmt": plain_fmt() }] },
+        { "hdr": "711", "rax": "77A", "cmd": {"22": "2222"}, "freq": 1,
+          "signals": [
+              { "id": "SECOND", "name": "Second", "fmt": plain_fmt() },
+              { "id": "THIRD", "name": "Third", "fmt": plain_fmt() }
+          ] },
+        { "hdr": "710", "rax": "77A", "cmd": {"22": "3333"}, "freq": 1,
+          "signals": [{ "id": "FOURTH", "name": "Fourth", "fmt": plain_fmt() }] }
+    ]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    let ids: Vec<_> = result
+        .definitions
+        .values
+        .iter()
+        .map(|value| value.id.as_str())
+        .collect();
+    assert_eq!(ids, ["FIRST", "FOURTH"]);
+    assert_eq!(result.definitions.control_units.len(), 1);
+    assert_eq!(result.definitions.control_units[0].request_id, 0x710);
+    assert_eq!(result.report.skipped.len(), 1);
+    assert_eq!(result.report.skipped[0].item, "command 711.77A.222222");
+    assert_eq!(
+        result.report.skipped[0].reason,
+        SkipReason::SharedResponseId {
+            response_id: 0x77A,
+            request_id: 0x710
+        }
+    );
+    assert!(!result.report.skipped[0].reason.is_write_capable());
+    assert!(result.report.to_string().contains(
+        "skipped command 711.77A.222222: answers from 77A, as the control unit at 710 that \
+         was already imported does"
+    ));
+    Definitions::from_json(&result.definitions.to_json().unwrap()).unwrap();
+}
+
+#[test]
+fn a_response_identifier_is_only_taken_by_a_command_that_imported_something() {
+    // Nothing of the first command is imported, so it defines no control unit.
+    let signalset = json!({ "commands": [
+        { "hdr": "710", "rax": "77A", "cmd": {"22": "1111"}, "freq": 1,
+          "signals": [{ "id": "FIRST", "name": "First", "fmt": { "len": 8, "unit": "hex" } }] },
+        { "hdr": "711", "rax": "77A", "cmd": {"22": "2222"}, "freq": 1,
+          "signals": [{ "id": "SECOND", "name": "Second", "fmt": plain_fmt() }] }
+    ]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    assert_eq!(result.definitions.values.len(), 1);
+    assert_eq!(result.definitions.control_units.len(), 1);
+    assert_eq!(result.definitions.control_units[0].request_id, 0x711);
+    assert_eq!(result.report.skipped.len(), 1);
+    assert_eq!(
+        result.report.skipped[0].reason,
+        SkipReason::NotANumber("hex".into())
+    );
+}
+
+#[test]
+fn commands_for_different_units_and_for_one_unit_stated_two_ways_are_all_imported() {
+    let signalset = json!({ "commands": [
+        { "hdr": "710", "rax": "77A", "cmd": {"22": "1111"}, "freq": 1,
+          "signals": [{ "id": "A", "name": "A", "fmt": plain_fmt() }] },
+        { "hdr": "711", "rax": "77B", "cmd": {"22": "1111"}, "freq": 1,
+          "signals": [{ "id": "B", "name": "B", "fmt": plain_fmt() }] },
+        { "hdr": "710", "cmd": {"22": "2222"}, "freq": 1,
+          "signals": [{ "id": "C", "name": "C", "fmt": plain_fmt() }] },
+        { "hdr": "712", "cmd": {"22": "2222"}, "freq": 1,
+          "signals": [{ "id": "D", "name": "D", "fmt": plain_fmt() }] }
+    ]});
+    let result = import(&signalset.to_string(), &origin()).unwrap();
+    assert_eq!(result.report.skipped, []);
+    assert_eq!(result.definitions.values.len(), 4);
+    let units: Vec<_> = result
+        .definitions
+        .control_units
+        .iter()
+        .map(|unit| unit.id.as_str())
+        .collect();
+    assert_eq!(units, ["710", "710-77A", "711-77B", "712"]);
 }
