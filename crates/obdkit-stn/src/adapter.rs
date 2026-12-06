@@ -1,11 +1,12 @@
 //! Typed operations on an adapter.
 
-use crate::channel::{Channel, Patience};
+use crate::channel::{Channel, Patience, BATCHING_ON};
 use crate::error::{Error, Fault, Result};
 use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
+use crate::powersave;
 #[cfg(feature = "serial")]
 use crate::recording::RecordingLink;
 use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
@@ -446,9 +447,17 @@ impl Adapter {
         Ok(adapter)
     }
 
-    /// Resets the adapter's settings and sets every one this driver depends on: echo off, no
-    /// line feeds, no spaces, headers on, the length digit on, CAN formatting, flow control
-    /// and adaptive timing on. Fails if the device is not an STN adapter.
+    /// Resets the adapter's settings, turns its batched commands on and sets every setting
+    /// this driver depends on: echo off, no line feeds, no spaces, headers on, the length
+    /// digit on, CAN formatting, flow control and adaptive timing on.
+    ///
+    /// Fails if the device is not an STN adapter, if its firmware has no batched commands,
+    /// or if one of its sleep triggers is on, since an adapter that wakes from sleep has
+    /// restarted without the driver having seen it.
+    ///
+    /// From the moment batched commands are on, every line written to the adapter ends
+    /// with `|ATSS`, a command that does nothing, and has to be answered with that
+    /// command's `OK`. See "Line tails and the terminator" in `docs/driver.md`.
     ///
     /// The selected protocol is forgotten: call [`Adapter::set_protocol`] again.
     pub fn reinitialise(&mut self) -> Result<()> {
@@ -461,6 +470,29 @@ impl Adapter {
         if !banner.iter().any(|line| line.contains("ELM327")) {
             return Err(unexpected("ATWS", &banner));
         }
+        // Directly after the reset, so that as few lines as possible are written without
+        // the terminator. The settings that follow are the first lines with it, and their
+        // replies show whether the adapter really runs a line as a batch.
+        let batching = self.send(BATCHING_ON)?;
+        if batching != ["OK"] {
+            return Err(Error::UnexpectedReply {
+                command: BATCHING_ON.into(),
+                reply: format!(
+                    "{}: the adapter did not turn batched commands on, and without them a \
+                     line cannot be given an ending that a restarted adapter refuses",
+                    batching.join(" | ")
+                ),
+            });
+        }
+        self.channel.batching_is_on();
+        // A wake from sleep is a restart that the driver may never see. This is asked
+        // before the driver starts looking for restart banners in what it reads, because
+        // the summary can name the ELM327, as a banner does.
+        let power_save = self.send(powersave::SUMMARY)?;
+        powersave::never_sleeps(&power_save).map_err(|why| Error::UnexpectedReply {
+            command: powersave::SUMMARY.into(),
+            reply: why,
+        })?;
         for command in [
             "ATE0", "ATL0", "ATS0", "ATH1", "ATD1", "ATCAF1", "ATCFC1", "ATAT1",
         ] {
@@ -586,6 +618,13 @@ impl Adapter {
     /// A target whose identifiers are not as long as the selected protocol's is refused
     /// before anything is sent.
     ///
+    /// The request is written as one command that names the target's request identifier
+    /// (`STPX`), on a line that ends like every line of the driver's, with `|ATSS`. An
+    /// adapter that has restarted refuses such a line and transmits nothing. A reply that
+    /// does not end with the `OK` of that last command is an error, never data
+    /// ([`Error::UnexpectedReply`], or [`Error::AdapterReset`] when the adapter echoed
+    /// the line).
+    ///
     /// A request longer than 7 bytes (see [`ReadRequest`]) is sent as a first frame and
     /// consecutive frames. The adapter does the segmentation and obeys the control unit's
     /// flow control frames. Such a request is refused on a functional target before
@@ -707,11 +746,7 @@ impl Adapter {
         }
         // What the adapter itself says went wrong comes before anything read from the
         // other lines, wherever in the reply it stands.
-        let fault_in = |line: &String| {
-            Fault::from_line(line)
-                .or_else(|| Fault::from_line_suffix(line))
-                .filter(|fault| *fault != Fault::NoData)
-        };
+        let fault_in = |line: &String| fault_on(line).filter(|fault| *fault != Fault::NoData);
         if lines.iter().any(|line| line.starts_with("SEARCHING")) {
             // The adapter is hunting for a protocol, so it is not set up as this driver
             // left it.
@@ -872,7 +907,7 @@ impl Adapter {
     /// Sends a setup command during initialisation, when a restart banner is expected.
     fn send(&mut self, command: &str) -> Result<Vec<String>> {
         let lines = self.channel.command(command, COMMAND_TIMEOUT)?;
-        match lines.iter().find_map(|line| Fault::from_line(line)) {
+        match lines.iter().find_map(|line| fault_on(line)) {
             Some(fault) => Err(Error::Fault {
                 command: command.into(),
                 fault,
@@ -895,7 +930,7 @@ impl Adapter {
 
     fn single_line(&mut self, command: &str) -> Result<String> {
         let mut lines = self.exchange(command, COMMAND_TIMEOUT)?;
-        if let Some(fault) = lines.iter().find_map(|line| Fault::from_line(line)) {
+        if let Some(fault) = lines.iter().find_map(|line| fault_on(line)) {
             return Err(self.fault(command, fault));
         }
         if lines.len() == 1 {
@@ -923,31 +958,27 @@ fn is_long(request: &ReadRequest) -> bool {
     request.bytes().len() > MAX_SINGLE_FRAME
 }
 
-/// The command line that sends `request` to `target`.
+/// The command that sends `request` to `target`: `STPX`, which takes the transmit
+/// identifier (`h:`) and the data (`d:`) together, for a request of any length.
 ///
-/// A request of one frame is the bytes in hex: the adapter adds the length byte and sends
-/// the frame on the transmit identifier of the target setup.
-///
-/// A longer request goes out with `STPX`, which takes the transmit identifier (`h:`) and
-/// the data (`d:`) in one command and turns the adapter's transmit segmentation on for
-/// that one message. The alternative, the setting `STCSEGT 1` followed by the bytes in
-/// hex, would make what the adapter transmits depend on a setting that a restart turns
-/// off. With `STPX` nothing does: an adapter that has lost its settings still segments the
-/// request and still sends it to this identifier, not to the functional address of its
-/// defaults, as long as the restart kept the protocol preset. An adapter that came back on
-/// automatic protocol searches for one first, as it would for any request (see the Status
-/// section of `docs/driver.md`).
+/// A request is never written as a bare line of hex digits. Such a line is what an
+/// adapter on its defaults broadcasts on the functional address, and nothing can be added
+/// to it that is not a digit. `STPX` names the identifier the request goes to in the same
+/// command as the data, and the channel ends the line with the terminator. The command
+/// also turns the adapter's transmit segmentation on for the one message, so a request
+/// longer than one frame needs no setting (`STCSEGT`) that a restart would turn off.
 fn request_command(target: &CanTarget, request: &ReadRequest) -> String {
     let bytes: String = request
         .bytes()
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect();
-    if is_long(request) {
-        format!("STPX h:{}, d:{bytes}", target.request)
-    } else {
-        bytes
-    }
+    format!("STPX h:{}, d:{bytes}", target.request)
+}
+
+/// The fault message on a reply line, standing alone or after a frame.
+fn fault_on(line: &str) -> Option<Fault> {
+    Fault::from_line(line).or_else(|| Fault::from_line_suffix(line))
 }
 
 /// The longest the adapter can take to transmit a request of `length` bytes without
@@ -1168,11 +1199,23 @@ mod tests {
     }
 
     #[test]
-    fn a_long_request_is_one_command_that_names_its_identifier() {
+    fn every_request_is_one_command_that_names_its_identifier() {
         let engine =
             CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap()).unwrap();
         let short = ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87]).unwrap();
-        assert_eq!(request_command(&engine, &short), "22F190F18CF187");
+        assert_eq!(
+            request_command(&engine, &short),
+            "STPX h:7E0, d:22F190F18CF187"
+        );
+        let one_byte = ReadRequest::new(&[0x03]).unwrap();
+        assert_eq!(
+            request_command(&CanTarget::obd_functional(), &one_byte),
+            "STPX h:7DF, d:03"
+        );
+        assert_eq!(
+            request_command(&CanTarget::obd_functional_29bit(), &one_byte),
+            "STPX h:18DB33F1, d:03"
+        );
         let long =
             ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87, 0xF1, 0x89]).unwrap();
         assert_eq!(

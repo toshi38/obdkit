@@ -556,13 +556,11 @@ are:
   `18DAF1F1` on `18DAF1F1`, all identifiers that `CanTarget::physical` refuses as a target.
 - **Flow control during identifier reads.** A record longer than one frame draws a flow
   control frame on the unit's request identifier, which is the probe's own.
-- **An undetected adapter restart.** If the adapter restarts and the driver has not seen
-  it by the time the next request is written, that one request goes out on the
-  adapter's defaults: broadcast on `7DF` (or `18DB33F1`), with flow control on `7E0` to
-  `7E7` (or `18DA tt F1`) if a unit starts a long answer. The reply reveals the restart
-  and the run stops with `StopKind::AdapterReset`. The request is still one of the
-  plan's reads, but it reaches every unit that speaks OBD. Discovery sends more requests
-  in a row than any other part of this crate, so it is the most exposed to this case.
+An adapter that restarts without the driver having seen it adds no frame to these. Every
+line the driver writes ends in a way that a restarted adapter refuses, so the next
+request is not transmitted at all, and the run stops with `StopKind::AdapterReset`.
+`docs/driver.md` ("Line tails and the terminator") says what this rests on and what it
+does not cover: characters lost from the middle of a line.
 
 The printed plan ends with these frames for the plan at hand. Whether the adapter
 behaves as described is taken from the OBDLink manual and has not been checked on a bus
