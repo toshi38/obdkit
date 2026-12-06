@@ -302,6 +302,7 @@ impl Privacy {
             | obdkit_stn::Error::Timeout { .. }
             | obdkit_stn::Error::Fault { .. }
             | obdkit_stn::Error::RequestRefused(_)
+            | obdkit_stn::Error::FramingUnproven(_)
             | obdkit_stn::Error::AdapterReset => error.to_string(),
             obdkit_stn::Error::UnexpectedReply { command, .. } => {
                 self.withheld(&format!("`{command}`: unexpected reply"), "the reply")

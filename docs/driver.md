@@ -46,8 +46,8 @@ let capture = adapter.listen(&listen, ListenLimits::new(2000, Duration::from_sec
 ```
 
 A raw session takes a sanction: which preset, which framing on which identifier, what
-may be read from which unit, and where answers come from. It is not to be connected to
-a vehicle yet (see Status):
+may be read from which unit, and where answers come from. On a vehicle it is step 5 of
+`docs/first-vehicle.md`, after the steps before it:
 
 ```rust
 use obdkit_stn::{Framing, RawSanction, UnitReads};
@@ -76,8 +76,13 @@ let everyone = CanTarget::obd_functional_29bit();
 
 ## What it will and will not send
 
+**The first connection to a vehicle follows `docs/first-vehicle.md`, in order.** Nothing
+here has run on a vehicle. The driver enforces the first proof of that procedure itself
+(the framing proof, below), and each later step is permitted on a vehicle once the one
+before it has been shown there.
+
 `Adapter` is the only way this crate talks to a vehicle. A request, which is what
-`Adapter::can_request` sends, is limited on three sides:
+`Adapter::can_request` sends, is limited on four sides:
 
 - **Services.** `Adapter::can_request` takes a `ReadRequest`, which can only be built from
   a service on the read-only list in `src/request.rs`: OBD services 01, 02, 03, 05, 06, 07,
@@ -125,6 +130,14 @@ let everyone = CanTarget::obd_functional_29bit();
     target on a 29-bit protocol, or the reverse, is refused before a byte is written to
     the adapter. This check in the driver is the only guard: the adapter itself answers
     `OK` to an 11-bit header on a 29-bit preset and to a 29-bit header on an 11-bit one.
+- **The framing proof.** The adapter is taken to put the ISO 15765-2 protocol control
+  bytes in front of a request, and nothing has shown on a bus that it does. Until an
+  answer has shown it, since the last initialisation and the last selection of a
+  protocol, the driver sends only a request that would do nothing without those bytes,
+  and refuses every other with `Error::FramingUnproven` before anything is written.
+  Of the services on the list that is 01 (other than the exact request `01 00`), 02,
+  03, 05, 06 and 07, and a long request with a byte from 01 to 07 or a byte 10 in it.
+  See "The framing proof" under "Design notes".
 
 **A raw session sends only reads of a framing that the caller sanctioned.**
 `Adapter::raw_session` is the one way to send something that is not a `ReadRequest`:
@@ -149,10 +162,11 @@ sessions". Its limits:
   only with the cargo feature `bench`, which a build used on a vehicle does not have.
 - For the whole session the adapter is a node on the bus that acknowledges frames, and
   its stored preset is the raw one.
-- **It is not to be connected to a vehicle** until a bench bus has shown the frame the
-  adapter transmits (#116), that listening is silent at a wrong bit rate (#111), the
-  read path's own check (#99), and until what a framing's reads reach is known for the
-  unit they are sent to (#119).
+- **On a vehicle it is step 5 of `docs/first-vehicle.md`**, on a bus whose bit rate an
+  answered request has proven, after the listen of step 4, and with a sanction for one
+  read of one unit. A well formed answer in the framing from that unit is what shows
+  that the frame went out as written (#116). What a sanction may name on a unit beyond
+  that is #119.
 
 **Listening sends nothing.** `Adapter::listen` transmits nothing on a bus: no frame, no
 acknowledgement and no flow control frame. See "Listening on a raw preset". What it
@@ -173,9 +187,11 @@ does not widen:
   same space that starts a resynchronisation.
 - The adapter does not acknowledge frames while it monitors in the mode the driver
   sets (`STCMM 0`). That is the manual's statement. On a bus it has not been seen
-  (#111): until it has, listen only at the bit rate the bus is known to use, since the
-  manual does not say whether an adapter in this mode can put an error flag on a bus
-  whose frames it cannot decode.
+  (#111), and the manual does not say whether an adapter in this mode can put an error
+  flag on a bus whose frames it cannot decode. So on a vehicle a listen comes after an
+  answered request has proven the bit rate of that bus (`docs/first-vehicle.md`, step
+  4). A bus whose bit rate is known only from a public source is the riskier case and
+  is listened to last.
 
 The serial link and the command channel are private to the crate, so code using the crate
 cannot send the adapter bytes or commands of its own. The guarantee covers this crate's
@@ -543,7 +559,8 @@ same bytes as a line of hex digits:
   `ATCAF1`. The driver takes it that it does, and the simulated adapter does it that
   way, so the tests agree with the driver and prove nothing about the adapter. The real
   adapter accepted `STPX h:7E0, d:22F190` and answered `CAN ERROR` with no bus, as it
-  answers `22F190`, which shows nothing about the frame either.
+  answers `22F190`, which shows nothing about the frame either. The driver does not
+  rest on it: see "The framing proof".
 - Filters and the flow control for answers are those of the target setup, which do not
   depend on how the request was written.
 - The manual's remark that `STPX` "will open the protocol but will not close it when it
@@ -556,10 +573,9 @@ that length byte. `STPX h:7DF, d:0104` would be the frame `01 04 ..`: to a contr
 a single frame of one byte, service 04, which clears the stored trouble codes, sent on
 the functional address to every control unit. In the same way any OBD request with a
 service from 01 to 07 would become a message made of the bytes after the service. The
-reply would be whole and correctly formed, so the driver could not tell. **The driver
-must not be connected to a vehicle until this has been checked on a bench bus with a
-second node:** `STPX h:7DF, d:0104|ATSS` has to appear on the wire as `02 01 04` followed
-by padding (#99).
+reply would be whole and correctly formed, so the driver could not tell from it. The
+driver therefore sends no such request until an answer has shown that the byte is
+there: "The framing proof", the next note.
 
 *The reply.* The adapter answers the commands of a line in turn. Each answer ends with
 an empty line, and a `|` stands before every answer but the first:
@@ -630,14 +646,139 @@ and the same for the first initialisation of an adapter with no protocol stored,
 exactly those two ends start a search (`src/driver_tests.rs`). The cases of characters
 lost from the middle of a line are pinned by tests named `known_limitation_...` there.
 
-Still open: the length byte of a request of one frame, which has to be seen on a bench
-bus before the driver is connected to a vehicle (#99), what else is left to confirm on
+Still open: the frame of a request as it is on a bus, which the framing proof infers
+from an answer and no second node has shown (#99), what else is left to confirm on
 the real adapter and on a bus (#99), characters
 lost from the middle of a line (#100), a stored serial rate that would make a fully
 reset adapter unable to hear the driver (#96), a stored protocol that keeps a restarted
 adapter off the vehicle's buses (#97), and what the adapter does on a real supply dip
 (#98).
 An exchange or a quiet time between the reset and `STBC 1` is proposed in #105.
+
+**The framing proof.** The driver holds, for the adapter as it was last initialised and
+the protocol that was last selected, whether an answer has shown that the adapter puts
+the ISO 15765-2 protocol control bytes in front of a request. It holds that twice: for
+requests of one frame, which need a length byte, and for longer ones, which the adapter
+segments. Until it is shown, `can_request` sends only a request that would do nothing
+without those bytes, and refuses every other with `Error::FramingUnproven`, after the
+other refusals and before anything is written. The line written for a request that is
+sent is the same with or without the proof.
+
+*What the manual says.* For a line of hex digits with CAN formatting on (`ATCAF1`,
+which initialisation sets): "Automatically generate Protocol Control Information (PCI)
+byte for requests". For a segmented message (`STCSEGT`, which `STPX` turns on for its
+message): "Legislated CAN: Messages are split into frames and multi-frame PCI bytes
+inserted". It does not say that `STPX` generates the byte for a message of up to seven
+bytes. What an adapter does that generates none is in the manual too: with formatting
+off it "will not automatically generate the PCI byte for requests" and "still adds
+padding bytes to requests", and on raw CAN messages are "split into frames and sent
+without PCI bytes".
+
+*A request of one frame without its length byte.* The request goes out as its own
+bytes, alone or filled up to eight bytes, and a control unit reads the first byte as
+the protocol control byte (ISO 15765-2, normal addressing, frames of up to eight
+bytes):
+
+| First byte | Read as | What the unit does |
+| ---------- | ------- | ------------------ |
+| `01` to `07` | A single frame of that many bytes | Takes the bytes after it as a message. `01 04` is service 04, `02 10 03` is service 10 with sub-function 03, `03` padded with `AA` is service `AA` |
+| `00`, `08` to `0F` | A single frame with a length the standard has a receiver ignore | Nothing |
+| `10` to `1F` | A first frame, if the frame is eight bytes long. For the services on the list (12 to 1A) it announces at least 512 bytes | A unit addressed by its own identifier sends a flow control frame and waits for frames that never come. If the adapter prints that frame, the driver's result is `Error::Reassembly` |
+| `20` to `2F` | A consecutive frame | Nothing, with no message in progress |
+| `30` to `3F` | A flow control frame | Nothing, with no message being sent |
+| `40` to `FF` | A reserved frame type | Nothing |
+
+So a request of one frame is sent unproven when the high nibble of its first byte is
+not 0, or the low nibble is 0 or more than 7. Of the read-only services that is 09,
+0A, 12, 13, 17, 18, 19, 1A, 21, 22 and 3E. One more request is sent unproven: exactly
+`01 00`. Without its length byte it is a single frame of one byte carrying service 00,
+with or without padding, since the length it states is one. No diagnostic protocol
+this project knows defines service 00 (ISO 14229-1 and SAE J1979 reserve it). The
+requests that are refused are those of services 01 (other than `01 00`), 02, 03, 05,
+06 and 07, whatever follows the service: a service alone is refused too, because the
+padding would stand where the message is read from.
+
+*A longer request without its control bytes.* Cut into frames with nothing put in
+front, a frame can start with any byte of the request. Where an adapter would cut is
+not known for this case, so the rule looks at every byte: a long request is sent
+unproven when none of its bytes is `01` to `07` (a single frame) or `10` (the one first
+frame short enough for the frames after it to complete). `22 F190 F18C F187 F189` is
+such a request. `22 F100 F101 F102 F103` is not: cut every eight bytes, its second
+frame starts with the `03` of the last identifier, a single frame of three bytes.
+
+*What proves it.* An answer, among the messages `can_request` returns, that a control
+unit can only have given to the request as it was meant:
+
+- a positive response: the request's service plus 0x40 as the first byte, and, if the
+  request has a second byte, that byte as the second;
+- a negative response of exactly three bytes, `7F`, the request's service, a code.
+  "Response pending" is one.
+
+Why these and nothing else. Without the control bytes a request that is sent unproven
+reaches no unit as a message, or (`01 00`) reaches it as service 00, to which a unit
+answers nothing or `7F 00` and a code. Neither gives a response to the request's own
+service. A negative response counts only if the service it names is the request's:
+`7F 00 11` to `01 00` is exactly what an adapter without the length byte would draw. The
+second byte of a positive response is compared because a message is not proven to
+answer the request it is returned with (below): an answer to another request of the
+same service that arrives late does not carry this request's first parameter, unless
+it is the same. Every service on the list that takes a parameter repeats the first one
+in its positive response, except KWP2000 13, 17 and 18, which answer with a count
+there. A positive response to one of those proves nothing, and nothing is lost but the
+proof.
+
+A proof for requests of one frame is not one for longer requests, and the reverse: the
+adapter makes the frames in two ways. `01 00` to the functional address is the request
+that proves the first on a vehicle with legislated OBD (`docs/first-vehicle.md`, step
+2). On a bus with no unit that answers service 01, any request that is sent unproven
+and answered does: `22 F190` answered with the record or with `7F 22` and a code.
+
+*What loses it.* `Adapter::reinitialise`, and so a restart of the adapter, after which
+nothing is sent until the adapter has been initialised again. `Adapter::set_protocol`,
+also for the protocol that was selected. `Adapter::listen` and `Adapter::raw_session`
+once they have passed their own refusals, since both change the preset and change it
+back. Nothing else: not a failed request, a resynchronisation, a timing setting or
+closing the protocol.
+
+*29-bit identifiers* change nothing: the control bytes are the same, and the proof is
+held for the protocol, not for a target.
+
+*What it does not show.* The proof is an inference from an answer. It does not show
+the padding, the data length code or that one frame went out and no other. What it
+assumes:
+
+- That the adapter treats every request of one frame alike.
+- That control units follow ISO 15765-2 for the frames they must ignore.
+- That the units which hear the request use normal addressing. A unit with extended
+  addressing on the identifier a request goes to reads the first byte of every frame
+  as an address and the second as the protocol control byte: to a unit at address `22`
+  the unframed request `22 03 14 FF 00` is a single frame of three bytes, `14 FF 00`.
+  Such a unit reads a framed request in its own way as well, and the driver has no
+  targets with extended addressing (#9).
+- That every answer on the bus was caused by this adapter. A second tester that sends
+  `01 00` at the same moment causes an answer that counts as proof.
+  `docs/first-vehicle.md`, step 0, rules other testers out by instruction only.
+- It covers an adapter that leaves the bytes out, not one that puts others in.
+
+It has run against the simulated adapter only. #126 keeps these, and `docs/first-vehicle.md`, step 6, says what needs a second
+node on the bus.
+
+*The layers above.* `obdkit-diag` sends what it is asked to and passes the refusal on
+as `Error::Driver`. Its discovery sends only `01 00`, service 09 and service 22 in one
+frame, none of which needs the proof. The `obdkit` tool makes the proving read itself
+and says so (`docs/cli.md`, "The proving read").
+
+*The tests.* `src/request.rs` walks every first byte against a reading of a frame
+written from the standard. `src/framing_proof_tests.rs` runs the driver against the
+simulated adapter: every refusal with nothing written, every first and second byte on
+a bus where nothing answers, each kind of answer that proves and each that does not,
+both proofs apart, 29-bit identifiers, each way of losing the proof and what keeps it,
+and an adapter that generates no control bytes, with and without padding, given every
+kind of request three times over: the only message any control unit takes from its
+frames is service 00, and the proof is never gained. `src/api_guarantees.rs` checks in
+every random session, against a model of its own, that no request that needs the proof
+is written unless an answer since the last reset and the last preset gave it.
+`tests/public_api.rs` has the rule written out a third time.
 
 **Listening on a raw preset.** `Adapter::listen` puts the adapter in its monitoring mode
 on an ISO 11898 preset, where frames are printed as they are on the bus and nothing is
@@ -834,9 +975,8 @@ from the manual and the measurements.
 **Raw sessions.** `Adapter::raw_session` is the transmit half of raw CAN (#11): frames
 as they are on the bus, for control units that do not speak ISO 15765-2.
 `docs/raw-can.md` has the reasons and the decisions. This note says what is built.
-**Raw transmit is not to be connected to a vehicle until #116, #111, #99 and #119 are
-met**:
-see Status.
+**On a vehicle a raw session is step 5 of `docs/first-vehicle.md`**, after the steps
+before it: see Status.
 
 *The sanction.* Nothing is sent unless the caller has sanctioned it for this session. A
 `RawSanction` names:
@@ -879,7 +1019,8 @@ section 5), on presets 32 and 52:
   number holds on a unit other than the ones the cited source describes. Whether a
   read by identifier can reach data that must not be read, an immobiliser code among
   it (`docs/write-gate.md`, "Never"), is open (#119). That is why the sanction names
-  identifiers and blocks unit by unit, and why #119 is part of the gate for a vehicle;
+  identifiers and blocks unit by unit, and why the first read on a vehicle is one
+  block of one unit that the public description gives for it;
 - an identifier of `A6` whose first byte is `A0` to `BF` is refused whoever names it.
   Characters lost from the middle of a line are outside what a line's shape prevents
   (#100): a transmit line that loses the two digits `A6` is a frame of seven bytes in
@@ -945,9 +1086,10 @@ STPX h:000FFFFE, d:CB50B9FB00000000, t:200|ATSS
   unless the adapter is in a raw session on the preset the frame was admitted for, an
   identifier that is not as long as the preset's (the adapter answers `OK` to one), a
   frame that is not 1 to 8 bytes, and a window outside 1 to 65535 ms.
-- An empty list does not prove that the unit was asked and stayed silent. Until a
-  bench bus has shown what the adapter does (#116), it can also mean that the adapter
-  put another frame on the bus than the one given, or dropped the answers.
+- An empty list does not prove that the unit was asked and stayed silent. Until an
+  answer in the framing has shown that the adapter sends the frame as written (#116),
+  it can also mean that the adapter put another frame on the bus than the one given,
+  or dropped the answers.
 - The response window is in the line (`t:`), from the framing: 200 ms for the P1
   framing. With adaptive timing off the manual has the adapter wait that long after
   every frame.
@@ -1372,46 +1514,42 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
 
-**Before the driver is connected to a vehicle: what a request of one frame looks like
-on the wire.** Every request goes out through `STPX`, requests of one frame included.
-That the adapter puts the length byte in front of a short `STPX` message is taken from
-the manual's statement that the command turns segmentation on. The manual does not say
-it for a message of up to seven bytes, the simulated adapter was written to do it, and
-with no bus the real adapter only answered `CAN ERROR`. If the adapter does not add the
-byte, `STPX h:7DF, d:0104` puts `01 04 ..` on the bus, which a control unit reads as a
-single frame of one byte carrying service 04: clear the stored trouble codes, on the
-functional address. The driver would see a well formed reply and could not tell. So the
-driver must not be connected to a vehicle until a bench bus with a second node, one
-that shows the frames as they are on the wire, has shown that `STPX h:7DF, d:0104|ATSS`
-produces `02 01 04` and padding (#99; #91 has the other open questions about `STPX`).
+**Nothing here has run on a vehicle or on any bus.** The first connection to a vehicle
+follows `docs/first-vehicle.md`, in order, from the most passive step to the least.
+Each step proves what the next relies on:
 
-**Before raw transmit is connected to a vehicle.** A raw session has run against the
-simulated adapter and, with no bus, against the real one, where every transmit line
-ended in `CAN ERROR`. Four things have to be met first:
+1. The adapter alone: identity and voltage, nothing on the bus.
+2. The proving request, `01 00` on the functional address of the 500 kbit/s 11-bit
+   preset. A positive answer proves the bit rate, the length byte of a request of one
+   frame and that a unit is there. The driver enforces this step: until such an
+   answer, it sends no request that could be another request without the length byte
+   ("The framing proof"). Every request goes out through `STPX`, the manual does not
+   say that `STPX` adds the byte to a message of up to seven bytes, and with no bus the
+   real adapter only answered `CAN ERROR`. Without the byte `STPX h:7DF, d:0104` would
+   be `01 04 ..` on the bus: service 04, clear the stored trouble codes, to every
+   control unit (#99; #91 has the open questions about longer requests).
+3. Ordinary reads, the length digit (#65) and response pending as it is met (#32).
+4. Listening, at the bit rate step 2 proved. The manual does not say whether an
+   adapter that monitors in mode 0 can put an error flag on a bus whose bit rate is
+   not its own (#111), so a bus whose rate is known only from a public source is
+   listened to last.
+5. Raw transmit: one read of one unit under a sanction that names only that. A well
+   formed answer in the framing from that unit is the proof that the frame went out
+   as written (#116). CAN formatting is on (`ATCAF1`, which the read path needs), and
+   the manual does not say that it leaves a frame on an ISO 11898 preset alone: if the
+   adapter adds a length byte, the frame on the bus is not the one that was
+   sanctioned, and the driver's result is an empty answer or an error, not the
+   answer. What a sanction may name beyond the first read is #119. The tool has no
+   command yet that sends that read (#124).
+6. What stays open after all of it, because it needs a second node on the bus: the
+   exact frames (padding, data length code, nothing else sent), that listening is
+   silent, when the adapter acknowledges. A bench bus (#4) would show these. It is not
+   a condition for the steps above.
 
-- #116: a second interface on a bench bus shows the frame the adapter puts there for a
-  raw transmit line with 1, 7 and 8 bytes: the identifier, the data length code, the
-  bytes, no PCI byte, no padding, one frame. CAN formatting is on (`ATCAF1`, which the
-  read path needs), and the manual does not say that it leaves a frame on an ISO 11898
-  preset alone. If the adapter adds a length byte, the frame on the bus is not the one
-  that was sanctioned, and the driver cannot tell: the simulated adapter has a setting
-  for it, and the driver's result is an empty answer. The same issue has the answers
-  (whether the adapter drops or shortens frames whose first byte is not an ISO 15765
-  PCI byte, which every answer of a manufacturer framing is likely to be), the
-  response window, and when the adapter acknowledges.
-- #111: that monitoring in mode 0, which the bit rate check uses, puts no error flag
-  on a bus whose bit rate is not the adapter's. The check listens at the bit rate the
-  caller sanctioned, and the caller can be wrong.
-- #99: the read path's own check, since a session ends by handing the adapter back to
-  it.
-- #119: the read list of a framing checked for the unit it is used on. For the P1
-  framing it is open whether a read by identifier can reach data that must not be
-  read, and what a block number holds on a unit the public source does not describe.
-  A sanction names identifiers and blocks unit by unit, and nobody has evidence yet
-  for what to name.
+A later step is permitted on a vehicle once the one before it has been shown on that
+vehicle.
 
-**The first thing to check on a bus after that: what a frame line looks like with the
-length digit on.** The driver reads no answer at all unless the digit equals the number of data bytes
+**What step 2 also shows: what a frame line looks like with the length digit on.** The driver reads no answer at all unless the digit equals the number of data bytes
 printed on the line. The manual's one example of a received line with headers on (the
 batch command example `STP 33|ATAT 0|ATH 1|ATSH 7E0|0100 1`) prints
 `7E8 06 41 00 BE 1F A8 13`: seven data bytes and no eighth, for a frame that legislated
@@ -1563,8 +1701,15 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   adapter records that a search started and with which bytes, answers `SEARCHING...`
   and `UNABLE TO CONNECT`, and does not model the frames of the search or which
   protocols are tried. Neither end has been given to the real adapter.
-- The length byte of a request of one frame sent with `STPX`. See "Before the driver is
-  connected to a vehicle" above.
+- The length byte of a request of one frame sent with `STPX`, and the control bytes
+  of a longer one. Step 2 of `docs/first-vehicle.md` is where an answer shows the
+  first.
+- The framing proof: every refusal, every answer that proves and every one that does
+  not, each way of losing the proof, and the driver against a simulated adapter that
+  generates no control bytes. In the simulated adapter a control unit reads each frame
+  of a request as ISO 15765-2 has a receiver read it. That real control units do, for
+  the frames the standard has them ignore, and that service 00 does nothing on them,
+  is taken from the standards (#126).
 - Line tails beyond what was typed by hand and what the sweep of
   `STPX h:7DF, d:0100|ATSS` produced (both above). That a restart at every byte of
   every line the driver writes transmits nothing, and at two bytes of `STBC 1` one frame

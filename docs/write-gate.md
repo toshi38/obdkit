@@ -88,7 +88,8 @@ shown, the exit status is non-zero.
   checks everything and writes nothing unless `--execute` is given, and `--execute` also
   needs the SHA-256 of the firmware file.
 - G1.2 A dry run performs every check that needs no state change: identity (G4), current
-  value (G2), voltage (G3), provenance (G7), bench evidence (G8). It prints the exact
+  value (G2), voltage (G3), provenance (G7), the evidence from the vehicle (G8). It
+  prints the exact
   bytes it would send, frame by frame for a raw framing, to which identifiers, in which
   order, the value read, the value expected after, which bytes differ between the two,
   and the plan digest (G5). One thing is never shown: the code of an unlock frame is
@@ -137,7 +138,7 @@ Two measurements exist and neither is sufficient alone:
 - **Adapter** (`Adapter::voltage`, `ATRV`): the voltage at the OBD connector's battery
   pin, as the adapter measures it. Always available. It is not the voltage at the control
   unit, it depends on the adapter's calibration, and its accuracy on this adapter is
-  unverified (a bench task: compare with a multimeter across 11 to 15 V).
+  unverified (to be measured: compare with a multimeter across 11 to 15 V, #117).
 - **Control unit**: the unit's own supply reading, where one is available by a read-only
   service (OBD service 01 PID 42, control module voltage, on engine control units; a
   manufacturer data identifier elsewhere). This is the voltage that matters, but not
@@ -326,23 +327,75 @@ Builds on the provenance recorded in vehicle definitions (`docs/definitions.md`)
 - G7.9 The definition is reviewed in a pull request. The evidence is listed in the
   definition and repeated in the dry run report.
 
-### G8. Bench before vehicle
+### G8. Evidence from the vehicle itself, read-only first
+
+The control unit an operation is proven on is the one in the vehicle. No bench rig and
+no second unit of the type stand between the design and the vehicle, so the evidence
+is gathered there, in the order that changes least first.
 
 - G8.1 Every operation runs against the simulator in CI, including every abort path in
-  section 8.
-- G8.2 Before first use on a vehicle, the operation runs on the bench rig (issue #4)
-  through a real adapter and a real bus, with fault injection: missing answer, response
-  pending longer than the timeout, a negative response at each step, adapter power cycle
-  at each step, a second tester sending on the same identifiers.
-- G8.3 At every stage, the operation also runs against a real control unit on the bench
-  (a breaker's yard unit, as issue #4 suggests) before it runs on a vehicle. The
-  evidence is for that unit's part number and software number, the pair G4.3 matches
-  on. A unit with another part or software number has no evidence and so no operation
-  (decisions D2 and D8).
-- G8.4 Bench evidence is a record under `local/` naming the operation, the definition
-  version, the unit's part and software numbers, the tool commit and the result. The gate
-  requires one for the same operation and definition version, and the dry run report
-  prints it. A changed definition needs new bench evidence.
+  section 8, and with fault injection: missing answer, response pending longer than the
+  timeout, a negative response at each step, adapter power cycle at each step, a second
+  tester sending on the same identifiers. That is evidence about the gate, not about
+  any control unit.
+- G8.2 **Read-only evidence, before the first write of an operation on a unit type.**
+  A unit type is a part number and a software number, the pair G4.3 matches on. On a
+  vehicle that has been through `docs/first-vehicle.md`, and with requests that only
+  read:
+  - the identity of the unit, read and matched (G4.1 to G4.8);
+  - the value or block the operation would change, read twice and the same both times
+    (G2.1), and read again in a later ignition cycle with the same result where the
+    value is not one that changes by itself;
+  - every byte the host would compute (a checksum, a length, a counter) reproduced from
+    what the unit stores: the algorithm applied to the block as read gives the value
+    the unit holds (G7.8);
+  - the second-tester listen (G4.9), which hears nothing;
+  - a complete dry run (G1), whose report shows all of the above.
+- G8.3 **The first write of an operation on a unit type is the smallest reversible
+  one**, with its backup written and mirrored (G2.2, section 7) and its read back
+  (G2.5): one value, changed to another value that the definition has evidence for
+  and that the same operation can put back, and then put back from the tool's own
+  record (section 7) and read back again. An operation has no larger form on a unit
+  type until that pair, the change and its restore, is on record for the type. Where
+  an operation has no reversible form (a code clear), its first use on a unit type
+  rests on the read-only evidence of G8.2 and on the record of everything it destroys
+  (G2.3), and what it changed besides is read afterwards and recorded as evidence for
+  that type.
+- G8.4 The evidence is a record under `local/` naming the operation, the definition
+  version, the unit's part and software numbers, the tool commit and the results of
+  G8.2, and after the first write those of G8.3. The gate requires the record of G8.2
+  for the same operation, definition version and unit type before any execute, and
+  the dry run report prints it. A changed definition needs the evidence again. A unit
+  with another part or software number has no evidence and so no operation (decisions
+  D2 and D8).
+- G8.5 **What is given up without a bench**, stated so that nobody takes G8.3 for
+  more than it is. A bench rig (issue #4) would give the fault injection of G8.1
+  through a real adapter on a real bus, a second interface that shows the frames of a
+  write as they are on the wire, and a unit that may be lost. None of these is a
+  condition, and so:
+  - The first write ever sent on a bus is the first real exercise of the gate, the
+    record store and the terminated line, and by the build order of section 6 it is a
+    code clear (stage 1), which has no reversible form. "The smallest reversible one"
+    describes the first write of an operation that has such a form. It does not
+    describe the first write of all. A clear is irreversible in what it erases, which
+    is why everything it erases is read and recorded first (G2.3), and why it comes
+    first all the same: it carries no data that can be wrong, needs no session and no
+    security access, and a clear that reaches a unit it was not meant for is bounded.
+  - Where a vehicle offers a reversible write that needs no security access and no
+    session change, on a unit whose loss would not stop the vehicle, that write is
+    made before the first clear, changed and put back as G8.3 says, so that the gate's
+    first exercise on a bus can be undone. Where it offers none, the first exercise is
+    the clear, and the dry run report says so.
+  - What a restarted adapter does with a write line on a bus is not confirmed before
+    the first write (#99). What bounds it: the sweeps on the real adapter with no bus,
+    in which a line as the driver writes it was refused whole or in part and never
+    transmitted (`docs/driver.md`, Status); the `OK` of the terminator in the reply to
+    the write itself, which only an adapter that has not restarted prints (G6.3); and
+    the rule that every reply without that `OK`, other than the whole line echoed and
+    refused, is an unknown outcome and never a retry (G6.4, G9.1, section 8).
+  - Characters lost from the middle of a write line (#100) are not bounded by any of
+    that. Decision D6.
+  Each of these is a reason to keep the first write as small as it can be.
 
 ### G9. Sequence, timing and "never retry"
 
@@ -575,10 +628,10 @@ outcomes that describe what the unit may now contain. Dry run stops at `Planned`
 - **Property test**: for any interleaving of injected faults, the number of
   state-changing frames per execute is at most the number in the plan, and each
   appears in the audit log before it appears on the simulated bus.
-- **Bench** as in G8.
+- **Evidence from the vehicle** as in G8.
 - **Review.** Every pull request that touches the write module or an operation
   definition is reviewed, before merge, by a reviewer who did not write it, and carries
-  its bench evidence (decision D9).
+  its evidence (G8.4, decision D9).
 
 ## 5. Vehicle and control unit data
 
@@ -590,38 +643,48 @@ outcomes that describe what the unit may now contain. Dry run stops at `Planned`
   framing and the layout of a protocol. The meanings and values of a manufacturer's
   options are loaded from `local/data/`, and the file is pinned by a SHA-256 kept under
   `local/`. Neither the file nor its hash is ever compiled in or tracked (decision D7).
-- Records, saved values, traces, bench evidence, the list of vehicles that may be
+- Records, saved values, traces, the evidence of G8, the list of vehicles that may be
   written to and the record of unlock attempts live under `local/` and are never
   tracked. A security code is not stored at all (decision D13).
 
 ## 6. Stages: the order capabilities are built and proven
 
-The stages are a build order. Each one is built, tested as section 4 requires, run on
-the bench and then used on a vehicle before the next is started, because each adds a
-class of failure the one before did not have. They are not switches: once a stage is
+The stages are a build order. Each one is built, tested as section 4 requires, and
+used on a vehicle as G8 requires (read-only evidence, then the smallest write the
+stage has, reversible where the stage has a reversible one) before the next is
+started, because each adds a class of failure the one before did not have. The first
+stage is a code clear, which is not reversible: G8.5 says what follows from that for
+the order on a vehicle. They are not switches: once a stage is
 built it is part of the tool.
 
 ### Today
 
 The driver sends read-only services, can listen on a raw preset without transmitting
 (`Adapter::listen`), and can send reads of a framing in a raw session
-(`Adapter::raw_session`), which is not to be connected to a vehicle yet. Nothing writes.
+(`Adapter::raw_session`). None of it has run on a vehicle. Nothing writes.
 
 ### Needed before the first stage
 
-- The confirmations of the terminated-line rule on a bus (#99). No write is transmitted
-  without that rule (G6), and the driver itself is not connected to a vehicle before
-  them.
-- The driver verified on a real bus (#3), including multi-frame answers and the setup for
-  a single control unit, which have only run against the simulator.
+- The procedure of `docs/first-vehicle.md` complete on the vehicle, in order. Its step
+  2 is the proof that a request of one frame gets its length byte, which the driver
+  enforces before any other request (#99), and no write is transmitted without the
+  terminated-line rule (G6).
+- Not a precondition, and open all the same: the confirmations of the terminated-line
+  rule on a bus (#99), which need a second node. G8.5 says what bounds a write
+  without them.
+- The driver verified on that vehicle's bus (#3), including multi-frame answers and the
+  setup for a single control unit, which have only run against the simulator.
 - Errors that do not print adapter lines (#94), so the write path cannot leak a VIN
   through an error message (G1.5).
-- The bench rig (#4) with fault injection, and the adapter's voltage reading measured on
-  it (#117).
-- Listening confirmed on a bus (#111), for the second tester check (decision D11).
-- For a control unit that does not speak ISO 15765-2: raw transmit confirmed on a bench
-  bus (#116, `docs/raw-can.md`), the framing's read list checked against a unit (#119)
-  and long answers put together (#118).
+- The adapter's voltage reading compared with a multimeter at the battery (#117).
+- Listening shown on the vehicle's bus (step 4 of `docs/first-vehicle.md`, #111), for
+  the second tester check (decision D11).
+- For a control unit that does not speak ISO 15765-2: a raw read answered in the
+  framing by that unit (step 5, #116, `docs/raw-can.md`), the reads the operation
+  needs shown on the unit (#119) and long answers put together (#118). A write of
+  several frames also needs the adapter's cut of a long raw message shown by a second
+  interface on a bus (#116): no read can show it.
+- The read-only evidence of G8.2 for the unit type.
 
 ### Stage 1: clear stored trouble codes on one control unit
 
@@ -641,10 +704,15 @@ framing, that framing's clear service addressed to one unit.
 - Never OBD service 04: on the functional address it clears every emissions unit at
   once and conflicts with G4.4 (decision D10). Not the airbag unit, whatever the service
   (see "Never").
-- Before a vehicle: a run against a real unit of the type on the bench that shows what
-  the clear resets besides the codes (G8.3, decision D2), and a bench run that shows
-  what the adapter does with the clear request after a restart at each point of the
-  sequence.
+- Order on a vehicle: the clear is the first write that is built. It is the first
+  write sent on a vehicle only if that vehicle offers no reversible write without
+  security access and without a session change. Where it offers one, the single frame
+  form of stage 2 is built and used for that value first (G8.5).
+- Before the first clear on a unit type: the read-only evidence of G8.2. A clear has no
+  reversible form, so what it resets besides the codes is known for a unit type only
+  after the first clear on it, and is read and recorded then (G8.3, decision D2). The
+  dry run report says that. What the adapter does with the clear request after a
+  restart at each point of the sequence has run against the simulated adapter only.
 
 ### Stage 2: one reversible value, with backup and read-back
 
@@ -654,8 +722,9 @@ access, where a read service returns the same value in the same layout. In UDS: 
 
 - Why second: the first real write. Reversible by construction (G2, section 7), but F1,
   F2, F5, F6, F9 and F12 all apply, and it may need a session and its keep-alive.
-- Starts with: a value that fits a single frame. A write of several frames comes after
-  it, with G9.10 shown on the bench.
+- Starts with: a value that fits a single frame, changed and put back as G8.3 says. A
+  write of several frames comes after it, once a second interface on a bus has shown
+  how the adapter cuts a long message (G9.10, #116).
 - Units: body and comfort units first. Brakes, steering, engine and transmission control
   only after the stage has a record on the others.
 
@@ -759,7 +828,7 @@ Every attempt leaves a record, including dry runs and refusals.
   truncated or edited log is evident.
 - **Records**: tool version and commit. Adapter identity and firmware. Protocol. VIN and
   every identification string read. Operation name and definition version with its
-  evidence citations. Bench evidence reference. Every voltage reading with its time. The
+  evidence citations. The evidence record of G8.4. Every voltage reading with its time. The
   plan digest, and for an execute the digest it was given. Every request and answer in
   the sequence, raw bytes, with timestamps, reads included. Each intent record (G9.2).
   The outcome, and the text shown to the user. Never a security code, a seed or a key:
@@ -830,12 +899,19 @@ the unit reports one.** Both are read from the bus and matched against the entry
 moved between two cars, and a value saved from one unit must never be restored to
 another. Where a unit reports no serial number, the VIN stands alone.
 
-**D2. No stage is used on a vehicle without bench evidence for that unit's part number
-and software number.** This holds for a code clear as well: a clear can reset learned
-values besides the codes, and only a real unit shows what it resets. So stage 1 is
-built first and proves the gate, the record store and the terminated line, but it
-reaches a vehicle only for units whose part and software numbers, the pair G4.3 matches
-on, have been through the bench or a breaker's yard unit (G8.3).
+**D2. No stage is used on a control unit without evidence from that unit, read-only
+first, and the first write of an operation on a unit type is the smallest reversible
+one.** The evidence is gathered on the vehicle itself (G8.2): identity, the value or
+block read twice and stable, every host-computed byte reproduced from what the unit
+stores, the second-tester listen. Then one value is changed and put back, with backup,
+mirror and read back (G8.3). This holds for a code clear as far as it can: a clear can
+reset learned values besides the codes, only a real unit shows what it resets, and it
+cannot be undone, so its first use on a unit type is on record as the evidence for
+that type. Stage 1 is built first and proves the gate, the record store and the
+terminated line. That makes the first write of all a clear, which is irreversible in
+what it erases: this is why everything it erases is read and recorded first, and why,
+where a vehicle offers a reversible write that needs no security access, that write
+is made before the first clear (G8.5).
 
 **D3. Every stage keeps a backup and an audit record, and a restore comes from the
 tool's own record only.** The record store is one configured location with a directory
@@ -859,8 +935,8 @@ five readings. At the control unit, where it reports one, 12.0 V to 15.0 V and w
 much a reason to stop as a sagging battery. From stage 2 on the adapter must read
 13.0 V or more, which shows a supply is connected: a measurement is better than a typed
 statement. The stage 1 floor of 12.2 V is lowered only after the adapter's reading has
-been calibrated on the bench (#117). None of the numbers has a measurement behind it
-yet.
+been compared with a multimeter (#117). None of the numbers has a measurement behind
+it yet.
 
 **D6. The residue of the line terminator.** Characters lost from the middle of a line
 can still make another request (#100). For stage 1 that is accepted, because a stray
@@ -868,7 +944,7 @@ clear is bounded. Before stage 2: #96 and #98 are settled on the adapter, and th
 serial rate of #96 becomes a precondition if it holds; the idea in #100 of writing the
 carriage return only after the echo of the line has been compared is evaluated; and if
 neither closes the gap, writes go through an interface where the host builds the frames
-(a USB-CAN interface as on the bench rig). At every stage the outcome `Refused` needs
+(a USB-CAN interface). At every stage the outcome `Refused` needs
 the echo to equal the whole line (G6.4).
 
 **D7. Operation definitions are compiled in.** The list of operations changes only by a
@@ -880,14 +956,15 @@ source may be cited for the framing and layout of a protocol. Option meanings an
 from it are loaded from `local/data/` by a SHA-256 pinned in `local/`, never compiled in
 and never tracked.
 
-**D8. No real control unit with that part number and software number, no operation.** The
-simulator and the bench rig's fake control unit are not a substitute at any stage, and
-neither is an observed trace: a trace is evidence for bytes (G7), not for what a unit
-does with them.
+**D8. No evidence from a real control unit with that part number and software number,
+no operation.** The unit is the one in the vehicle, and the evidence is what it
+answers to reads (G8.2). The simulator and a fake control unit are not a substitute at
+any stage, and neither is an observed trace: a trace is evidence for bytes (G7), not
+for what a unit does with them.
 
 **D9. Review.** Every pull request that touches the write module or an operation
 definition gets an independent review by a reviewer who did not write it, and has its
-bench evidence recorded in it, before merge. Executing a write on a vehicle is always a
+evidence (G8.4) recorded in it, before merge. Executing a write on a vehicle is always a
 person's act, through the dry run and the typed confirmation.
 
 **D10. No OBD service 04.** Clearing is UDS 14, or a framing's clear, on one unit. On
@@ -898,8 +975,8 @@ G4.4, and a tool that has it on one address has it one argument away from the ot
 listens on the target's request identifier and on the functional request identifier,
 and refuses if any frame is heard there (G4.9). A capture that fails for any reason is
 a refusal too. The session check of G4.5 and
-asking the user that nothing else is plugged in stay as well. This makes #111 a
-precondition of stage 1.
+asking the user that nothing else is plugged in stay as well. This makes the listen of
+`docs/first-vehicle.md`, step 4 (#111), a precondition of stage 1.
 
 **D12. Engine off, ignition on, with a supply.** An operation may differ where its
 definition has evidence that the unit requires it (some accept a request only with the
@@ -921,6 +998,8 @@ unlock.
 - G6 rests on the driver's terminated-line rule, which is built and measured on a real
   OBDLink EX (firmware 5.13.1) with no bus attached (`docs/driver.md`, Status). Nothing
   about it has run on a bus (#99).
+- G8 asks for evidence from the vehicle itself. No bench rig exists (#4), and none is a
+  condition. What one would add is in G8.5.
 - That the adapter is powered from USB and measures the vehicle's supply separately is
   taken from `docs/firmware-update.md` and `Adapter::voltage`. The accuracy of that
   measurement has not been checked (#117).

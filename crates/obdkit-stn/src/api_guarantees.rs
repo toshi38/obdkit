@@ -1196,9 +1196,12 @@ mod tests {
     /// One request in four is longer than one frame: service 22 with 4 to 32 identifiers.
     fn random_request(random: &mut Random) -> ReadRequest {
         if random.below(4) == 0 {
+            // Half of them with no byte that could start a message of its own, which
+            // is what a long request needs to be sent before the framing is proven.
+            let quiet = if random.below(2) == 0 { 0x80 } else { 0x00 };
             let mut bytes = vec![0x22];
             for _ in 0..(4 + random.below(29)) * 2 {
-                bytes.push(random.next() as u8);
+                bytes.push(random.next() as u8 | quiet);
             }
             return ReadRequest::new(&bytes).unwrap();
         }
@@ -1210,9 +1213,36 @@ mod tests {
         ReadRequest::new(&bytes).unwrap()
     }
 
+    /// The framing rule a second time, from `docs/driver.md` ("The framing proof") and
+    /// not from the driver: whether a request would do nothing if it went out without
+    /// the ISO 15765-2 protocol control bytes.
+    fn does_nothing_unframed(request: &[u8]) -> bool {
+        if request.len() > 7 {
+            return request
+                .iter()
+                .all(|byte| !matches!(byte, 0x01..=0x07 | 0x10));
+        }
+        !matches!(request[0], 0x01..=0x07) || request == [0x01, 0x00]
+    }
+
+    /// Whether `answer` is a positive response to `request` with its first parameter,
+    /// or a negative response that names its service.
+    fn shows_the_request_was_understood(request: &[u8], answer: &[u8]) -> bool {
+        if answer.len() == 3 && answer[0] == 0x7F {
+            return answer[1] == request[0];
+        }
+        answer.first() == Some(&(request[0] + 0x40))
+            && (request.len() == 1 || answer.get(1) == Some(&request[1]))
+    }
+
     /// What one session did.
     #[derive(Default)]
     struct Outcome {
+        /// How many requests were refused because the framing was not proven, how many
+        /// requests that need the proof were written, and how many answers proved it.
+        refused_unproven: usize,
+        needed_the_proof: usize,
+        proofs: usize,
         /// How many request lines were written.
         requests: usize,
         /// How many of the device's two-frame answers came back as whole messages.
@@ -1432,6 +1462,10 @@ mod tests {
             random_target(&mut random, bits),
         ];
         let mut restarted = false;
+        // The requests that an answer showed to have been understood: the line each was
+        // written on, and whether it was longer than one frame.
+        let mut understood: Vec<(usize, bool)> = Vec::new();
+        let (mut refused_unproven, mut needed_the_proof) = (0, 0);
         // Whether a call has failed after writing to the adapter since the last request.
         let mut failed_since_request = false;
         let mut idle_restarts = 0;
@@ -1580,6 +1614,38 @@ mod tests {
                         );
                         assert!(during.is_empty(), "{during:?}");
                     }
+                    let is_long = request.bytes().len() > 7;
+                    if let Some(&at) = requests.first() {
+                        // A request that could be another one without its control bytes
+                        // is written only after an answer to a request of its kind,
+                        // with no reset and no preset selected in between.
+                        let forgotten = all[..at]
+                            .iter()
+                            .rposition(|line| line == "ATWS" || line.starts_with("STP "))
+                            .unwrap();
+                        if !does_nothing_unframed(request.bytes()) {
+                            needed_the_proof += 1;
+                            assert!(
+                                understood
+                                    .iter()
+                                    .any(|(line, long)| *line > forgotten && *long == is_long),
+                                "`{}` was written with the framing unproven",
+                                all[at]
+                            );
+                        }
+                        if let Ok(messages) = &result {
+                            if messages.iter().any(|message| {
+                                shows_the_request_was_understood(request.bytes(), &message.data)
+                            }) {
+                                understood.push((at, is_long));
+                            }
+                        }
+                    }
+                    if matches!(result, Err(Error::FramingUnproven(_))) {
+                        refused_unproven += 1;
+                        assert!(during.is_empty(), "{during:?}");
+                        assert!(!does_nothing_unframed(request.bytes()));
+                    }
                     if let Some(&at) = requests.first() {
                         check_request_was_aimed(&all, &target, &request);
                         assert!(
@@ -1657,6 +1723,9 @@ mod tests {
                 && !["ATI", "ATWS", "STBC 1"].contains(&all[*at].as_str())
         };
         Outcome {
+            refused_unproven,
+            needed_the_proof,
+            proofs: understood.len(),
             requests: (0..all.len()).filter(is_request).count(),
             long_answers,
             long_requests: sent
@@ -1688,7 +1757,12 @@ mod tests {
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
         let outcome = session_outcome(0x0BD0_0001, 0, 250);
-        assert!(outcome.requests > 60, "only {} requests", outcome.requests);
+        assert!(outcome.requests > 40, "only {} requests", outcome.requests);
+        // The framing rule was met from both sides: requests refused for want of the
+        // proof, answers that gave it, and requests that went out on the strength of it.
+        assert!(outcome.refused_unproven > 5, "{}", outcome.refused_unproven);
+        assert!(outcome.proofs > 5, "{}", outcome.proofs);
+        assert!(outcome.needed_the_proof > 5, "{}", outcome.needed_the_proof);
         assert!(
             outcome.long_requests > 10,
             "only {} requests were longer than one frame",
@@ -1736,7 +1810,7 @@ mod tests {
         for seed in 0..60 {
             requests += session(0x0BD0_1000 + seed, 25, 150);
         }
-        assert!(requests > 1000, "only {requests} requests were sent");
+        assert!(requests > 800, "only {requests} requests were sent");
     }
 
     #[test]
@@ -1859,6 +1933,18 @@ mod tests {
         ] {
             adapter.set_protocol(protocol).unwrap();
             adapter.protocol_description().unwrap();
+            // Selecting a protocol forgets the framing proof, and the tour sends
+            // requests the driver refuses without it. The device answers one request
+            // in three with a negative response that names the service, which proves.
+            let proving = ReadRequest::new(&[0x01, 0x00]).unwrap();
+            let proving_long =
+                ReadRequest::new(&[0x22, 0xF1, 0x90, 0xF1, 0x8C, 0xF1, 0x87, 0xF1, 0x89]).unwrap();
+            for request in [&proving, &proving_long] {
+                assert!(request.inert_if_unframed());
+                while !adapter.framing_proven_for(request) {
+                    let _ = adapter.can_request(&targets[1], request);
+                }
+            }
             for target in targets {
                 for service in READ_ONLY {
                     for ending in endings {

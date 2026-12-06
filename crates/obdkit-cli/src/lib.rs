@@ -141,7 +141,7 @@ fn execute<D: Device>(
                     device.set_response_timeout(timeout).map_err(driver)?;
                 }
             }
-            job.run(&mut device, bus, privacy)?
+            job.run(&mut device, bus, privacy, stderr)?
         }
     };
 

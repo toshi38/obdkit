@@ -17,7 +17,8 @@ pub const USAGE: &str = "usage: obdkit COMMAND [ARGUMENTS] [OPTIONS]
 
 Every command only reads. Commands other than `adapter` send requests on a CAN bus and
 need --protocol.
-Do not connect the adapter to a vehicle yet: see the Status section of docs/cli.md.
+Nothing here has run on a vehicle. The first connection to one follows
+docs/first-vehicle.md, step by step and in order.
 
   adapter               the adapter's identity, supply voltage and selected protocol
   obd-pids              the parameters (PIDs) each control unit supports (OBD service 01)

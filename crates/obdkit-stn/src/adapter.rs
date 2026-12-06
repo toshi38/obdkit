@@ -374,7 +374,39 @@ pub struct Adapter {
     /// borrows the adapter, so a call from outside while this is set means the session
     /// went away without leaving: the adapter is still set up for it.
     in_raw_session: Option<RawProtocol>,
+    /// What answers have shown about the frames the adapter makes of a request, since
+    /// the adapter was initialised and the protocol selected.
+    framing: FramingProof,
     host_timing: HostTiming,
+}
+
+/// Whether the adapter has been shown to put the ISO 15765-2 protocol control bytes in
+/// front of a request, for each of the two ways it sends one. A request of one frame
+/// needs its length byte, and the manual does not say that `STPX` adds it. A longer
+/// request is segmented, which the manual says inserts the bytes, and which is another
+/// path through the adapter. Neither is taken from the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FramingProof {
+    single_frame: bool,
+    segmented: bool,
+}
+
+impl FramingProof {
+    fn covers(self, request: &ReadRequest) -> bool {
+        if is_long(request) {
+            self.segmented
+        } else {
+            self.single_frame
+        }
+    }
+
+    fn gained_for(&mut self, request: &ReadRequest) {
+        if is_long(request) {
+            self.segmented = true;
+        } else {
+            self.single_frame = true;
+        }
+    }
 }
 
 /// How long the host waits on the adapter during a request.
@@ -456,6 +488,7 @@ impl Adapter {
             response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
             adaptive_timing: None,
             in_raw_session: None,
+            framing: FramingProof::default(),
             host_timing: HostTiming::default(),
         };
         adapter.reinitialise()?;
@@ -479,6 +512,7 @@ impl Adapter {
         self.ready = false;
         self.protocol = None;
         self.configured = None;
+        self.framing = FramingProof::default();
         self.response_timeout_ms = DEFAULT_RESPONSE_TIMEOUT_MS;
         self.adaptive_timing = None;
         self.channel.begin_initialisation()?;
@@ -566,10 +600,14 @@ impl Adapter {
     }
 
     /// Selects a protocol preset. The channel is opened by the first request.
+    ///
+    /// The framing proof (see [`Adapter::can_request`]) is forgotten, also when the
+    /// preset is the one that was selected.
     pub fn set_protocol(&mut self, protocol: Protocol) -> Result<()> {
         self.refuse_after_a_lost_session()?;
         self.protocol = None;
         self.configured = None;
+        self.framing = FramingProof::default();
         self.expect_ok(&format!("STP {}", protocol.preset()))?;
         self.protocol = Some(protocol);
         Ok(())
@@ -683,6 +721,28 @@ impl Adapter {
     /// below is longer for such a request by the time the adapter can take to transmit
     /// it.
     ///
+    /// # The framing proof
+    ///
+    /// The adapter is taken to put the ISO 15765-2 protocol control bytes in front of
+    /// the request: the length byte of a single frame, and the first and consecutive
+    /// frame bytes of a longer one. The manual does not say it for a request of one
+    /// frame sent with `STPX`. Without the length byte a control unit would read the
+    /// first byte of the request as one: `01 04` would be a single frame of one byte
+    /// carrying service 04, which clears the stored trouble codes, and the reply would
+    /// look right. So until an answer has shown that the bytes are there, a request is
+    /// sent only if it would do nothing without them
+    /// ([`ReadRequest::inert_if_unframed`]). Any other is refused with
+    /// [`Error::FramingUnproven`] before anything is written.
+    ///
+    /// The proof is an answer, among the messages returned, that a control unit can
+    /// only have given to the request as it was meant: a positive response (the
+    /// request's service plus 0x40, followed by the request's second byte if it has
+    /// one), or a negative response of three bytes that names the request's service.
+    /// It is kept for requests of one frame and for longer ones separately, and it is
+    /// forgotten by [`Adapter::reinitialise`] (so by a restart of the adapter too),
+    /// [`Adapter::set_protocol`], [`Adapter::listen`] and [`Adapter::raw_session`].
+    /// `01 00` to the same target is the request that proves it for one frame.
+    ///
     /// The messages are not interpreted. A control unit that needs more time answers
     /// "response pending" (`7F`, the service, `78`), possibly several times, and sends its
     /// answer later. Each of those is returned as a message of its own. If the adapter
@@ -731,11 +791,30 @@ impl Adapter {
                 target.request
             )));
         }
+        if !self.framing.covers(request) && !request.inert_if_unframed() {
+            return Err(Error::FramingUnproven(unproven(target, request)));
+        }
         let result = self.exchange_request(target, request);
-        if result.is_err() {
-            self.configured = None;
+        match &result {
+            Ok(messages) => {
+                if messages
+                    .iter()
+                    .any(|message| proves_framing(request, message))
+                {
+                    self.framing.gained_for(request);
+                }
+            }
+            Err(_) => self.configured = None,
         }
         result
+    }
+
+    /// Whether an answer has shown, since the adapter was initialised and the protocol
+    /// selected, that the adapter puts the ISO 15765-2 protocol control bytes in front
+    /// of a request like `request`: one of the same kind, of one frame or longer. See
+    /// "The framing proof" under [`Adapter::can_request`]. Sends nothing.
+    pub fn framing_proven_for(&self, request: &ReadRequest) -> bool {
+        self.ready && self.in_raw_session.is_none() && self.framing.covers(request)
     }
 
     fn exchange_request(
@@ -901,9 +980,11 @@ impl Adapter {
             ));
         };
         // No request may go out on the raw preset: until the protocol that was selected
-        // has been selected again, none is.
+        // has been selected again, none is. The preset is changed and changed back, so
+        // what was shown about the frames of a request has to be shown again.
         self.protocol = None;
         self.configured = None;
+        self.framing = FramingProof::default();
         let heard = self.monitor(listen, limits);
         if !self.ready {
             // The adapter restarted. Nothing more is written to it.
@@ -996,8 +1077,11 @@ impl Adapter {
 
     /// Starts a raw CAN session under `sanction`, which lasts at most `limit`.
     ///
-    /// **Not for a vehicle yet**: what the adapter puts on a bus for a raw transmit
-    /// line has not been seen (`docs/raw-can.md`, section 4).
+    /// **On a vehicle it is step 5 of `docs/first-vehicle.md`**, after the steps before
+    /// it. What the adapter puts on a bus for a raw transmit line has not been seen:
+    /// the first frame is one read of one unit, and an answer in the framing from that
+    /// unit is what shows that the frame went out as written (`docs/raw-can.md`,
+    /// section 4).
     ///
     /// A raw session is the one way this crate sends frames that are not ISO 15765
     /// requests, and it sends only what the sanction covers: frames that a
@@ -1062,9 +1146,11 @@ impl Adapter {
             ));
         };
         // No request may go out on the raw preset: until the protocol that was selected
-        // has been selected again, none is.
+        // has been selected again, none is. The preset is changed and changed back, so
+        // what was shown about the frames of a request has to be shown again.
         self.protocol = None;
         self.configured = None;
+        self.framing = FramingProof::default();
         let mut timing_touched = false;
         let entered = self.enter_raw_session(&sanction, header, &mut timing_touched);
         if !self.ready {
@@ -1320,6 +1406,19 @@ impl Adapter {
         Ok(())
     }
 
+    /// Takes the framing as proven without an answer, for tests of other things whose
+    /// requests the proof would stand in front of. It exists only in the tests of this
+    /// crate. Among the tests of the proof itself one uses it, to show what the rule
+    /// prevents: the request the rule is for, sent to an adapter that generates no
+    /// control bytes.
+    #[cfg(test)]
+    pub(crate) fn take_framing_as_proven(&mut self) {
+        self.framing = FramingProof {
+            single_frame: true,
+            segmented: true,
+        };
+    }
+
     /// Whether the adapter is initialised and has not been seen to restart.
     pub(crate) fn is_ready(&self) -> bool {
         self.ready
@@ -1478,6 +1577,59 @@ impl Adapter {
 /// Whether `request` does not fit one frame, so that the adapter has to segment it.
 fn is_long(request: &ReadRequest) -> bool {
     request.bytes().len() > MAX_SINGLE_FRAME
+}
+
+/// Whether `message` is an answer that a control unit can only have given if it took
+/// `request` as it was meant, with its first byte as the service.
+///
+/// Without the protocol control bytes, a request that the driver sends unproven reaches
+/// no control unit as a message at all, or (`01 00`) as service 00. Neither draws a
+/// positive response to the request's service, nor a negative response that names it.
+/// The second byte of a positive response is compared as well, where the request has
+/// one: every service on the read-only list that takes a parameter echoes the first
+/// one, or for a few KWP2000 services answers with something else there, in which case
+/// the answer proves nothing and nothing is lost but the proof.
+fn proves_framing(request: &ReadRequest, message: &Message) -> bool {
+    let asked = request.bytes();
+    match &message.data[..] {
+        [0x7F, service, _] => *service == asked[0],
+        [service, rest @ ..] if *service == asked[0] + 0x40 => match asked.get(1) {
+            Some(parameter) => rest.first() == Some(parameter),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// Why `request` to `target` is not sent while the framing is unproven.
+fn unproven(target: &CanTarget, request: &ReadRequest) -> String {
+    let bytes: Vec<String> = request
+        .bytes()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    let bytes = bytes.join(" ");
+    if is_long(request) {
+        format!(
+            "`{bytes}` to {}: no answer has shown yet that the adapter segments a request \
+             longer than one frame with the ISO 15765-2 control bytes, and cut into frames \
+             without them part of this request could be read as another one. Send a long \
+             request first with no byte from 01 to 07 and no byte 10 in it, and have it \
+             answered",
+            target.request
+        )
+    } else {
+        format!(
+            "`{bytes}` to {}: no answer has shown yet that the adapter puts the ISO 15765-2 \
+             length byte in front of a request, and without it a control unit would read \
+             `{}` as a single frame of {} byte(s) and act on what follows. Send `01 00` \
+             first, or another request that would do nothing unframed, and have it \
+             answered",
+            target.request,
+            &bytes[..2],
+            request.bytes()[0] & 0x0F
+        )
+    }
 }
 
 /// The command that sends `request` to `target`: `STPX`, which takes the transmit
