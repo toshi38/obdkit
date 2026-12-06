@@ -1,10 +1,11 @@
 # Raw CAN: receive and transmit (design)
 
 **Status: a design. The driver has no raw CAN today.** No type, function or command
-sequence described here exists in the code, and none of the adapter commands for
-monitoring has been sent to an adapter by this project. Section 7 lists what to try on the
-adapter with no bus, and section 9 says what each statement rests on. The Rust in this
-document is illustrative.
+sequence described here exists in the code. The lines of raw receive have been typed on
+a real adapter with no bus attached, and each was answered as this document says (#12).
+No frame has been received. Section 7 lists what was measured and what is still to
+confirm, and section 9 says what each statement rests on. The Rust in this document is
+illustrative.
 
 Raw CAN means frames as they are on the bus (ISO 11898), without the ISO 15765-2
 transport that `Adapter::can_request` uses. It is split in two:
@@ -20,7 +21,9 @@ transmit whose payload is a write goes through that gate.
 
 Sources: the OBDLink Family Reference and Programming Manual, revision F
 (<https://www.obdlink.com/frpm/>), cited by section; `docs/driver.md`; and for the line
-terminator, the design and the measurements in #86.
+terminator, the design and the measurements in #86. What was measured for raw receive is
+in a comment on #12, on an OBDLink EX (STN2232, firmware 5.13.1) with nothing connected
+to its OBD plug.
 
 ## 1. The problem
 
@@ -70,8 +73,10 @@ treated as ISO 15765:
   current protocol. It is left out of this design: a bit rate that is one more thing to
   get wrong belongs in a change of its own.
 - Single wire CAN (presets 61 and 62) is not part of this design.
-- Not confirmed: that an OBDLink EX accepts presets 31, 32, 51 and 52. It has accepted
-  33, 34 and 36. `STP` "Returns '?' if the protocol is unsupported".
+- An OBDLink EX accepts all four (#12). It describes them as
+  `HS CAN (ISO 11898, 500K/11B)`, `HS CAN (ISO 11898, 500K/29B)`,
+  `MS CAN (ISO 11898, 125K/11B)` and `MS CAN (ISO 11898, 125K/29B)`, in the order of the
+  table.
 - `STP` stores the preset (measured in #86 for preset 34). After raw CAN has been used,
   the stored preset is an ISO 11898 one until another is selected. What that means for
   an adapter that restarts is part of #97.
@@ -125,12 +130,16 @@ the driver (batched commands on, echo off, headers on, length digit on, spaces o
 | - | ---- | ------ | ------------ | --------------------------------------------------- |
 | 1 | `STPC\|ATSS` | 8.6 | "Close current protocol." The adapter stops being a node that acknowledges, if an earlier request opened the bus. | With the `\|`: refused. `ATSS`: no-op. `TSS`, `SS`, `S`, the carriage return: `?`. The same holds for every row. |
 | 2 | `STP 32\|ATSS` (or 31, 51, 52) | 8.6 | Selects the raw preset. "This command does not actually open the communication channel." | as row 1 |
-| 3 | `STCMM 0\|ATSS` | 8.8 | Monitoring mode: receive only, no acknowledgements. It is the default, but "the default setting is controlled by PP 21", a programmable parameter, so it is set. | as row 1 |
+| 3 | `STCMM 0\|ATSS` | 8.8 | Monitoring mode: receive only, no acknowledgements. It is the default, but "the default setting is controlled by PP 21", a programmable parameter, so it is set. (On the adapter tried, parameter 21 is at its default.) | as row 1 |
 | 4 | `ATCM 00000000\|ATSS` (`ATCM 000` on an 11-bit preset) | 7.2 | CAN hardware filter mask: no bit is compared. | as row 1 |
 | 5 | `ATCF 00000000\|ATSS` (`ATCF 000`) | 7.2 | CAN hardware filter pattern. With rows 4 and 5 the hardware filter passes every frame, and the pass filters of row 7 select. | as row 1 |
 | 6 | `STFAC\|ATSS` | 8.10 | "Clear all filters": pass, block and flow control filters. | as row 1 |
 | 7 | `STFPA 01200021, 1FFFFFFF\|ATSS`, one line for each filter | 8.10 | "Add a pass filter." Pattern and mask, eight digits each for a 29-bit identifier, three for an 11-bit one. | as row 1 |
 | 8 | `STM 2000\|ATSS` | 8.9 | "Monitor OBD bus using current filters", for at most that many frames. | as row 1 |
+
+The adapter answered every one of these lines `OK` and the `OK` of the terminator, on
+presets 31 and 32, and after `ATWS` it echoed the monitoring line, a filter line and the
+mode line and answered each `?` (#12).
 
 Why each choice:
 
@@ -151,12 +160,12 @@ Why each choice:
   continues" (16.1). With a count, the adapter leaves monitoring by itself when the count
   is reached, runs `ATSS` and prints its `OK`. The count is "any decimal number between
   1 and 32,767" (8.9).
-- **No `STPO`.** The manual's own monitoring example (14.0) goes from `STP` and the
-  filters straight to `STM`. Whether `STM` opens a closed protocol by itself is not said
-  in so many words. If it does not, `STPO|ATSS` goes between rows 7 and 8, after a check
-  that opening a CAN protocol transmits nothing (section 7).
+- **No `STPO`.** `STM` and `STM n` enter monitoring on a closed protocol by
+  themselves: with no bus they print nothing and wait, with no error and no prompt
+  (#12). The manual's own monitoring example (14.0) also goes from `STP` and the filters
+  straight to `STM`.
 
-Ambiguous in the manual, to confirm on the adapter and on a bus:
+Ambiguous in the manual, to confirm on a bus:
 
 - That a hardware filter mask of all zeros passes every frame of both identifier
   lengths.
@@ -169,8 +178,9 @@ Ambiguous in the manual, to confirm on the adapter and on a bus:
 
 ### What the adapter prints
 
-Unconfirmed in every detail: no frame line of any kind has been seen from a real adapter
-by this project (`docs/driver.md`, Status).
+No frame line of any kind has been seen from a real adapter by this project
+(`docs/driver.md`, Status), so everything here about frame lines is unconfirmed. How a
+stopped monitoring line ends is measured.
 
 - A frame is one line: the identifier (three hex digits for 11-bit, eight for 29-bit),
   one digit with the data length code, and that many data bytes, with no spaces. For
@@ -189,12 +199,15 @@ by this project (`docs/driver.md`, Status).
   decides how a line is read. Every frame is then compared on the host with the filters
   of the call, as an identifier of its own length. A frame that only the adapter's byte
   comparison let through is dropped and counted, not returned.
-- **The end.** When the count is reached the adapter is expected to print an empty line,
-  then `|OK`, then the prompt, as for a request in a batch. When it is stopped it prints
-  `STOPPED` (8.9, 9.0). Whether `|OK` follows `STOPPED` is not known: the manual says a
-  batch ends at an error message other than `NO DATA` (16.2) and lists `STOPPED` among
-  the messages, and the real adapter went on after `CAN ERROR`. The driver accepts both,
-  as the channel does for every reply.
+- **The end when stopped.** `STOPPED`, an empty line, `|OK`, an empty line and the
+  prompt: `STOPPED\r\r|OK\r\r>`, starting about 14 ms after the stop character (#12).
+  The batch goes on after `STOPPED`, so the `OK` of the terminator follows it. The driver
+  requires that `OK`: it is the proof, in the reply to the monitoring line itself, that
+  the adapter which monitored is the one the driver set up. `STOPPED` with no `OK` after
+  it is an error.
+- **The end when the count is reached.** Not seen, since it needs frames. The adapter
+  is expected to print an empty line, then `|OK`, then the prompt, as for a request in
+  a batch. The `OK` is required here as well.
 - **Times.** The adapter prints no time. The driver stamps each frame with the time the
   host read its line, measured from the start of the call. That is later than the frame
   by the serial and USB delays, and frames read in one burst get nearly the same time.
@@ -219,19 +232,27 @@ The call ends in one of three ways:
    on their way are still read and returned.
 3. **A fault message or a restart** (below).
 
+Measured with no bus (#12):
+
+- One space stops monitoring. The reply is `STOPPED`, the `|OK` of the terminator and
+  the prompt, and the space is discarded.
+- A space at an idle prompt prints nothing and changes nothing: the next line is
+  answered as usual.
+- A line feed does not stop monitoring.
+- A carriage return during monitoring stops it and is discarded. Monitoring does not
+  start again.
+
 Why a space, and never a carriage return:
 
 - The adapter may reach its count at the moment the host gives up. The character then
-  arrives at an idle prompt. A space there does nothing ("spaces are ignored", 6.0). A
-  carriage return would repeat the last command (6.0), which is the monitoring line.
+  arrives at an idle prompt. A space there does nothing. A carriage return at an idle
+  prompt repeats the last command (6.0), which is the monitoring line. That a carriage
+  return is harmless while the adapter monitors does not help, because the host cannot
+  know which of the two states its character will meet. The race itself has not been
+  produced on the adapter.
 - A restarted adapter does nothing with a space either.
 - It is the character the channel's resynchronisation already uses to interrupt a
   running command.
-
-Ambiguous: the manual says spaces are ignored on the serial line and also that any
-single character stops monitoring. That a space stops it has to be confirmed on the
-adapter (section 7). If it does not, the stop character has to be found there. A line
-feed is ruled out by the manual.
 
 Nothing else is written to the adapter while it monitors. The call borrows the adapter
 for its whole length.
@@ -248,10 +269,12 @@ with the terminator:
 | 3 | `STPC\|ATSS` | 8.6 | Closes the protocol. |
 | 4 | `STP nn\|ATSS` | 8.6 | Only if an ISO 15765 protocol was selected before the call: selects it again, so the stored preset is the one the caller chose. |
 
-- The reply to each of these lines must end with the `OK` of `ATSS`, like every reply.
-  That is the proof that the adapter did not restart while it was monitoring: a
-  restarted adapter echoes the line and cannot print that `OK`. The frames are returned
-  only after the whole leaving sequence has succeeded.
+- The reply to each of these lines must end with the `OK` of `ATSS`, like every reply,
+  and so must the reply to the monitoring line. A restarted adapter echoes a line and
+  cannot print that `OK`. The frames are returned only after the whole leaving sequence
+  has succeeded.
+- The adapter accepted each of these lines, and a request on preset 33 afterwards
+  behaved as before: `CAN ERROR` and the terminator's `OK`, with no bus (#12).
 - The target setup of the read path is forgotten, so the next `can_request` sets its
   target up afresh, filters included.
 - If no protocol was selected before, none is selected after, and `can_request` refuses
@@ -277,7 +300,9 @@ with the terminator:
   buffer for messages, and a filter that does not fit is answered `OUT OF MEMORY`
   (8.10). The manual gives no number. The design allows 1 to 8 filters in a call and
   treats `OUT OF MEMORY` as an error that ends the call (after the leaving sequence).
-  How many an OBDLink EX takes is in section 7.
+  An OBDLink EX took 16 filters with an empty message buffer, and `OUT OF MEMORY` did
+  not appear (#12). How many fit while the buffer holds messages is not known, so the
+  limit stays at 8.
 - **Everything.** A filter with an all-zero mask passes every frame. It is allowed, as
   an explicit constructor, because finding out which identifiers a bus uses (#90) needs
   it. It will overflow on a busy bus at the default serial rate, see below.
@@ -409,7 +434,7 @@ Errors, all existing variants:
 | --------- | ----- |
 | `BUFFER FULL`, `<RX ERROR`, `OUT OF MEMORY` for a filter, or any other fault message | `Error::Fault` with the fault |
 | A line that is not a frame: not hex, a length digit above 8, a number of bytes that differs from the digit | `Error::Reassembly`, as for a frame line of a request |
-| The reply ends without `STOPPED` and without the terminator's `OK` | `Error::UnexpectedReply` |
+| The reply ends without the terminator's `OK`: `STOPPED` and then the prompt, or neither | `Error::UnexpectedReply` |
 | No prompt within two seconds of the stop character | `Error::Timeout` |
 | A restart banner or an echoed line, at any point | `Error::AdapterReset` |
 | The adapter is not ready (an earlier restart) | `Error::AdapterReset`, before anything is written |
@@ -427,7 +452,8 @@ Frame lines of a capture are data from a vehicle. The errors above quote lines t
   `Error::AdapterReset` with no frames.
 - Each way of ending: count reached, time reached with frames still arriving, time
   reached at the moment the count is reached (the space arrives at an idle prompt),
-  `BUFFER FULL` with and without a prompt after it, `<RX ERROR`.
+  `BUFFER FULL` with and without a prompt after it, `<RX ERROR`. `STOPPED` with no `OK`
+  after it is an error with no frames.
 - Frames of the other identifier length that the adapter's filter lets through are
   dropped and counted. A line that lost characters is an error.
 - After `listen`, a `can_request` sets its target up afresh and behaves as before. With
@@ -595,12 +621,14 @@ For raw receive:
   bytes fit.
 - `STM` with and without a count: traffic injected by the test with times on the link's
   clock, lines printed as frames arrive, the count ending monitoring and the batch
-  going on, a character stopping it with `STOPPED`, the character discarded, a space
-  ignored at an idle prompt and a carriage return repeating the last line.
+  going on, a space or a carriage return stopping it with `STOPPED` and the `OK` of
+  the terminator after it, the character discarded, a line feed ignored, a space ignored
+  at an idle prompt and a carriage return at an idle prompt repeating the last line.
 - A serial rate and a buffer size, so that injected traffic faster than the line
   produces `BUFFER FULL`. Both ways of ending after it (a prompt, or streaming on) as a
   setting, since the manual does not settle it.
-- Both forms of the reply after `STOPPED`, with and without the `OK` of the terminator.
+- A setting that leaves the `OK` out after `STOPPED`, which the real adapter does not
+  do, so a test can show that the driver refuses such a reply.
 - `OUT OF MEMORY` after a set number of filters.
 - A restart during monitoring: the stream ends, the banner is printed, echo is on.
 
@@ -615,74 +643,65 @@ For raw transmit:
 
 ## 7. What to confirm
 
-### On the adapter, with nothing connected to its OBD plug
+### Measured on the adapter, with nothing connected to its OBD plug
 
-Each line is typed after the driver's initialisation (batched commands on, echo off),
-and the raw bytes of the reply are kept. With no bus a transmitted frame ends in
-`CAN ERROR`, which is how a transmission shows.
+On an OBDLink EX (STN2232, firmware 5.13.1) after the driver's initialisation (batched
+commands on, echo off). The replies are in a comment on #12. "OK, OK" is the reply
+`OK\r\r|OK\r\r>`.
 
-Group A, the presets and the setup lines are accepted:
+The presets and the setup lines are accepted:
 
 ```
 STPC|ATSS                              OK, OK
-STP 32|ATSS                            OK, OK      (? means the preset is not supported)
-STPRS|ATSS                             the description of preset 32: record it
-STP 31|ATSS                            OK, OK
-STP 51|ATSS                            OK, OK
-STP 52|ATSS                            OK, OK
-STP 32|ATSS                            OK, OK
+STP 32|ATSS, then STPRS|ATSS           OK, OK, then HS CAN (ISO 11898, 500K/29B)
+STP 31|ATSS, then STPRS|ATSS           OK, OK, then HS CAN (ISO 11898, 500K/11B)
+STP 51|ATSS, then STPRS|ATSS           OK, OK, then MS CAN (ISO 11898, 125K/11B)
+STP 52|ATSS, then STPRS|ATSS           OK, OK, then MS CAN (ISO 11898, 125K/29B)
+on preset 32:
 STCMM 0|ATSS                           OK, OK
 ATCM 00000000|ATSS                     OK, OK
 ATCF 00000000|ATSS                     OK, OK
 STFAC|ATSS                             OK, OK
 STFPA 01200021, 1FFFFFFF|ATSS          OK, OK
 STFPA 00000000, 00000000|ATSS          OK, OK      (an all-zero mask is accepted)
-STP 31|ATSS                            OK, OK
+on preset 31:
 ATCM 000|ATSS                          OK, OK
 ATCF 000|ATSS                          OK, OK
 STFAC|ATSS                             OK, OK
 STFPA 7E8, 7FF|ATSS                    OK, OK
-ATPPS|ATSS                             record parameters 00 (monitor after reset) and 21 (silent monitoring)
+ATPPS|ATSS                             every parameter at its default, 00 and 21 among them
 ```
 
-Group B, monitoring with no bus, on preset 32 with the filter `01200021, 1FFFFFFF`:
+Monitoring with no bus, on preset 32 with the filter `01200021, 1FFFFFFF`:
 
 ```
-STM|ATSS                               nothing is printed for 2 s (record anything that is, and when)
-  then one space                       STOPPED and a prompt: record whether |OK comes after STOPPED
-ATCS|ATSS                              the error counts: transmit count 0 (nothing was sent)
-STM 1|ATSS, one space after 2 s        as above
-STM|ATSS, a line feed after 1 s        nothing (9.0: line feeds are ignored)
-  then one space                       STOPPED
-STM|ATSS, a carriage return after 1 s  STOPPED: record what follows the prompt
-STM|ATSS, one space after 1 s, and a
-  second space when the prompt is back nothing more is printed
-ATSS|ATSS                              OK, OK      (the space at the idle prompt changed nothing)
+STM|ATSS                               nothing for 2 s: no error, no prompt
+  then one space                       STOPPED, |OK and the prompt, starting 14 ms after the space
+ATCS|ATSS                              T:00 R:00   (nothing was sent)
+STM 1|ATSS, one space after 2 s        nothing for 2 s, then STOPPED, |OK
+STM|ATSS, a line feed after 1 s        nothing
+  then one space                       STOPPED, |OK
+STM|ATSS, a carriage return after 1 s  STOPPED, |OK, then nothing for 3 s: monitoring did not start again
+STM|ATSS, one space after 1 s          STOPPED, |OK
+  a second space at the prompt         nothing
+ATSS|ATSS                              OK, OK
 ```
 
-If `STM` answers at once with an error instead of waiting, try `STPO|ATSS` before it and
-record the reply to `STPO`, then `ATCS|ATSS`.
-
-Group C, leaving, and the read path afterwards:
+Leaving, and the read path afterwards:
 
 ```
 STFAC|ATSS                             OK, OK
 ATCRA|ATSS                             OK, OK      (accepted with no parameter)
 STPC|ATSS                              OK, OK
 STP 33|ATSS                            OK, OK
-STPX h:7DF, d:0100|ATSS                CAN ERROR, OK   (as before raw CAN was used)
+STPX h:7DF, d:0100|ATSS                CAN ERROR, OK
 ```
 
-Group D, how many filters fit. On preset 32 after `STFAC|ATSS`:
+How many filters fit, on preset 32 after `STFAC|ATSS`: sixteen lines
+`STFPA 012000xx, 1FFFFFFF|ATSS`, with xx from 20 to 2F, were each answered OK, OK.
+`OUT OF MEMORY` did not appear.
 
-```
-STFPA 01200020, 1FFFFFFF|ATSS          OK, OK
-... the same with the pattern ending 21, 22, up to 2F (16 filters) ...
-                                       OK for each, or OUT OF MEMORY: record at which
-STFAC|ATSS                             OK, OK
-```
-
-Group E, a restarted adapter (after `ATWS`: echo on, batched commands off):
+A restarted adapter (after `ATWS`: echo on, batched commands off):
 
 ```
 STM|ATSS                               echoed, ?
@@ -691,11 +710,21 @@ STFPA 01200021, 1FFFFFFF|ATSS          echoed, ?
 STCMM 0|ATSS                           echoed, ?
 ```
 
-And the sweep of #86 with the monitoring line: `ATZ`, wait 600 to 1000 ms in steps of
-1 ms, write `STM|ATSS`. Every trial must end in no reply or `?`, and the adapter must
-never be left streaming.
+The sweep of #86 with the monitoring line: `ATZ`, a wait of 600 to 1000 ms in steps of
+1 ms, then `STM|ATSS`, with preset 32 stored. A trial may end in no reply, in `?`, or in
+`OK` if the adapter reads only the end `ATSS`, which does nothing. It must never leave
+the adapter monitoring. In 401 trials the line was dropped whole 267 times and echoed
+whole and answered `?` 134 times. No trial read part of the line, so `OK` did not occur
+and the ends of this line were not exercised (the ends of a terminated line were seen
+answered `?` in #86), and the adapter was never left monitoring.
 
-Group F, raw transmit is accepted. These lines make the adapter try to transmit, so run
+### Still to try on the adapter, with nothing connected to its OBD plug
+
+Each line is typed after the driver's initialisation, and the raw bytes of the reply are
+kept. With no bus a transmitted frame ends in `CAN ERROR`, which is how a transmission
+shows.
+
+Raw transmit is accepted (not run). These lines make the adapter try to transmit, so run
 them only with nothing on the plug. The data is all zeros and means nothing. After the
 driver's initialisation, on preset 32:
 
@@ -717,9 +746,15 @@ STPC|ATSS                                       OK, OK
   the adapter and no error flag, at the right bit rate and at a wrong one.
 - That an all-zero hardware filter mask passes both identifier lengths, and which
   frames a pass filter lets through, including frames of the other length.
-- What `STM n` counts, what the end of the reply looks like, and what follows `STOPPED`.
+- What `STM n` counts, and what the end of the reply looks like when the count is
+  reached.
+- Whether a carriage return that arrives just as the count is reached repeats the
+  monitoring line. The driver never sends one.
 - `BUFFER FULL`: traffic faster than the serial line, what the adapter prints and
-  whether it returns to the prompt.
+  whether it returns to the prompt. Also how many filters fit while the buffer holds
+  messages.
+- A restart during monitoring, and a restarting adapter that reads part of the
+  monitoring line.
 - Every frame of a multi-frame exchange between two other nodes is printed, flow
   control frames included.
 - For raw transmit: the frame `STPX` puts on the bus on an ISO 11898 preset (bytes and
@@ -793,11 +828,19 @@ capture, and (b) for raw transmit until a second case exists. Not (c) yet.
 ## 9. Status
 
 - Nothing in this document is implemented, and none of it has run against the simulated
-  adapter, a real adapter, a bench or a vehicle.
-- Every adapter command named here is taken from the manual. None of the monitoring,
-  hardware filter or pass filter commands, and no ISO 11898 preset, has been sent to a
-  real adapter by this project. `STPX`, `STFAC`, `STPC`, `STP` with ISO 15765 presets
-  and the batched line format have (see `docs/driver.md` and #86).
+  adapter, a bench or a vehicle.
+- Sent to a real adapter with no bus (an OBDLink EX, firmware 5.13.1, #12): the ISO
+  11898 presets 31, 32, 51 and 52; every line of entering and leaving raw receive;
+  `STM` and `STM n` entering monitoring on a closed protocol; stopping with a space,
+  with the terminator's `OK` after `STOPPED`; a line feed, a carriage return and a space
+  at an idle prompt; 16 pass filters; the error counters at zero after monitoring; the
+  read path behaving as before afterwards; and a restarted adapter refusing each of the
+  lines, with the sweep after `ATZ`. All of it matched this document.
+- Still needing a bus: the format of a frame line, that mode 0 is silent on a live bus,
+  what an all-zero hardware filter mask passes, what `STM n` counts and how its reply
+  ends, `BUFFER FULL`, and that every frame of a multi-frame exchange is printed.
+- Not sent to an adapter: the raw transmit lines of section 7. `STPX` on ISO 15765
+  presets has been (`docs/driver.md`).
 - The terminated line is the mechanism of #86, measured on a real OBDLink EX (firmware
   5.13.1) with no bus. This design assumes it and adds no line that is outside it.
 - The format of a frame line is the driver's reading of the manual and has never been
