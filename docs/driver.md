@@ -442,7 +442,7 @@ same bytes as a line of hex digits:
 - The manual's remark that `STPX` "will open the protocol but will not close it when it
   finishes" is what any request does.
 
-What a request sent this way looks like on a bus has not been seen (#91).
+What a request sent this way looks like on a bus has not been seen (#91, #99).
 
 *The reply.* The adapter answers the commands of a line in turn. Each answer ends with
 an empty line, and a `|` stands before every answer but the first:
@@ -503,6 +503,12 @@ where anything taken for a request would be sent and answered, and nothing is
 transmitted; the same for an initialisation, where exactly the two frames above are
 (`src/driver_tests.rs`). The cases of characters lost from the middle of a line are
 pinned by tests named `known_limitation_...` there.
+
+Still open: what is left to confirm on the real adapter and on a bus (#99), characters
+lost from the middle of a line (#100), a stored serial rate that would make a fully
+reset adapter unable to hear the driver (#96), a stored protocol that keeps a restarted
+adapter off the vehicle's buses (#97), and what the adapter does on a real supply dip
+(#98).
 
 **Resynchronising.** A character arriving while a command runs interrupts it. Before the
 first command, after a timeout, and whenever input arrives unprompted (including bytes that
@@ -869,7 +875,7 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
 - Characters lost from the middle of a line. The simulated adapter can lose a run of
   bytes of a chosen line. The three tests named `known_limitation_...` in
   `src/driver_tests.rs` show what then reaches the bus. Whether a real adapter or a real
-  serial link ever does this has not been seen.
+  serial link ever does this has not been seen (#100).
 - The refusal of an adapter with a sleep trigger on, of one in the ELM327 control mode,
   and of one whose firmware has no batched commands. The real adapter has none of
   these.
