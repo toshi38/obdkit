@@ -6,6 +6,8 @@ use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
+#[cfg(feature = "serial")]
+use crate::recording::RecordingLink;
 use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
 use std::fmt;
 use std::time::Duration;
@@ -405,6 +407,29 @@ impl Adapter {
     #[cfg(feature = "serial")]
     pub fn open(path: &str, baud: u32) -> Result<Self> {
         Self::with_link(Box::new(SerialLink::open(path, baud)?))
+    }
+
+    /// Opens the serial port like [`Adapter::open`] and writes every byte sent to the
+    /// adapter and every byte received from it to a new file at `recording`, in the
+    /// format described in [`crate::recording`]. The file must not exist yet. What is sent
+    /// to the adapter, and when, is the same as without a recording.
+    ///
+    /// The file holds the adapter's serial number and whatever a vehicle sends. Keep it
+    /// under the git-ignored `local/` directory.
+    #[cfg(feature = "serial")]
+    pub fn open_recording(path: &str, baud: u32, recording: &std::path::Path) -> Result<Self> {
+        Self::recording_to(Box::new(SerialLink::open(path, baud)?), recording)
+    }
+
+    /// Starts a recording of `link` in a new file and initialises the adapter on it.
+    /// Nothing is written to the link if the file cannot be created.
+    #[cfg(feature = "serial")]
+    pub(crate) fn recording_to(link: Box<dyn Link>, recording: &std::path::Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(recording)?;
+        Self::with_link(Box::new(RecordingLink::new(link, Box::new(file))?))
     }
 
     /// Takes over the adapter on `link` and initialises it.
@@ -1394,5 +1419,56 @@ mod tests {
         assert!(accepts(one, 0x18DAF110));
         assert!(!accepts(one, 0x18DAF111) && !accepts(one, 0x18DA10F1) && !accepts(one, 0x110));
         assert!(!one.accepts(CanId::new(0x110).unwrap()));
+    }
+}
+
+#[cfg(all(test, feature = "serial"))]
+mod recording_tests {
+    use super::*;
+    use crate::recording::replay::ReplayLink;
+
+    #[test]
+    fn nothing_is_sent_when_the_recording_cannot_be_started() {
+        let existing =
+            std::env::temp_dir().join(format!("obdkit-existing-{}.rec", std::process::id()));
+        std::fs::write(&existing, "kept").unwrap();
+        // The replay of an empty recording fails the test on the first byte written.
+        let link = ReplayLink::new("nothing", "obdkit-stn recording 1 scrubbed\n");
+        // A recording is never written over a file that is already there.
+        match Adapter::recording_to(Box::new(link), &existing) {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists),
+            Err(other) => panic!("expected an I/O error, got {other:?}"),
+            Ok(_) => panic!("started a recording over an existing file"),
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "kept");
+        std::fs::remove_file(&existing).unwrap();
+    }
+
+    #[test]
+    fn an_adapter_opened_with_a_recording_writes_it_to_the_file() {
+        let file = std::env::temp_dir().join(format!("obdkit-new-{}.rec", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let fixture = include_str!("../tests/fixtures/info.rec");
+        let link = ReplayLink::new("info", fixture);
+        let mut adapter = Adapter::recording_to(Box::new(link), &file).unwrap();
+        adapter.identity().unwrap();
+        adapter.voltage().unwrap();
+        adapter.protocol_description().unwrap();
+        drop(adapter);
+        let recorded = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(recorded.starts_with("obdkit-stn recording 1 raw\n# Raw: "));
+        // Every entry is recorded again. Reads keep their times; a write is stamped just
+        // before the replay takes it, so only its direction and bytes are compared.
+        let entries = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with(|first: char| first.is_ascii_digit()))
+                .map(|line| match line.split_once(" tx ") {
+                    Some((_, bytes)) => format!("tx {bytes}"),
+                    None => line.to_owned(),
+                })
+                .collect()
+        };
+        assert_eq!(entries(&recorded), entries(fixture));
     }
 }

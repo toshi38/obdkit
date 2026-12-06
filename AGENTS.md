@@ -11,6 +11,16 @@
 
 - gitleaks runs in CI and as a pre-commit hook, with the default secret rules plus a VIN rule
   (`.gitleaks.toml`). The hook also refuses any staged file under `local/`.
+- Recordings of an adapter (`docs/driver.md`, "Recording and replay") are raw until
+  scrubbed. Raw ones are named `*.raw.rec` and stay under `local/captures/`. Only what
+  `obdkit-adapter scrub` wrote goes into `crates/obdkit-stn/tests/fixtures`, after reading
+  it. The scrubber refuses any recording with a frame from a bus in it (#81). The hook
+  refuses a staged raw recording, CI runs the same check over the tracked tree
+  (`tools/find-raw-recordings.sh`), and a test refuses a fixture the scrubber would change.
+- `local/never-publish.txt` (git-ignored, never tracked) lists literal strings that must
+  never be committed, one per line, such as an adapter's serial number. The hook refuses a
+  commit whose staged files contain any of them. `tools/record-fixtures.sh` adds the
+  adapter's serial numbers to it; add anything else by hand.
 - Enable the hook once per clone: `git config core.hooksPath .githooks` (needs `gitleaks`
   installed).
 
@@ -37,6 +47,9 @@
   Third-party data (OBDb signalsets, converted files) stays in `local/data/`; test
   fixtures are written by hand.
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
+- A change to what the driver sends during initialisation or a target setup makes the
+  replay tests fail until the fixtures are recorded again from a real adapter with
+  `tools/record-fixtures.sh`. Never edit a fixture by hand.
 - Before a pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`.
 - Test doubles for hardware (`tests/test_stnflash.py`, `crates/obdkit-stn/src/sim.rs`) are
