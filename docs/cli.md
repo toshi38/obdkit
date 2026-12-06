@@ -312,8 +312,8 @@ Every event also has `v` (the format, 1), `run` (one value per invocation), `seq
   be written.
 - Not in the log: a command line that does not parse (exit code 2) and `--help`,
   which run nothing, and `watch`. A command that is killed writes no
-  `command-finished`.
-- `obdkit-adapter` writes no log.
+  `command-finished` (#134).
+- `obdkit-adapter` writes no log (#132).
 
 **The log holds what standard output and standard error hold under the same
 options, and nothing else of what was read.** Identifiers are masked in it unless
@@ -332,7 +332,7 @@ the report's `identifiers_masked` or the note about masking.
 Logging changes nothing else about a command:
 
 - It asks the adapter nothing. The identity and the voltage are in the log only for
-  `adapter`, the one command that reads them. Whether the framing is proven is asked
+  `adapter`, the one command that reads them (#131). Whether the framing is proven is asked
   of the driver, which sends nothing for it.
 - **A log that cannot be written never fails a command.** The reason is written to
   standard error once (`note: no session log: ...`), before the adapter is opened if
@@ -416,7 +416,9 @@ every command line and option in the skill against the argument parsers of `obdk
 and `obdkit-adapter`.
 
 Nothing in the tool asks for a confirmation today. One that must come from a person
-(#20) is not something a command run by an agent can give.
+(#20) is not something a command run by an agent can give, and the page has no way to
+give one (#135). A server that holds the adapter open across commands is a later
+option (#136).
 
 ## Privacy
 
@@ -582,7 +584,7 @@ error, and exits with 0. `obd-pids` and `obd-info` write the two `obdkit:` lines
 The operator page has been looked at in one browser. Its script has no test that runs
 it: the tests hold its text against a list of what it must not use, and hold the
 event stream it reads. What a browser does with the page under other settings has not
-been checked.
+been checked (#130).
 
 Not supported: discovering control units, reading repeatedly, freeze frame
 data, the other sub-functions of UDS service 19, KWP2000 commands outside a definitions
