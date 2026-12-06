@@ -620,6 +620,24 @@ fn pairs_that_make_no_plan_are_refused() {
         refused(HS, pairs(&[(0x712, 0x77A), (0x713, 0x77B), (0x712, 0x77C)])),
         PlanError::RepeatedPairIdentifier(found) if found == id(0x712)
     ));
+    // An identifier that is one pair's request and another's response, in either order:
+    // the sweep would transmit where a unit is said to answer.
+    for both_roles in [
+        pairs(&[(0x728, 0x730), (0x720, 0x728)]),
+        pairs(&[(0x720, 0x728), (0x728, 0x730)]),
+    ] {
+        assert!(matches!(
+            refused(HS, both_roles),
+            PlanError::PairIdentifierInBothRoles(found) if found == id(0x728)
+        ));
+    }
+    assert!(matches!(
+        refused(
+            HS_29,
+            pairs(&[(0x18DA_10F1, 0x18DA_F110), (0x18DA_F110, 0x18DA_F120)])
+        ),
+        PlanError::PairIdentifierInBothRoles(found) if found == id(0x18DA_F110)
+    ));
     let many: Vec<(u32, u32)> = (0..257)
         .map(|at| (0x18DA_00F1 | (at % 250) << 8, at))
         .collect();
@@ -676,6 +694,10 @@ fn every_plan_error_describes_itself() {
         (
             PlanError::RepeatedPairIdentifier(CanId::new(0x77A).unwrap()),
             &["77A", "two pairs"],
+        ),
+        (
+            PlanError::PairIdentifierInBothRoles(CanId::new(0x728).unwrap()),
+            &["728", "request of one pair", "response of another"],
         ),
         (
             PlanError::Refused(obdkit_stn::Error::RequestRefused("nope".into())),
@@ -2233,6 +2255,82 @@ fn vehicle_information_ends_at_the_first_request_a_unit_does_not_finish() {
 }
 
 #[test]
+fn a_late_pending_or_busy_for_another_service_leaves_the_unit_owing_an_answer() {
+    // 7E9 is silent on its probe; its late "pending" for service 22 arrives with 09 00.
+    for code in [0x78, 0x21] {
+        let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E1)));
+        let report = run(
+            &plan,
+            vec![
+                engine_with_everything(),
+                ecu(0x7E1, 0x7E9)
+                    .on(&[0x01, 0x00], &[&PIDS])
+                    .on(&[0x09, 0x00], &[&[0x7F, 0x22, code]]),
+            ],
+        );
+        assert!(matches!(
+            unit(&report, 0x7E9).physical,
+            Some(Outcome::NoAnswer)
+        ));
+        let strays: Vec<(u32, usize)> = report
+            .strays
+            .iter()
+            .map(|stray| (stray.unit.raw(), stray.sent))
+            .collect();
+        assert_eq!(strays, [(0x7E9, 3)], "{code:02X}");
+        // Nothing more to the functional address: the information types stop at 09 00.
+        let information: Vec<Vec<u8>> = sent(&report)
+            .into_iter()
+            .filter(|(_, bytes)| bytes[0] == 0x09)
+            .map(|(_, bytes)| bytes)
+            .collect();
+        assert_eq!(information, [vec![0x09, 0x00]], "{code:02X}");
+        assert_eq!(report.vehicle_information, InformationPhase::Requested);
+        // The engine, which owes nothing, is still read.
+        assert_eq!(unit(&report, 0x7E8).identifiers.len(), 5);
+    }
+
+    // The same set aside during an identifier read ends the reads from that unit.
+    let plan = plan(HS, &options(Sweep::Requests(0x7E0..=0x7E0)));
+    let mut engine = engine_with_everything();
+    engine
+        .replies
+        .retain(|(request, _)| request != &read(0xF187));
+    let engine = engine.on(
+        &read(0xF187),
+        &[&[0x7F, 0x09, 0x78], &record(0xF187, FAKE_PART)],
+    );
+    let report = run(&plan, vec![engine]);
+    let engine = unit(&report, 0x7E8);
+    assert_eq!(engine.identifiers.len(), 1);
+    assert_eq!(positive(&engine.identifiers[0].outcome), FAKE_PART);
+    assert_eq!(sent(&report).last().unwrap(), &(0x7E0, read(0xF187)));
+}
+
+#[test]
+fn a_unit_that_owes_its_answer_to_01_00_withholds_vehicle_information() {
+    // The only unit that answered 01 00 said "pending" and no more. It may yet speak
+    // OBD, so the phase is withheld for it, not passed over for want of an OBD unit.
+    for code in [0x78, 0x21] {
+        let report = run(
+            &functional_only(),
+            vec![engine_listing(
+                &[0x7F, 0x01, code],
+                [0x55, 0x40, 0x00, 0x00],
+            )],
+        );
+        assert_eq!(
+            report.vehicle_information,
+            InformationPhase::Withheld {
+                unit: CanId::new(0x7E8).unwrap()
+            },
+            "{code:02X}"
+        );
+        assert_eq!(sent(&report), [(0x7DF, vec![0x01, 0x00])]);
+    }
+}
+
+#[test]
 fn the_report_says_what_became_of_vehicle_information() {
     let phase =
         |options: Options, ecus: Vec<Ecu>| run(&plan(HS, &options), ecus).vehicle_information;
@@ -2479,7 +2577,7 @@ fn nothing_outside_the_plan_and_the_read_only_list_is_ever_sent() {
         (HS, options(Sweep::Requests(0x700..=0x7FF))),
         (
             HS,
-            options(pairs(&[(0x712, 0x77A), (0x77A, 0x7C0), (0x7E0, 0x7E8)])),
+            options(pairs(&[(0x712, 0x77A), (0x77B, 0x7C0), (0x7E0, 0x7E8)])),
         ),
         (
             HS,

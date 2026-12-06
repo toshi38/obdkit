@@ -92,6 +92,9 @@ const PHYSICAL_RESPONSE_29BIT: u32 = 0x18DA_F100;
 const SUPPORTED_PIDS: [u8; 2] = [0x01, 0x00];
 const SUPPORTED_INFO_TYPES: [u8; 2] = [0x09, 0x00];
 const READ_DATA_BY_IDENTIFIER: u8 = 0x22;
+/// The negative response codes that leave a unit owing an answer.
+const RESPONSE_PENDING: u8 = 0x78;
+const BUSY_REPEAT_REQUEST: u8 = 0x21;
 const INFO_VIN: u8 = 0x02;
 const INFO_CALIBRATION_IDS: u8 = 0x04;
 const INFO_ECU_NAME: u8 = 0x0A;
@@ -230,8 +233,8 @@ pub enum Sweep {
     Addresses(RangeInclusive<u8>),
     /// These pairs of request and response identifier, in the order given, for control
     /// units known from data about the vehicle. At most [`MAX_PAIRS`], of the protocol's
-    /// identifier length, and no identifier may be the request or the response of two
-    /// pairs.
+    /// identifier length. No identifier may be the request or the response of two pairs,
+    /// nor the request of one pair and the response of another.
     Pairs(Vec<(CanId, CanId)>),
 }
 
@@ -293,6 +296,9 @@ pub enum PlanError {
     TooManyPairs { given: usize },
     /// An identifier is the request, or the response, of two pairs to sweep.
     RepeatedPairIdentifier(CanId),
+    /// An identifier is the request of one pair to sweep and the response of another, so
+    /// the sweep would transmit on an identifier a control unit is said to answer on.
+    PairIdentifierInBothRoles(CanId),
     /// The driver refuses a request of the plan.
     Refused(obdkit_stn::Error),
 }
@@ -334,6 +340,10 @@ impl fmt::Display for PlanError {
             PlanError::RepeatedPairIdentifier(identifier) => {
                 write!(f, "{identifier} is in two pairs in the same role")
             }
+            PlanError::PairIdentifierInBothRoles(identifier) => write!(
+                f,
+                "{identifier} is the request of one pair and the response of another"
+            ),
             PlanError::Refused(error) => write!(f, "{error}"),
         }
     }
@@ -673,6 +683,15 @@ fn pairs_given(
             if earlier_response == response {
                 return Err(PlanError::RepeatedPairIdentifier(*response));
             }
+        }
+    }
+    // An identifier a unit answers on is never transmitted on, whichever pair comes first.
+    // A pair whose two identifiers are the same is the driver's to refuse.
+    for (at, (request, _)) in pairs.iter().enumerate() {
+        let elsewhere =
+            |(other, (_, response)): (usize, &(CanId, CanId))| other != at && response == request;
+        if pairs.iter().enumerate().any(elsewhere) {
+            return Err(PlanError::PairIdentifierInBothRoles(*request));
         }
     }
     Ok(pairs
@@ -1174,14 +1193,15 @@ impl<T: Transport + ?Sized, P: FnMut(Duration)> Run<'_, T, P> {
             self.vehicle_information = InformationPhase::NotPlanned;
             return Ok(());
         };
+        // A functional request reaches every control unit, the unsettled ones included.
+        // This comes first: a unit that owes its answer to 01 00 may yet speak OBD.
+        if let Some(unit) = self.unsettled.first() {
+            self.vehicle_information = InformationPhase::Withheld { unit: *unit };
+            return Ok(());
+        }
         let speaks_obd = |unit: &Unit| matches!(unit.functional, Some(Outcome::Positive(_)));
         if !self.units.iter().any(speaks_obd) {
             self.vehicle_information = InformationPhase::NoObdUnit;
-            return Ok(());
-        }
-        // A functional request reaches every control unit, the unsettled ones included.
-        if let Some(unit) = self.unsettled.first() {
-            self.vehicle_information = InformationPhase::Withheld { unit: *unit };
             return Ok(());
         }
         self.vehicle_information = InformationPhase::Requested;
@@ -1282,7 +1302,8 @@ impl<T: Transport + ?Sized, P: FnMut(Duration)> Run<'_, T, P> {
                         identifier: *identifier,
                         outcome,
                     });
-                if !go_on {
+                // A late "pending" or "busy" set aside with the read also ends it.
+                if !go_on || self.unsettled.contains(&response) {
                     break;
                 }
             }
@@ -1326,8 +1347,19 @@ impl<T: Transport + ?Sized, P: FnMut(Duration)> Run<'_, T, P> {
         }
     }
 
-    /// Lists `strays` as having come back with the latest request.
+    /// Lists `strays` as having come back with the latest request. A stray that says
+    /// "response pending" or "busy, repeat request", for whichever service, means its
+    /// unit owes an answer to something.
     fn set_aside(&mut self, strays: Vec<Stray>) {
+        for stray in &strays {
+            let owes = matches!(
+                stray.message[..],
+                [0x7F, _, code] if code == RESPONSE_PENDING || code == BUSY_REPEAT_REQUEST
+            );
+            if owes && !self.unsettled.contains(&stray.unit) {
+                self.unsettled.push(stray.unit);
+            }
+        }
         let sent = self.paced.sent.len().saturating_sub(1);
         self.strays
             .extend(strays.into_iter().map(|stray| StrayRecord {

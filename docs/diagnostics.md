@@ -405,7 +405,7 @@ The sweeps (`Sweep`):
 | `AllRequests` | Every 11-bit request identifier from `700` to `7F7` the driver lets a tester transmit on: 231 probes, `700` to `7D6`, `7E0` to `7E7` and `7F0` to `7F7`. |
 | `Requests(range)` | An 11-bit range inside `700` to `7FF`, each answered 8 above. |
 | `Addresses(range)` | A range of 29-bit addresses `tt`. |
-| `Pairs(list)` | Up to 256 pairs of request and response identifier, in the order given, for control units known from data about the vehicle. No identifier may be the request or the response of two pairs. |
+| `Pairs(list)` | Up to 256 pairs of request and response identifier, in the order given, for control units known from data about the vehicle. No identifier may be the request or the response of two pairs, nor the request of one pair and the response of another (`PlanError::PairIdentifierInBothRoles`), so a pair never transmits where another unit is said to answer. |
 
 **Why the 11-bit default stops at the legislated identifiers.** `7E0` to `7E7` are the
 only 11-bit identifiers whose diagnostic use, and pairing, the standard fixes on every
@@ -456,9 +456,10 @@ leave requests out: a run can send less than its plan, never more.
   would be transmitted on.** With answers 8 above the request, the unit asked on `700`
   answers on `708`, and `708` is itself a request identifier later in an `AllRequests`
   sweep. Once something has answered on `708`, the probe to `708` is recorded as
-  `Withheld` and not sent. This only protects a vehicle whose units are paired 8 apart
-  (or caller pairs where one pair's response is another's request). The default 11-bit
-  sweep never triggers it, since `7E8` to `7EF` are not in it, and on 29-bit it can never
+  `Withheld` and not sent. This only protects a vehicle whose units are paired 8 apart,
+  swept with a range. It never triggers with `Sweep::Pairs`, which refuses an identifier
+  that is one pair's request and another's response, nor in the default 11-bit sweep,
+  since `7E8` to `7EF` are not in it, and on 29-bit it can never
   trigger: a response identifier `18DA F1 tt` is never a request identifier `18DA tt F1`,
   because the tester's own address `F1` is refused as a target.
 - **A unit that owes an answer is sent nothing more**, as described next.
@@ -467,15 +468,18 @@ leave requests out: a run can send less than its plan, never more.
 
 A control unit owes an answer when it said "response pending" (code 78) and the answer
 did not follow before the adapter stopped listening, or said "busy, repeat request" (code
-21). Its answer may still come, and a second request could be taken for it. So from that
+21). The same holds when such a message arrives late and is set aside, whichever service
+it names. Its answer may still come, and a second request could be taken for it. So from that
 moment until the end of the run:
 
 - it is not sent its own probe, if it owed the answer to the functional probe (the probe
   is recorded as `NotAsked`);
-- it is not read from with service 22;
+- it is not read from with service 22, or no further if it comes to owe an answer while
+  being read;
 - nothing is sent to the functional address, because a functional request reaches every
   control unit, this one included. If a unit owes an answer when the vehicle information
-  would start, none is requested (`InformationPhase::Withheld`). If a unit comes to owe
+  would start, none is requested (`InformationPhase::Withheld`), even when that unit
+  is the only one that answered `01 00` and its answer was "pending". If a unit comes to owe
   one during it, the information types still to come are not requested.
 
 A unit that refused `01 00` (any negative code but 21 and 78), or sent something that does
