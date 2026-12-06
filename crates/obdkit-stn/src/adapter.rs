@@ -12,7 +12,7 @@ use crate::raw::{capture, Capture, Listen, ListenLimits, RawProtocol};
 use crate::recording::RecordingLink;
 use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
 use crate::transmit::{
-    frames_heard, RawSanction, RawSession, BIT_RATE_CHECK_FRAMES, BIT_RATE_CHECK_TIME,
+    frames_heard, Admitted, RawSanction, RawSession, BIT_RATE_CHECK_FRAMES, BIT_RATE_CHECK_TIME,
     LONGEST_SESSION,
 };
 use std::fmt;
@@ -369,6 +369,11 @@ pub struct Adapter {
     /// Whether the adapter's adaptive timing is on, or `None` when the adapter did not
     /// confirm the last setting of it.
     adaptive_timing: Option<bool>,
+    /// The raw preset of the raw session the adapter is in, from the moment one is
+    /// entered until the adapter has confirmed every line of leaving it. A session
+    /// borrows the adapter, so a call from outside while this is set means the session
+    /// went away without leaving: the adapter is still set up for it.
+    in_raw_session: Option<RawProtocol>,
     host_timing: HostTiming,
 }
 
@@ -450,6 +455,7 @@ impl Adapter {
             configured: None,
             response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
             adaptive_timing: None,
+            in_raw_session: None,
             host_timing: HostTiming::default(),
         };
         adapter.reinitialise()?;
@@ -476,6 +482,8 @@ impl Adapter {
         self.response_timeout_ms = DEFAULT_RESPONSE_TIMEOUT_MS;
         self.adaptive_timing = None;
         self.channel.begin_initialisation()?;
+        // The reset below closes the protocol and puts the settings of a session back.
+        self.in_raw_session = None;
         let banner = self.send("ATWS")?;
         if !banner.iter().any(|line| line.contains("ELM327")) {
             return Err(unexpected("ATWS", &banner));
@@ -536,6 +544,7 @@ impl Adapter {
 
     /// Reads the adapter's hardware, firmware and serial number.
     pub fn identity(&mut self) -> Result<Identity> {
+        self.refuse_after_a_lost_session()?;
         Ok(Identity {
             device: self.line("STDI")?,
             firmware: self.line("STIX")?,
@@ -545,6 +554,7 @@ impl Adapter {
 
     /// The voltage at the OBD connector's battery pin, in volts.
     pub fn voltage(&mut self) -> Result<f32> {
+        self.refuse_after_a_lost_session()?;
         let reply = self.line("ATRV")?;
         match reply.strip_suffix('V').map(str::parse::<f32>) {
             Some(Ok(volts)) if volts.is_finite() => Ok(volts),
@@ -557,6 +567,7 @@ impl Adapter {
 
     /// Selects a protocol preset. The channel is opened by the first request.
     pub fn set_protocol(&mut self, protocol: Protocol) -> Result<()> {
+        self.refuse_after_a_lost_session()?;
         self.protocol = None;
         self.configured = None;
         self.expect_ok(&format!("STP {}", protocol.preset()))?;
@@ -566,6 +577,7 @@ impl Adapter {
 
     /// The adapter's description of the selected protocol.
     pub fn protocol_description(&mut self) -> Result<String> {
+        self.refuse_after_a_lost_session()?;
         self.line("STPRS")
     }
 
@@ -579,6 +591,7 @@ impl Adapter {
     /// host then waits as for the longer of the two, and the target is set up afresh on
     /// the next request.
     pub fn set_response_timeout(&mut self, milliseconds: u16) -> Result<()> {
+        self.refuse_after_a_lost_session()?;
         if milliseconds == 0 {
             return Err(Error::InvalidCommand(
                 "a response timeout of 0 means wait forever".into(),
@@ -606,6 +619,7 @@ impl Adapter {
     /// the mode. A raw session is refused until a call has succeeded, because leaving
     /// one puts the mode back.
     pub fn set_adaptive_timing(&mut self, on: bool) -> Result<()> {
+        self.refuse_after_a_lost_session()?;
         self.adaptive_timing = None;
         self.expect_ok(if on { "ATAT1" } else { "ATAT0" })?;
         self.adaptive_timing = Some(on);
@@ -614,6 +628,7 @@ impl Adapter {
 
     /// Closes the protocol, releasing the bus. The next request opens it again.
     pub fn close_protocol(&mut self) -> Result<()> {
+        self.refuse_after_a_lost_session()?;
         self.configured = None;
         self.expect_ok("STPC")
     }
@@ -693,6 +708,7 @@ impl Adapter {
         target: &CanTarget,
         request: &ReadRequest,
     ) -> Result<Vec<Message>> {
+        self.refuse_after_a_lost_session()?;
         if !self.ready {
             return Err(Error::AdapterReset);
         }
@@ -873,6 +889,7 @@ impl Adapter {
     /// [`Error::AdapterReset`] without writing anything, until
     /// [`Adapter::reinitialise`] has succeeded and a protocol has been selected again.
     pub fn listen(&mut self, listen: &Listen, limits: ListenLimits) -> Result<Capture> {
+        self.refuse_after_a_lost_session()?;
         if !self.ready {
             return Err(Error::AdapterReset);
         }
@@ -985,7 +1002,8 @@ impl Adapter {
     /// A raw session is the one way this crate sends frames that are not ISO 15765
     /// requests, and it sends only what the sanction covers: frames that a
     /// [`Framing`](crate::Framing) named in the sanction admits as reads, on the
-    /// identifiers and to the unit addresses named there.
+    /// identifiers named there, to the units named there, and from each unit only what
+    /// the sanction names for it.
     ///
     /// Refused, before anything is written, unless a protocol is selected
     /// ([`Adapter::set_protocol`]), the sanction allows something to be transmitted and
@@ -1019,6 +1037,7 @@ impl Adapter {
         sanction: RawSanction,
         limit: Duration,
     ) -> Result<RawSession<'_>> {
+        self.refuse_after_a_lost_session()?;
         if !self.ready {
             return Err(Error::AdapterReset);
         }
@@ -1053,6 +1072,7 @@ impl Adapter {
             return Err(entered.err().unwrap_or(Error::AdapterReset));
         }
         let Err(first) = entered else {
+            self.in_raw_session = Some(sanction.protocol());
             return Ok(RawSession::entered(
                 self,
                 sanction,
@@ -1184,6 +1204,7 @@ impl Adapter {
         self.configured = None;
         match self.leave_raw_preset(selected, Some(adaptive_timing)) {
             Ok(()) => {
+                self.in_raw_session = None;
                 self.protocol = Some(selected);
                 Ok(())
             }
@@ -1212,26 +1233,29 @@ impl Adapter {
         self.expect_ok(&format!("ATSH {id}"))
     }
 
-    /// Writes one raw CAN frame to the adapter for transmission on `protocol` and
-    /// returns the lines of the reply, without the adapter's fault messages, and how
-    /// long after the line was written the reply was complete.
+    /// Writes one raw CAN frame to the adapter for transmission and returns the lines
+    /// of the reply, without the adapter's fault messages, and how long after the line
+    /// was written the reply was complete.
     ///
-    /// This is the only function that sends a raw frame. It does not judge the frame:
-    /// its callers do. [`RawSession::exchange`] calls it with a frame its sanction's
-    /// framing admits as a read, and nothing else calls it.
+    /// This is the only function that sends a raw frame. It takes a frame that a
+    /// sanction has admitted ([`Admitted`]), a value that only the module of the
+    /// sanction can make, so it cannot be called with bytes of anyone's choosing, from
+    /// inside the crate or outside. [`RawSession::exchange`] is its caller.
     ///
-    /// Refused, before anything is written, unless `id` is as long as the preset's
-    /// identifiers and the frame has 1 to 8 bytes. The adapter itself answers `OK` to
-    /// an identifier of the other length.
-    pub(crate) fn transmit_raw(
-        &mut self,
-        protocol: RawProtocol,
-        id: CanId,
-        data: &[u8],
-        window: Duration,
-    ) -> Result<(Vec<String>, Duration)> {
+    /// Refused, before anything is written, unless the adapter is in a raw session on
+    /// the preset the frame was admitted for, the identifier is as long as that
+    /// preset's and the frame has 1 to 8 bytes. The adapter itself answers `OK` to an
+    /// identifier of the other length.
+    pub(crate) fn transmit_raw(&mut self, frame: &Admitted<'_>) -> Result<(Vec<String>, Duration)> {
         if !self.ready {
             return Err(Error::AdapterReset);
+        }
+        let (protocol, id, window) = (frame.protocol(), frame.id(), frame.window());
+        if self.in_raw_session != Some(protocol) {
+            return Err(Error::RequestRefused(format!(
+                "the adapter is not in a raw session on preset {}",
+                protocol.preset()
+            )));
         }
         if id.bits() != protocol.id_bits() {
             return Err(Error::RequestRefused(format!(
@@ -1241,10 +1265,10 @@ impl Adapter {
                 protocol.id_bits()
             )));
         }
-        if !(1..=8).contains(&data.len()) {
+        if !(1..=8).contains(&frame.data().len()) {
             return Err(Error::RequestRefused(format!(
                 "a frame of {} bytes: a frame has 1 to 8",
-                data.len()
+                frame.data().len()
             )));
         }
         let window_ms = match u16::try_from(window.as_millis()) {
@@ -1260,9 +1284,7 @@ impl Adapter {
             limit: self.host_timing.limit.max(window + self.host_timing.slack),
         };
         let started = self.channel.now();
-        let sent = self
-            .channel
-            .raw_transmit(&id.to_string(), data, window_ms, patience);
+        let sent = self.channel.raw_transmit(frame, window_ms, patience);
         let lines = self.note_restart(sent)?;
         let at = self.channel.now() - started;
         let command = format!("raw frame to {id}");
@@ -1277,6 +1299,19 @@ impl Adapter {
             return Err(self.fault(&command, fault));
         }
         Ok((lines, at))
+    }
+
+    /// Refuses, and stops the driver, if the adapter is still set up for a raw session
+    /// that no longer exists: one that was leaked, so that neither `close` nor `Drop`
+    /// ran. The adapter may still be a node on the bus, on the raw preset, with the
+    /// session's filters and timing. Nothing is written to it until
+    /// [`Adapter::reinitialise`], whose reset puts all of that back.
+    fn refuse_after_a_lost_session(&mut self) -> Result<()> {
+        if self.in_raw_session.is_some() {
+            self.ready = false;
+            return Err(Error::AdapterReset);
+        }
+        Ok(())
     }
 
     /// Whether the adapter is initialised and has not been seen to restart.

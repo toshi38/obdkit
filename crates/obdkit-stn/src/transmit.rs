@@ -3,8 +3,9 @@
 //! A raw frame is bytes to an identifier, and the driver cannot tell from its shape what
 //! it does. So nothing is sent unless the caller has said, for this one session, what may
 //! be: a [`RawSanction`] names the raw preset, the identifiers that may be transmitted
-//! on, for each the [`Framing`] its frames belong to and the unit addresses that may be
-//! addressed, and the identifiers answers are expected from. [`Adapter::raw_session`]
+//! on, for each the [`Framing`] its frames belong to, the units that may be addressed
+//! and what may be read from each ([`UnitReads`]), and the identifiers answers are
+//! expected from. [`Adapter::raw_session`]
 //! takes the sanction, hears the bus at the preset's bit rate, and returns a
 //! [`RawSession`], whose [`RawSession::exchange`] sends one frame at a time and only a
 //! frame the framing admits as a read.
@@ -20,7 +21,7 @@
 
 use crate::adapter::{Adapter, CanId, Protocol};
 use crate::error::{Error, Fault, Result};
-use crate::framing::Framing;
+use crate::framing::{Framing, UnitReads};
 use crate::isotp::IdBits;
 use crate::raw::{parse, IdFilter, RawFrame, RawProtocol};
 use std::time::{Duration, Instant};
@@ -43,8 +44,11 @@ const STOPPED: &str = "STOPPED";
 /// What may be sent on one identifier.
 #[derive(Debug)]
 enum Admits {
-    /// Reads of a framing, to these unit addresses.
-    Reads { framing: Framing, units: Vec<u8> },
+    /// Reads of a framing, from these units, each with what may be read from it.
+    Reads {
+        framing: Framing,
+        units: Vec<UnitReads>,
+    },
     /// These frames, each whole, and no other.
     #[cfg(feature = "bench")]
     Frames(Vec<Vec<u8>>),
@@ -57,10 +61,11 @@ enum Admits {
 /// starts. The library keeps none.
 ///
 /// ```
-/// use obdkit_stn::{CanId, Framing, IdFilter, RawProtocol, RawSanction};
+/// use obdkit_stn::{CanId, Framing, IdFilter, RawProtocol, RawSanction, UnitReads};
 /// let central = IdFilter::exactly(CanId::extended(0x0120_0021).unwrap());
+/// let reads = UnitReads::of(0x50).block(0xFB).identifiers(0x0000..=0x00FF);
 /// let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
-///     .reads(Framing::VolvoP1.request_id(), Framing::VolvoP1, &[0x50])?
+///     .reads(Framing::VolvoP1.request_id(), Framing::VolvoP1, &[reads])?
 ///     .answers_from(central)?;
 /// # Ok::<(), obdkit_stn::Error>(())
 /// ```
@@ -130,12 +135,21 @@ impl RawSanction {
         }
     }
 
-    /// Allows reads of `framing` on `id`, to the unit addresses in `units`.
+    /// Allows reads of `framing` on `id`, from the control units in `units`, and from
+    /// each only what it names: identifiers, blocks, the trouble codes. Nothing is
+    /// allowed that is not named, and nothing can be named that the framing's read
+    /// list does not have.
     ///
     /// Refused if the framing is not defined on the sanction's protocol, if `id` is not
-    /// the identifier the framing sends on, if `units` is empty, or if the sanction
-    /// already says what may be sent on `id`.
-    pub fn reads(mut self, id: CanId, framing: Framing, units: &[u8]) -> Result<RawSanction> {
+    /// the identifier the framing sends on, if `units` is empty, names a unit twice,
+    /// names a unit with nothing to read or something the framing does not read, or if
+    /// the sanction already says what may be sent on `id`.
+    pub fn reads(
+        mut self,
+        id: CanId,
+        framing: Framing,
+        units: &[UnitReads],
+    ) -> Result<RawSanction> {
         if !framing.is_defined_on(self.protocol) {
             return Err(Error::RequestRefused(format!(
                 "the framing {framing:?} is not defined on preset {}",
@@ -148,11 +162,7 @@ impl RawSanction {
                 framing.request_id()
             )));
         }
-        if units.is_empty() {
-            return Err(Error::RequestRefused(
-                "no unit address: say which control units may be addressed".into(),
-            ));
-        }
+        framing.check_units(units)?;
         self.add(
             id,
             Admits::Reads {
@@ -266,35 +276,90 @@ impl RawSanction {
         })
     }
 
-    /// Refuses `data` on `id` unless the sanction covers it, and gives the response
-    /// window the frame is sent with.
-    fn admits(&self, id: CanId, data: &[u8]) -> Result<Duration> {
+    /// Refuses `data` on `id` unless the sanction covers it, and gives the frame as one
+    /// that may be sent, with the response window it is sent with. This is the only
+    /// place an [`Admitted`] is made.
+    fn admits<'a>(&self, id: CanId, data: &'a [u8]) -> Result<Admitted<'a>> {
         let Some((_, admits)) = self.transmit.iter().find(|(known, _)| *known == id) else {
             return Err(Error::RequestRefused(format!(
                 "{id} is not an identifier the sanction allows transmitting on"
             )));
         };
-        match admits {
+        let window = match admits {
             Admits::Reads { framing, units } => {
                 framing.admits_read(data, units)?;
-                Ok(framing.response_window())
+                framing.response_window()
             }
             #[cfg(feature = "bench")]
             Admits::Frames(frames) => {
-                if frames.iter().any(|frame| frame == data) {
-                    Ok(UNCLASSIFIED_RESPONSE_WINDOW)
-                } else {
-                    Err(Error::RequestRefused(format!(
+                if !frames.iter().any(|frame| frame == data) {
+                    return Err(Error::RequestRefused(format!(
                         "the frame is not one of the {} the sanction lists for {id}",
                         frames.len()
-                    )))
+                    )));
                 }
+                UNCLASSIFIED_RESPONSE_WINDOW
             }
-        }
+        };
+        Ok(Admitted {
+            protocol: self.protocol,
+            id,
+            data,
+            window,
+        })
     }
 
     fn expects_answers_from(&self, id: CanId) -> bool {
         self.answers.iter().any(|filter| filter.accepts(id))
+    }
+}
+
+/// A frame that a [`RawSanction`] has admitted for transmission: the preset it was
+/// admitted for, the identifier, the bytes and the response window.
+///
+/// It is what the functions that write a raw transmit line take, and all they take.
+/// Its fields are private and nothing outside this module makes one, so those functions
+/// cannot be given a frame that no sanction has checked. Code outside the crate has no
+/// use for the type and cannot build it:
+///
+/// ```
+/// use obdkit_stn::transmit::Admitted;
+/// fn length(_: &Admitted<'_>) {}
+/// ```
+///
+/// ```compile_fail
+/// use obdkit_stn::transmit::Admitted;
+/// use obdkit_stn::{CanId, RawProtocol};
+/// let frame = Admitted {
+///     protocol: RawProtocol::HsCan500Kbps11Bit,
+///     id: CanId::new(0x7DF).unwrap(),
+///     data: &[0x01, 0x04],
+///     window: std::time::Duration::from_millis(200),
+/// };
+/// ```
+#[derive(Debug)]
+pub struct Admitted<'a> {
+    protocol: RawProtocol,
+    id: CanId,
+    data: &'a [u8],
+    window: Duration,
+}
+
+impl Admitted<'_> {
+    pub(crate) fn protocol(&self) -> RawProtocol {
+        self.protocol
+    }
+
+    pub(crate) fn id(&self) -> CanId {
+        self.id
+    }
+
+    pub(crate) fn data(&self) -> &[u8] {
+        self.data
+    }
+
+    pub(crate) fn window(&self) -> Duration {
+        self.window
     }
 }
 
@@ -362,12 +427,17 @@ impl<'a> RawSession<'a> {
 
     /// Sends one frame on `id` and returns the frames heard in the response window, in
     /// the order the adapter printed them. No answer is an empty list, and only the
-    /// adapter's `NO DATA` counts as that.
+    /// adapter's `NO DATA` counts as that. An empty list does not prove that the unit
+    /// was asked and stayed silent: until a bench bus has shown otherwise, it can also
+    /// mean that the adapter put another frame on the bus than the one given, or
+    /// dropped the answers (`docs/raw-can.md`, section 4, and #116). The same goes for
+    /// an answer with frames missing.
     ///
     /// Refused, before anything is written, unless the sanction allows transmitting on
-    /// `id` and the framing named there admits `data` as a read to one of the unit
-    /// addresses named there. Refused as well once the session's time limit has passed
-    /// (the limit is looked at when a call is made) and after an exchange that failed.
+    /// `id`, the framing named there admits `data` as a read, and the sanction names
+    /// that read for the unit the frame addresses. Refused as well once the session's
+    /// time limit has passed (the limit is looked at when a call is made) and after an
+    /// exchange that failed.
     ///
     /// The frame is written as one line that names the identifier, the data and a fixed
     /// response window, with the ending every line of the driver has. Its reply has to
@@ -401,15 +471,16 @@ impl<'a> RawSession<'a> {
                 "the time limit of the session has passed: close the session".into(),
             ));
         }
-        let window = self.sanction.admits(id, data)?;
-        let result = self.send(id, data, window);
+        let frame = self.sanction.admits(id, data)?;
+        let result = self.send(&frame);
         if result.is_err() {
             self.usable = false;
         }
         result
     }
 
-    fn send(&mut self, id: CanId, data: &[u8], window: Duration) -> Result<Vec<RawFrame>> {
+    fn send(&mut self, frame: &Admitted<'_>) -> Result<Vec<RawFrame>> {
+        let id = frame.id();
         if id != self.header {
             self.adapter.set_raw_header(id)?;
             self.header = id;
@@ -422,9 +493,7 @@ impl<'a> RawSession<'a> {
                     .into(),
             });
         }
-        let (lines, at) = self
-            .adapter
-            .transmit_raw(self.sanction.protocol(), id, data, window)?;
+        let (lines, at) = self.adapter.transmit_raw(frame)?;
         answers(&self.sanction, id, &lines, at)
     }
 
@@ -579,11 +648,20 @@ mod tests {
     }
 
     const P1: Framing = Framing::VolvoP1;
+
+    /// A unit from which the identity block, the first 256 identifiers and the trouble
+    /// codes may be read.
+    fn unit(address: u8) -> UnitReads {
+        UnitReads::of(address)
+            .block(0xFB)
+            .identifiers(0x0000..=0x00FF)
+            .trouble_codes()
+    }
     const READ_IDENTITY: [u8; 8] = [0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0];
 
     fn p1_sanction() -> RawSanction {
         RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
-            .reads(P1.request_id(), P1, &[0x50])
+            .reads(P1.request_id(), P1, &[unit(0x50)])
             .unwrap()
             .answers_from(IdFilter::exactly(extended(0x0120_0021)))
             .unwrap()
@@ -596,14 +674,14 @@ mod tests {
             RawProtocol::MsCan125Kbps29Bit,
         ] {
             assert!(RawSanction::new(protocol)
-                .reads(P1.request_id(), P1, &[0x50, 0x51])
+                .reads(P1.request_id(), P1, &[unit(0x50), unit(0x51)])
                 .is_ok());
         }
         for protocol in [
             RawProtocol::HsCan500Kbps11Bit,
             RawProtocol::MsCan125Kbps11Bit,
         ] {
-            let why = refused(RawSanction::new(protocol).reads(P1.request_id(), P1, &[0x50]));
+            let why = refused(RawSanction::new(protocol).reads(P1.request_id(), P1, &[unit(0x50)]));
             assert!(why.contains("not defined on preset"), "{why}");
         }
         let new = || RawSanction::new(RawProtocol::HsCan500Kbps29Bit);
@@ -614,15 +692,14 @@ mod tests {
             standard(0x7E0),
             standard(0x7FE),
         ] {
-            let why = refused(new().reads(id, P1, &[0x50]));
+            let why = refused(new().reads(id, P1, &[unit(0x50)]));
             assert!(why.contains("sends on 000FFFFE"), "{why}");
         }
-        assert!(refused(new().reads(P1.request_id(), P1, &[])).contains("no unit address"));
-        let twice =
-            new()
-                .reads(P1.request_id(), P1, &[0x50])
-                .unwrap()
-                .reads(P1.request_id(), P1, &[0x51]);
+        assert!(refused(new().reads(P1.request_id(), P1, &[])).contains("no unit"));
+        let twice = new()
+            .reads(P1.request_id(), P1, &[unit(0x50)])
+            .unwrap()
+            .reads(P1.request_id(), P1, &[unit(0x51)]);
         assert!(refused(twice).contains("already says"));
     }
 
@@ -656,7 +733,7 @@ mod tests {
             .unwrap();
         let why = refused(only_answers.first_transmit_id());
         assert!(why.contains("allows nothing to be transmitted"), "{why}");
-        let only_reads = new().reads(P1.request_id(), P1, &[0x50]).unwrap();
+        let only_reads = new().reads(P1.request_id(), P1, &[unit(0x50)]).unwrap();
         assert!(refused(only_reads.first_transmit_id()).contains("answers"));
         assert_eq!(p1_sanction().first_transmit_id().unwrap(), P1.request_id());
         assert!(!p1_sanction().accepts_a_quiet_bus());
@@ -666,7 +743,10 @@ mod tests {
     fn a_sanction_admits_only_reads_of_its_framing_on_its_identifier_to_its_units() {
         let sanction = p1_sanction();
         assert_eq!(
-            sanction.admits(P1.request_id(), &READ_IDENTITY).unwrap(),
+            sanction
+                .admits(P1.request_id(), &READ_IDENTITY)
+                .unwrap()
+                .window(),
             Duration::from_millis(200)
         );
         // Another identifier, of either length, whatever the frame.
@@ -688,6 +768,111 @@ mod tests {
         assert!(refused(sanction.admits(P1.request_id(), &write)).contains("service B8"));
         let short = [0xCB, 0x50, 0xB9, 0xFB];
         assert!(refused(sanction.admits(P1.request_id(), &short)).contains("4 bytes"));
+        // A read the framing knows and the sanction does not name for the unit.
+        for unnamed in [
+            [0xCB, 0x50, 0xB9, 0xFC, 0, 0, 0, 0],
+            [0xCD, 0x50, 0xA6, 0x01, 0x00, 0x01, 0, 0],
+        ] {
+            let why = refused(sanction.admits(P1.request_id(), &unnamed));
+            assert!(why.contains("does not name this read"), "{why}");
+        }
+        // What a sanction cannot name at all.
+        let new = || RawSanction::new(RawProtocol::HsCan500Kbps29Bit);
+        let naming = |unit: UnitReads| refused(new().reads(P1.request_id(), P1, &[unit]));
+        assert!(naming(UnitReads::of(0x50)).contains("nothing is named"));
+        assert!(naming(UnitReads::of(0x50).block(0x01)).contains("block 01"));
+        assert!(naming(UnitReads::of(0x50).identifiers(0x0000..=0xFFFF)).contains("A0 to BF"));
+        let twice = new().reads(P1.request_id(), P1, &[unit(0x50), unit(0x50)]);
+        assert!(refused(twice).contains("named twice"));
+    }
+
+    #[test]
+    fn the_function_that_sends_takes_only_an_admitted_frame_inside_a_session_on_its_preset() {
+        use crate::sim::{Sim, SimLink, Traffic};
+        let mut sim = Sim::new();
+        sim.bus = Some(Vec::new());
+        sim.traffic = vec![Traffic::extended(5, 0x0040_0021, &[1, 2])];
+        let link = SimLink::new(sim);
+        let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
+        adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+        let written = || link.0.borrow().written.len();
+        // Only this module can make the frames below. Each is one that no sanction
+        // would admit, built by hand to show that the function refuses it all the same.
+        let frame = |protocol, id, data: &'static [u8], milliseconds| Admitted {
+            protocol,
+            id,
+            data,
+            window: Duration::from_millis(milliseconds),
+        };
+        let fast = RawProtocol::HsCan500Kbps29Bit;
+        let good = frame(fast, P1.request_id(), &READ_IDENTITY, 200);
+        // With no session entered, nothing is sent, whatever the frame.
+        let before = written();
+        let why = refused(adapter.transmit_raw(&good));
+        assert!(why.contains("not in a raw session on preset 32"), "{why}");
+        assert_eq!(written(), before);
+
+        let session = adapter
+            .raw_session(p1_sanction(), Duration::from_secs(10))
+            .unwrap();
+        let before = written();
+        for (bad, expected) in [
+            // An identifier of the other length, which the adapter would accept.
+            (
+                frame(fast, standard(0x7E0), &READ_IDENTITY, 200),
+                "identifier and preset",
+            ),
+            // A frame admitted for another preset than the one the session is on.
+            (
+                frame(
+                    RawProtocol::MsCan125Kbps29Bit,
+                    P1.request_id(),
+                    &READ_IDENTITY,
+                    200,
+                ),
+                "not in a raw session on preset 52",
+            ),
+            (
+                frame(
+                    RawProtocol::HsCan500Kbps11Bit,
+                    standard(0x7E0),
+                    &[0x01, 0x04],
+                    200,
+                ),
+                "not in a raw session on preset 31",
+            ),
+            // Not one frame.
+            (frame(fast, P1.request_id(), &[], 200), "a frame has 1 to 8"),
+            (
+                frame(fast, P1.request_id(), &[0; 9], 200),
+                "a frame has 1 to 8",
+            ),
+            (
+                frame(fast, P1.request_id(), &[0; 16], 200),
+                "a frame has 1 to 8",
+            ),
+            // A response window the line cannot carry.
+            (
+                frame(fast, P1.request_id(), &READ_IDENTITY, 0),
+                "response window",
+            ),
+            (
+                frame(fast, P1.request_id(), &READ_IDENTITY, 65_536),
+                "response window",
+            ),
+        ] {
+            let why = refused(session.adapter.transmit_raw(&bad));
+            assert!(why.contains(expected), "{why}");
+        }
+        assert_eq!(written(), before);
+        assert!(link.0.borrow().transmitted.is_empty());
+        // The frame a sanction would admit goes out, inside the session only.
+        assert!(session.adapter.transmit_raw(&good).is_ok());
+        assert_eq!(link.0.borrow().transmitted.len(), 1);
+        session.close().unwrap();
+        let before = written();
+        assert!(refused(adapter.transmit_raw(&good)).contains("not in a raw session"));
+        assert_eq!(written(), before);
     }
 
     #[cfg(feature = "bench")]

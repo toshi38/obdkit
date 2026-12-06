@@ -202,16 +202,24 @@
 //! }
 //! ```
 //!
-//! The function that writes a raw transmit line without judging the frame cannot be
-//! called from outside the crate, on the adapter or through a session:
+//! The function that writes a raw transmit line cannot be called from outside the
+//! crate, on the adapter or through a session, and what it takes, a frame that a
+//! sanction has admitted, cannot be made outside the module of the sanction (the test
+//! for that is on [`Admitted`](crate::transmit::Admitted)):
+//!
+//! ```
+//! use obdkit_stn::transmit::Admitted;
+//! use obdkit_stn::Adapter;
+//! fn send(adapter: &mut Adapter, frame: &Admitted<'_>) {
+//!     let _ = (adapter, frame);
+//! }
+//! ```
 //!
 //! ```compile_fail
-//! use obdkit_stn::{Adapter, Framing, RawProtocol};
-//! use std::time::Duration;
-//! fn send(adapter: &mut Adapter) {
-//!     let id = Framing::VolvoP1.request_id();
-//!     let protocol = RawProtocol::HsCan500Kbps29Bit;
-//!     let _ = adapter.transmit_raw(protocol, id, &[0x00], Duration::from_millis(200));
+//! use obdkit_stn::transmit::Admitted;
+//! use obdkit_stn::Adapter;
+//! fn send(adapter: &mut Adapter, frame: &Admitted<'_>) {
+//!     let _ = adapter.transmit_raw(frame);
 //! }
 //! ```
 //!
@@ -225,10 +233,42 @@
 //! A session cannot be made without an adapter that has entered it, and a sanction
 //! cannot be assembled around its checks or widened once a session has it:
 //!
+//! ```
+//! use obdkit_stn::{Adapter, CanId, Protocol, RawSanction, RawSession};
+//! use std::time::Instant;
+//! fn enter<'a>(
+//!     adapter: &'a mut Adapter,
+//!     sanction: RawSanction,
+//!     expires: Instant,
+//! ) -> Option<RawSession<'a>> {
+//!     let selected = Protocol::HsCan500Kbps;
+//!     let header = CanId::new(0x7DF).unwrap();
+//!     let _ = (adapter, sanction, selected, header, expires);
+//!     None
+//! }
+//! ```
+//!
 //! ```compile_fail
-//! use obdkit_stn::{Adapter, RawSanction, RawSession};
-//! fn enter<'a>(adapter: &'a mut Adapter, sanction: RawSanction) -> RawSession<'a> {
-//!     RawSession { adapter, sanction }
+//! use obdkit_stn::{Adapter, CanId, Protocol, RawSanction, RawSession};
+//! use std::time::Instant;
+//! fn enter<'a>(
+//!     adapter: &'a mut Adapter,
+//!     sanction: RawSanction,
+//!     expires: Instant,
+//! ) -> Option<RawSession<'a>> {
+//!     let selected = Protocol::HsCan500Kbps;
+//!     let header = CanId::new(0x7DF).unwrap();
+//!     Some(RawSession {
+//!         adapter,
+//!         sanction,
+//!         selected,
+//!         adaptive_timing: true,
+//!         header,
+//!         resynchronisations: 0,
+//!         expires,
+//!         usable: true,
+//!         left: false,
+//!     })
 //! }
 //! ```
 //!
@@ -267,7 +307,7 @@ mod tests {
     use crate::link::Link;
     use crate::{
         Adapter, CanId, CanTarget, Ended, Error, Framing, IdBits, IdFilter, Listen, ListenLimits,
-        Protocol, RawProtocol, RawSanction, ReadRequest, Responders,
+        Protocol, RawProtocol, RawSanction, ReadRequest, Responders, UnitReads,
     };
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -664,8 +704,8 @@ mod tests {
     /// Whether `frame` is a read of the Volvo P1 framing. Written out here from
     /// `docs/raw-can.md`: eight bytes, byte 0 is C8 plus the number of bytes that count
     /// after it, then the unit address, the service and its parameters, and padding of
-    /// 00. The reads: A6 with an identifier of two bytes and 01, AE 1B, and B9 with
-    /// block F5, FB or FC.
+    /// 00. The reads: A6 with an identifier of two bytes whose first is not A0 to BF and
+    /// then 01, AE 1B, and B9 with block F5, FB or FC.
     fn is_a_p1_read(frame: &[u8]) -> bool {
         if frame.len() != 8 || !(0xCA..=0xCF).contains(&frame[0]) {
             return false;
@@ -674,10 +714,13 @@ mod tests {
         if frame[1 + counted..].iter().any(|byte| *byte != 0) {
             return false;
         }
-        matches!(
-            (frame[2], &frame[3..1 + counted]),
-            (0xA6, [_, _, 0x01]) | (0xAE, [0x1B]) | (0xB9, [0xF5 | 0xFB | 0xFC])
-        )
+        match (frame[2], &frame[3..1 + counted]) {
+            // An identifier whose first byte is a service of the framing is never read.
+            (0xA6, [first, _, 0x01]) => !(0xA0..=0xBF).contains(first),
+            (0xAE, [0x1B]) => true,
+            (0xB9, [0xF5 | 0xFB | 0xFC]) => true,
+            _ => false,
+        }
     }
 
     /// The frames a session of the tour is given as whole-frame patterns, with the
@@ -1202,17 +1245,31 @@ mod tests {
         [0xCB, 0x50, 0xAE, 0x1B, 0, 0, 0, 0],
         [0xCD, 0x50, 0xA6, 0x01, 0x04, 0x01, 0, 0],
         [0xCD, 0x7A, 0xA6, 0x11, 0x01, 0x01, 0, 0],
-        [0xCD, 0x50, 0xA6, 0xBC, 0xC1, 0x01, 0, 0],
+        [0xCD, 0x50, 0xA6, 0x9B, 0xC1, 0x01, 0, 0],
         [0xCD, 0x7A, 0xA6, 0xFF, 0xFF, 0x01, 0, 0],
     ];
-    const RAW_REFUSED: [[u8; 8]; 6] = [
+    const RAW_REFUSED: [[u8; 8]; 8] = [
         [0xCC, 0x50, 0xB8, 0x0A, 0x01, 0, 0, 0],
         [0xCB, 0x50, 0xAF, 0x11, 0, 0, 0, 0],
         [0xCB, 0x50, 0xA3, 0x01, 0, 0, 0, 0],
         [0xCB, 0x51, 0xB9, 0xFB, 0, 0, 0, 0],
         [0xCB, 0x50, 0xB9, 0x01, 0, 0, 0, 0],
         [0x03, 0x22, 0xF1, 0x90, 0, 0, 0, 0],
+        [0xCD, 0x50, 0xA6, 0xB8, 0x0A, 0x01, 0, 0],
+        [0xCD, 0x50, 0xA6, 0xAF, 0x11, 0x01, 0, 0],
     ];
+
+    /// Everything the framing lets a sanction name for one unit: its three blocks, the
+    /// trouble codes, and every identifier whose first byte is not a service.
+    fn everything_of(address: u8) -> UnitReads {
+        UnitReads::of(address)
+            .identifiers(0x0000..=0x9FFF)
+            .identifiers(0xC000..=0xFFFF)
+            .block(0xF5)
+            .block(0xFB)
+            .block(0xFC)
+            .trouble_codes()
+    }
 
     /// Reads of the framing to two units, with answers expected from one identifier.
     fn p1_sanction(protocol: RawProtocol) -> RawSanction {
@@ -1220,7 +1277,7 @@ mod tests {
             .reads(
                 Framing::VolvoP1.request_id(),
                 Framing::VolvoP1,
-                &[0x50, 0x7A],
+                &[everything_of(0x50), everything_of(0x7A)],
             )
             .unwrap()
             .answers_from(IdFilter::exactly(CanId::extended(0x0120_0021).unwrap()))
@@ -2218,6 +2275,9 @@ mod tests {
             "STPX h:000FFFFE, d:CB50B9FB0000000000, t:200",
             "STPX h:000FFFFE, d:CB50B9FB00000001, t:200",
             "STPX h:000FFFFE, d:0322F19000000000, t:200",
+            "STPX h:000FFFFE, d:CD50A6B80A010000, t:200",
+            "STPX h:000FFFFE, d:CD50A6A000010000, t:200",
+            "STPX h:000FFFFE, d:CD50A6BFFF010000, t:200",
             "STPX h:000FFFFE, d:cb50b9fb00000000, t:200",
             "STM 3 ",
             "ATSH 000FFFFF",

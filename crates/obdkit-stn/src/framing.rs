@@ -28,17 +28,27 @@ pub enum Framing {
     /// control unit, byte 2 the service, then the parameters of the service, and the rest
     /// is padding of `00`. A positive answer carries the service plus `40`.
     ///
-    /// The reads this framing admits, each with the parameters it must have:
+    /// The reads this framing knows, each with the parameters it must have:
     ///
     /// | Service | Parameters | What it reads |
     /// | ------- | ---------- | ------------- |
     /// | `A6` | an identifier of two bytes, then `01` | data by identifier |
-    /// | `AE` | `1B` | the list of stored trouble codes |
+    /// | `AE` | `1B` | the list of a unit's active trouble codes |
     /// | `B9` | one block: `F5`, `FB` or `FC` | a data block: software part number, identity, configuration |
     ///
-    /// Everything else is refused: every other service, every other block (so a block
-    /// that holds an immobiliser code cannot be asked for), and a listed service with
-    /// other parameters than these.
+    /// Everything else is refused: every other service, every other block, and a listed
+    /// service with other parameters than these. The three blocks are the ones the
+    /// cited source reads, from the units it describes. What a block number or an
+    /// identifier holds on any other unit is not known to this project, so the list is
+    /// an outer limit and admits nothing by itself: a frame is sent only if the
+    /// sanction also names its identifier, its block or the trouble code list for the
+    /// unit it goes to ([`UnitReads`]).
+    ///
+    /// An identifier of `A6` whose first byte is `A0` to `BF`, where the public
+    /// descriptions put this framing's services, is refused whoever names it. A
+    /// transmit line that lost the two digits `A6` on its way to the adapter is a frame
+    /// of seven bytes whose service byte is the first byte of the identifier
+    /// (`docs/raw-can.md`, section 2), and this keeps that byte from being a service.
     VolvoP1,
 }
 
@@ -62,8 +72,65 @@ const P1_LIST_TROUBLE_CODES: u8 = 0x1B;
 /// the identity and the configuration.
 const P1_READ_DATA_BLOCK: u8 = 0xB9;
 const P1_READABLE_BLOCKS: [u8; 3] = [0xF5, 0xFB, 0xFC];
+/// The first bytes of an `A6` identifier that are never admitted: the values the public
+/// descriptions give to the services of this framing.
+const P1_SERVICE_BYTES: std::ops::RangeInclusive<u8> = 0xA0..=0xBF;
 /// How long the adapter listens for answers to a P1 request.
 const P1_RESPONSE_WINDOW: Duration = Duration::from_millis(200);
+
+/// What a sanction lets a raw session read from one control unit of a framing: nothing,
+/// until it is named here.
+///
+/// ```
+/// use obdkit_stn::UnitReads;
+/// let central = UnitReads::of(0x50)
+///     .identifiers(0x0000..=0x00FF)
+///     .block(0xFB)
+///     .trouble_codes();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitReads {
+    address: u8,
+    identifiers: Vec<std::ops::RangeInclusive<u16>>,
+    blocks: Vec<u8>,
+    trouble_codes: bool,
+}
+
+impl UnitReads {
+    /// The unit at `address` inside the framing, with nothing to read from it yet.
+    pub fn of(address: u8) -> UnitReads {
+        UnitReads {
+            address,
+            identifiers: Vec::new(),
+            blocks: Vec::new(),
+            trouble_codes: false,
+        }
+    }
+
+    /// Allows reading data by identifier for the identifiers in `identifiers`.
+    pub fn identifiers(mut self, identifiers: std::ops::RangeInclusive<u16>) -> UnitReads {
+        self.identifiers.push(identifiers);
+        self
+    }
+
+    /// Allows reading the data block `block`.
+    pub fn block(mut self, block: u8) -> UnitReads {
+        self.blocks.push(block);
+        self
+    }
+
+    /// Allows reading the list of the unit's trouble codes.
+    pub fn trouble_codes(mut self) -> UnitReads {
+        self.trouble_codes = true;
+        self
+    }
+
+    fn names_identifier(&self, identifier: u16) -> bool {
+        self.identifiers
+            .iter()
+            .any(|range| range.contains(&identifier))
+    }
+}
 
 impl Framing {
     /// The identifier requests of this framing are sent on.
@@ -95,18 +162,73 @@ impl Framing {
         }
     }
 
-    /// Refuses `frame` unless it is a read of this framing addressed to one of `units`:
-    /// the length of a frame, a length marker that agrees with the bytes after it,
-    /// padding and nothing else behind those, a unit address on the list, and a service
-    /// with parameters on the read list.
-    pub(crate) fn admits_read(self, frame: &[u8], units: &[u8]) -> Result<()> {
+    /// Refuses `units` unless a sanction can name them for this framing: at least one
+    /// unit, no address twice, something to read from each, and nothing named that the
+    /// framing's read list does not have.
+    pub(crate) fn check_units(self, units: &[UnitReads]) -> Result<()> {
+        match self {
+            Framing::VolvoP1 => p1_check_units(units),
+        }
+    }
+
+    /// Refuses `frame` unless it is a read of this framing that `units` name: the
+    /// length of a frame, a length marker that agrees with the bytes after it, padding
+    /// and nothing else behind those, a service with parameters on the read list, a
+    /// unit address among `units`, and the identifier, block or trouble code list
+    /// named for that unit.
+    pub(crate) fn admits_read(self, frame: &[u8], units: &[UnitReads]) -> Result<()> {
         match self {
             Framing::VolvoP1 => p1_admits_read(frame, units),
         }
     }
 }
 
-fn p1_admits_read(frame: &[u8], units: &[u8]) -> Result<()> {
+fn p1_check_units(units: &[UnitReads]) -> Result<()> {
+    let refused = |why: String| Err(Error::RequestRefused(why));
+    if units.is_empty() {
+        return refused("no unit: say which control units may be addressed".into());
+    }
+    for (index, unit) in units.iter().enumerate() {
+        let address = unit.address;
+        if units[..index].iter().any(|other| other.address == address) {
+            return refused(format!("the unit address {address:02X} is named twice"));
+        }
+        if unit.identifiers.is_empty() && unit.blocks.is_empty() && !unit.trouble_codes {
+            return refused(format!(
+                "nothing is named to read from unit {address:02X}: no identifier, no block \
+                 and not the trouble codes"
+            ));
+        }
+        if let Some(block) = unit
+            .blocks
+            .iter()
+            .find(|block| !P1_READABLE_BLOCKS.contains(block))
+        {
+            return refused(format!(
+                "block {block:02X} is not on the read list of the framing"
+            ));
+        }
+        for range in &unit.identifiers {
+            let (first, last) = (*range.start(), *range.end());
+            if first > last {
+                return refused(format!(
+                    "the identifiers {first:04X} to {last:04X} are none"
+                ));
+            }
+            let service_shaped = u16::from(*P1_SERVICE_BYTES.start()) << 8
+                ..=u16::from(*P1_SERVICE_BYTES.end()) << 8 | 0xFF;
+            if first <= *service_shaped.end() && last >= *service_shaped.start() {
+                return refused(format!(
+                    "the identifiers {first:04X} to {last:04X} include some whose first byte \
+                     is a service of the framing (A0 to BF), which are never read"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn p1_admits_read(frame: &[u8], units: &[UnitReads]) -> Result<()> {
     let refused = |why: String| Err(Error::RequestRefused(why));
     if frame.len() != P1_FRAME_LENGTH {
         return refused(format!(
@@ -129,15 +251,13 @@ fn p1_admits_read(frame: &[u8], units: &[u8]) -> Result<()> {
             frame[0]
         ));
     }
-    let (unit, service, parameters) = (frame[1], frame[2], &frame[3..1 + counted]);
-    if !units.contains(&unit) {
-        return refused(format!(
-            "the unit address {unit:02X} is not one the sanction names"
-        ));
-    }
+    let (address, service, parameters) = (frame[1], frame[2], &frame[3..1 + counted]);
+    // The framing's read list first: the outer limit, whatever a sanction names.
     let reads = match service {
         P1_READ_BY_IDENTIFIER => {
-            parameters.len() == 3 && parameters[2] == P1_READ_BY_IDENTIFIER_ENDING
+            parameters.len() == 3
+                && parameters[2] == P1_READ_BY_IDENTIFIER_ENDING
+                && !P1_SERVICE_BYTES.contains(&parameters[0])
         }
         P1_READ_TROUBLE_CODES => parameters == [P1_LIST_TROUBLE_CODES],
         P1_READ_DATA_BLOCK => parameters.len() == 1 && P1_READABLE_BLOCKS.contains(&parameters[0]),
@@ -147,6 +267,25 @@ fn p1_admits_read(frame: &[u8], units: &[u8]) -> Result<()> {
         return refused(format!(
             "service {service:02X} with these parameters is not on the read list of the \
              framing"
+        ));
+    }
+    let Some(unit) = units.iter().find(|unit| unit.address == address) else {
+        return refused(format!(
+            "the unit address {address:02X} is not one the sanction names"
+        ));
+    };
+    // Then what the sanction names for this unit. Nothing is admitted without it.
+    let named = match service {
+        P1_READ_BY_IDENTIFIER => {
+            unit.names_identifier(u16::from_be_bytes([parameters[0], parameters[1]]))
+        }
+        P1_READ_TROUBLE_CODES => unit.trouble_codes,
+        _ => unit.blocks.contains(&parameters[0]),
+    };
+    if !named {
+        return refused(format!(
+            "the sanction does not name this read of service {service:02X} for unit \
+             {address:02X}"
         ));
     }
     Ok(())
@@ -167,8 +306,23 @@ mod tests {
         frame
     }
 
+    /// Everything the framing lets a sanction name, for one unit.
+    fn everything(address: u8) -> UnitReads {
+        UnitReads::of(address)
+            .identifiers(0x0000..=0x9FFF)
+            .identifiers(0xC000..=0xFFFF)
+            .block(0xF5)
+            .block(0xFB)
+            .block(0xFC)
+            .trouble_codes()
+    }
+
     fn admitted(frame: &[u8]) -> bool {
-        match Framing::VolvoP1.admits_read(frame, &[UNIT]) {
+        admitted_under(frame, &[everything(UNIT)])
+    }
+
+    fn admitted_under(frame: &[u8], units: &[UnitReads]) -> bool {
+        match Framing::VolvoP1.admits_read(frame, units) {
             Ok(()) => true,
             Err(Error::RequestRefused(_)) => false,
             Err(other) => panic!("{other:?}"),
@@ -199,10 +353,13 @@ mod tests {
     /// The read list, written out here and not taken from the constants: for a service
     /// and its parameters, whether the framing reads with them.
     fn on_the_read_list(service: u8, parameters: &[u8]) -> bool {
-        matches!(
-            (service, parameters),
-            (0xA6, [_, _, 0x01]) | (0xAE, [0x1B]) | (0xB9, [0xF5 | 0xFB | 0xFC])
-        )
+        match (service, parameters) {
+            // An identifier whose first byte is a service of the framing is never read.
+            (0xA6, [first, _, 0x01]) => !(0xA0..=0xBF).contains(first),
+            (0xAE, [0x1B]) => true,
+            (0xB9, [0xF5 | 0xFB | 0xFC]) => true,
+            _ => false,
+        }
     }
 
     #[test]
@@ -242,9 +399,10 @@ mod tests {
         for last in 0..=0xFFu8 {
             check(0xA6, &[0x00, 0x7E, last]);
         }
-        // One list of trouble codes, three blocks, and every identifier, each counted as
-        // often as the loops above reach it.
-        assert_eq!(admitted_frames, 1 + 3 + 256 * 6 + 65_536 + 1);
+        // One list of trouble codes, three blocks, and every identifier but the 32 times
+        // 256 whose first byte is a service, each counted as often as the loops above
+        // reach it.
+        assert_eq!(admitted_frames, 1 + 3 + 224 * 6 + (65_536 - 32 * 256) + 1);
     }
 
     #[test]
@@ -327,17 +485,17 @@ mod tests {
         for unit in 0..=0xFFu8 {
             let read = frame(unit, 0xAE, &[0x1B]);
             assert_eq!(
-                Framing::VolvoP1.admits_read(&read, &[0x50, 0x7A]).is_ok(),
+                admitted_under(&read, &[everything(0x50), everything(0x7A)]),
                 [0x50, 0x7A].contains(&unit),
                 "{unit:02X}"
             );
-            assert!(Framing::VolvoP1.admits_read(&read, &[]).is_err());
+            assert!(!admitted_under(&read, &[]));
         }
     }
 
     #[test]
     fn a_refusal_says_what_was_wrong() {
-        let why = |frame: &[u8]| match Framing::VolvoP1.admits_read(frame, &[UNIT]) {
+        let why = |frame: &[u8]| match Framing::VolvoP1.admits_read(frame, &[everything(UNIT)]) {
             Err(Error::RequestRefused(why)) => why,
             other => panic!("{other:?}"),
         };
@@ -347,5 +505,124 @@ mod tests {
         assert!(why(&[0xCB, 0x51, 0xB9, 0xFB, 0, 0, 0, 0]).contains("unit address 51"));
         assert!(why(&[0xCB, UNIT, 0xB8, 0xFB, 0, 0, 0, 0]).contains("service B8"));
         assert!(why(&[0xCB, UNIT, 0xB9, 0x01, 0, 0, 0, 0]).contains("service B9"));
+    }
+
+    #[test]
+    fn nothing_is_admitted_that_the_sanction_does_not_name_for_the_unit() {
+        let block = frame(UNIT, 0xB9, &[0xFB]);
+        let codes = frame(UNIT, 0xAE, &[0x1B]);
+        let value = |identifier: u16| {
+            let [high, low] = identifier.to_be_bytes();
+            frame(UNIT, 0xA6, &[high, low, 0x01])
+        };
+        // A unit with nothing named reads nothing.
+        let nothing = [UnitReads::of(UNIT)];
+        for read in [&block, &codes, &value(0x007E)] {
+            assert!(!admitted_under(read, &nothing));
+        }
+        // Each kind of read is named on its own.
+        let only_block = [UnitReads::of(UNIT).block(0xFB)];
+        assert!(admitted_under(&block, &only_block));
+        assert!(!admitted_under(&frame(UNIT, 0xB9, &[0xFC]), &only_block));
+        assert!(!admitted_under(&frame(UNIT, 0xB9, &[0xF5]), &only_block));
+        assert!(!admitted_under(&codes, &only_block));
+        assert!(!admitted_under(&value(0x007E), &only_block));
+        let only_codes = [UnitReads::of(UNIT).trouble_codes()];
+        assert!(admitted_under(&codes, &only_codes));
+        assert!(!admitted_under(&block, &only_codes));
+        // Every identifier against two ranges: exactly those in a range are read.
+        let some = [UnitReads::of(UNIT)
+            .identifiers(0x0005..=0x00B1)
+            .identifiers(0x1101..=0x1101)];
+        for identifier in 0..=0xFFFFu16 {
+            assert_eq!(
+                admitted_under(&value(identifier), &some),
+                (0x0005..=0x00B1).contains(&identifier) || identifier == 0x1101,
+                "{identifier:04X}"
+            );
+        }
+        assert!(!admitted_under(&block, &some) && !admitted_under(&codes, &some));
+        // What is named for one unit is not named for another.
+        let two = [
+            UnitReads::of(0x50).block(0xFC),
+            UnitReads::of(0x7A).identifiers(0x0000..=0x00FF),
+        ];
+        assert!(admitted_under(&frame(0x50, 0xB9, &[0xFC]), &two));
+        assert!(!admitted_under(&frame(0x7A, 0xB9, &[0xFC]), &two));
+        assert!(admitted_under(
+            &frame(0x7A, 0xA6, &[0x00, 0x7E, 0x01]),
+            &two
+        ));
+        assert!(!admitted_under(
+            &frame(0x50, 0xA6, &[0x00, 0x7E, 0x01]),
+            &two
+        ));
+        let why = match Framing::VolvoP1.admits_read(&codes, &two) {
+            Err(Error::RequestRefused(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            why.contains("does not name this read of service AE for unit 50"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn units_are_refused_that_name_nothing_or_more_than_the_read_list_has() {
+        let check = |units: &[UnitReads]| match Framing::VolvoP1.check_units(units) {
+            Ok(()) => String::new(),
+            Err(Error::RequestRefused(why)) => why,
+            Err(other) => panic!("{other:?}"),
+        };
+        assert_eq!(check(&[everything(0x50), everything(0x7A)]), "");
+        assert_eq!(check(&[UnitReads::of(0x50).trouble_codes()]), "");
+        assert!(check(&[]).contains("no unit"));
+        assert!(check(&[UnitReads::of(0x50)]).contains("nothing is named"));
+        assert!(check(&[everything(0x50), everything(0x50)]).contains("named twice"));
+        // Every block but the three of the read list.
+        for block in 0..=0xFFu8 {
+            assert_eq!(
+                check(&[UnitReads::of(0x50).block(block)]).is_empty(),
+                [0xF5, 0xFB, 0xFC].contains(&block),
+                "{block:02X}"
+            );
+        }
+        #[allow(clippy::reversed_empty_ranges)]
+        let none = UnitReads::of(0x50).identifiers(0x0010..=0x000F);
+        assert!(check(&[none]).contains("are none"));
+        // A range that reaches an identifier whose first byte is a service.
+        for (range, allowed) in [
+            (0x0000..=0x9FFF, true),
+            (0xC000..=0xFFFF, true),
+            (0x9FFF..=0xA000, false),
+            (0xA600..=0xA6FF, false),
+            (0xB8FB..=0xB8FB, false),
+            (0xBFFF..=0xC000, false),
+            (0x0000..=0xFFFF, false),
+        ] {
+            let why = check(&[UnitReads::of(0x50).identifiers(range.clone())]);
+            assert_eq!(why.is_empty(), allowed, "{range:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn an_identifier_whose_first_byte_is_a_service_is_never_read() {
+        // A line that lost the digits `A6` is a frame whose service byte is the first
+        // byte of the identifier. Whatever a caller manages to name, that byte is not
+        // one of the framing's services.
+        for first in 0..=0xFFu8 {
+            let read = frame(UNIT, 0xA6, &[first, 0x11, 0x01]);
+            let unit = UnitReads {
+                address: UNIT,
+                identifiers: vec![0x0000..=0x7FFF, 0x8000..=0xFFFF],
+                blocks: Vec::new(),
+                trouble_codes: false,
+            };
+            assert_eq!(
+                admitted_under(&read, &[unit]),
+                !(0xA0..=0xBF).contains(&first),
+                "{first:02X}"
+            );
+        }
     }
 }

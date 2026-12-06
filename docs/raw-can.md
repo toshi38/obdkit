@@ -77,7 +77,15 @@ refuses a line with a `|` in it, and no end of such a line is hex digits.
 
 **Characters lost from the middle of a line** are outside that rule (#100), and a raw
 frame is exposed to it like a request: a transmit line that loses two digits of its data
-is another frame, one byte shorter, to the same identifier.
+is another frame, one byte shorter, to the same identifier. For the P1 framing: a line
+that loses the two digits of the service `A6` is a frame of seven bytes whose service
+byte is the first byte of the identifier that was asked for, with a marker that counts
+one byte too many. Whether a control unit acts on such a frame is not known. Two things
+bound it: the sanction names the identifiers that may be read, so the byte is one the
+caller chose, and the framing refuses every identifier whose first byte is `A0` to
+`BF`, where the public descriptions put the framing's services, so the byte is never
+one of those. A line that loses other digits (the marker, the unit address, part of the
+identifier) is not covered by either.
 
 **No setting the read path depends on is changed without being put back.**
 Initialisation sets echo off, headers on, the length digit on, spaces off and CAN
@@ -156,11 +164,15 @@ bus is not the one that was sanctioned. `CAN ERROR` with no bus shows that the a
 tried to transmit. It shows nothing about the bytes. That is all the real adapter has
 shown: every transmit line of section 7 ended in `CAN ERROR`.
 
-Two more preconditions for a vehicle:
+More preconditions for a vehicle:
 
 - That monitoring in mode 0 puts no error flag on a bus whose bit rate is not the
   adapter's (#111). The check before the first frame listens at the sanctioned bit rate,
   and a caller can be wrong about it.
+- That what a framing's reads reach is known for the unit they are sent to (#119). The
+  read list of section 5 is an outer limit from public descriptions. Which identifiers
+  and blocks a sanction may name for a unit needs evidence for that unit, and whether a
+  read by identifier can reach data that must not be read is open.
 - The decisions of section 8.
 
 ### The sanction
@@ -171,7 +183,9 @@ A **sanction** is a value the caller builds that names:
   There is no default and no automatic selection. The driver never starts a protocol
   search, which transmits on several buses and at several bit rates;
 - the identifiers that may be transmitted on, each with the framing its frames belong to
-  and the unit addresses inside that framing that may be addressed;
+  and the units inside that framing that may be addressed, and for each unit what may
+  be read from it: identifiers, blocks, the trouble codes. Nothing is admitted that is
+  not named;
 - the identifiers answers are expected from (the pass filters).
 
 As built: a sanction says once for each identifier what may be sent on it, has one to
@@ -361,6 +375,14 @@ interrupted write (F1), and G9.10 says what happens next.
 
 - The target setup of the read path is forgotten. The session set a header and pass
   filters, and the next `can_request` must not depend on either.
+- Two things the session set are not put back, and neither matters: `STCMM 0` is the
+  adapter's default and the only monitoring mode the driver sets, and the header stays
+  on the session's identifier until the next target setup writes `ATSH`, which it does
+  before any request.
+- A session that is leaked (`std::mem::forget`), so that neither `close` nor `Drop`
+  runs, leaves the adapter as the session had it. The driver marks the adapter from
+  the moment a session is entered until a leave is confirmed, and while the mark is
+  set refuses every other call with `Error::AdapterReset` until `reinitialise`.
 - If a line of leaving is not confirmed, the driver does not know which preset, header
   and filters the adapter has. It refuses every call with `Error::AdapterReset`, writing
   nothing, until `Adapter::reinitialise` has succeeded, as after an unconfirmed leave of
@@ -401,16 +423,32 @@ impl Framing {
     pub fn is_defined_on(self, protocol: RawProtocol) -> bool;
 }
 
+/// What may be read from one unit of a framing: nothing until it is named.
+pub struct UnitReads { /* address, identifiers, blocks, trouble codes */ }
+
+impl UnitReads {
+    pub fn of(address: u8) -> UnitReads;
+    pub fn identifiers(self, identifiers: RangeInclusive<u16>) -> UnitReads;
+    pub fn block(self, block: u8) -> UnitReads;
+    pub fn trouble_codes(self) -> UnitReads;
+}
+
+/// A frame a sanction has admitted. Private fields, made only in the sanction's
+/// module, and the only thing the functions that write a transmit line take.
+pub struct Admitted<'a> { /* preset, identifier, bytes, response window */ }
+
 /// What the caller has sanctioned for one raw session. No Default, no Clone, no
 /// Deserialize.
 pub struct RawSanction { /* protocol, transmit entries, answer filters */ }
 
 impl RawSanction {
     pub fn new(protocol: RawProtocol) -> RawSanction;
-    /// Reads of a known framing, on `id`, to the unit addresses given. Refused if the
-    /// framing is not defined on the sanction's protocol, or `id` is not an identifier
-    /// the framing sends on.
-    pub fn reads(self, id: CanId, framing: Framing, units: &[u8]) -> Result<RawSanction>;
+    /// Reads of a known framing, on `id`, from the units given, and from each only
+    /// what it names. Refused if the framing is not defined on the sanction's
+    /// protocol, `id` is not an identifier the framing sends on, or a unit names
+    /// nothing, or something the framing does not read.
+    pub fn reads(self, id: CanId, framing: Framing, units: &[UnitReads])
+        -> Result<RawSanction>;
     pub fn answers_from(self, filter: IdFilter) -> Result<RawSanction>;
     /// The bus is known to be quiet: skip the refusal for a silent bus. Only with the
     /// cargo feature `bench` (decision R5).
@@ -474,15 +512,28 @@ presets 32 and 52, to the identifier `000FFFFE`:
 | Service | Parameters | What it reads |
 | ------- | ---------- | ------------- |
 | `A6` | an identifier of two bytes, then `01` | data by identifier |
-| `AE` | `1B` | the list of stored trouble codes |
+| `AE` | `1B` | the list of a unit's active trouble codes |
 | `B9` | one block: `F5`, `FB` or `FC` | a data block: software part number, identity, configuration |
 
 A request is eight bytes: `C8` plus the number of bytes that count after byte 0, the
 unit address, the service, its parameters, and `00` up to the end. Everything else is
-refused, among it every other block, so no block that holds an immobiliser code can be
-asked for, and the reads the sources name that are not on this list yet (#119). Only
-the layout is tracked here: what the bytes of a block mean is not (`docs/write-gate.md`,
-decision D7).
+refused, among it every other block and the reads the sources name that are not on
+this list yet (#119). Only the layout is tracked here: what the bytes of a block mean
+is not (`docs/write-gate.md`, decision D7).
+
+What the list supports, and what it does not:
+
+- The three blocks are the ones the cited source reads with `B9`, on the units it
+  describes. What a block number holds on another unit is not known.
+- For `A6` the list has no identifiers: the sources give examples, not a map. Whether
+  a read by identifier can reach data that must not be read, an immobiliser code among
+  it, is open (#119).
+- So the list is an outer limit and admits nothing by itself. A frame is sent only if
+  the sanction names its identifier, its block or the trouble codes for the unit it
+  goes to (`UnitReads`), and #119 is part of the gate for a vehicle: what to name has
+  to be known for the unit first.
+- An identifier of `A6` whose first byte is `A0` to `BF` is refused whoever names it,
+  because of what a line that loses characters becomes (section 2).
 
 The first framing is the Volvo P1 one. From public descriptions (the sources cited in
 #4, and the protocol notes of
@@ -612,6 +663,16 @@ Done, with these results (the log is on #116):
   error flag from the adapter, #111).
 - That leaving puts the read path back: a request on the ISO 15765 preset afterwards is
   the same frame as before the session.
+- That the adapter transmits nothing of its own in the response window of a raw frame:
+  in particular no flow control frame in answer to a frame whose first byte reads as an
+  ISO 15765 first frame (`1x`), which some answers of a manufacturer framing will.
+  Flow control is on (`ATCFC1`, which the read path needs), and the manual says only
+  that the adapter never sends flow control frames while monitoring.
+
+And on the adapter with nothing on the plug, still to do: a restarted adapter with a
+raw preset stored given tails of the form hex digits then `|ATSS` (`00|ATSS`,
+`0000, t:200|ATSS`), as `90|ATSS` and `F8|ATSS` were given to one with an ISO 15765
+preset stored. They are taken to be refused the same way.
 
 ### On a vehicle
 
@@ -691,7 +752,8 @@ cargo feature `bench` allows two more things and nothing else: whole-frame patte
   (`docs/write-gate.md`), the joining of long answers (#118), and the command-line side
   (#121).
 - Raw transmit is not to be connected to a vehicle until #116 (the frame on a bench
-  bus), #111 (mode 0 at a wrong bit rate) and the read path's own gate (#99) are done.
+  bus), #111 (mode 0 at a wrong bit rate), the read path's own gate (#99) and #119
+  (what a framing's reads reach on the unit they are sent to) are done.
 - From the manual and not confirmed: everything in section 4 about `t:`, `ATAT0`, `r:0`,
   segmentation on a raw preset, acknowledging, and what CAN formatting does to a raw
   request and to answers. The adapter accepts each of those lines, which is all that

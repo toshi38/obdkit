@@ -20,16 +20,18 @@
 //! control units that do not speak ISO 15765-2. [`Adapter::raw_session`] takes a
 //! [`RawSanction`], in which the caller names, for that one session, the raw preset, the
 //! identifiers that may be transmitted on, for each the [`Framing`] its frames belong to
-//! and the unit addresses that may be addressed, and the identifiers answers come from.
+//! and the units that may be addressed, for each unit what may be read from it
+//! ([`UnitReads`]: nothing until it is named), and the identifiers answers come from.
 //! The adapter first has to hear a frame on the bus at the preset's bit rate. Then
 //! [`RawSession::exchange`] sends one frame at a time, and only a frame that the framing
 //! admits as a read: a frame of the framing's length, with a length marker that fits,
-//! to a unit the sanction names, with a service and an identifier or block on the
-//! framing's read list. Whole-frame patterns for a bus with no framing, and starting on
+//! with a service and an identifier or block on the framing's read list, to a unit the
+//! sanction names, for an identifier or block the sanction names for that unit. Whole-frame patterns for a bus with no framing, and starting on
 //! a bus where nothing is heard, exist only with the cargo feature `bench`, which a
 //! build that is used on a vehicle does not have. Nothing in the crate sends a frame
 //! that writes to a control unit. Raw transmit is not to be connected to a vehicle
-//! until the frames it puts on a bus have been seen there: `docs/raw-can.md`.
+//! until the frames it puts on a bus have been seen there and what a framing's reads
+//! reach is known for the unit (#116, #111, #99 and #119): `docs/raw-can.md`.
 //!
 //! Inside:
 //!
@@ -87,7 +89,7 @@ pub mod transmit;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use error::{Error, Fault};
-pub use framing::Framing;
+pub use framing::{Framing, UnitReads};
 pub use isotp::{CanFrame, IdBits, Message};
 pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};
 pub use request::ReadRequest;

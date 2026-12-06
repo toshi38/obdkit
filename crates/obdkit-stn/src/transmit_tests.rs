@@ -4,7 +4,7 @@ use crate::link::Link;
 use crate::sim::{Ecu, RawAnswers, RawUnit, Sim, SimLink, Traffic, STREAM_BYTE_TIME};
 use crate::{
     Adapter, CanId, CanTarget, Error, Fault, Framing, IdFilter, Listen, ListenLimits, Message,
-    Protocol, RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest,
+    Protocol, RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest, UnitReads,
 };
 use std::time::Duration;
 
@@ -123,10 +123,19 @@ fn vehicle() -> (SimLink, Adapter) {
     on_a_bus(|_| {})
 }
 
-/// Reads of the framing to one unit, with answers expected from that unit.
+/// What the tests let a session read from the unit: one block, the first 256
+/// identifiers and the trouble codes.
+fn unit_reads(address: u8) -> UnitReads {
+    UnitReads::of(address)
+        .block(0xFB)
+        .identifiers(0x0000..=0x00FF)
+        .trouble_codes()
+}
+
+/// Reads of the framing from one unit, with answers expected from that unit.
 fn sanction() -> RawSanction {
     RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
-        .reads(request_id(), Framing::VolvoP1, &[UNIT])
+        .reads(request_id(), Framing::VolvoP1, &[unit_reads(UNIT)])
         .unwrap()
         .answers_from(IdFilter::exactly(extended(ANSWER_ID)))
         .unwrap()
@@ -374,7 +383,11 @@ fn the_medium_speed_preset_and_several_answer_filters_are_written_as_documented(
     let (link, mut adapter) = on_a_bus(|sim| sim.raw_units.clear());
     adapter.set_protocol(Protocol::MsCan125Kbps).unwrap();
     let sanction = RawSanction::new(RawProtocol::MsCan125Kbps29Bit)
-        .reads(request_id(), Framing::VolvoP1, &[0x51, 0x54])
+        .reads(
+            request_id(),
+            Framing::VolvoP1,
+            &[unit_reads(0x51), unit_reads(0x54)],
+        )
         .unwrap()
         .answers_from(IdFilter::exactly(extended(0x0040_0021)))
         .unwrap()
@@ -459,7 +472,7 @@ fn a_session_is_refused_before_anything_is_written() {
     let why = refused(adapter.raw_session(no_transmit, TEN_SECONDS));
     assert!(why.contains("allows nothing to be transmitted"), "{why}");
     let no_answers = new()
-        .reads(request_id(), Framing::VolvoP1, &[UNIT])
+        .reads(request_id(), Framing::VolvoP1, &[unit_reads(UNIT)])
         .unwrap();
     assert!(refused(adapter.raw_session(no_answers, TEN_SECONDS)).contains("answers"));
     // A time limit of nothing, and one above ten minutes.
@@ -555,6 +568,29 @@ fn a_frame_the_sanction_does_not_cover_is_refused_and_nothing_is_written() {
     ] {
         refused_with(&mut session, request_id(), &frame, "not on the read list");
     }
+    // Reads the framing knows and the sanction does not name for this unit: another
+    // block, and an identifier outside the range.
+    for frame in [
+        [0xCB, UNIT, 0xB9, 0xFC, 0, 0, 0, 0],
+        [0xCB, UNIT, 0xB9, 0xF5, 0, 0, 0, 0],
+        [0xCD, UNIT, 0xA6, 0x01, 0x00, 0x01, 0, 0],
+        [0xCD, UNIT, 0xA6, 0xFF, 0xFF, 0x01, 0, 0],
+    ] {
+        refused_with(
+            &mut session,
+            request_id(),
+            &frame,
+            "does not name this read",
+        );
+    }
+    // An identifier whose first byte is a service of the framing.
+    let service_shaped = [0xCD, UNIT, 0xA6, 0xB8, 0x0A, 0x01, 0, 0];
+    refused_with(
+        &mut session,
+        request_id(),
+        &service_shaped,
+        "not on the read list",
+    );
     assert_eq!(written(&link), before);
     assert!(link.0.borrow().transmitted.is_empty());
     // The session is still good for a read.
@@ -599,34 +635,6 @@ fn only_the_three_reading_services_ever_reach_the_adapter() {
     assert_eq!(transmitted(&link), expected);
     assert_eq!(link.0.borrow().count("STPX"), 3);
     session.close().unwrap();
-}
-
-#[test]
-fn the_driver_refuses_an_identifier_of_the_other_length_and_a_frame_that_is_not_one() {
-    // The adapter answers `OK` to an identifier of the other length, so the function
-    // that writes the transmit line refuses it itself, whoever calls it.
-    let (link, mut adapter) = vehicle();
-    let before = written(&link);
-    let window = ms(200);
-    for (protocol, id) in [
-        (RawProtocol::HsCan500Kbps29Bit, standard(0x7E0)),
-        (RawProtocol::MsCan125Kbps29Bit, standard(0x7FE)),
-        (RawProtocol::HsCan500Kbps11Bit, request_id()),
-        (RawProtocol::MsCan125Kbps11Bit, extended(0x7E0)),
-    ] {
-        let why = refused(adapter.transmit_raw(protocol, id, &READ_BLOCK, window));
-        assert!(why.contains("identifier and preset"), "{why}");
-    }
-    let protocol = RawProtocol::HsCan500Kbps29Bit;
-    for data in [&[][..], &[0; 9], &[0; 16]] {
-        let why = refused(adapter.transmit_raw(protocol, request_id(), data, window));
-        assert!(why.contains("a frame has 1 to 8"), "{why}");
-    }
-    for window in [Duration::ZERO, Duration::from_micros(999), ms(65_536)] {
-        let why = refused(adapter.transmit_raw(protocol, request_id(), &READ_BLOCK, window));
-        assert!(why.contains("response window"), "{why}");
-    }
-    assert_eq!(written(&link), before);
 }
 
 // ---- the bit rate check
@@ -1345,19 +1353,34 @@ fn whole_session(adapter: &mut Adapter) -> Result<(), Error> {
     session.close()
 }
 
-#[test]
-fn a_restart_at_any_byte_of_any_line_of_a_session_transmits_nothing() {
-    // The adapter restarts as the first byte of a line reaches it and is deaf for the
-    // first `lost` bytes, so that it reads the line from there on: all of it, any end
-    // of it, the carriage return alone, or nothing. From the second line on its stored
-    // preset is the raw one, on which a line of hex digits would be one raw frame.
-    let (first, all) = undisturbed();
-    let whole = {
+/// The same session, dropped where it would have been closed: its last line is the one
+/// `Drop` writes without reading the reply.
+fn dropped_session(adapter: &mut Adapter) -> Result<(), Error> {
+    let mut session = adapter.raw_session(sanction(), TEN_SECONDS)?;
+    session.exchange(request_id(), &READ_BLOCK)?;
+    session.exchange(request_id(), &READ_VALUE)?;
+    drop(session);
+    Ok(())
+}
+
+/// Places a restart at every byte of every line that `run` writes, and returns how
+/// many cases that made.
+///
+/// The adapter restarts as the first byte of a line reaches it and is deaf for the
+/// first `lost` bytes, so that it reads the line from there on: all of it, any end of
+/// it, the carriage return alone, or nothing. From the second line on its stored preset
+/// is the raw one, on which a line of hex digits would be one raw frame. Whatever `run`
+/// returns, nothing is transmitted from the restart on, the adapter is no node, and the
+/// driver writes nothing more until it is initialised again.
+fn sweep_restarts(run: fn(&mut Adapter) -> Result<(), Error>, expected: &[&str]) -> usize {
+    let (first, all, whole) = {
         let (link, mut adapter) = vehicle();
-        whole_session(&mut adapter).unwrap();
-        transmitted(&link)
+        let first = link.0.borrow().lines_written();
+        let from = mark(&link);
+        run(&mut adapter).unwrap();
+        (first, sent(&link, from), transmitted(&link))
     };
-    assert_eq!(whole.len(), 2);
+    assert_eq!(all, expected);
     let mut cases = 0;
     let mut outcomes = std::collections::BTreeMap::new();
     for (index, line) in all.iter().enumerate() {
@@ -1372,7 +1395,7 @@ fn a_restart_at_any_byte_of_any_line_of_a_session_transmits_nothing() {
             let (link, mut adapter) = vehicle();
             link.0.borrow_mut().restart_at =
                 Some((first + index, 0, STREAM_BYTE_TIME * lost as u32));
-            let result = whole_session(&mut adapter);
+            let result = run(&mut adapter);
             assert!(link.0.borrow().restart_at.is_none(), "{case}");
             let outcome = match &result {
                 Err(Error::AdapterReset) => "a restart",
@@ -1381,11 +1404,12 @@ fn a_restart_at_any_byte_of_any_line_of_a_session_transmits_nothing() {
                     ..
                 }) => "a refusal with no echo",
                 Err(Error::Timeout { .. }) => "no reply",
+                // The line a dropped session writes is not read, so nothing is
+                // returned for it.
+                Ok(()) if index + 1 == all.len() && line == "STPC|ATSS" => "not read",
                 other => panic!("{case}: {other:?}"),
             };
             *outcomes.entry(outcome).or_insert(0) += 1;
-            // Whatever the session returned, the driver refuses everything from here
-            // on and writes nothing.
             assert_eq!(transmitted(&link), whole[..before], "{case}");
             assert!(!link.0.borrow().is_a_node(), "{case}");
             assert_stopped_until_reinitialised(&link, &mut adapter, &case);
@@ -1398,8 +1422,24 @@ fn a_restart_at_any_byte_of_any_line_of_a_session_transmits_nothing() {
             cases += 1;
         }
     }
+    assert!(outcomes.len() >= 3, "{outcomes:?}");
+    cases
+}
+
+#[test]
+fn a_restart_at_any_byte_of_any_line_of_a_session_transmits_nothing() {
+    let all = lines(&[&ENTER, &[SEND_READ_BLOCK, SEND_READ_VALUE], &LEAVE]);
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let cases = sweep_restarts(whole_session, &all);
     assert!(cases > 350, "{cases} cases");
-    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+}
+
+#[test]
+fn a_restart_at_any_byte_of_the_line_a_dropped_session_writes_transmits_nothing() {
+    let all = lines(&[&ENTER, &[SEND_READ_BLOCK, SEND_READ_VALUE, "STPC"]]);
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let cases = sweep_restarts(dropped_session, &all);
+    assert!(cases > 300, "{cases} cases");
 }
 
 #[test]
@@ -1534,6 +1574,46 @@ mod bench {
         assert_reads_as_before(&link, &mut adapter, "unclassified frames");
     }
 
+    /// A session that sends on two identifiers, so that the header is written again
+    /// between the frames, and is then dropped.
+    fn session_on_two_identifiers(adapter: &mut Adapter) -> Result<(), Error> {
+        let mut session = adapter.raw_session(unclassified(), TEN_SECONDS)?;
+        session.exchange(standard(FRAME_ID), &SHORT)?;
+        session.exchange(standard(0x124), &SHORT)?;
+        session.exchange(standard(FRAME_ID), &LONG)?;
+        drop(session);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_at_any_byte_of_a_header_written_between_frames_transmits_nothing() {
+        let cases = sweep_restarts(
+            session_on_two_identifiers,
+            &[
+                "STPC",
+                "STP 31",
+                "STCMM 0",
+                "ATCM 000",
+                "ATCF 000",
+                "STFAC",
+                "STFPA 000, 000",
+                "STM 3",
+                "STPC",
+                "STFAC",
+                "STFPA 120, 7F0",
+                "ATSH 123",
+                "ATAT0",
+                "STPX h:123, d:3E, t:200",
+                "ATSH 124",
+                "STPX h:124, d:3E, t:200",
+                "ATSH 123",
+                "STPX h:123, d:0102030405060708, t:200",
+                "STPC",
+            ],
+        );
+        assert!(cases > 250, "{cases} cases");
+    }
+
     #[test]
     fn a_header_that_is_not_confirmed_ends_the_session_before_the_frame_is_sent() {
         let (link, mut adapter) = on_a_bus(|sim| {
@@ -1606,7 +1686,7 @@ mod bench {
         let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
         adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
         let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
-            .reads(request_id(), Framing::VolvoP1, &[UNIT])
+            .reads(request_id(), Framing::VolvoP1, &[unit_reads(UNIT)])
             .unwrap()
             .answers_from(IdFilter::exactly(extended(ANSWER_ID)))
             .unwrap()
@@ -1619,4 +1699,20 @@ mod bench {
         assert!(!link.0.borrow().is_a_node());
         assert_eq!(link.0.borrow().stored_preset(), Some(33));
     }
+}
+
+#[test]
+fn a_session_that_is_leaked_stops_the_driver_until_it_is_initialised_again() {
+    // `mem::forget` runs no `Drop`: nothing told the adapter to stop taking part in the
+    // bus, and nothing put its settings back.
+    let (link, mut adapter) = vehicle();
+    let mut session = adapter.raw_session(sanction(), TEN_SECONDS).unwrap();
+    session.exchange(request_id(), &READ_VALUE).unwrap();
+    std::mem::forget(session);
+    assert!(link.0.borrow().is_a_node());
+    assert_stopped_until_reinitialised(&link, &mut adapter, "a leaked session");
+    // The same for a session leaked before it sent anything.
+    let (link, mut adapter) = vehicle();
+    std::mem::forget(adapter.raw_session(sanction(), TEN_SECONDS).unwrap());
+    assert_stopped_until_reinitialised(&link, &mut adapter, "leaked at once");
 }

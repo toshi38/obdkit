@@ -11,8 +11,9 @@ OBDLink ST command set at 115200 baud by default.
 - `crates/obdkit-stn`: Rust driver for the adapter. It sends read-only diagnostic requests
   over CAN and reassembles the answers, it can listen on a CAN bus without transmitting,
   and it can send raw CAN frames in a session that the caller has sanctioned, limited to
-  frames a known framing admits as reads. Raw transmit is not to be connected to a
-  vehicle yet. See `docs/driver.md`.
+  frames a known framing admits as reads and the sanction names. Raw transmit is not to
+  be connected to a vehicle until #116, #111, #99 and #119 are met. See
+  `docs/driver.md`.
 - `crates/obdkit-diag`: Rust library of read-only diagnostic services on top of the driver:
   OBD-II, UDS and KWP2000 requests with decoded answers, and discovery of the control units
   on a bus. See `docs/diagnostics.md`.

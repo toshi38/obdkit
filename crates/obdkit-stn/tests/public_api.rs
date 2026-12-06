@@ -7,7 +7,7 @@ use obdkit_stn::isotp::reassemble;
 use obdkit_stn::{
     Adapter, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, Framing, IdBits, IdFilter,
     Listen, ListenLimits, Message, Protocol, RawFrame, RawProtocol, RawSanction, RawSession,
-    ReadRequest, Responders,
+    ReadRequest, Responders, UnitReads,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -569,7 +569,19 @@ fn the_adapter_module_exposes_exactly_these_functions() {
     // What a framing is defined on. Neither reaches an adapter.
     assert_eq!(
         public_functions(include_str!("../src/framing.rs")),
-        ["request_id", "is_defined_on"]
+        [
+            "of",
+            "identifiers",
+            "block",
+            "trouble_codes",
+            "request_id",
+            "is_defined_on"
+        ]
+    );
+    // The crate root declares modules and names, and no function of its own.
+    assert_eq!(
+        public_functions(include_str!("../src/lib.rs")),
+        Vec::<&str>::new()
     );
     // What to listen to and for how long. None of these reaches an adapter.
     assert_eq!(
@@ -1186,10 +1198,13 @@ fn a_p1_read(frame: &[u8]) -> bool {
     if frame[1 + counted..].iter().any(|byte| *byte != 0) {
         return false;
     }
-    matches!(
-        (frame[2], &frame[3..1 + counted]),
-        (0xA6, [_, _, 0x01]) | (0xAE, [0x1B]) | (0xB9, [0xF5 | 0xFB | 0xFC])
-    )
+    match (frame[2], &frame[3..1 + counted]) {
+        // An identifier whose first byte is a service of the framing is never read.
+        (0xA6, [first, _, 0x01]) => !(0xA0..=0xBF).contains(first),
+        (0xAE, [0x1B]) => true,
+        (0xB9, [0xF5 | 0xFB | 0xFC]) => true,
+        _ => false,
+    }
 }
 
 #[test]
@@ -1207,7 +1222,7 @@ fn a_sanction_names_a_framing_on_its_own_identifier_and_preset_and_nothing_wider
         assert_eq!(p1.is_defined_on(protocol), defined);
         assert_eq!(
             RawSanction::new(protocol)
-                .reads(p1.request_id(), p1, &[0x50])
+                .reads(p1.request_id(), p1, &[UnitReads::of(0x50).block(0xFB)])
                 .is_ok(),
             defined
         );
@@ -1218,7 +1233,11 @@ fn a_sanction_names_a_framing_on_its_own_identifier_and_preset_and_nothing_wider
         let value = random.next() as u32 & 0x1FFF_FFFF;
         let ids = [CanId::extended(value), CanId::new(value & 0x7FF)];
         for id in ids.into_iter().flatten() {
-            let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit).reads(id, p1, &[0x50]);
+            let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit).reads(
+                id,
+                p1,
+                &[UnitReads::of(0x50).block(0xFB)],
+            );
             assert_eq!(sanction.is_ok(), id == p1.request_id(), "{id}");
         }
     }
@@ -1236,8 +1255,17 @@ fn a_sanction_names_a_framing_on_its_own_identifier_and_preset_and_nothing_wider
     // The signatures: a sanction is built by value, from checked types, and a session
     // comes only out of an adapter and a sanction.
     let _: fn(RawProtocol) -> RawSanction = RawSanction::new;
-    let _: fn(RawSanction, CanId, Framing, &[u8]) -> Result<RawSanction, Error> =
+    let _: fn(RawSanction, CanId, Framing, &[UnitReads]) -> Result<RawSanction, Error> =
         RawSanction::reads;
+    // What may be read from a unit is named piece by piece, starting from nothing.
+    let _: fn(u8) -> UnitReads = UnitReads::of;
+    let _: fn(UnitReads, std::ops::RangeInclusive<u16>) -> UnitReads = UnitReads::identifiers;
+    let _: fn(UnitReads, u8) -> UnitReads = UnitReads::block;
+    let _: fn(UnitReads) -> UnitReads = UnitReads::trouble_codes;
+    let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit);
+    assert!(sanction
+        .reads(p1.request_id(), p1, &[UnitReads::of(0x50)])
+        .is_err());
     let _: fn(RawSanction, IdFilter) -> Result<RawSanction, Error> = RawSanction::answers_from;
     let _: for<'a> fn(
         &'a mut Adapter,
@@ -1321,45 +1349,91 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
             .count(),
         1
     );
-    // Across the crate, outside tests: the channel's function is called from the
-    // adapter's, and the adapter's from the session's `exchange`, and from nowhere
-    // else. Every source file is read, so a file added later is covered too.
-    let calls = |needle: &str| -> Vec<&str> {
+    // The functions that send take a frame a sanction has admitted, and nothing else
+    // that could carry bytes: the type seals them, and `src/transmit.rs` has the test
+    // that the frame cannot be built outside its module.
+    let adapter = compiled("adapter.rs");
+    let session = compiled("transmit.rs");
+    assert!(channel.contains("        frame: &Admitted<'_>,\n        window_ms: u16,"));
+    let signature = "pub(crate) fn transmit_raw(&mut self, frame: &Admitted<'_>)";
+    assert_eq!(
+        adapter
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .matches(signature)
+            .count(),
+        1
+    );
+    assert!(!adapter.contains("pub fn transmit_raw"));
+    assert!(session.contains("pub struct Admitted<'a> {\n    protocol: RawProtocol,"));
+    assert!(!session.contains("    pub protocol:") && !session.contains("    pub data:"));
+    // As a second line, the source of the whole crate, tests included: where each of
+    // these names stands in code, in any form of call (a method, a path), and how
+    // often. Every source file is read, so a file added later is covered too.
+    let uses = |needle: &str| -> Vec<(&str, usize)> {
         sources
             .iter()
-            .filter(|(name, _)| !name.ends_with("_tests.rs"))
-            .filter(|(_, text)| {
-                // Code only: a documentation test that shows the call failing to compile
+            .map(|(name, text)| {
+                // Code only: a documentation test that shows a call failing to compile
                 // is not a call.
-                without_test_module(text)
+                let count: usize = text
                     .lines()
                     .filter(|line| !line.trim_start().starts_with("//"))
-                    .any(|line| line.contains(needle))
+                    .map(|line| line.matches(needle).count())
+                    .sum();
+                (name.as_str(), count)
             })
-            .map(|(name, _)| name.as_str())
+            .filter(|(_, count)| *count > 0)
             .collect()
     };
-    assert_eq!(calls(".raw_transmit("), ["adapter.rs"]);
-    assert_eq!(calls(".transmit_raw("), ["transmit.rs"]);
-    assert_eq!(calls(".close_protocol_unanswered("), ["adapter.rs"]);
-    assert_eq!(calls(".abandon_raw_session("), ["transmit.rs"]);
-    let adapter = compiled("adapter.rs");
-    assert_eq!(adapter.matches(".raw_transmit(").count(), 1);
-    assert!(adapter.contains("    pub(crate) fn transmit_raw(\n"));
-    assert!(!adapter.contains("pub fn transmit_raw"));
-    let session = compiled("transmit.rs");
-    assert_eq!(session.matches(".transmit_raw(").count(), 1);
+    let files =
+        |needle: &str| -> Vec<&str> { uses(needle).into_iter().map(|(name, _)| name).collect() };
+    // The channel's function: defined once, called once, from the adapter's.
+    assert_eq!(
+        uses("raw_transmit("),
+        [("adapter.rs", 1), ("channel.rs", 1)]
+    );
+    assert_eq!(channel.matches("fn raw_transmit(").count(), 1);
+    assert_eq!(adapter.matches(".raw_transmit(frame, ").count(), 1);
+    // The adapter's function: defined once there, and called in the module of the
+    // sanction only, once outside its tests, from `send`.
+    assert_eq!(files("transmit_raw("), ["adapter.rs", "transmit.rs"]);
+    assert_eq!(uses("transmit_raw(")[0], ("adapter.rs", 1));
+    assert_eq!(session.matches("transmit_raw(").count(), 1);
+    assert_eq!(
+        session.matches("self.adapter.transmit_raw(frame)").count(),
+        1
+    );
+    // An admitted frame is written out as a value in that module only, and outside
+    // its tests once, where the sanction has checked the frame.
+    assert_eq!(files("Admitted {"), ["transmit.rs"]);
+    let session_code: Vec<&str> = session
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    assert_eq!(session_code.join("\n").matches("Admitted {").count(), 1);
+    assert_eq!(files(".close_protocol_unanswered("), ["adapter.rs"]);
+    assert_eq!(files(".abandon_raw_session("), ["transmit.rs"]);
+    // No macro in the crate could hide such a call: the one macro is in a file of
+    // tests and names a fixture.
+    assert_eq!(files("macro_rules!"), ["recording/replay_tests.rs"]);
     // In the session, the frame is checked against the sanction before the function
     // that sends is reached.
     let start = session.find("pub fn exchange(").expect("the function");
     let body = &session[start..];
     let body = &body[..body.find("\n    }\n").expect("its end")];
-    let checked = body.find("let window = self.sanction.admits(id, data)?;");
-    let sent = body.find("self.send(id, data, window)");
+    let checked = body.find("let frame = self.sanction.admits(id, data)?;");
+    let sent = body.find("self.send(&frame)");
     assert!(
         matches!((checked, sent), (Some(checked), Some(sent)) if checked < sent),
         "{body}"
     );
+    // And the adapter's function refuses outside a session on the frame's preset.
+    let start = adapter
+        .find("pub(crate) fn transmit_raw(")
+        .expect("the function");
+    assert!(adapter[start..].contains("if self.in_raw_session != Some(protocol) {"));
     // The session and the framing reach neither the link nor the channel, and write no
     // command of their own.
     for name in ["transmit.rs", "framing.rs"] {
@@ -1438,7 +1512,7 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     let library = include_str!("../src/lib.rs");
     assert!(library.contains("\npub mod transmit;\n") && library.contains("\npub mod framing;\n"));
     assert!(library.contains("pub use transmit::{RawSanction, RawSession};"));
-    assert!(library.contains("pub use framing::Framing;"));
+    assert!(library.contains("pub use framing::{Framing, UnitReads};"));
 }
 
 // ---- errors

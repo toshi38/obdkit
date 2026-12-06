@@ -12,7 +12,7 @@ use super::RecordingLink;
 use crate::link::Link;
 use crate::{
     Adapter, CanId, CanTarget, Ended, Error, Framing, IdFilter, Listen, ListenLimits, Protocol,
-    RawProtocol, RawSanction, ReadRequest,
+    RawProtocol, RawSanction, ReadRequest, UnitReads,
 };
 use std::cell::RefCell;
 use std::io;
@@ -234,6 +234,43 @@ fn raw_session_quiet(adapter: &mut Adapter) {
             "request 01 00 to everyone: {CAN_ERROR}",
         ],
     );
+}
+
+#[cfg(feature = "bench")]
+#[test]
+fn the_scenario_that_transmits_refuses_unless_nothing_is_on_the_plug() {
+    assert_eq!(scenarios::NOTHING_ON_THE_PLUG_BELOW_VOLTS, 1.0);
+    for (reading, runs) in [
+        ("0.0V", true),
+        ("0.9V", true),
+        ("1.0V", false),
+        ("5.0V", false),
+        ("8.0V", false),
+        ("12.6V", false),
+        ("14.4V", false),
+        // A reading that cannot be read refuses as well.
+        ("NaNV", false),
+        ("?", false),
+        ("OK", false),
+    ] {
+        let mut sim = crate::sim::Sim::new();
+        sim.overrides.push(("ATRV".into(), vec![reading.into()]));
+        let link = crate::sim::SimLink::new(sim);
+        let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
+        let lines = said(&mut adapter, Scenario::RawSessionQuiet);
+        let sim = link.0.borrow();
+        // The raw preset is selected, and the frame written, only when the scenario
+        // runs. Otherwise the session is not even entered.
+        assert_eq!(sim.count("STP 32"), usize::from(runs), "{reading}");
+        assert_eq!(sim.count("STPX h:000FFFFE"), usize::from(runs), "{reading}");
+        assert_eq!(sim.count("ATRV"), 1, "{reading}");
+        assert_eq!(
+            lines[1].contains("CAN error"),
+            runs,
+            "{reading}: {}",
+            lines[1]
+        );
+    }
 }
 
 #[test]
