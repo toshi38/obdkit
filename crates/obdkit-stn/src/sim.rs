@@ -47,6 +47,32 @@
 //! header given to `STPX` is used for that message only and the filters stay as they
 //! were. `STPX` is modelled with its `h`, `d` and `t` parameters, and `STCTOR` and
 //! `STCSTM` are not modelled.
+//!
+//! Batched commands follow the manual and what the real adapter (no bus attached) was
+//! seen to do. They are off after every reset and turned on with `STBC 1`. With them on,
+//! a line holds commands separated by `|`, run from left to right. Each answer ends with
+//! an empty line, a `|` stands before every answer but the first, and the prompt comes
+//! last: `ATRV|ATSS` is answered `12.6V\r\r|OK\r\r>`, as recorded. A command answered
+//! `?` ends the batch (recorded), `CAN ERROR` does not (recorded), `NO DATA` does not
+//! (manual). For the other error messages the manual says the batch ends, and that is
+//! what happens here unless a test turns it off. `ATSS` does nothing and answers `OK`
+//! (manual and recorded). With batching off, a line with a `|` in it is answered `?` and
+//! nothing in it is run (recorded). `STBCOF`, which selects another output format, is not
+//! modelled.
+//!
+//! What a line of hex digits does follows the real adapter on its defaults: one digit is
+//! answered `?`; an odd number of digits is a request whose last digit is the number of
+//! responses to wait for, which is accepted here and not acted on; an even number is a
+//! request. A line that is neither a command nor all hex digits is answered `?`, as the
+//! adapter answered `S`, `TSS`, `0100,`, `0100:`, `D:0100` and `7E8,7FF`. An empty line
+//! with no command before it is answered `?`.
+//!
+//! Bytes written to the adapter arrive one after another, a byte time apart, though the
+//! clock is not moved by a write. After a restart of its own the adapter can be deaf for
+//! a while: bytes that arrive in that time are lost, so a line that straddles the end of
+//! it is read from some character on, and what is left is run as a line. A test can
+//! place a restart at the first byte of a chosen line, and can make a run of bytes of a
+//! chosen line go missing with no restart.
 #![allow(dead_code)]
 
 use crate::link::Link;
@@ -182,6 +208,8 @@ struct Listening {
     singles: Vec<Stray>,
     /// Whether the response timeout is infinite, so that the prompt never comes.
     endless: bool,
+    /// Whether what the request ends with stops the batch it is part of.
+    ends_batch: bool,
 }
 
 /// A single frame on the bus at a time of its own: when it arrives, whether its identifier
@@ -215,6 +243,36 @@ const LONGEST_MESSAGE: usize = 2048;
 const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_millis(102);
 /// How many measurements adaptive timing keeps. The manual says "several messages".
 const ADAPTIVE_MEMORY: usize = 4;
+/// The error messages of the manual's section 9, apart from `?`, `CAN ERROR` and
+/// `NO DATA`, whose effect on a batch is known.
+const OTHER_ERROR_MESSAGES: [&str; 13] = [
+    "BUFFER FULL",
+    "BUS BUSY",
+    "BUS ERROR",
+    "DATA ERROR",
+    "<DATA ERROR",
+    "<RX ERROR",
+    "FB ERROR",
+    "FC RX TIMEOUT",
+    "LV RESET",
+    "OUT OF MEMORY",
+    "STOPPED",
+    "UART RX OVERFLOW",
+    "UNABLE TO CONNECT",
+];
+/// What an OBDLink EX (firmware 5.13.1) printed for `STSLCS`.
+const POWER_SAVE_SUMMARY: [&str; 10] = [
+    "CTRL MODE:  NATIVE",
+    "PWR_CTRL:   LOW PWR = LOW",
+    "UART SLEEP: OFF, 1200 s",
+    "UART WAKE:  ON,  0-30000 us",
+    "EXT INPUT:  HIGH = SLEEP",
+    "EXT SLEEP:  OFF, HIGH FOR 3000 ms",
+    "EXT WAKE:   ON,  LOW FOR 2000 ms",
+    "VL SLEEP:   OFF, <13.00V FOR 600 s",
+    "VL WAKE:    OFF, >13.20V FOR 1 s",
+    "VCHG WAKE:  OFF, 0.20V IN 1000 ms",
+];
 
 pub struct Sim {
     echo: bool,
@@ -224,6 +282,20 @@ pub struct Sim {
     flow_control: bool,
     /// Whether requests longer than one frame are segmented (`STCSEGT`).
     segment_transmit: bool,
+    /// Whether a line is split at `|` into commands (`STBC`).
+    batching: bool,
+    /// The commands of the line being run that are still to be run.
+    batch: VecDeque<String>,
+    /// The commands of the line being run that have been answered, without spaces.
+    ran: Vec<String>,
+    /// The echo of the line being run, until the first answer is printed.
+    echo_pending: Option<Vec<u8>>,
+    /// Until when the adapter loses every byte sent to it.
+    deaf_until: Option<Instant>,
+    /// How many carriage returns have been written to the adapter, and how many bytes
+    /// since the last one: where the next byte written stands.
+    line_number: usize,
+    line_offset: usize,
     /// When the adapter restarts on its own, if `restart_in_request` asked for it.
     restart_due: Option<Instant>,
     protocol: Option<u8>,
@@ -260,6 +332,25 @@ pub struct Sim {
 
     /// The next write to the adapter fails, as when the cable is pulled.
     pub fail_next_write: bool,
+    /// How long the adapter is deaf after it restarts of its own accord.
+    pub deaf_for: Duration,
+    /// The adapter restarts, printing nothing, when the byte at this place reaches it,
+    /// and is deaf for this long from then. The place is a line and a byte in it, both
+    /// counted from 0. Lines are counted by the carriage returns written before them, so
+    /// a space sent ahead of a line is its first byte.
+    pub restart_at: Option<(usize, usize, Duration)>,
+    /// These bytes of this line, counted the same way, never arrive.
+    pub lose_from_line: Option<(usize, std::ops::Range<usize>)>,
+    /// The adapter restarts, printing nothing, right after answering this many more
+    /// lines. The answer to the last of them still arrives.
+    pub silent_restart_in: Option<usize>,
+    /// The same, right after answering a line with this command in it.
+    pub silent_restart_after: Option<String>,
+    /// Whether an error message other than `?`, `CAN ERROR` and `NO DATA` ends a batch,
+    /// as the manual says every error message but `NO DATA` does.
+    pub errors_end_a_batch: bool,
+    /// What `STSLCS` prints.
+    pub power_save: Vec<String>,
     /// Whether the flow control frames a control unit sends while it receives a long
     /// request are printed. The manual has such a frame pass the filters like any
     /// ISO 15765 frame that is not a first frame, and does not say that it is held back.
@@ -275,6 +366,12 @@ pub struct Sim {
 
     /// Every frame the adapter put on the bus: identifier and data.
     pub transmitted: Vec<(u32, Vec<u8>)>,
+    /// The data of every request that started an automatic protocol search. The manual:
+    /// with no protocol selected, a request makes the adapter try its protocols in turn
+    /// (`SEARCHING...`) and send the request on each until one answers. The frames of a
+    /// search are not modelled, so they are not in `transmitted`: an entry here stands for
+    /// a transmission on every bus and speed the adapter tries.
+    pub searches: Vec<Vec<u8>>,
     /// How long the adapter takes to answer anything.
     pub reply_delay: Duration,
     /// After this many more bytes, one read comes back empty, as a gap in delivery.
@@ -332,7 +429,9 @@ pub struct Sim {
     pub hang_on: Option<String>,
     /// A command answered with an endless stream and no prompt.
     pub flood_on: Option<String>,
-    /// Commands (compared without spaces) that get these reply lines instead of the real ones.
+    /// Commands (compared without spaces) that get these reply lines instead of the real
+    /// ones. Here and in the other settings that name a command, hex digits alone stand
+    /// for a message with those data bytes, sent with `STPX` to any identifier.
     pub overrides: Vec<(String, Vec<String>)>,
     /// A fault message printed on its own line after the frames.
     pub fault_line: Option<&'static str>,
@@ -361,6 +460,13 @@ impl Sim {
             length_digit: false,
             flow_control: true,
             segment_transmit: false,
+            batching: false,
+            batch: VecDeque::new(),
+            ran: Vec::new(),
+            echo_pending: None,
+            deaf_until: None,
+            line_number: 0,
+            line_offset: 0,
             restart_due: None,
             protocol: None,
             header: None,
@@ -380,10 +486,21 @@ impl Sim {
             listening: None,
             unheard: Vec::new(),
             fail_next_write: false,
+            deaf_for: Duration::ZERO,
+            restart_at: None,
+            lose_from_line: None,
+            silent_restart_in: None,
+            silent_restart_after: None,
+            errors_end_a_batch: true,
+            power_save: POWER_SAVE_SUMMARY
+                .iter()
+                .map(|line| line.to_string())
+                .collect(),
             print_request_flow_control: true,
             restart_in_request: None,
             pending_wait: None,
             transmitted: Vec::new(),
+            searches: Vec::new(),
             reply_delay: Duration::ZERO,
             stall_after: None,
             restart_on: None,
@@ -430,6 +547,24 @@ impl Sim {
             .count()
     }
 
+    /// How many logged lines send `data` (hex digits) as a message, to any identifier.
+    pub fn requests(&self, data: &str) -> usize {
+        self.log
+            .iter()
+            .filter(|line| {
+                line.split('|').any(|command| {
+                    command.trim_start().starts_with("STPX")
+                        && command.rsplit(':').next() == Some(data)
+                })
+            })
+            .count()
+    }
+
+    /// How many lines have been written to the adapter, whether or not it read them.
+    pub fn lines_written(&self) -> usize {
+        self.line_number
+    }
+
     /// Puts bytes into the adapter's output as if they had been sent unprompted.
     pub fn inject(&mut self, bytes: &[u8]) {
         self.emit(bytes);
@@ -441,8 +576,16 @@ impl Sim {
         self.emit(banner);
     }
 
-    /// The adapter restarts with its defaults and prints nothing.
+    /// The adapter restarts with its defaults and prints nothing. What it had printed
+    /// and not yet delivered is lost, and it is deaf for as long as `deaf_for` says.
     pub fn silent_restart(&mut self) {
+        self.restart_keeping_output();
+        self.out.clear();
+        self.in_flight.clear();
+    }
+
+    /// The adapter restarts with its defaults. What it has already printed still arrives.
+    fn restart_keeping_output(&mut self) {
         // What the adapter was still to transmit is never sent.
         self.transmit_due(self.clock);
         self.restart_due = None;
@@ -451,9 +594,11 @@ impl Sim {
         self.listening = None;
         self.unheard.clear();
         self.line.clear();
+        self.batch.clear();
+        self.ran.clear();
+        self.echo_pending = None;
         self.last_command = None;
-        self.out.clear();
-        self.in_flight.clear();
+        self.deaf_until = Some(self.clock + self.deaf_for);
     }
 
     /// The time on the simulated adapter's clock.
@@ -527,6 +672,7 @@ impl Sim {
         self.length_digit = self.default_length_digit;
         self.flow_control = self.default_flow_control;
         self.segment_transmit = false;
+        self.batching = false;
         self.extended_addressing = false;
         // The protocol preset is kept in non-volatile memory and survives a restart.
         self.protocol = self.stored_protocol;
@@ -556,8 +702,14 @@ impl Sim {
                 self.emit_at(at, &bytes);
             }
             if finished {
-                let command = self.listening.take().unwrap().command;
-                self.after(&command);
+                // The request is over. The batch it is part of goes on, or ends here.
+                if self.listening.take().unwrap().ends_batch {
+                    self.batch.clear();
+                }
+                if !self.batch.is_empty() {
+                    self.emit(b"|");
+                }
+                self.run_batch();
             }
         }
         if restart.is_some() {
@@ -605,6 +757,39 @@ impl Sim {
         }
     }
 
+    /// A byte written to the adapter reaches it at `at`, unless it is lost on the way or
+    /// the adapter is deaf.
+    fn arrive(&mut self, byte: u8, at: Instant) {
+        let (line, offset) = (self.line_number, self.line_offset);
+        if byte == b'\r' {
+            self.line_number += 1;
+            self.line_offset = 0;
+        } else {
+            self.line_offset += 1;
+        }
+        if let Some((_, _, deaf)) = self
+            .restart_at
+            .take_if(|(at_line, at_byte, _)| (*at_line, *at_byte) == (line, offset))
+        {
+            self.silent_restart();
+            self.deaf_until = Some(at + deaf);
+        }
+        // Bytes arrive in the order they were written, so once one has been heard the
+        // adapter hears all that follow, though the clock does not move while a line is
+        // written.
+        if self.deaf_until.is_some_and(|until| at < until) {
+            return;
+        }
+        self.deaf_until = None;
+        let lost = self
+            .lose_from_line
+            .as_ref()
+            .is_some_and(|(from_line, bytes)| *from_line == line && bytes.contains(&offset));
+        if !lost {
+            self.receive(byte);
+        }
+    }
+
     fn receive(&mut self, byte: u8) {
         self.advance();
         if self.monitoring {
@@ -618,8 +803,11 @@ impl Sim {
             return;
         }
         if self.busy || self.listening.is_some() {
-            // Any character interrupts a running command and is itself discarded.
+            // Any character interrupts a running command and is itself discarded. The
+            // rest of a batch is not run.
             self.busy = false;
+            self.batch.clear();
+            self.ran.clear();
             if let Some(listening) = self.listening.take() {
                 // The control units know nothing of the interruption: what they have yet
                 // to send still reaches the bus.
@@ -641,87 +829,171 @@ impl Sim {
             self.emit(&instead);
             return;
         }
+        let echo = self.reply_start(self.echo, &typed);
         let command = if typed.is_empty() {
-            // An empty line repeats the previous command.
+            // An empty line repeats the previous line.
             match self.last_command.clone() {
                 Some(previous) => previous,
-                None => return self.reply(self.echo, &typed, &["?".to_string()]),
+                None => {
+                    self.emit(&echo);
+                    self.emit(b"?\r\r>");
+                    return;
+                }
             }
         } else {
             self.last_command = Some(typed.clone());
-            typed.clone()
+            typed
         };
         self.log.push(command.clone());
-        let compact = compact(&command);
-        if self.hang_on.as_deref() == Some(compact.as_str()) {
-            self.busy = true;
+        self.ran.clear();
+        // Characters are echoed as they arrive, before the line takes effect.
+        self.echo_pending = Some(echo);
+        if command.contains('|') && !self.batching {
+            // With batching off the line is refused whole: nothing in it is run.
+            self.print_echo();
+            self.emit(b"?\r\r>");
+            self.after_line();
             return;
         }
-        if self.flood_on.as_deref() == Some(compact.as_str()) {
-            self.out.extend(std::iter::repeat_n(b'A', (1 << 20) + 4096));
-            return;
-        }
-        if self.restart_on.as_deref() == Some(compact.as_str()) {
-            self.restart_on = None;
-            self.reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
-            return;
-        }
-        let scripted = if compact == "ATI" {
-            self.ati_answers.pop_front()
-        } else {
-            None
-        };
-        let overridden = scripted.or_else(|| {
-            self.overrides
-                .iter()
-                .find(|(name, _)| *name == compact)
-                .map(|(_, lines)| lines.clone())
-        });
-        let echoed = self.echo;
-        let lines = overridden.unwrap_or_else(|| self.execute(&compact));
-        if let Some(listening) = self.listening.as_mut() {
-            // A request is on the bus. The rest of the reply follows as frames arrive.
-            listening.command = compact;
-            let start = self.reply_start(echoed, &typed);
-            self.emit(&start);
-            return;
-        }
-        self.reply(echoed, &typed, &lines);
-        self.after(&compact);
+        self.batch = command.split('|').map(str::to_owned).collect();
+        self.run_batch();
     }
 
-    /// What happens once a command has been answered.
-    fn after(&mut self, compact: &str) {
-        if self
-            .noise_after
-            .as_ref()
-            .is_some_and(|(name, _)| *name == compact)
-        {
+    /// Prints the echo of the line being run, if it has not been printed yet.
+    fn print_echo(&mut self) {
+        if let Some(echo) = self.echo_pending.take() {
+            self.emit(&echo);
+        }
+    }
+
+    /// Runs the commands of the line that are still to be run, from left to right. Each
+    /// answer ends with an empty line, a `|` stands between two answers, and the prompt
+    /// follows the last. A request leaves the rest for when it is over.
+    fn run_batch(&mut self) {
+        while let Some(command) = self.batch.pop_front() {
+            let compact = compact(&command);
+            if self
+                .hang_on
+                .as_deref()
+                .is_some_and(|name| names(name, &compact))
+            {
+                self.busy = true;
+                return;
+            }
+            if self
+                .flood_on
+                .as_deref()
+                .is_some_and(|name| names(name, &compact))
+            {
+                self.batch.clear();
+                self.out.extend(std::iter::repeat_n(b'A', (1 << 20) + 4096));
+                return;
+            }
+            if self
+                .restart_on
+                .as_deref()
+                .is_some_and(|name| names(name, &compact))
+            {
+                self.restart_on = None;
+                self.reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
+                return;
+            }
+            self.print_echo();
+            let scripted = if compact == "ATI" {
+                self.ati_answers.pop_front()
+            } else {
+                None
+            };
+            let overridden = scripted.or_else(|| {
+                self.overrides
+                    .iter()
+                    .find(|(name, _)| names(name, &compact))
+                    .map(|(_, lines)| lines.clone())
+            });
+            let lines = overridden.unwrap_or_else(|| self.execute(&compact));
+            let reset = matches!(compact.as_str(), "ATZ" | "ATWS");
+            self.ran.push(compact.clone());
+            if let Some(listening) = self.listening.as_mut() {
+                // A request is on the bus. Its reply follows as frames arrive.
+                listening.command = compact;
+                return;
+            }
+            let mut answer = lines.join("\r").into_bytes();
+            answer.extend(b"\r\r");
+            self.emit(&answer);
+            // A reset loses the rest of the batch and the line that could be repeated,
+            // and an error message ends the batch.
+            if reset {
+                self.last_command = None;
+            }
+            if reset || lines.iter().any(|line| self.ends_a_batch(line)) {
+                self.batch.clear();
+            }
+            if !self.batch.is_empty() {
+                self.emit(b"|");
+            }
+        }
+        self.print_echo();
+        self.emit(b">");
+        self.after_line();
+    }
+
+    /// Whether the adapter stops running a batch after printing `line`.
+    fn ends_a_batch(&self, line: &str) -> bool {
+        match line {
+            "?" => true,
+            "CAN ERROR" | "NO DATA" => false,
+            _ => {
+                self.errors_end_a_batch
+                    && OTHER_ERROR_MESSAGES
+                        .iter()
+                        .any(|message| line.ends_with(message))
+            }
+        }
+    }
+
+    /// What happens once a line has been answered.
+    fn after_line(&mut self) {
+        let ran = std::mem::take(&mut self.ran);
+        let ran = |name: Option<&str>| {
+            name.is_some_and(|name| ran.iter().any(|command| names(name, command)))
+        };
+        if ran(self.noise_after.as_ref().map(|(name, _)| name.as_str())) {
             let (_, noise) = self.noise_after.take().unwrap();
             self.emit(&noise);
         }
         if let Some((name, noise)) = self.noise_after_every.clone() {
-            if name == compact {
+            if ran(Some(&name)) {
                 self.emit(&noise);
             }
         }
-        if self.restart_after.as_deref() == Some(compact) {
+        if ran(self.restart_after.as_deref()) {
             self.restart_after = None;
-            self.restore_defaults();
-            self.last_command = None;
+            self.restart_keeping_output();
             self.emit(b"\r\rELM327 v1.4b\r\r>");
+        }
+        let counted_down = match self.silent_restart_in {
+            Some(left) if left <= 1 => true,
+            Some(left) => {
+                self.silent_restart_in = Some(left - 1);
+                false
+            }
+            None => false,
+        };
+        let named = ran(self.silent_restart_after.as_deref());
+        if counted_down {
+            self.silent_restart_in = None;
+        }
+        if named {
+            self.silent_restart_after = None;
+        }
+        if counted_down || named {
+            self.restart_keeping_output();
         }
     }
 
     /// `echoed` is the echo setting when the line was typed: characters are echoed as they
     /// arrive, before the command takes effect.
-    fn reply(&mut self, echoed: bool, typed: &str, lines: &[String]) {
-        let mut bytes = self.reply_start(echoed, typed);
-        bytes.extend(lines.join("\r").bytes());
-        bytes.extend(b"\r\r>");
-        self.emit(&bytes);
-    }
-
     fn reply_start(&self, echoed: bool, typed: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
         if self.nul_noise {
@@ -760,7 +1032,12 @@ impl Sim {
             "STCSEGT0" if self.is_stn => self.segment_transmit = false,
             "STCSEGT1" if self.is_stn => self.segment_transmit = true,
             "ATRV" => return vec!["12.6V".into()],
+            // The standard search order: a command that does nothing.
+            "ATSS" => {}
             _ if compact.starts_with("ST") && !self.is_stn => return unknown(),
+            "STBC0" => self.batching = false,
+            "STBC1" => self.batching = true,
+            "STSLCS" => return self.power_save.clone(),
             "STFAC" => {
                 self.automatic_filter = false;
                 self.flow_control_filters.clear();
@@ -920,9 +1197,12 @@ impl Sim {
             .map(|(_, tx, _)| *tx)
     }
 
-    /// What the adapter answers to a request when it has no protocol or no bus.
-    fn not_connected(&self) -> Option<Vec<String>> {
+    /// What the adapter answers to a request for `data` when it has no protocol or no
+    /// bus. With no protocol it searches for one with the request, which is recorded, and
+    /// the search finds nothing.
+    fn not_connected(&mut self, data: &[u8]) -> Option<Vec<String>> {
         if self.protocol.is_none() {
+            self.searches.push(data.to_vec());
             return Some(vec!["SEARCHING...".into(), "UNABLE TO CONNECT".into()]);
         }
         if self.bus.is_none() {
@@ -931,15 +1211,21 @@ impl Sim {
         None
     }
 
-    /// A request typed as hex digits. It goes out on the header set with `ATSH`, as one
-    /// frame, or segmented if it is longer and `STCSEGT 1` has been sent.
+    /// A request typed as two or more hex digits. It goes out on the header set with
+    /// `ATSH`, as one frame, or segmented if it is longer and `STCSEGT 1` has been sent.
     fn request(&mut self, digits: &str) -> Vec<String> {
-        if let Some(reply) = self.not_connected() {
-            return reply;
+        // One digit is not a request. An odd number of digits is a request followed by the
+        // number of responses to wait for, which is not acted on here.
+        if digits.len() == 1 {
+            return vec!["?".into()];
         }
+        let digits = &digits[..digits.len() - digits.len() % 2];
         let Some(payload) = hex_bytes(digits) else {
             return vec!["?".into()];
         };
+        if let Some(reply) = self.not_connected(&payload) {
+            return reply;
+        }
         if payload.len() > 7 && !self.segment_transmit {
             return vec!["?".into()];
         }
@@ -985,7 +1271,7 @@ impl Sim {
         let Some(data) = data else {
             return unknown;
         };
-        if let Some(reply) = self.not_connected() {
+        if let Some(reply) = self.not_connected(&data) {
             return reply;
         }
         self.send(header.unwrap_or(self.header()), data, timeout)
@@ -1167,13 +1453,14 @@ impl Sim {
             };
             if let Some((end, message)) = failed {
                 let end = end.and_then(|end| started.checked_add(end));
-                output.extend(end.map(|end| (end, format!("{message}\r\r>").into_bytes())));
+                output.extend(end.map(|end| (end, format!("{message}\r\r").into_bytes())));
                 self.listening = Some(Listening {
                     command: String::new(),
                     output,
                     transmissions: transmissions.into(),
                     singles: Vec::new(),
                     endless: end.is_none(),
+                    ends_batch: self.ends_a_batch(message),
                 });
                 self.transmit_due(self.clock);
                 return Vec::new();
@@ -1350,7 +1637,13 @@ impl Sim {
         } else if lines.is_empty() {
             ending = "NO DATA\r".into();
         }
-        ending.push_str("\r>");
+        // The empty line that ends the answer. The prompt, or the rest of a batch,
+        // follows when the request is over.
+        ending.push('\r');
+        let ends_batch = self
+            .fault_line
+            .is_some_and(|fault| self.ends_a_batch(fault))
+            || lines.last().is_some_and(|line| self.ends_a_batch(line));
         let singles = frames
             .into_iter()
             .filter(|(_, _, _, data)| data[0] >> 4 == 0)
@@ -1366,10 +1659,23 @@ impl Sim {
             transmissions: transmissions.into(),
             singles,
             endless: end.is_none(),
+            ends_batch,
         });
         self.transmit_due(self.clock);
         Vec::new()
     }
+}
+
+/// Whether `name`, which a test gave to say which command it means, stands for the
+/// command `compact`. A name is the command without spaces. A name of hex digits alone
+/// also stands for a message with those data bytes sent with `STPX`, to any identifier.
+fn names(name: &str, compact: &str) -> bool {
+    name == compact
+        || (name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && compact
+                .strip_prefix("STPX")
+                .and_then(|parameters| parameters.rsplit_once("D:"))
+                .is_some_and(|(_, data)| data == name))
 }
 
 fn compact(command: &str) -> String {
@@ -1445,8 +1751,9 @@ impl SimLink {
     }
 }
 
-/// How long one byte of an endless stream takes to arrive: ten bits at 115200 baud.
-const STREAM_BYTE_TIME: Duration = Duration::from_micros(87);
+/// How long one byte takes on the serial line, in either direction: ten bits at 115200
+/// baud.
+pub const STREAM_BYTE_TIME: Duration = Duration::from_micros(87);
 
 impl Link for SimLink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -1455,8 +1762,9 @@ impl Link for SimLink {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
         }
         sim.written.extend_from_slice(bytes);
-        for &byte in bytes {
-            sim.receive(byte);
+        for (index, &byte) in bytes.iter().enumerate() {
+            let arrives = sim.clock + STREAM_BYTE_TIME * index as u32;
+            sim.arrive(byte, arrives);
         }
         Ok(())
     }
@@ -1759,6 +2067,363 @@ mod tests {
         assert_eq!(read_to_prompt(&mut link), [ANSWER, "STOPPED"]);
         assert_eq!(run(&mut link, "ATI").0, ["ELM327 v1.4b"]);
         assert_eq!(link.0.borrow().interrupted, 1);
+    }
+
+    // ---- batched commands, and what a line does on the adapter's defaults
+
+    /// Sends a line and returns every byte of the reply, prompt included.
+    fn bytes(link: &mut SimLink, line: &str) -> String {
+        link.write_all(format!("{line}\r").as_bytes()).unwrap();
+        read_raw(link)
+    }
+
+    fn read_raw(link: &mut SimLink) -> String {
+        let started = link.now();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 64];
+        while reply.last() != Some(&b'>') {
+            assert!(link.now() - started < Duration::from_secs(100));
+            let count = link.read(&mut chunk, Duration::from_secs(1)).unwrap();
+            reply.extend_from_slice(&chunk[..count]);
+        }
+        String::from_utf8(reply).unwrap()
+    }
+
+    /// An adapter fresh from a reset with echo turned off, so that replies show only what
+    /// the adapter answers.
+    fn quiet() -> SimLink {
+        let mut link = SimLink::new(Sim::new());
+        run(&mut link, "ATE0");
+        link
+    }
+
+    #[test]
+    fn a_batch_is_answered_as_the_real_adapter_answered_it() {
+        let mut link = quiet();
+        assert_eq!(bytes(&mut link, "STBC 1"), "OK\r\r>");
+        // Recorded from an OBDLink EX with no bus attached, byte for byte.
+        link.0
+            .borrow_mut()
+            .overrides
+            .push(("ATRV".into(), vec!["0.0V".into()]));
+        for (line, reply) in [
+            ("ATSS", "OK\r\r>"),
+            ("ATSS|ATSS", "OK\r\r|OK\r\r>"),
+            ("STP 33|ATSS", "OK\r\r|OK\r\r>"),
+            (
+                "ATSH 7DF|STCAF 0|STFAC|STCFCPC|STFFCA 7E8, 7F8|ATSS",
+                "OK\r\r|OK\r\r|OK\r\r|OK\r\r|OK\r\r|OK\r\r>",
+            ),
+            ("STI|ATSS", "STN2232 v5.13.1\r\r|OK\r\r>"),
+            ("ATRV|ATSS", "0.0V\r\r|OK\r\r>"),
+            // The batch goes on after a bus error, and stops at an unknown command.
+            ("STPX h:7DF, d:0100|ATSS", "CAN ERROR\r\r|OK\r\r>"),
+            ("BOGUS|ATSS", "?\r\r>"),
+            ("ATSS|BOGUS|ATSS", "OK\r\r|?\r\r>"),
+            // A single command is answered as it is with batching off.
+            ("ATI", "ELM327 v1.4b\r\r>"),
+            ("STPX h:7E0, d:22F190", "CAN ERROR\r\r>"),
+            ("22F190", "CAN ERROR\r\r>"),
+        ] {
+            assert_eq!(bytes(&mut link, line), reply, "{line}");
+        }
+        assert!(link.0.borrow().transmitted.is_empty());
+    }
+
+    #[test]
+    fn with_batching_off_a_line_with_a_separator_is_refused_whole() {
+        // After a reset: echo on, batching off. Each line was echoed and answered `?` by
+        // the real adapter, and nothing was sent.
+        let mut link = adapter(&[], 0);
+        run(&mut link, "ATSH 7E0");
+        run(&mut link, "ATWS");
+        for line in [
+            "ATSS|ATSS",
+            "STPX h:7DF, d:0100|ATSS",
+            "|ATSS",
+            "STBC",
+            "0100|ATSS",
+            "ATSH 7E0|0100",
+            "0100|",
+            "ATE0|ATSS",
+        ] {
+            assert_eq!(bytes(&mut link, line), format!("{line}\r?\r\r>"), "{line}");
+        }
+        assert!(transmitted(&link).is_empty());
+        // Nothing in a refused line was run: echo is still on.
+        assert_eq!(bytes(&mut link, "ATI"), "ATI\rELM327 v1.4b\r\r>");
+        // Batching is off again after every reset, warm or not.
+        for reset in ["ATWS", "ATZ"] {
+            run(&mut link, "STBC 1");
+            assert_eq!(run(&mut link, "ATSS|ATSS").0, ["ATSS|ATSS", "OK", "|OK"]);
+            run(&mut link, reset);
+            assert_eq!(run(&mut link, "ATSS|ATSS").0, ["ATSS|ATSS", "?"]);
+        }
+        run(&mut link, "STBC 1");
+        assert_eq!(run(&mut link, "STBC 0").0, ["STBC 0", "OK"]);
+        assert_eq!(run(&mut link, "ATSS|ATSS").0, ["ATSS|ATSS", "?"]);
+        // A device without the ST commands has no batching to turn on.
+        link.0.borrow_mut().is_stn = false;
+        assert_eq!(run(&mut link, "STBC 1").0, ["STBC 1", "?"]);
+    }
+
+    #[test]
+    fn the_ends_of_a_line_do_on_defaults_what_they_did_on_the_real_adapter() {
+        // No bus: a line that is sent ends in `CAN ERROR`, a refused one in `?`.
+        let mut link = SimLink::new(Sim::new());
+        run(&mut link, "STP 33");
+        run(&mut link, "ATWS");
+        for (line, answer) in [
+            ("", "?"),
+            ("S", "?"),
+            ("SS", "?"),
+            ("TSS", "?"),
+            ("90|ATSS", "?"),
+            ("F8|ATSS", "?"),
+            ("100|ATSS", "?"),
+            (", 7F8|ATSS", "?"),
+            ("h:7DF, d:0100|ATSS", "?"),
+            // A single digit is not sent. An odd number of digits is: the last one is
+            // the number of responses to wait for.
+            ("0", "?"),
+            ("01001", "CAN ERROR"),
+            ("0100", "CAN ERROR"),
+            ("0100,", "?"),
+            ("0100:", "?"),
+            ("0100|", "?"),
+            ("D:0100", "?"),
+            ("7E8,7FF", "?"),
+        ] {
+            assert_eq!(
+                bytes(&mut link, line),
+                format!("{line}\r{answer}\r\r>"),
+                "{line:?}"
+            );
+        }
+        // On a bus, what is sent is the digits without the count.
+        let mut link = adapter(&[], 0);
+        run(&mut link, "ATWS");
+        run(&mut link, "BC 1");
+        run(&mut link, "C 1");
+        run(&mut link, "22F1001");
+        assert_eq!(
+            transmitted(&link),
+            [
+                (0x7DF, hex("01BC000000000000")),
+                (0x7DF, hex("01C1000000000000")),
+                (0x7DF, hex("0322F10000000000")),
+            ]
+        );
+        for refused in ["1", "E", "0|", "1|ATSS"] {
+            run(&mut link, refused);
+        }
+        assert!(transmitted(&link).is_empty());
+    }
+
+    #[test]
+    fn a_request_in_a_batch_is_followed_by_the_rest_when_it_is_over() {
+        let mut link = adapter(&[], 50);
+        run(&mut link, "ATS0");
+        run(&mut link, "STBC 1");
+        // The answer after 50 ms, the response timeout, and then the no-op at once.
+        link.write_all(b"STPX h:7E0, d:22F100|ATSS\r").unwrap();
+        let started = link.now();
+        assert_eq!(read_raw(&mut link), "7E80362F10055555555\r\r|OK\r\r>");
+        assert_eq!(link.now() - started, ms(152));
+        // Nothing answers: `NO DATA` does not end a batch.
+        assert_eq!(
+            bytes(&mut link, "STPX h:7E0, d:22F1FF|ATSS"),
+            "NO DATA\r\r|OK\r\r>"
+        );
+        // Two requests in one line, each on the header it names.
+        assert_eq!(
+            bytes(&mut link, "STPX h:7E0, d:22F100|STPX h:7E1, d:22F100|ATSS"),
+            "7E80362F10055555555\r\r|NO DATA\r\r|OK\r\r>"
+        );
+        assert_eq!(
+            transmitted(&link)
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            [0x7E0, 0x7E0, 0x7E0, 0x7E1]
+        );
+        // A character while the request runs stops it, and the rest of the line with it.
+        run(&mut link, "STPTO 5000");
+        link.write_all(b"STPX h:7E0, d:22F100|ATSS\r").unwrap();
+        pass(&link, 60);
+        link.write_all(b" ").unwrap();
+        assert_eq!(read_raw(&mut link), "7E80362F10055555555\rSTOPPED\r\r>");
+        assert_eq!(bytes(&mut link, "ATI|ATSS"), "ELM327 v1.4b\r\r|OK\r\r>");
+    }
+
+    #[test]
+    fn an_error_message_ends_a_batch_unless_a_test_says_otherwise() {
+        // The manual: every error message but `NO DATA` ends the batch.
+        let request = format!("STPX h:7E1, d:{SIX}|ATSS");
+        let mut link = adapter(&[], 0);
+        run(&mut link, "STBC 1");
+        assert_eq!(run(&mut link, &request).0, ["FC RX TIMEOUT"]);
+        link.0.borrow_mut().fault_line = Some("BUFFER FULL");
+        assert_eq!(
+            run(&mut link, "STPX h:7E0, d:22F100|ATSS").0,
+            [ANSWER, "BUFFER FULL"]
+        );
+        link.0.borrow_mut().fault_line = None;
+        link.0.borrow_mut().fault_suffix = Some("<RX ERROR");
+        assert_eq!(
+            run(&mut link, "STPX h:7E0, d:22F100|ATSS").0,
+            [format!("{ANSWER} <RX ERROR")]
+        );
+        // With the batch going on after them, as it does after `CAN ERROR`.
+        link.0.borrow_mut().errors_end_a_batch = false;
+        assert_eq!(
+            run(&mut link, "STPX h:7E0, d:22F100|ATSS").0,
+            [format!("{ANSWER} <RX ERROR").as_str(), "|OK"]
+        );
+        link.0.borrow_mut().fault_suffix = None;
+        assert_eq!(run(&mut link, &request).0, ["FC RX TIMEOUT", "|OK"]);
+        // An unknown command ends it either way.
+        assert_eq!(run(&mut link, "BOGUS|ATSS").0, ["?"]);
+        // A reset in a batch loses the rest of it.
+        assert_eq!(run(&mut link, "ATWS|ATSS").0, ["ELM327 v1.4b"]);
+        assert_eq!(run(&mut link, "ATSS|ATSS").0, ["ATSS|ATSS", "?"]);
+    }
+
+    #[test]
+    fn an_empty_line_repeats_the_line_before_it_batch_or_not() {
+        let mut link = quiet();
+        run(&mut link, "STBC 1");
+        assert_eq!(bytes(&mut link, "ATRV|ATSS"), "12.6V\r\r|OK\r\r>");
+        assert_eq!(bytes(&mut link, ""), "12.6V\r\r|OK\r\r>");
+        assert_eq!(
+            link.0.borrow().log,
+            ["ATE0", "STBC 1", "ATRV|ATSS", "ATRV|ATSS"]
+        );
+        // A reset forgets the line before.
+        run(&mut link, "ATWS");
+        assert_eq!(bytes(&mut link, ""), "\r?\r\r>");
+    }
+
+    #[test]
+    fn the_power_save_summary_is_printed_as_the_real_adapter_printed_it() {
+        let mut link = quiet();
+        let reply = bytes(&mut link, "STSLCS");
+        let lines: Vec<&str> = reply.trim_end_matches("\r\r>").split('\r').collect();
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0], "CTRL MODE:  NATIVE");
+        assert_eq!(lines[2], "UART SLEEP: OFF, 1200 s");
+        // One of its lines has the prompt character in it.
+        assert_eq!(lines[8], "VL WAKE:    OFF, >13.20V FOR 1 s");
+        link.0.borrow_mut().is_stn = false;
+        assert_eq!(bytes(&mut link, "STSLCS"), "?\r\r>");
+    }
+
+    #[test]
+    fn a_restarting_adapter_reads_a_line_from_the_first_byte_that_arrives_after_it_is_deaf() {
+        let line = "STPX h:7E0, d:22F100|ATSS";
+        for lost in 0..=line.len() + 1 {
+            let mut link = adapter(&[], 0);
+            run(&mut link, "STBC 1");
+            let number = link.0.borrow().lines_written();
+            link.0.borrow_mut().restart_at = Some((number, 0, STREAM_BYTE_TIME * lost as u32));
+            link.write_all(format!("{line}\r").as_bytes()).unwrap();
+            if lost > line.len() {
+                // Not even the carriage return arrived: the adapter has nothing to answer.
+                let mut chunk = [0u8; 8];
+                assert_eq!(link.read(&mut chunk, ms(500)).unwrap(), 0);
+                continue;
+            }
+            // Echo is back on, so the reply shows exactly what the adapter read. All of it
+            // is refused but the no-op, which does nothing.
+            let answer = match &line[lost..] {
+                "ATSS" => "OK",
+                _ => "?",
+            };
+            assert_eq!(
+                read_raw(&mut link),
+                format!("{}\r{answer}\r\r>", &line[lost..]),
+                "{lost} bytes lost"
+            );
+            assert!(transmitted(&link).is_empty(), "{lost} bytes lost");
+        }
+        // The same cut in a line of hex digits leaves a request.
+        let mut link = adapter(&[], 0);
+        let number = link.0.borrow().lines_written();
+        link.0.borrow_mut().restart_at = Some((number, 0, STREAM_BYTE_TIME * 2));
+        link.write_all(b"221101\r").unwrap();
+        assert_eq!(read_raw(&mut link), "1101\rNO DATA\r\r>");
+        assert_eq!(transmitted(&link), [(0x7DF, hex("0211010000000000"))]);
+    }
+
+    #[test]
+    fn a_request_with_no_protocol_selected_starts_a_search_that_is_recorded() {
+        // A new adapter: nothing stored, so nothing selected after a reset.
+        let mut link = SimLink::new(Sim::new());
+        link.0.borrow_mut().bus = Some(Vec::new());
+        assert_eq!(
+            bytes(&mut link, "0100"),
+            "0100\rSEARCHING...\rUNABLE TO CONNECT\r\r>"
+        );
+        // An odd number of digits: the last one is a count of responses.
+        bytes(&mut link, "BC 1");
+        bytes(&mut link, "STPX h:7DF, d:0902");
+        // Not requests, so no search: a single digit and an unknown command.
+        bytes(&mut link, "1");
+        bytes(&mut link, "TBC 1");
+        assert_eq!(
+            link.0.borrow().searches,
+            [vec![0x01, 0x00], vec![0xBC], vec![0x09, 0x02]]
+        );
+        // The frames of a search are not modelled.
+        assert!(link.0.borrow().transmitted.is_empty());
+        // With a protocol selected a request is sent and no search starts.
+        bytes(&mut link, "STP 33");
+        bytes(&mut link, "0100");
+        assert_eq!(link.0.borrow().searches.len(), 3);
+        assert_eq!(transmitted(&link).len(), 1);
+    }
+
+    #[test]
+    fn an_adapter_that_restarts_by_itself_is_deaf_for_as_long_as_it_is_told_to_be() {
+        let mut link = adapter(&[], 0);
+        let received = link.0.borrow().log.len();
+        link.0.borrow_mut().deaf_for = ms(70);
+        link.0.borrow_mut().silent_restart();
+        // A line written while it is deaf is lost whole.
+        link.write_all(b"ATI\r").unwrap();
+        let mut chunk = [0u8; 8];
+        assert_eq!(link.read(&mut chunk, ms(500)).unwrap(), 0);
+        assert_eq!(link.0.borrow().log.len(), received);
+        // One written after that is read whole.
+        assert_eq!(bytes(&mut link, "ATI"), "ATI\rELM327 v1.4b\r\r>");
+        // One that straddles the end of the deaf time is read from there: here its first
+        // two bytes arrive too early.
+        link.0.borrow_mut().silent_restart();
+        link.0.borrow_mut().pass(ms(70) - STREAM_BYTE_TIME * 2);
+        assert_eq!(bytes(&mut link, "ATI"), "I\r?\r\r>");
+        // A reset that the adapter was asked for is answered at once.
+        pass(&link, 1);
+        assert_eq!(bytes(&mut link, "ATWS"), "ATWS\r\r\rELM327 v1.4b\r\r>");
+        assert_eq!(bytes(&mut link, "ATI"), "ATI\rELM327 v1.4b\r\r>");
+    }
+
+    #[test]
+    fn bytes_can_go_missing_from_the_middle_of_a_line() {
+        let mut link = adapter(&[], 0);
+        run(&mut link, "ATS0");
+        run(&mut link, "STBC 1");
+        // The command and its identifier are lost: what is left is a line of hex digits
+        // and the no-op, which the adapter runs as a batch on the header it has.
+        let number = link.0.borrow().lines_written();
+        link.0.borrow_mut().lose_from_line = Some((number, 0..14));
+        assert_eq!(
+            bytes(&mut link, "STPX h:7E0, d:22F100|ATSS"),
+            "7E80362F10055555555\r\r|OK\r\r>"
+        );
+        assert_eq!(link.0.borrow().log.last().unwrap(), "22F100|ATSS");
+        assert_eq!(transmitted(&link), [(0x7DF, hex("0322F10000000000"))]);
+        // Only the bytes named are lost, and only from that line.
+        assert_eq!(bytes(&mut link, "ATI|ATSS"), "ELM327 v1.4b\r\r|OK\r\r>");
     }
 
     // ---- requests longer than one frame
