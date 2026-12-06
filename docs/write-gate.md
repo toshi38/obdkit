@@ -26,14 +26,14 @@ gate in this document like any other.
 ## 1. Terms
 
 - **Write**: any request that is not on the read-only list in
-  `crates/obdkit-stn/src/request.rs`. That includes requests that carry no data but change
-  state: clearing trouble codes, changing session, security access, reset, routines,
-  input/output control. Tester present (3E) stays a read-only service, but inside a
-  write sequence it is sent by the gate, because there it keeps a non-default session open.
-  For a manufacturer framing on raw CAN, a write is any frame whose service is not on that
-  framing's read list (`docs/raw-can.md`, section 5).
-- **Operation**: one reviewed, named thing the tool can do to one kind of control unit, for
-  example "clear stored trouble codes". Operations are a list, not a general API.
+  `crates/obdkit-stn/src/request.rs`. That includes requests that carry no data but
+  change state: clearing trouble codes, changing session, security access, reset,
+  routines, input/output control. Tester present (3E) stays a read-only service, but
+  inside a write sequence it is sent by the gate, because there it keeps a non-default
+  session open. For a manufacturer framing on raw CAN, a write is any frame whose service
+  is not on that framing's read list (`docs/raw-can.md`, section 5).
+- **Operation**: one reviewed, named thing the tool can do to one kind of control unit,
+  for example "clear stored trouble codes". Operations are a list, not a general API.
 - **Plan**: an operation bound at run time to one vehicle, one control unit and the exact
   bytes that would be sent.
 - **Gate**: the code that turns a plan into bytes on the bus, and the sequence it follows.
@@ -82,7 +82,9 @@ shown, the exit status is non-zero.
 ### G1. Preview first, then an explicit execute step
 
 - G1.1 A write command without `--execute` is a dry run. It sends read-only requests
-  only, through the existing read path. This is how `tools/stnflash.py update` works: it
+  only: through `can_request` on ISO 15765, and on a raw framing as read frames of a raw
+  session under the plan's sanction (section 4), so a dry run there transmits raw frames
+  that the framing accepts as reads. This is how `tools/stnflash.py update` works: it
   checks everything and writes nothing unless `--execute` is given, and `--execute` also
   needs the SHA-256 of the firmware file.
 - G1.2 A dry run performs every check that needs no state change: identity (G4), current
@@ -100,7 +102,6 @@ shown, the exit status is non-zero.
   from the vehicle go to the audit record (section 7) and are shown on the terminal in
   decoded form only. Errors of the write path do not quote adapter lines or frame bytes
   when printed (#94): a quoted reply can hold a VIN or a serial number.
-
 - G1.6 **Redaction.** A security code, and any seed or key a control unit sends or is
   sent in an unlock, is never printed in a preview or anywhere else, and never written
   to an intent record or the audit record. Where the bytes of an unlock frame are shown
@@ -157,7 +158,8 @@ Requirements (decision D5 has the reasons for the numbers):
   The confirmation is recorded. This cannot be measured, which is why G3.1 also rejects
   an unstable reading.
 - G3.5 The host is a power source too. Refuse to start unless the host is on mains
-  power or its battery is at 50 % or more, and hold a sleep-prevention assertion for the length of the sequence: a host
+  power or its battery is at 50 % or more. A power state that cannot be read is a
+  refusal. Hold a sleep-prevention assertion for the length of the sequence: a host
   that sleeps restarts the adapter (F8).
 - G3.6 A voltage reading that cannot be parsed, or an adapter that reports a voltage near
   zero (nothing on the battery pin), is a refusal, not a skipped check.
@@ -189,7 +191,9 @@ say what is expected. The bus says what is there.
   (F186 = 01) before the gate starts. Any other session means another tester is, or just
   was, talking to it (F10): refuse.
 - G4.6 Identity is read again in the same adapter session as the write. A plan made
-  before an adapter restart, a reconnect or a protocol change is void.
+  before an adapter restart, a reconnect or a protocol change is void. The gate's own
+  listen (G4.9) and its own entering of a raw session are not such a change: both come
+  before the identity reads of the run.
 - G4.7 The VIN and serial numbers go to the audit record under `local/` and nowhere else.
   Console output shows the last 6 characters of the VIN.
 - G4.8 **Per-vehicle approval.** A write is only planned for a vehicle that is listed in
@@ -197,7 +201,21 @@ say what is expected. The bus says what is there.
   target unit's serial number as well where the unit reports one, so a control unit
   moved between two cars is noticed. The entry is made by hand. It is the owner's
   statement that this car is theirs to change. A vehicle or unit that is not on the
-  list is refused, with the last 6 characters of the VIN shown.
+  list is refused, with the last 6 characters of the VIN shown. The entry also records
+  where the vehicle's records are kept (G5.2).
+- G4.9 **No second tester.** Before anything else on the bus, the gate listens
+  (`Adapter::listen`) for a short time on the target's request identifier and on the
+  functional request identifier of the protocol (on a framing with one shared request
+  identifier, that identifier). The gate sends nothing while it listens, so any frame
+  heard there is another tester's: refuse. A listen that fails for any reason is a
+  refusal too. The dry run does the same.
+- G4.10 **Standing still.** The gate reads the vehicle speed where the operation
+  definition names a reading for it, and refuses unless it is zero. For a unit class
+  that should report a speed, a speed that cannot be read is a refusal.
+
+The order at execute: listen (G4.9), then set up the target or enter the raw session,
+then identity (G4.1 to G4.8) and the prechecks (G3, G4.5, G4.10), then the re-read of
+G2.4 as the last thing before the first state-changing request.
 
 ### G5. The plan digest binds the execute step to what was previewed
 
@@ -206,11 +224,14 @@ say what is expected. The bus says what is there.
   (with the code of an unlock left out, G1.6), the saved current value, the expected
   post-value, and the tool's version and commit.
 - G5.2 **One store.** Records live in one configured location, by default
-  `local/writes/`, with one directory per vehicle. The dry run writes its record there:
-  the report, the saved value and the digest. `--execute --plan <digest>` looks the
-  digest up in that vehicle's directory and refuses if no dry run record for it is
-  found there. A digest typed from memory, copied from another machine or made by a
-  build that keeps its records elsewhere does not execute.
+  `local/writes/`, with one directory per vehicle. The vehicle's entry in
+  `local/vehicles.yaml` records that location, and the tool refuses when the location it
+  is configured with differs from the entry: an intent with no outcome, a used digest or
+  a failed unlock on record cannot be hidden by pointing the tool elsewhere. The dry run
+  writes its record there: the report, the saved value and the digest.
+  `--execute --plan <digest>` looks the digest up in that vehicle's directory and refuses if no dry run
+  record for it is found there. A digest typed from memory, copied from another machine
+  or made by a build that keeps its records elsewhere does not execute.
 - G5.3 Execute then reads everything again, recomputes the digest from those fresh
   reads and proceeds only if it equals the one given. Any difference (another car,
   another software version, a value that changed, a tool rebuild) is a refusal that
@@ -313,14 +334,15 @@ Builds on the provenance recorded in vehicle definitions (`docs/definitions.md`)
   through a real adapter and a real bus, with fault injection: missing answer, response
   pending longer than the timeout, a negative response at each step, adapter power cycle
   at each step, a second tester sending on the same identifiers.
-- G8.3 At every stage, the operation also runs against a real control unit of the same
-  type on the bench (a breaker's yard unit, as issue #4 suggests) before it runs on a
-  vehicle. Without such a unit there is no operation for that unit type (decisions D2
-  and D8).
+- G8.3 At every stage, the operation also runs against a real control unit on the bench
+  (a breaker's yard unit, as issue #4 suggests) before it runs on a vehicle. The
+  evidence is for that unit's part number and software number, the pair G4.3 matches
+  on. A unit with another part or software number has no evidence and so no operation
+  (decisions D2 and D8).
 - G8.4 Bench evidence is a record under `local/` naming the operation, the definition
-  version, the tool commit and the result. The gate requires one for the same operation
-  and definition version, and the dry run report prints it. A changed definition needs
-  new bench evidence.
+  version, the unit's part and software numbers, the tool commit and the result. The gate
+  requires one for the same operation and definition version, and the dry run report
+  prints it. A changed definition needs new bench evidence.
 
 ### G9. Sequence, timing and "never retry"
 
@@ -407,12 +429,24 @@ pub struct ControlUnit { /* physical target, part, software, hardware numbers */
 /// operation, never by the caller.
 pub enum Value { None, Unsigned(u32), Choice(&'static str) }
 
+/// Where a control unit is reached.
+pub enum UnitTarget {
+    /// ISO 15765: one control unit by request and response identifier.
+    Iso15765(CanTarget),
+    /// A framing on raw CAN: the protocol, the identifier requests go out on, the
+    /// unit's address inside the framing, and the identifier it answers on.
+    Raw { protocol: RawProtocol, framing: Framing, request: CanId, unit: u8, answers: CanId },
+}
+
 /// The adapter, borrowed for the whole sequence, plus the identity read through it.
-pub struct Connected<'a> { /* &'a mut Adapter, Vehicle, ControlUnit */ }
+/// For a raw target it holds a `RawSession` for the whole sequence.
+pub struct Connected<'a> { /* &'a mut Adapter or RawSession<'a>, Vehicle, ControlUnit */ }
 
 impl<'a> Connected<'a> {
-    /// Reads VIN and unit identification. Read-only requests.
-    pub fn identify(adapter: &'a mut Adapter, unit: CanTarget) -> Result<Self>;
+    /// Listens for a second tester, then reads VIN and unit identification with
+    /// read-only requests. For a raw target it first enters a raw session whose
+    /// sanction is built from the target and nothing else.
+    pub fn identify(adapter: &'a mut Adapter, unit: UnitTarget) -> Result<Self>;
 
     /// Reads and saves the current value, runs every check that needs no state change,
     /// and binds the operation to this vehicle and unit. Read-only requests.
@@ -469,17 +503,40 @@ What the shapes buy:
   session: a restart or reconnect ends the `Connected`.
 - **Single use.** `confirm` and `execute` take their inputs by value and the types are
   not `Clone`. The used-digest mark on disk (G5.5) covers a crash and a second process.
-- **One unit.** `ControlUnit` holds a target built for a single control unit, so a
-  functional address is not representable.
+- **One unit.** `ControlUnit` holds a `UnitTarget`, which is a single control unit in
+  both of its forms, so a functional address is not representable.
 - **One sender.** The private `WriteRequest` and the single `execute` give a reviewer one
   function to read to know every write that can reach the bus.
+
+### On a raw framing
+
+For a unit that is reached through a framing on raw CAN (`docs/raw-can.md`), the gate
+runs inside one raw session:
+
+- `identify` builds the sanction from the target itself: the protocol, the one transmit
+  identifier, the one unit address and the one answer identifier. The caller supplies no
+  sanction of its own, and the gate's session can address no other unit.
+- Every read of the sequence (identity, G2, the voltage reading of the unit, the
+  read-back) is an `exchange` of that session, checked against the framing's read list
+  like any other. The dry run does the same reads, so it transmits raw read frames.
+- The executor sends its state-changing frames through the session's private transmit
+  function, which the session's public `exchange` never reaches with a non-read. So
+  everything the session does applies to a write: the bit rate check before the first
+  frame, the terminated lines, the fixed response window, and leaving.
+- The session's time limit is set from the operation definition to cover the whole
+  sequence, its waits included. A sequence that would not fit is refused when the plan
+  is made. When the gate ends, on any path, it closes the session and reports a leave
+  that was not confirmed.
+- The listen of G4.9 comes before the session is entered, since the adapter cannot do
+  both at once.
 
 ### State machine
 
 ```
 Identified --plan--> Planned --confirm--> Confirmed --execute-->
     (confirm: the digest is found in the store, and the confirmation is typed)
-    Prechecked   (G2.4 value unchanged, G3 voltage, G4.5 default session)
+    Prechecked   (G4.9 no second tester, G4.10 standing still, G3 voltage,
+                  G4.5 default session, and last G2.4 value unchanged)
  -> InSession    (first intent record, digest marked used; 10 03 and F186 if needed)
  -> Unlocked     (only if the operation needs security access: stage 3)
  -> Sent         (request written once, line idle, G3.3 voltage)
@@ -497,7 +554,10 @@ outcomes that describe what the unit may now contain. Dry run stops at `Planned`
 
 ### Tests and review required before any of this merges
 
-- **Negative tests, one per rule.** For each requirement in section 3, a test in which
+- **Negative tests, one per rule.** G4.9 and G4.10 among them: a frame heard on a
+  listened identifier, a failed listen, a speed that is not zero and a speed that cannot
+  be read each end in `Refused` with nothing state-changing sent. For each requirement
+  in section 3, a test in which
   only that requirement is violated and the simulator records that no state-changing
   frame was sent. A rule without such a test is not implemented.
 - **Exhaustive service test**, in the style of `exactly_these_services_are_accepted`:
@@ -525,10 +585,11 @@ outcomes that describe what the unit may now contain. Dry run stops at `Planned`
 - Operation definitions are compiled into the write module. What is tracked is layout
   (service, identifier, lengths, byte and bit positions), standard services and
   identifiers, part and software numbers, and evidence citations.
-- A manufacturer's option values are compiled in only where a public source states them
-  and the definition cites it. Otherwise they are loaded from `local/data/`, and the
-  file is pinned by a SHA-256 kept under `local/`. Neither the file nor its hash is ever
-  tracked (decision D7).
+- Factory-derived data is not tracked, as `AGENTS.md` says, and that includes values a
+  public source took from observing a factory tool. Such a source may be cited for the
+  framing and the layout of a protocol. The meanings and values of a manufacturer's
+  options are loaded from `local/data/`, and the file is pinned by a SHA-256 kept under
+  `local/`. Neither the file nor its hash is ever compiled in or tracked (decision D7).
 - Records, saved values, traces, bench evidence, the list of vehicles that may be
   written to and the record of unlock attempts live under `local/` and are never
   tracked. A security code is not stored at all (decision D13).
@@ -630,10 +691,12 @@ verified). The framing is Volvo's own on 29-bit raw CAN, not ISO 15765-2 (#4 and
 1. Read the identity block and the configuration block from the central module, twice
    each (G4.1, G2.1). Check the block's length and that the additive checksum over its
    option bytes equals the stored one (G7.8). Save the block (G2.2).
-2. Build the new block: the saved block with one option byte changed to a value from
-   the definition's enumeration, and the checksum recomputed. The preview shows the two
-   bytes that differ and every frame that would be sent, with the code of the unlock
-   frame as a placeholder (G1.2, G1.6).
+2. Build the new block: the saved block with one option byte changed, and the checksum
+   recomputed. Which byte is which option, and which values it can take, come from the
+   pinned file under `local/data/`, not from tracked code (decision D7). The tracked
+   definition holds the layout: a block of that length with a checksum in that place. The
+   preview shows the two bytes that differ and every frame that would be sent, with the
+   code of the unlock frame as a placeholder (G1.2, G1.6).
 3. On execute: voltage (G3), the block unchanged since the dry run (G2.4), the unlock
    with the typed code (one attempt), the write frames (G9.10), the block read back and
    compared with the new block (G2.5).
@@ -684,6 +747,11 @@ Every attempt leaves a record, including dry runs and refusals.
   vehicle and under it one per attempt: `<UTC time>-<operation>/`. Git-ignored, and the
   pre-commit hook already refuses staged files under `local/`. The dry run record, the
   used-digest marks and the unlock attempts of a vehicle are in its directory (G5.2).
+- **Mirror**: a second directory, configured by the owner, on another disk or a synced
+  folder. Before execute sends anything, the tool copies the dry run record with its
+  saved value there, reads the copy back and compares it. If the mirror is not
+  configured, cannot be written or does not compare, refuse. The backup then does not
+  share the fate of the laptop that performs the write.
 - **Format**: `log.jsonl`, append-only, one record per line, each flushed before the step
   it describes proceeds. Each record carries the SHA-256 of the previous line, so a
   truncated or edited log is evident.
@@ -696,11 +764,14 @@ Every attempt leaves a record, including dry runs and refusals.
   those bytes are redacted in every record (G1.6).
 - **Saved values**: `before.bin` with the raw bytes of each value read under G2.1, plus
   `before.json` with identifier, length, the unit's identification and a SHA-256 of the
-  bytes. Written once and never modified. For a code clear: every code with status and
-  its freeze frame or snapshot data.
+  bytes. The log records that SHA-256 in the line that reports the save, so the chain of
+  hashes covers the saved value. Written once and never modified. For a code clear: every
+  code with status and its freeze frame or snapshot data.
 - **Restore** is an operation like any other, and it restores from the tool's own
-  record only. `restore <record>` first verifies the record's chain of hashes from its
-  first line to its last, then builds a plan whose value is that record's `before.bin`,
+  record only: a record directory in the store or in the mirror. `restore <record>`
+  first verifies the record's chain of hashes from its first line to its last, and that
+  `before.bin` has the SHA-256 that `before.json` and the log give for it, then builds
+  a plan whose value is that record's `before.bin`,
   and goes through the whole sequence again: dry run, identity, voltage, digest, typed
   confirmation, read-back. The VIN, and the unit's serial number where it reports one,
   must equal those in the record (G7.7), and the unit's current value must equal what
@@ -713,7 +784,8 @@ Every attempt leaves a record, including dry runs and refusals.
 - **No restore exists** for operations marked irreversible. The tool says so in the dry
   run and again at execute.
 - Records are never deleted by the tool.
-- Every stage keeps a backup and an audit record, stage 1 included (decision D3).
+- Every stage keeps a backup, a mirror copy and an audit record, stage 1 included
+  (decision D3).
 
 ## 8. Abort and recovery
 
@@ -756,17 +828,22 @@ the unit reports one.** Both are read from the bus and matched against the entry
 moved between two cars, and a value saved from one unit must never be restored to
 another. Where a unit reports no serial number, the VIN stands alone.
 
-**D2. No stage is used on a vehicle without bench evidence for that unit type.** This
-holds for a code clear as well: a clear can reset learned values besides the codes, and
-only a real unit of the type shows what it resets. So stage 1 is built first and proves
-the gate, the record store and the terminated line, but it reaches a vehicle only for
-unit types that have been through the bench or a breaker's yard unit (G8.3).
+**D2. No stage is used on a vehicle without bench evidence for that unit's part number
+and software number.** This holds for a code clear as well: a clear can reset learned
+values besides the codes, and only a real unit shows what it resets. So stage 1 is
+built first and proves the gate, the record store and the terminated line, but it
+reaches a vehicle only for units whose part and software numbers, the pair G4.3 matches
+on, have been through the bench or a breaker's yard unit (G8.3).
 
 **D3. Every stage keeps a backup and an audit record, and a restore comes from the
 tool's own record only.** The record store is one configured location with a directory
-per vehicle (G5.2, section 7). A restore verifies the record's chain of hashes and
-requires the VIN and the unit's serial number to match. A value file from elsewhere is
-not accepted, because nothing ties it to the unit it is about to be written to.
+per vehicle, recorded in the vehicle's entry in `local/vehicles.yaml` (G5.2, section 7).
+The tool writes each dry run record to a configured mirror directory and verifies the
+copy before execute, so the backup survives the machine that wrote. A restore accepts a
+record directory from the store or the mirror, verifies its chain of hashes, which
+covers the SHA-256 of the saved value, and requires the VIN and the unit's serial number
+to match. A value file on its own is not accepted, because nothing ties it to the unit
+it is about to be written to.
 
 **D4. A dry run, then an execute by digest with a typed confirmation, at every stage.**
 The digest binds the execute to exactly what was previewed, as `stnflash.py` binds a
@@ -794,13 +871,17 @@ the echo to equal the whole line (G6.4).
 
 **D7. Operation definitions are compiled in.** The list of operations changes only by a
 reviewed code change: a definition loaded at run time is a raw-bytes interface with a
-file in front of it. Tracked code holds layout and standard services. A manufacturer's
-option values are compiled in only with a public citation. Otherwise they are loaded
-from `local/data/` by a SHA-256 pinned in `local/`, and never tracked.
+file in front of it. Tracked code holds layout and standard services. The rule of
+`AGENTS.md` stands: factory-derived data is not tracked, and that includes values taken
+from a public source that itself derives them from observing a factory tool. Such a
+source may be cited for the framing and layout of a protocol. Option meanings and values
+from it are loaded from `local/data/` by a SHA-256 pinned in `local/`, never compiled in
+and never tracked.
 
-**D8. No real control unit of the type, no operation.** The simulator and the bench
-rig's fake control unit are not a substitute at any stage, and neither is an observed
-trace: a trace is evidence for bytes (G7), not for what a unit does with them.
+**D8. No real control unit with that part number and software number, no operation.** The
+simulator and the bench rig's fake control unit are not a substitute at any stage, and
+neither is an observed trace: a trace is evidence for bytes (G7), not for what a unit
+does with them.
 
 **D9. Review.** Every pull request that touches the write module or an operation
 definition gets an independent review by a reviewer who did not write it, and has its
@@ -811,10 +892,10 @@ person's act, through the dry run and the typed confirmation.
 the functional address service 04 clears every emissions unit at once and contradicts
 G4.4, and a tool that has it on one address has it one argument away from the other.
 
-**D11. The gate listens for a second tester from stage 1.** Before the first
-state-changing request it listens (`Adapter::listen`) on the diagnostic identifiers of
-the target for a short time and refuses if any request is heard that it did not send. A
-capture that fails for any reason is a refusal too. The session check of G4.5 and
+**D11. The gate listens for a second tester from stage 1.** Before anything else it
+listens on the target's request identifier and on the functional request identifier,
+and refuses if any frame is heard there (G4.9). A capture that fails for any reason is
+a refusal too. The session check of G4.5 and
 asking the user that nothing else is plugged in stay as well. This makes #111 a
 precondition of stage 1.
 
@@ -822,7 +903,7 @@ precondition of stage 1.
 definition has evidence that the unit requires it (some accept a request only with the
 engine running, or refuse it then: NRC 0x83, 0x84). Never with the vehicle moving: the
 gate reads the speed and refuses unless it is zero, and on a unit class that should
-report a speed, a speed that cannot be read is a refusal, not a skipped check.
+report a speed, a speed that cannot be read is a refusal, not a skipped check (G4.10).
 
 **D13. The security code is typed at a prompt, every time, and never stored by the
 tool.** No file, no keychain, no command-line argument. A stored code is one more copy

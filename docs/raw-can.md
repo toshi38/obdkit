@@ -203,6 +203,12 @@ is written. Each row is one line with the terminator, answered `OK`.
 | 12 | `ATSH 000FFFFE` | 7.2 | The transmit identifier. Nothing transmitted depends on it: every frame names its identifier. It is set so that a transmit line which lost its beginning on the way, and is run as hex digits, goes to the same identifier (`docs/driver.md`, "Per-target setup"). Sent again when a frame goes to another sanctioned identifier. |
 | 13 | `ATAT0` | 7.2 | Adaptive timing off, so that the response window is the fixed one of the transmit line. |
 
+If the bit rate check refuses, or any row fails, `raw_session` runs the leaving lines
+itself before it returns the error: `STFAC`, `ATCRA`, `STPC`, `STP nn` (and `ATAT1` if
+row 13 was reached). If those are not all confirmed, the driver is marked not ready and
+refuses everything until `reinitialise`, as `listen` does. The caller gets the first
+thing that went wrong.
+
 Rows 1 to 6 and the stop of row 8 are the lines `listen` writes, and have been typed on
 the adapter (#12). `STFPA 000, 000`, `STM 3` with frames arriving, and `ATSH` and `ATAT0`
 on a raw preset have not.
@@ -224,7 +230,8 @@ sanctioned bit rate before the first frame goes out:
   likely shows as silence: the manual has the adapter print frames with errors only in
   mode 2. `<RX ERROR`, if it is printed, is a refusal too.
 - A bus that is silent because nothing on it speaks (a bench with one control unit that
-  only answers) needs the override of decision R5.
+  only answers) needs the override of decision R5, which a build for a vehicle does not
+  have.
 - The reply to the monitoring line must end with the `OK` of the terminator, as for
   `listen`.
 
@@ -305,8 +312,15 @@ message, and the nine-byte line of section 7 shows on the adapter alone only tha
 line is accepted. If the bench shows another cut, several-frame messages are sent as
 several lines with the gap stated in the operation definition.
 
+If an operation needs another gap between the frames than the adapter's 1 ms, the
+executor sets it with `STCSTM`. That is a setting like adaptive timing: set on a
+terminated line before the message, put back to its default in leaving, and an
+unconfirmed leave means `reinitialise`.
+
 A restart between the frames of a message ends in `Error::AdapterReset` with no partial
-answer. For a write, G9.10 says what happens next.
+answer. `CAN ERROR`, or any other fault message, in reply to a segmented message means
+that some of its frames may have gone out and the rest not: for a write that is an
+interrupted write (F1), and G9.10 says what happens next.
 
 ### Leaving
 
@@ -326,14 +340,20 @@ answer. For a write, G9.10 says what happens next.
   and filters the adapter has. It refuses every call with `Error::AdapterReset`, writing
   nothing, until `Adapter::reinitialise` has succeeded, as after an unconfirmed leave of
   `listen`.
-- `Drop` cannot report a failure and writes nothing. A session that is dropped without
-  `close` marks the driver not ready, so everything is refused until `reinitialise`,
-  whose reset closes the protocol and puts the settings back.
+- `Drop` cannot report a failure. A session that is dropped without `close` writes one
+  line, `STPC|ATSS`, best effort and without looking at the reply, so that the adapter
+  stops acknowledging. It is a terminated line and harmless to a restarted adapter. It
+  then marks the driver not ready, so everything is refused until `reinitialise`. What
+  stays exposed until then: the raw preset is the stored one, until `reinitialise` and
+  a `set_protocol` have stored another, and the filters, the header and adaptive timing
+  are as the session left them until the reset of `reinitialise`.
 
 ### How long a session lasts, and what is exposed during it
 
 A session has a time limit, given when it starts, of at most ten minutes. After it,
-`exchange` refuses, and `close` is all that is left.
+`exchange` refuses, and `close` is all that is left. The limit is checked when a call
+is made: a session that expires while nothing calls it is still open and acknowledging
+until it is closed or dropped.
 
 For the whole session the stored preset is the raw one. An adapter that restarts in
 that time comes back on it, and the two ends of `STBC 1` that are hex digits would,
@@ -349,10 +369,14 @@ pub struct RawSanction { /* protocol, transmit entries, answer filters */ }
 
 impl RawSanction {
     pub fn new(protocol: RawProtocol) -> RawSanction;
-    /// Reads of a known framing, on `id`, to the unit addresses given.
+    /// Reads of a known framing, on `id`, to the unit addresses given. Refused if the
+    /// framing is not defined on the sanction's protocol, or `id` is not an identifier
+    /// the framing sends on.
     pub fn reads(self, id: CanId, framing: Framing, units: &[u8]) -> Result<RawSanction>;
     pub fn answers_from(self, filter: IdFilter) -> Result<RawSanction>;
-    /// The bus is known to be quiet: skip the refusal for a silent bus (decision R5).
+    /// The bus is known to be quiet: skip the refusal for a silent bus. Only with the
+    /// cargo feature `bench` (decision R5).
+    #[cfg(feature = "bench")]
     pub fn on_a_quiet_bus(self) -> RawSanction;
     /// Whole frames, each given with its exact length and bytes. Only with the cargo
     /// feature `bench` (decision R4).
@@ -542,8 +566,12 @@ leaves the rest of the frame to the caller.
 lives for one session and is built by the calling code: a stored grant to transmit is
 easy to leave behind. The command-line tool reads its sanctions from a file under
 `local/`, keyed by the VIN it reads from the bus, because the owner's decision for a car
-has to be written down somewhere. That file can name framings and unit addresses. It
-can never grant unclassified frames.
+has to be written down somewhere. Where the car offers it, the VIN is read over the
+checked read path (OBD service 09) before the session, and the entry is looked up by
+it. Otherwise the user names the entry, the first exchange of the session reads the VIN
+through the framing, and on a mismatch the session is closed before anything else is
+sent. That file can name framings and unit addresses. It can never grant unclassified
+frames.
 
 **R4. On a vehicle a raw payload that is not a read always goes through the write
 gate.** The raw session refuses anything a framing does not accept as a read. Exploring
@@ -557,13 +585,17 @@ built without the feature.
 **R5. The bus must be heard before the first frame.** A session listens at the
 sanctioned bit rate first and refuses on silence (section 4). It costs half a second at
 most and catches the mistake that disturbs a whole bus. The override for a bus known to
-be quiet is `RawSanction::on_a_quiet_bus`, a call in code. It is never a command-line
-flag and never an entry in a file, so it cannot be left switched on.
+be quiet is `RawSanction::on_a_quiet_bus`, a call in code that exists only with the
+cargo feature `bench`: a vehicle bus with the ignition on is never silent, so only a
+bench needs it. It is never a command-line flag and never an entry in a file, so it
+cannot be left switched on.
 
 **R6. All four presets for receive. Transmit only where a framing exists.** A wrong
-preset costs a listener an empty capture. For transmit, a `RawSanction` can only be
-built for a preset that some framing in the code is defined on, which for the P1 framing
-is 32 and 52.
+preset costs a listener an empty capture. For transmit, `RawSanction::reads` returns an
+error unless its framing is defined on the sanction's protocol, which for the P1 framing
+is 32 and 52, so a sanction with a transmit entry exists only for such a preset. The
+cargo feature `bench` allows two more things and nothing else: whole-frame patterns
+(`unclassified`) on any of the four presets, and `on_a_quiet_bus`.
 
 ## 9. Status
 
