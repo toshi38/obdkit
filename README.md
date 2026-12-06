@@ -16,6 +16,10 @@ OBDLink ST command set at 115200 baud by default.
 - `crates/obdkit-defs`: vehicle definitions as data (control units, readable values with
   scaling, trouble code text), each entry with its provenance, and an importer for OBDb
   signalsets. See `docs/definitions.md`.
+- `docs/write-gate.md`: design for writing to a vehicle: how a write is typed, previewed,
+  checked, sent and read back. Nothing writes today.
+- `docs/raw-can.md`: design for raw CAN: listen-only receive, and transmit under an
+  explicit sanction. Not built yet.
 - `tools/stnflash.py`: firmware updater for the adapter's STN bootloader.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
