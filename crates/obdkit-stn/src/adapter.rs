@@ -548,14 +548,14 @@ impl Adapter {
     /// Sends a read-only diagnostic request and returns every complete message the
     /// adapter received before it stopped listening, in the order they were completed.
     ///
-    /// No answer at all is `Ok` with an empty list, and only a reply that is exactly the
-    /// adapter's `NO DATA` message counts as that. Anything else that is not a set of
+    /// No answer at all is `Ok` with an empty list, and only a reply to a request of one
+    /// frame that is exactly the adapter's `NO DATA` message counts as that. Anything else that is not a set of
     /// complete messages from the target is an error: a fault reported by the adapter, a
     /// reply with nothing in it, `NO DATA` next to anything else, a line that is not a
     /// frame, a frame whose length digit does not match its data bytes, a frame from an
     /// identifier outside the target, a flow control frame that the request cannot have
     /// drawn, or frames that do not form complete messages. A list of messages is never
-    /// empty unless the adapter said `NO DATA`. After any error the target is set up
+    /// empty unless the adapter said `NO DATA` to a request of one frame. After any error the target is set up
     /// afresh on the next request.
     ///
     /// A target whose identifiers are not as long as the selected protocol's is refused
@@ -573,6 +573,11 @@ impl Adapter {
     ///   control frame, and it says the unit has no room for the request.
     /// - [`Error::Reassembly`] when the last flow control frame the adapter printed says
     ///   "wait": the rest of the request was never let go.
+    /// - [`Error::LongRequestUnanswered`] when the adapter says `NO DATA`, with or without
+    ///   flow control frames before it. The request reaches the control unit only through
+    ///   its flow control frames, so the unit refused or held back the request without the
+    ///   adapter printing it, or took it and stayed silent: the request may not have been
+    ///   delivered, which is not the same as no answer.
     /// - [`Fault::OutOfMemory`], [`Fault::UnknownCommand`] and the other fault messages,
     ///   as for any request.
     ///
@@ -729,10 +734,16 @@ impl Adapter {
             let alone = no_data == 1
                 && answer.is_empty()
                 && lines.last().and_then(|line| Fault::from_line(line)) == Some(Fault::NoData);
-            return if alone {
-                Ok(Vec::new())
-            } else {
-                Err(unexpected(&command, &lines))
+            return match (alone, is_long(request)) {
+                (true, false) => Ok(Vec::new()),
+                // A long request reaches the control unit only through its flow control
+                // frames, and a unit that is not there shows as `FC RX TIMEOUT`. So
+                // `NO DATA` here means the unit refused or held back the request without
+                // the adapter printing it, or took it and stayed silent.
+                (true, true) => Err(Error::LongRequestUnanswered(format!(
+                    "`{command}` was answered `NO DATA`"
+                ))),
+                (false, _) => Err(unexpected(&command, &lines)),
             };
         }
         if answer.is_empty() {
@@ -898,7 +909,9 @@ fn is_long(request: &ReadRequest) -> bool {
 /// hex, would make what the adapter transmits depend on a setting that a restart turns
 /// off. With `STPX` nothing does: an adapter that has lost its settings still segments the
 /// request and still sends it to this identifier, not to the functional address of its
-/// defaults.
+/// defaults, as long as the restart kept the protocol preset. An adapter that came back on
+/// automatic protocol searches for one first, as it would for any request (see the Status
+/// section of `docs/driver.md`).
 fn request_command(target: &CanTarget, request: &ReadRequest) -> String {
     let bytes: String = request
         .bytes()
@@ -914,16 +927,17 @@ fn request_command(target: &CanTarget, request: &ReadRequest) -> String {
 
 /// The longest the adapter can take to transmit a request of `length` bytes without
 /// printing anything: nothing for a single frame. For a longer request, each consecutive
-/// frame can be held back by the longest separation a control unit can ask for, and the
-/// first frame and every consecutive frame can be followed by a wait for a flow control
-/// frame (a control unit may ask for blocks of one frame).
+/// frame can be preceded by a wait for a flow control frame (a control unit may ask for
+/// blocks of one frame, so a flow control frame comes after the first frame and after every
+/// consecutive frame but the last) and by the longest separation a control unit can ask
+/// for.
 fn transmit_allowance(length: usize) -> Duration {
     if length <= MAX_SINGLE_FRAME {
         return Duration::ZERO;
     }
     // The first frame carries six bytes and each consecutive frame seven.
     let consecutive = (length - 6).div_ceil(7) as u32;
-    FLOW_CONTROL_WAIT * (consecutive + 1) + LONGEST_SEPARATION * consecutive
+    (FLOW_CONTROL_WAIT + LONGEST_SEPARATION) * consecutive
 }
 
 fn unexpected(command: &str, lines: &[String]) -> Error {
@@ -1105,8 +1119,7 @@ mod tests {
             assert_eq!(transmit_allowance(length), Duration::ZERO, "{length}");
         }
         // Bytes, then the consecutive frames they take after the six in the first frame:
-        // a wait for a flow control frame before each and after the last, and a
-        // separation for each.
+        // a wait for a flow control frame and a separation before each.
         for (length, consecutive) in [
             (8usize, 1u64),
             (9, 1),
@@ -1121,12 +1134,12 @@ mod tests {
         ] {
             assert_eq!(
                 transmit_allowance(length),
-                Duration::from_millis(75 * (consecutive + 1) + 127 * consecutive),
+                Duration::from_millis((75 + 127) * consecutive),
                 "{length}"
             );
         }
-        // The longest request: 1893 ms on top of the wait for answers.
-        assert_eq!(transmit_allowance(65), Duration::from_millis(1893));
+        // The longest request: 1818 ms on top of the wait for answers.
+        assert_eq!(transmit_allowance(65), Duration::from_millis(1818));
     }
 
     #[test]

@@ -688,6 +688,7 @@ fn every_fault_and_error_describes_itself() {
         Error::RequestRefused("why".into()),
         Error::Reassembly("why".into()),
         Error::FlowControlOverflow("which".into()),
+        Error::LongRequestUnanswered("why".into()),
         Error::AdapterReset,
     ];
     let texts: HashSet<String> = errors.iter().map(|error| error.to_string()).collect();

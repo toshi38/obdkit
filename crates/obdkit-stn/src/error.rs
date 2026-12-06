@@ -124,6 +124,11 @@ pub enum Error {
     /// whose status is "overflow": it has no room for a request of that length, and the
     /// request was not delivered. The text names the control unit and the frame.
     FlowControlOverflow(String),
+    /// The adapter said `NO DATA` after a request longer than one frame. Unlike after a
+    /// single frame this is not "nothing answered": the control unit may have refused or
+    /// held back the request without the adapter printing its flow control frame, so the
+    /// request may not have been delivered, or it took the request and did not answer.
+    LongRequestUnanswered(String),
     /// The adapter restarted, losing its configuration. Nothing more is sent until
     /// `Adapter::reinitialise` succeeds.
     AdapterReset,
@@ -144,6 +149,11 @@ impl fmt::Display for Error {
             Error::FlowControlOverflow(which) => {
                 write!(f, "the control unit has no room for the request: {which}")
             }
+            Error::LongRequestUnanswered(why) => write!(
+                f,
+                "no answer to a request longer than one frame, which may not have been \
+                 delivered: {why}"
+            ),
             Error::AdapterReset => {
                 f.write_str("the adapter restarted and must be initialised again")
             }
@@ -239,5 +249,9 @@ mod tests {
         assert!(Error::AdapterReset.to_string().contains("restarted"));
         let overflow = Error::FlowControlOverflow("from 7E8: `32 00 00`".into());
         assert!(overflow.to_string().contains("no room") && overflow.to_string().contains("7E8"));
+        let unanswered = Error::LongRequestUnanswered("`STPX` was answered `NO DATA`".into());
+        assert!(unanswered
+            .to_string()
+            .contains("may not have been delivered"));
     }
 }

@@ -109,10 +109,13 @@ answering identifier minus 8. (On a 29-bit protocol the manual gives the default
 functional address `18DB33F1`, and flow control on `18DA tt F1` for a long answer from
 `18DA F1 tt`.) The reply then reveals the restart and everything stops. The
 request is still one of the read-only services. A request longer than one frame is not
-broadcast: its command names its own transmit identifier and turns segmentation on for
-itself (see "Requests longer than one frame"), so a restarted adapter still sends it to
-the one control unit it was meant for, or stops with `FC RX TIMEOUT` if its defaults keep
-out that unit's flow control frame. This needs either a restart of which no
+broadcast, as long as the restart kept the protocol preset (see Status): its command names
+its own transmit identifier and turns segmentation on for itself (see "Requests longer
+than one frame"), so a restarted adapter still sends it to the one control unit it was
+meant for, or stops with `FC RX TIMEOUT` if its defaults keep out that unit's flow control
+frame. If the adapter came back on automatic protocol instead, any request, long or not,
+starts a protocol search, which broadcasts `0100` on several buses and bit rates before
+the driver sees `SEARCHING` and stops. This needs either a restart of which no
 byte reached the driver, or a banner arriving in the instant between the driver's last
 look at the line and its write. See "Adapter restarts" below.
 
@@ -151,13 +154,19 @@ host never builds a first or consecutive frame.
   at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
   answer, the read is the same), then a mask, a trouble code or a record number, seven
   bytes at most. Tester present (3E) is one sub-function byte. The KWP2000 services take a
-  record number, a group, a code, a status, an option or a local identifier, and service
-  21 an optional transmission mode; none is longer than five bytes. So every one of them
-  is refused above seven bytes, whatever follows the service, including sub-functions with
-  bit 7 set.
-- Service 22 is also KWP2000 read data by common identifier, with one identifier. A
-  KWP2000 control unit has no form with several, so it is expected to refuse a long one
-  with a negative response; the service is still a read.
+  record number, a group, a code, a status, an option or a local identifier; none is
+  longer than five bytes. So every one of them is refused above seven bytes, whatever
+  follows the service, including sub-functions with bit 7 set.
+- Service 22 is also KWP2000 read data by common identifier, which takes one identifier.
+  The KWP2000 standard defines no form of it with several, and how a KWP2000 control unit
+  treats a long one is not known.
+- KWP2000 services 21 and 22 take an optional transmission mode byte after the
+  identifier: single, slow, medium, fast or stop. All but single start periodic
+  transmission of the record, which runs until it is stopped or the session times out.
+  That changes the control unit's state, though it writes nothing to memory. It fits one
+  frame, so it is not a matter of length, and the single frame rule accepts it today, as
+  it accepts a service 22 request with half an identifier (`22 F1`, `22 F190 F1`). Whether
+  to refuse both is open (issue #93).
 - No request of eight bytes can be built (service 22 with whole identifiers has an odd
   length).
 - The limit of 32 identifiers is what grouping values for a read needs, far below the 4095
@@ -201,8 +210,15 @@ filters and then to the serial port, which suggests it does. The driver accepts 
 - A flow control frame anywhere else, and any flow control frame after a request of one
   frame, is still `Error::Reassembly`.
 
-If the adapter does not print them, an overflow the control unit answers is not visible:
-the reply is whatever the adapter prints then, `NO DATA` (an empty list) most likely.
+If the adapter does not print them, an overflow the control unit answers is not visible.
+
+`NO DATA` after a long request is never returned as an empty list. A long request reaches
+the control unit only through its flow control frames, and a unit that is not there shows
+as `FC RX TIMEOUT`, so `NO DATA` means the unit refused or held back the request without
+the adapter printing its flow control frame, or took it and stayed silent, which a unit
+given a read data by identifier request to its own address should not do. Either way it
+is `Error::LongRequestUnanswered`, which says the request may not have been delivered.
+After a request of one frame, `NO DATA` alone is still the empty list.
 
 A long request is refused on the functional targets (7DF and `18DB33F1`) before anything
 is written: ISO 15765-2 allows only single frames to a functional address.
@@ -374,9 +390,12 @@ still incomplete at the end is an error. So is every line that is neither a mess
 the adapter's nor a whole frame with a matching length digit.
 
 An empty list means that nothing answered, and it is returned for one reply only: the
-single line `NO DATA`, which is what the manual has the adapter print when "there was no
-response from the vehicle before a timeout occurred". Everything else that carries no
-message is an error that says what was received:
+single line `NO DATA` after a request of one frame, which is what the manual has the
+adapter print when "there was no response from the vehicle before a timeout occurred".
+Everything else that carries no message is an error that says what was received:
+
+- `NO DATA` after a request longer than one frame (`Error::LongRequestUnanswered`): the
+  request may not have been delivered. See "Requests longer than one frame".
 
 - A reply with nothing before the prompt (`Error::UnexpectedReply`). The adapter is not
   documented to answer a request that way. It is what a prompt belonging to something
@@ -390,8 +409,8 @@ message is an error that says what was received:
   a request of one frame none is expected; after a long request only those at the start
   of the reply are taken off, as described under "Requests longer than one frame".
 
-So a list of messages is empty only after `NO DATA`, and never because frames were
-passed over.
+So a list of messages is empty only after `NO DATA` to a request of one frame, and
+never because frames were passed over.
 
 **The adapter's own fault message comes first.** A reply is searched for fault messages,
 on lines of their own or appended to a frame line, before any line is read as a frame.
@@ -482,9 +501,10 @@ seconds in silence, would produce a timeout, not a short answer.
 
 While it transmits a long request the adapter may print nothing, so for such a request
 the silence and the whole wait are each longer by the most the transmission can take: 75
-ms for a flow control frame after the first frame and after every consecutive frame (a
-control unit may ask for blocks of one), and 127 ms of separation before every consecutive
-frame. That is 1893 ms for the longest request. "Wait" frames that the adapter does not
+ms for a flow control frame and 127 ms of separation before every consecutive frame (a
+control unit may ask for blocks of one, so a flow control frame comes after the first
+frame and after every consecutive frame but the last). That is 1818 ms for the longest
+request. "Wait" frames that the adapter does not
 print are not allowed for: a control unit that holds a request back longer than that
 produces a timeout.
 
@@ -511,6 +531,13 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
   `STPTO 65536` is answered `?`. `ATPPS` lists programmable parameter 2A with the value 04
   and not switched on by the user, so the factory default applies, in which the
   processing of `7F xx 78` is enabled. What these settings do on a bus has not been seen.
+- `STPX`, typed by hand after the driver's initialisation (with `ATH1`, `ATD1` and
+  `ATCAF1`). On `STP 33`, `STPX h:7E0, d:22F190F18CF187F189`, `STPX h:7E0, d:22F190`
+  and the longest line the driver sends, `STPX h:7E0, d:22` followed by `F100` 32 times
+  (149 characters), are each answered `CAN ERROR`, not `?` and not `OUT OF MEMORY`. On
+  `STP 34`, `STPX h:18DA10F1, d:22F190F18CF187F189` is answered `CAN ERROR`. Afterwards
+  `ATSH 7DF` and `0100` behave as before. The driver's own `STPX` path has not been run
+  against the adapter.
 - The simulated adapter reproduces behaviour recorded from the same adapter: the reply
   framing, the echo, the banner after a warm reset, the protocol preset surviving that
   reset, the answer to an unknown command, and the empty-line repeat.
@@ -584,8 +611,12 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   survives a loss of power has not been checked. If it does not, a restarted adapter would
   search for a protocol when it receives a request, which transmits on more than one bus
   speed.
-- Requests longer than one frame. Nothing about `STPX` has run on the real adapter or a
-  bus. The simulated adapter follows the manual for `STPX` (`h`, `d` and `t`; the others
+- Requests longer than one frame on a bus. The adapter accepts the `STPX` lines the
+  driver sends (see above); everything about a segmented transmit has only run against
+  the simulated adapter: flow control handling, block size, STmin, the "wait" and
+  "overflow" statuses, whether and how the control unit's flow control frames are
+  printed, what is printed after an overflow, and which response timeout `STPX` uses when
+  `t:` is left out. The simulated adapter follows the manual for `STPX` (`h`, `d` and `t`; the others
   are answered `?` there), `STCSEGT`, the inserted protocol control bytes, the 75 ms wait
   for a flow control frame ending in `FC RX TIMEOUT`, the filter and the flow control pair
   that frame must pass, and the STmin spacing. Its own choices, which the manual does not

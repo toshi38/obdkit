@@ -48,10 +48,10 @@ The services it uses: OBD 01, 02, 03, 07, 09 and 0A; UDS 19 and 22; KWP2000 1A a
 Within service 19 it sends sub-functions 01, 02, 03, 04, 06 and 0A, all of which read, and
 never sets the bit that asks a control unit to suppress its answer.
 
-Every request it builds is 6 bytes or fewer, inside the driver's limit of 7. Each call
-sends one identifier per request. Reading several identifiers at once would need a request
-that can outgrow one frame and, for UDS, an answer that can only be taken apart by someone
-who knows the length of each record.
+Every request it builds is 6 bytes or fewer. The driver's limit is 7 bytes, except UDS 22
+with 4 to 32 identifiers to one control unit. This layer still sends one identifier per
+request: reading several at once needs, for UDS, an answer that can only be taken apart by
+someone who knows the length of each record (#39).
 
 ## From messages to answers
 

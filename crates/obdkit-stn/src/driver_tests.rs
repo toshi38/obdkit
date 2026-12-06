@@ -3140,13 +3140,22 @@ fn a_control_unit_with_no_room_for_the_request_is_an_error_of_its_own() {
         .unwrap();
     assert_eq!(sent(&link, from)[0], "ATSH 7E0");
 
-    // An adapter that does not print the frame says only that nothing answered.
+    // An adapter that does not print the frame says `NO DATA`, which after a long request
+    // is not an empty answer: the request may not have been delivered.
     link.0.borrow_mut().print_request_flow_control = false;
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::LongRequestUnanswered(why)) => assert_eq!(
+            why,
+            "`STPX h:7E0, d:22F100F101F102F103F104F105F106F107` was answered `NO DATA`"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(taken(&link).len(), 2);
+    // The same after a single frame request is an empty answer, as always.
     assert!(adapter
-        .can_request(&engine_target(), &request)
+        .can_request(&engine_target(), &read(&[0x22, 0xF2, 0xFF]))
         .unwrap()
         .is_empty());
-    assert_eq!(taken(&link).len(), 2);
 }
 
 #[test]
@@ -3196,10 +3205,10 @@ fn printed_wait_frames_keep_the_host_waiting_and_silent_ones_end_in_a_timeout() 
         adapter.can_request(&engine_target(), &request),
         Err(Error::Timeout { .. })
     ));
-    // The response timeout, the slack, and for the four consecutive frames five waits
-    // for a flow control frame and four separations.
+    // The response timeout, the slack, and for each of the four consecutive frames a wait
+    // for a flow control frame and a separation.
     // That silence is counted from the moment the request is written, after the setup.
-    let silence = ms(102 + 100 + 5 * 75 + 4 * 127);
+    let silence = ms(102 + 100 + 4 * (75 + 127));
     let waited = link.now() - started;
     assert!(waited >= silence && waited < silence + ms(20), "{waited:?}");
     // The first frame and the first block were sent. The adapter is still waiting.
@@ -3351,16 +3360,14 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
             "{lines:?}"
         );
     }
-    // With `NO DATA` after them, nothing answered.
+    // `NO DATA` alone or after them: the request may not have been delivered, which is
+    // not the empty answer of a single frame request.
     for lines in [&["NO DATA"][..], &[go, "NO DATA"], &[wait, go, "NO DATA"]] {
         answer_with(&link, lines);
-        assert!(
-            adapter
-                .can_request(&engine_target(), &request)
-                .unwrap()
-                .is_empty(),
-            "{lines:?}"
-        );
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::LongRequestUnanswered(why)) => assert!(why.contains("`NO DATA`")),
+            other => panic!("{lines:?}: {other:?}"),
+        }
     }
 
     // Flow control frames and nothing else: the adapter did not say that nothing answered.

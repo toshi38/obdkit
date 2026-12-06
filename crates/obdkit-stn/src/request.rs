@@ -74,20 +74,23 @@ pub(crate) const MAX_REQUEST: usize = 1 + 2 * MAX_IDENTIFIERS;
 ///   form keeps a session alive that another tester opened and changes nothing else.
 /// - **KWP2000 12, 13, 17, 18, 1A, 21.** A record number, a group of trouble codes, a
 ///   trouble code, a status, an identification option, a local identifier. No request is
-///   longer than five bytes. Service 21 (and service 22 on a control unit that speaks
-///   KWP2000) takes an optional transmission mode after the identifier, which asks the
-///   control unit to repeat its answer. That fits one frame, so it is not a matter of
-///   length. No longer form is accepted for any of them.
+///   longer than five bytes. No longer form is accepted for any of them.
+///
+/// Service 21, and service 22 on a control unit that speaks KWP2000, take an optional
+/// transmission mode byte after the identifier: single, slow, medium, fast or stop. All
+/// but single start periodic transmission of the record, which runs until it is stopped
+/// or the session times out. That changes the control unit's state, though it writes
+/// nothing to memory. It fits one frame, so it is not a matter of length, and a request of
+/// one frame is accepted with any parameters today, as is a service 22 request with half
+/// an identifier. Whether to refuse both is issue #93.
 ///
 /// So a request above seven bytes is refused unless it is service 22 with whole
 /// identifiers. No request of exactly eight bytes can be built: service 22 with whole
 /// identifiers always has an odd length, and no other service goes beyond seven.
 ///
 /// Service 22 is also a KWP2000 service, read data by common identifier, which takes one
-/// identifier. A control unit that speaks KWP2000 has no form of it with several
-/// identifiers, so a long request is outside its definition: such a unit is expected to
-/// refuse it with a negative response for the wrong length. Whatever it does, the service
-/// it is asked for is still a read.
+/// identifier. KWP2000 defines no form of it with several identifiers, and how a control
+/// unit that speaks KWP2000 treats a long one is not known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadRequest {
     bytes: Vec<u8>,
