@@ -1,7 +1,7 @@
 # The diagnostic services layer (`obdkit-diag`)
 
 A Rust library on top of the adapter driver: typed requests and decoded answers for OBD-II,
-UDS and KWP2000. It only reads.
+UDS and KWP2000, and discovery of the control units on a bus. It only reads.
 
 ## Quick start
 
@@ -268,11 +268,421 @@ it alike: 10, 11, 12, 21, 31, 33, 35, 36, 37 and 78. Every other code comes back
 
 The KWP2000 trouble code services (13, 17, 18) are not implemented.
 
+## Discovery (`discover`)
+
+Finds out which control units answer on the protocol the caller selected, and reads what
+identifies each one.
+
+```rust
+use obdkit_diag::discover::{discover, Options, Plan};
+use obdkit_stn::{Adapter, Protocol};
+
+let protocol = Protocol::HsCan500Kbps;
+let mut adapter = Adapter::open("/dev/cu.usbserial-XXXX", 115_200)?;
+adapter.set_protocol(protocol)?;
+
+let plan = Plan::new(protocol, &Options::default())?;
+print!("{plan}"); // every request that may go out, before any does
+let report = match discover(&mut adapter, &plan, std::thread::sleep) {
+    Ok(report) => report,
+    Err(stopped) => {
+        // The kind of failure and the request, never what a control unit sent.
+        eprintln!("{stopped}");
+        *stopped.completed
+    }
+};
+for unit in &report.units {
+    println!("{} -> {} on {:?}", unit.request, unit.response, unit.protocol);
+}
+```
+
+### Before a run
+
+Discovery puts frames on a bus that the vehicle's own control units use. Run it only when:
+
+- the vehicle is stationary, with the ignition on and the engine off;
+- no other tester, scan tool or plugged-in dongle is active on the diagnostic connector;
+- the protocol selected on the adapter is the one the bus runs at.
+
+These conditions are the caller's to establish. Discovery cannot check any of them.
+
+### Design
+
+- **A plan first.** `Plan::new` builds the complete, ordered list of requests discovery may
+  send, from the protocol and the caller's `Options`. It transmits nothing. A plan cannot
+  be built any other way and cannot be edited, so the requests `discover` sends are among
+  the ones the plan lists. Printing a plan is the dry run: each probe on its own line, the
+  identifiers left out with the reason, what is read from a unit that answers, and the
+  frames the adapter may send by itself while the plan runs (see "Frames the adapter sends
+  by itself" below), which no plan can rule out.
+- **One protocol.** The plan is made for the protocol the caller has selected on the
+  adapter, and `discover` never selects one. Transmitting at the wrong bit rate disturbs a
+  bus, so trying another protocol is the caller's decision: select it, make a plan for it
+  and run `discover` again. Every `Unit` in a report carries the protocol it was heard on.
+  The driver refuses a target whose identifiers are not as long as the protocol's. It
+  cannot tell that the protocol named in the plan is not the one selected when both have
+  identifiers of the same length; the report then names the wrong one.
+- **Paced.** `discover` calls the pause function it is given between every two requests,
+  with the plan's pause, and nowhere else. `std::thread::sleep` is the usual function;
+  tests pass one that only records. The default pause is 50 ms and a pause of zero is
+  refused. The pause is only the gap between requests. How long each request waits for
+  answers is set by the adapter's response timeout and adaptive timing
+  (`Adapter::set_response_timeout`, `Adapter::set_adaptive_timing`), not by discovery: they
+  decide how long a sweep takes, and a control unit that answers later than the adapter
+  listens is recorded as `NoAnswer`.
+- **Bounded.** `Plan::max_requests` is the most requests a run hands to the driver: the
+  probes, four requests for vehicle information, and each identifier once per control
+  unit of the sweep. The default plans come to 45 requests (11-bit: 9 probes, 4, and
+  8 x 4) and 1265 (29-bit: 253 probes, 4, and 252 x 4) if every unit answered everything.
+  On an ordinary vehicle it is the probes plus a handful per unit. No request is repeated
+  and nothing is retried.
+- **Stops on failure.** If a request cannot be exchanged (the adapter restarted, a CAN
+  error, a timeout, a refused request, or a message from an identifier outside the
+  target), `discover` returns `Stopped` at once with a `Report` of everything complete
+  until then, whose last `sent` entry is the request that failed. A failure is never
+  counted as "no answer", and nothing is sent after it. `Stopped::kind` says what kind of
+  failure it was. The error itself can quote frame lines and messages, so it is held as a
+  `Private` value behind `Stopped::error`; printing a `Stopped` with `{}` or `{:?}` names
+  the kind and the request and nothing a control unit sent.
+- **A unit is a response identifier.** A control unit is listed because a message came
+  from its identifier. What it did is one of five outcomes, kept apart for the functional
+  probe and for the unit's own probe: `Positive`, `Negative` with the code, `PendingOnly`,
+  `Unusable` (it sent something that does not answer the request) and `NoAnswer`. A
+  negative response is as good a sign of a control unit as a positive one. Nothing about
+  a unit is inferred: no name, no role, no manufacturer.
+
+### The probe plan
+
+Requests go out in this order.
+
+1. **The functional probe.** OBD service 01 PID 00 (`01 00`) to the legislated functional
+   address: `7DF` with answers accepted from `7E8` to `7EF`, or `18DB33F1` with answers
+   from `18DAF100` to `18DAF1FF` on a 29-bit protocol. One request.
+2. **The sweep.** UDS service 22 for identifier F186 (`22 F1 86`), to one control unit at
+   a time.
+   - 11-bit, by default 8 probes: the legislated request identifiers `7E0` to `7E7`, each
+     with answers accepted from the request identifier plus 8 (`7E8` to `7EF`).
+   - 29-bit, by default 252 probes: `18DA tt F1` with answers accepted from `18DA F1 tt`,
+     for every address `tt` from `00` to `FD` except `33` and `F1`.
+3. **Vehicle information**, only if a control unit answered `01 00` positively and no
+   unit owes an answer (see "Units that owe an answer"): `09 00` to the functional
+   address, then `09 02` (VIN), `09 04` (calibration identifications) and `09 0A` (ECU
+   name), each only if some control unit lists it in its answer to `09 00`. At most four
+   requests.
+4. **Identifiers.** `22 F1 87` (spare part number), `22 F1 88` (software number),
+   `22 F1 89` (software version) and `22 F1 91` (hardware number), in that order, to each
+   control unit that answered its own probe positively or with code 31 (request out of
+   range) or 33 (security access denied). Reading from a unit ends at the first
+   identifier that it does not answer in one of those ways.
+
+The default plan for an 11-bit protocol therefore prints as:
+
+```text
+Discovery on HsCan500Kbps, 50 ms between requests, at most 45 requests.
+Probes, in this order (9):
+    1  7DF -> 7E8 to 7EF  01 00
+    2  7E0 -> 7E8  22 F1 86
+    ...
+    9  7E7 -> 7EF  22 F1 86
+```
+
+followed by the vehicle information, the four identifiers, and the frames the adapter may
+send by itself.
+
+The caller can change all of it through `Options`: leave out the functional probe, the
+sweep or the vehicle information; choose another sweep; read other identifiers or none
+(at most 16, each from F180 to F1FF and once); and set the pause. Options that make no
+sense are a typed `PlanError`, never a smaller plan. That includes a plan with nothing to
+send (`PlanError::NothingToProbe`: no functional probe, and no sweep or one whose every
+identifier is refused) and a pause of zero (`PlanError::ZeroPause`).
+
+The sweeps (`Sweep`):
+
+| Sweep | Probes |
+| ----- | ------ |
+| `Default` | `7E0` to `7E7` on 11-bit, every 29-bit address on 29-bit. |
+| `None` | None: only the functional probe. |
+| `AllRequests` | Every 11-bit request identifier from `700` to `7F7` the driver lets a tester transmit on: 231 probes, `700` to `7D6`, `7E0` to `7E7` and `7F0` to `7F7`. |
+| `Requests(range)` | An 11-bit range inside `700` to `7FF`, each answered 8 above. |
+| `Addresses(range)` | A range of 29-bit addresses `tt`. |
+| `Pairs(list)` | Up to 256 pairs of request and response identifier, in the order given, for control units known from data about the vehicle. No identifier may be the request or the response of two pairs, nor the request of one pair and the response of another (`PlanError::PairIdentifierInBothRoles`), so a pair never transmits where another unit is said to answer. |
+
+**Why the 11-bit default stops at the legislated identifiers.** `7E0` to `7E7` are the
+only 11-bit identifiers whose diagnostic use, and pairing, the standard fixes on every
+vehicle with legislated OBD. The rest of `700` to `7FF` is the manufacturer's, and nothing
+guarantees that it carries only diagnostics on a given bus:
+
+- CANopen sends its heartbeat and node guarding messages on `700` plus the node id, that
+  is on `701` to `77F` (CiA 301). A bus with CANopen nodes on it uses that block for
+  something else than diagnostics.
+- Manufacturers are said to use identifiers in the range for other purposes, such as
+  network management or calibration protocols. This is not verified for any make.
+- Nothing in discovery has run on a vehicle (#69), so how real nodes treat a probe frame
+  on their identifier is not known.
+
+So the manufacturer-specific identifiers (`700` to `7D6` and `7F0` to `7F7`) are swept only
+when the caller names them: `Sweep::AllRequests`, a `Sweep::Requests` range, or
+`Sweep::Pairs` with pairs taken from data about the vehicle.
+
+**Why the 29-bit default is the whole address range.** The identifiers `18DA tt F1` are
+ISO 15765-2 normal fixed addressing: the parameter group DA is set aside for physically
+addressed diagnostic messages, so a frame on it is a diagnostic request whatever the
+vehicle. (This rests on published descriptions of ISO 15765-2 and SAE J1939-21, not on
+their text.) The driver refuses the addresses that are not a control unit.
+
+Identifiers in the range that get no probe are listed by `Plan::not_probed` with the
+reason. The default 11-bit plan has none. The other sweeps can have these:
+
+| Request identifier | Reason |
+| ------------------ | ------ |
+| `7D7` | Its answers would be on `7DF`, the functional address. |
+| `7D8` to `7DE` | Their answers would be on `7E0` to `7E6`, which are legislated request identifiers and never carry an answer. |
+| `7DF` | The functional address, not one control unit. |
+| `7E8` to `7EF` | The legislated response identifiers. Control units transmit on them, so a tester never does. |
+| `7F8` to `7FF` (only in a `Requests` range) | The identifier plus 8 is above `7FF`, so the pairing rule gives no response identifier. |
+| `18DA33F1`, `18DAF1F1`, `18DAFEF1`, `18DAFFF1` | The functional address, the tester's own address and the two J1939 addresses that are not a control unit. |
+
+All but the `7F8` to `7FF` row are refusals of the driver. Every pair of the sweep is built
+with `CanTarget::physical`, and a pair it refuses is listed as not probed with the
+driver's reason. Discovery has no rule of its own about which identifiers may be
+transmitted on and no way around a refusal, so if the driver comes to refuse more, the
+plan shrinks with it. A test checks that no plan, default or widened, transmits on `7E8`
+to `7EF` or on a functional address during the sweep.
+
+Two rules are applied while a run goes on, because they depend on what answers. Both only
+leave requests out: a run can send less than its plan, never more.
+
+- **A probe is withheld when a control unit has been heard on the identifier the probe
+  would be transmitted on.** With answers 8 above the request, the unit asked on `700`
+  answers on `708`, and `708` is itself a request identifier later in an `AllRequests`
+  sweep. Once something has answered on `708`, the probe to `708` is recorded as
+  `Withheld` and not sent. This only protects a vehicle whose units are paired 8 apart,
+  swept with a range. It never triggers with `Sweep::Pairs`, which refuses an identifier
+  that is one pair's request and another's response, nor in the default 11-bit sweep,
+  since `7E8` to `7EF` are not in it, and on 29-bit it can never
+  trigger: a response identifier `18DA F1 tt` is never a request identifier `18DA tt F1`,
+  because the tester's own address `F1` is refused as a target.
+- **A unit that owes an answer is sent nothing more**, as described next.
+
+### Units that owe an answer
+
+A control unit owes an answer when it said "response pending" (code 78) and the answer
+did not follow before the adapter stopped listening, or said "busy, repeat request" (code
+21). The same holds when such a message arrives late and is set aside, whichever service
+it names. Its answer may still come, and a second request could be taken for it. So from that
+moment until the end of the run:
+
+- it is not sent its own probe, if it owed the answer to the functional probe (the probe
+  is recorded as `NotAsked`);
+- it is not read from with service 22, or no further if it comes to owe an answer while
+  being read;
+- nothing is sent to the functional address, because a functional request reaches every
+  control unit, this one included. If a unit owes an answer when the vehicle information
+  would start, none is requested (`InformationPhase::Withheld`), even when that unit
+  is the only one that answered `01 00` and its answer was "pending". If a unit comes to owe
+  one during it, the information types still to come are not requested.
+
+A unit that refused `01 00` (any negative code but 21 and 78), or sent something that does
+not answer it, does not owe an answer: it is not read from with service 22 unless it
+answered its own probe as described above, but it still receives the functional `09 xx`
+requests, as every unit on the bus does.
+
+### What is sent and why
+
+Every request is a read on the driver's read-only list. Each was chosen for what it does
+to a control unit that receives it.
+
+- **`01 00` to the functional address.** The request every generic scan tool sends first.
+  Emissions-related control units are required to answer it, and the answer is one frame.
+- **`22 F1 86` as the probe**, for three reasons. The record of F186 (active diagnostic
+  session) is one byte, so the answer is a single frame. It is not personal data. And
+  service 22 is a read in KWP2000 as well ("read data by common identifier" there), so a
+  unit that speaks only KWP2000 on CAN is asked for something it understands as a read,
+  and answers or refuses. Whether a unit supports F186 does not matter for finding it: a
+  refusal (usually code 31, or 11 from a unit without service 22) shows the unit just as
+  well. A positive answer also says which session the unit is in, so a caller can see
+  that a unit is not in its default session (01).
+- **Identification with service 22**, one identifier per request, identifiers from the
+  range ISO 14229-1 sets aside for identification (F180 to F1FF) and no others.
+- **OBD service 09** to the functional address, for the units that speak OBD. Information
+  type 06 (calibration verification numbers) is not read: a control unit may have to
+  compute them.
+
+Every diagnostic request that reaches a control unit in a non-default session restarts
+that session's timeout (S3 in ISO 14229-1), whatever the service. That holds for the
+probe, for the identifier reads, and for the functional `01 00` and `09 xx`, which reach
+every unit that speaks OBD. Discovery sends each unit a few requests once and does not
+repeat them, but it does extend a session that another tester has opened by as long as
+it runs. This is one reason for the condition that no other tester is active.
+
+What is deliberately not sent:
+
+- **Tester present (3E).** Other tools use it as the probe because nearly every unit
+  answers it. Its answer carries nothing but presence, while the answer to `22 F1 86`
+  carries the session, and its only purpose is to keep a session alive.
+- **Any KWP2000 request** (1A, 21). A unit that speaks UDS has no such service, and the
+  KWP2000 identification options are not standard across manufacturers. A KWP2000 unit is
+  still found, by its answer to service 22, but is not identified.
+- **Session control (10)** and everything else that changes a unit. The driver refuses
+  them, and other discovery tools use exactly this service.
+- **The serial number (F18C) and the VIN (F190)** by default. Both are personal data, and
+  the VIN is already read once, through `09 02`, from the units that speak OBD. A caller
+  that wants them names them in `Options::identifiers`.
+
+What a probe still does, and cannot avoid:
+
+- Every probe is a frame on the bus. On an identifier where no diagnostic server listens,
+  a node that uses that identifier for something else receives eight bytes starting
+  `03 22 F1 86`. The driver limits identifiers to the diagnostic ranges; which of them a
+  given vehicle uses for other purposes is not known to this crate. This is why the
+  default 11-bit sweep is the legislated identifiers only.
+- A control unit with another pairing than the one assumed receives the probe, answers on
+  an identifier nobody listens to, and is not found.
+
+### Frames the adapter sends by itself
+
+The plan lists requests. The adapter also transmits frames that no request names, and
+`docs/driver.md` ("What it will and will not send") describes them. For discovery they
+are:
+
+- **Flow control after a long answer to the functional address.** When a unit answers
+  `09 02`, `09 04` or `09 0A` (or anything else on `7DF`) in several frames, the adapter
+  sends a flow control frame on the answering identifier minus 8, `7E0` to `7E7`. On a
+  29-bit protocol it sends it on the answering identifier with its last two bytes
+  swapped: `18DA tt F1` for a first frame from `18DA F1 tt`. The functional target
+  accepts answers from all of `18DAF100` to `18DAF1FF`, so a first frame from an address
+  that is not a control unit draws one too: from `18DAF1FF` the adapter sends on
+  `18DAFFF1`, from `18DAF133` on `18DA33F1`, from `18DAF1FE` on `18DAFEF1` and from
+  `18DAF1F1` on `18DAF1F1`, all identifiers that `CanTarget::physical` refuses as a target.
+- **Flow control during identifier reads.** A record longer than one frame draws a flow
+  control frame on the unit's request identifier, which is the probe's own.
+- **An undetected adapter restart.** If the adapter restarts and the driver has not seen
+  it by the time the next request is written, that one request goes out on the
+  adapter's defaults: broadcast on `7DF` (or `18DB33F1`), with flow control on `7E0` to
+  `7E7` (or `18DA tt F1`) if a unit starts a long answer. The reply reveals the restart
+  and the run stops with `StopKind::AdapterReset`. The request is still one of the
+  plan's reads, but it reaches every unit that speaks OBD. Discovery sends more requests
+  in a row than any other part of this crate, so it is the most exposed to this case.
+
+The printed plan ends with these frames for the plan at hand. Whether the adapter
+behaves as described is taken from the OBDLink manual and has not been checked on a bus
+(#29, #47).
+
+### Pairing, and what discovery misses
+
+The sweep expects answers on the request identifier plus 8 (11-bit) or on `18DA F1 tt`
+for a request to `18DA tt F1` (29-bit), or on the identifiers of the pairs the caller
+gives. The second is ISO 15765-4 normal fixed addressing, the only 29-bit scheme the
+driver supports. The first is the legislated rule for `7E0` to `7E7` and a common
+convention among manufacturers for the rest of `700` to `7FF`. It is a convention, not a
+standard.
+
+Not found:
+
+- 11-bit control units outside `7E0` to `7E7`, unless the caller sweeps their identifiers;
+- control units with another pairing (answers a different distance above the request, or
+  below it), unless the caller gives their pairs;
+- control units that use extended or mixed addressing, where the address is a data byte;
+- 29-bit control units outside normal fixed addressing with the tester at `F1`;
+- control units on another bus or at another bit rate than the selected protocol, and
+  units on K-line;
+- control units behind a gateway that only routes diagnostic requests after being asked
+  to, or only for some services;
+- control units that answer no request in their current state (asleep, ignition off), or
+  answer later than the adapter listens;
+- control units that stay silent for an identifier they do not support and for service
+  22 in general. Units that only speak OBD are found by the functional probe.
+
+A node that transmits on a probed response identifier for reasons of its own (periodic
+traffic) is listed with the outcome `Unusable` when its messages are well-formed, and is
+read no further. If its frames are not ISO 15765-2 at all, the driver reports an error and
+the run stops with `Stopped`: there is no way to skip one identifier and go on.
+
+### Late answers
+
+The driver can return an answer to an earlier request with a later one (`docs/driver.md`),
+and a sweep sends many requests in a row. What keeps one unit's late answer from being
+recorded as another unit answering:
+
+- Every message is attributed to the identifier it came from, never to the probe that
+  was running. A message from an identifier the target does not accept stops discovery.
+- No two probes of a plan share a response identifier, so a late answer to the probe of
+  one unit cannot arrive during the probe of another.
+- A message counts as an answer only if it repeats the service and the identifier asked
+  for. Anything else is set aside and listed in `Report::strays` with the identifier it
+  came from and the request it came back with. A unit whose only messages were set aside
+  has the outcome `Unusable`, not `Positive`, and is not asked for identifiers.
+- No request is sent twice, and a unit that owes an answer is sent nothing more (see
+  "Units that owe an answer"), so within a run there is no earlier request with the same
+  content whose answer could be mistaken for the current one. The functional requests
+  after the sweep (`09 xx`) differ in service from every probe, so a late answer to a
+  probe that arrives with them is set aside.
+
+What is left of the limits described under "Errors, not guesses": a negative response
+names only its service. A late negative response to one identifier, arriving while the
+next identifier is read from the same unit, is taken as the answer for that one. The only
+way to get there within a run is a unit that answers "pending", is then heard again in
+time to count as having answered, and refuses later.
+
+### Identification identifiers
+
+The assignments were checked against the identifier table of ISO 14229-1 as reproduced in
+python-udsoncan (`udsoncan/common/dids.py`), not against the standard itself:
+
+| Identifier | Meaning | Read by default |
+| ---------- | ------- | --------------- |
+| F186 | Active diagnostic session | As the probe |
+| F187 | Vehicle manufacturer spare part number | Yes |
+| F188 | Vehicle manufacturer ECU software number | Yes |
+| F189 | Vehicle manufacturer ECU software version number | Yes |
+| F191 | Vehicle manufacturer ECU hardware number | Yes |
+| F18C | ECU serial number | No, personal data |
+| F190 | Vehicle identification number | No, personal data |
+| F19E | ODX file | No |
+
+`identifier_name` gives the name for F180 to F19E from the same table. F18F is reserved by
+the standard and has no name. F19F is left out as well: the table names it "entity",
+which says too little to print as a name. F1A0 to F1EF are left to the vehicle
+manufacturer and F1F0 to F1FF to the system supplier. F1A2 is in the first of those
+ranges: some manufacturers use it for a data set version, the table gives it no meaning,
+and this crate gives it none. It can be read by naming it in `Options`. The format of
+each record is the manufacturer's, so records are returned as bytes.
+
+### Personal data
+
+Serial numbers and vehicle identification numbers are personal data, and a message that
+arrives late can hold one where none was asked for. So everything a control unit sent is
+held in a `Private` value: the records, the vehicle information, the messages set aside
+and the errors that quote a message, including the error in `Stopped`. Formatting a
+`Private` with `{:?}` prints `<withheld>`. `Private::expose` returns the value, and what
+happens to it then is the caller's decision. A printed `Report` therefore shows which
+units answered, on which identifiers, with which outcome and code, and no content. A
+printed `Stopped` shows the kind of failure and the request that failed. `Stopped` gives
+no error source to error reporters, since the driver's errors (`Reassembly`,
+`UnexpectedReply`) and a message from outside the target can quote what was received.
+
+`discover` prints and logs nothing. A report with its values exposed, the text of the
+error in `Stopped`, or a capture of a run, belongs under the git-ignored `local/` and
+never in a tracked file, an issue or a pull request.
+
 ## Status
 
 None of this has run against a vehicle, a control unit or a real bus. Every test runs
 against a scripted transport inside the crate, which plays back answers written by hand
 from the standards as its author understands them.
+
+- Discovery has run against the crate's scripted transports only. Nothing in it has been
+  sent to a vehicle. Not confirmed anywhere: that control units answer `22 F1 86` with one
+  frame or refuse it, how a unit that speaks only KWP2000 treats service 22, that answers
+  come 8 above the request identifier on a given vehicle, how long a sweep takes, what
+  nodes that are not diagnostic servers make of a probe on their identifier, and that a
+  pause of 50 ms suits a real bus. The statements about tester present, about KWP2000
+  service 22 and about the session timeout rest on published descriptions of ISO 14229
+  and ISO 14230, not on their text; the one about parameter group DA rests on published
+  descriptions of ISO 15765-2 and SAE J1939-21. That some manufacturers use identifiers
+  in `700` to `7FF` for other purposes than diagnostics is not verified for any make. The
+  frames the adapter sends by itself during a run are taken from `docs/driver.md` and the
+  OBDLink manual, not observed.
 
 - The implementation of `Transport` for `obdkit_stn::Adapter` is one call to
   `Adapter::can_request`. It is compiled and not exercised by any test.
@@ -305,7 +715,10 @@ from the standards as its author understands them.
 Not supported: several identifiers in one request, OBD services 05, 06 and 08, typed reads
 of service 09 information types other than 02, 04, 06 and 0A, the other sub-functions of
 UDS service 19,
-KWP2000 trouble code services, and anything that is not on the driver's read-only list.
+KWP2000 trouble code services, sweeping other pairings than the request identifier plus 8
+(other pairs can only be given one by one), discovery with extended addressing, a passive
+listen before the sweep, identification of KWP2000 units, and anything that is not on the
+driver's read-only list.
 
 ## Tests
 
@@ -315,3 +728,9 @@ cargo test -p obdkit-diag
 
 `src/fake.rs` holds the scripted transports, compiled only for tests. They use nothing from
 the driver except its public request, target and message types.
+
+The discovery tests (`src/discover/tests.rs`) compare the plans with lists written out by
+hand, run plans against a vehicle described in the test, and check every request the
+transport received: that it is in the plan, that it is one of the reads named above, that
+none goes out twice or on an identifier a unit answers on, and that a pause separates
+every two. Pauses are recorded, not slept.
