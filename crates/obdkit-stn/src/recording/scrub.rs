@@ -1,20 +1,24 @@
 //! Turns a raw recording into one that can be published, or refuses.
 //!
 //! The scrubber works from a list of what it knows to be harmless. It follows the
-//! recording command by command. Every command must be one it knows, and every line of
-//! a reply must be of a kind it knows for that command:
+//! recording line by line. Every line written must be one the driver writes: `ATI`,
+//! `ATWS` or `STBC 1` alone, or one command the scrubber knows followed by `|ATSS`. A
+//! line of hex digits is not among them: a request is a message sent with `STPX`. The
+//! reply to a line is the echo of the line, if there is one, and then the answer to each
+//! of its commands, with a `|` at the start of a line between two answers. Every line of
+//! an answer must be of a kind the scrubber knows for that command:
 //!
-//! - Passed through unchanged: the echo of the command, `OK`, the adapter's fault and
-//!   status messages, the `ELM327` banner, the firmware and hardware names (`STI`,
-//!   `STIX`, `STDI`), the supply voltage (`ATRV`) and the protocol name (`STPRS`), each
-//!   only in the form it is known to have.
+//! - Passed through unchanged: `OK`, the adapter's fault and status messages, the
+//!   `ELM327` banner, the firmware and hardware names (`STI`, `STIX`, `STDI`), the supply
+//!   voltage (`ATRV`), the protocol name (`STPRS`) and the lines of the PowerSave summary
+//!   (`STSLCS`), each only in the form it is known to have.
 //! - Replaced by `X` of the same length: the serial number (`STSN`).
 //!
 //! A frame from a bus is never passed. A recording with a frame line in it, in answer
 //! to a request or anywhere else, is refused: how frames can be scrubbed is to be
 //! settled once a vehicle or a bench bus has been recorded
 //! (<https://github.com/toshi38/obdkit/issues/81>). In answer to a request only the
-//! echo and the adapter's own messages, such as `CAN ERROR` or `NO DATA`, pass.
+//! adapter's own messages, such as `CAN ERROR` or `NO DATA`, pass.
 //!
 //! A command or a reply line of any other kind makes the scrubber refuse: nothing is
 //! written. It also refuses if any six characters of a replaced value, read either way
@@ -131,13 +135,19 @@ pub fn scrub(recording: &str) -> Result<Scrubbed, Refused> {
     scrubber.finish(&recording)
 }
 
-/// What one command was answered with: a span of the received bytes.
+/// What one line was answered with: a span of the received bytes.
 struct Exchange {
-    /// `None` for what was received before the first command.
+    /// The line as it was written, or `None` for what was received before the first.
     command: Option<String>,
     start: usize,
     end: usize,
 }
+
+/// What ends a line written with batched commands on, and the command in it.
+const SEPARATOR: char = '|';
+const NO_OPERATION: &str = "ATSS";
+/// The lines the driver writes without that ending.
+const UNTERMINATED: [&str; 3] = ["ATI", "ATWS", "STBC 1"];
 
 /// What kind of reply a command has.
 enum Reply {
@@ -151,6 +161,8 @@ enum Reply {
     Serial,
     Voltage,
     ProtocolName,
+    /// The lines of the PowerSave configuration summary.
+    PowerSave,
     /// A request to the bus: frames, which are refused, or the adapter's messages.
     Request,
 }
@@ -193,7 +205,11 @@ impl Scrubber {
                     scrubber.written.extend_from_slice(&entry.bytes);
                     for &byte in &entry.bytes {
                         if byte == b'\r' {
-                            let command = String::from_utf8_lossy(&typed).trim().to_string();
+                            // A space before a line is the driver's interrupt. The adapter
+                            // ignores it, and the line is what follows.
+                            let command = String::from_utf8_lossy(&typed)
+                                .trim_start_matches(' ')
+                                .to_string();
                             typed.clear();
                             if command.is_empty() {
                                 return Err(refuse(entry.line, "an empty command line"));
@@ -236,37 +252,74 @@ impl Scrubber {
     fn run(&mut self) -> Result<(), Refused> {
         for index in 0..self.exchanges.len() {
             let (start, end) = (self.exchanges[index].start, self.exchanges[index].end);
-            let command = self.exchanges[index].command.clone();
-            let reply = match &command {
-                None => Reply::Banner,
-                Some(command) => reply_to(command).ok_or_else(|| {
+            let line = self.exchanges[index].command.clone();
+            // The commands on the line, each with the kind of answer it has.
+            let commands: Vec<(String, Reply)> = match &line {
+                None => vec![(String::new(), Reply::Banner)],
+                Some(line) => commands_on(line).ok_or_else(|| {
                     refuse(
                         self.reads
                             .last()
                             .map_or(0, |_| self.line_of(start.min(end))),
-                        &format!("the command `{command}` is not one the scrubber knows"),
+                        &format!("the command `{line}` is not one the scrubber knows"),
                     )
                 })?,
             };
-            let command = command.unwrap_or_default();
+            let is_end = |byte: u8| matches!(byte, b'\r' | b'\n' | 0);
             let mut at = start;
+            // An adapter with echo on prints the line back first, separators and all.
+            let echo = line.unwrap_or_default().into_bytes();
+            let first = (start..end)
+                .find(|&index| !is_end(self.received[index]) && self.received[index] != b' ')
+                .unwrap_or(end);
+            let after = first + echo.len();
+            if !echo.is_empty()
+                && after <= end
+                && self.received[first..after] == echo[..]
+                && (after == end || is_end(self.received[after]))
+            {
+                at = after;
+            }
+            // Which command of the line the answer being read belongs to.
+            let mut answering = 0;
+            let mut line_start = true;
             while at < end {
-                let is_break = |byte: u8| matches!(byte, b'\r' | b'\n' | b'>' | 0);
-                if is_break(self.received[at]) {
+                let byte = self.received[at];
+                if is_end(byte) {
+                    line_start = true;
+                    at += 1;
+                    continue;
+                }
+                // The prompt and the separator of two answers stand at the start of a
+                // line. Anywhere else they are part of the line they stand in.
+                if line_start && byte == b'>' {
+                    at += 1;
+                    continue;
+                }
+                if line_start && byte == SEPARATOR as u8 {
+                    answering += 1;
+                    if answering == commands.len() {
+                        return Err(refuse(
+                            self.line_of(at),
+                            "a reply has more answers than its line has commands",
+                        ));
+                    }
                     at += 1;
                     continue;
                 }
                 let line_end = (at..end)
-                    .find(|&index| is_break(self.received[index]))
+                    .find(|&index| is_end(self.received[index]))
                     .unwrap_or(end);
-                self.line(&command, &reply, at, line_end)?;
+                let (command, reply) = &commands[answering];
+                self.line(command, reply, at, line_end)?;
                 at = line_end;
+                line_start = false;
             }
         }
         Ok(())
     }
 
-    /// Checks one line of a reply, and replaces what has to be replaced in it.
+    /// Checks one line of an answer, and replaces what has to be replaced in it.
     fn line(
         &mut self,
         command: &str,
@@ -291,8 +344,7 @@ impl Scrubber {
         if text.is_empty() {
             return Ok(());
         }
-        let known = (text == command && !command.is_empty())
-            || MESSAGES.contains(&text.as_str())
+        let known = MESSAGES.contains(&text.as_str())
             || is_banner(&text)
             || match reply {
                 Reply::Ok => text == "OK",
@@ -301,6 +353,7 @@ impl Scrubber {
                 Reply::Device => is_device(&text),
                 Reply::Voltage => is_voltage(&text),
                 Reply::ProtocolName => PROTOCOL_NAMES.contains(&text.as_str()),
+                Reply::PowerSave => is_power_save(&text),
             };
         if known {
             return Ok(());
@@ -372,6 +425,27 @@ fn refuse(line: usize, why: &str) -> Refused {
     Refused(format!("line {line}: {why}"))
 }
 
+/// The commands on a line the driver wrote, each with the kind of answer it has, if the
+/// line is one the driver writes: one of the three lines of an initialisation that are
+/// written alone, or one command and the no-op.
+fn commands_on(line: &str) -> Option<Vec<(String, Reply)>> {
+    if UNTERMINATED.contains(&line) {
+        let reply = match line {
+            "STBC 1" => Reply::Ok,
+            _ => Reply::Banner,
+        };
+        return Some(vec![(line.to_owned(), reply)]);
+    }
+    let (command, last) = line.split_once(SEPARATOR)?;
+    if last != NO_OPERATION || ["ATWS", "STBC 1"].contains(&command) {
+        return None;
+    }
+    Some(vec![
+        (command.to_owned(), reply_to(command)?),
+        (NO_OPERATION.to_owned(), Reply::Ok),
+    ])
+}
+
 /// Which reply the command has, if the scrubber knows the command.
 fn reply_to(command: &str) -> Option<Reply> {
     let hex = |text: &str| {
@@ -390,13 +464,25 @@ fn reply_to(command: &str) -> Option<Reply> {
             matches!((rest.next(), rest.next()), (Some(digit), None) if ('0'..=most).contains(&digit))
         })
     };
+    // A message: the identifier and the data, 1 to 65 bytes, and nothing else.
+    let message = |text: &str| {
+        text.split_once(", ").is_some_and(|(header, data)| {
+            header.strip_prefix("h:").is_some_and(hex)
+                && data.strip_prefix("d:").is_some_and(|digits| {
+                    (2..=130).contains(&digits.len())
+                        && digits.len() % 2 == 0
+                        && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
+    };
     Some(match command {
-        "ATI" | "ATWS" => Reply::Banner,
+        "ATI" => Reply::Banner,
         "STI" | "STIX" => Reply::Firmware,
         "STDI" => Reply::Device,
         "STSN" => Reply::Serial,
         "ATRV" => Reply::Voltage,
         "STPRS" => Reply::ProtocolName,
+        "STSLCS" => Reply::PowerSave,
         "STPC" | "STFAC" | "STCFCPC" => Reply::Ok,
         _ if ["ATE", "ATL", "ATS", "ATH", "ATD", "ATCAF", "ATCFC"]
             .iter()
@@ -417,14 +503,74 @@ fn reply_to(command: &str) -> Option<Reply> {
         {
             Reply::Ok
         }
-        _ if (2..=14).contains(&command.len())
-            && command.len() % 2 == 0
-            && command.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            Reply::Request
-        }
+        _ if command.strip_prefix("STPX ").is_some_and(message) => Reply::Request,
         _ => return None,
     })
+}
+
+/// Whether `text` is a line of the PowerSave configuration summary, in the forms the
+/// manual gives for `STSLCS`. Spaces are not compared. Every number is short, so a line
+/// that passes holds nothing but settings.
+fn is_power_save(text: &str) -> bool {
+    let squeezed: String = text.chars().filter(|c| *c != ' ').collect();
+    let Some((name, value)) = squeezed.split_once(':') else {
+        return false;
+    };
+    let number = |text: &str| {
+        (1..=6).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let hex = |text: &str| {
+        text.strip_prefix("0x").is_some_and(|digits| {
+            (1..=3).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    };
+    let level = |text: &str| {
+        let text = text.strip_prefix('!').unwrap_or(text);
+        hex(text)
+            || text
+                .strip_suffix('V')
+                .and_then(|volts| volts.split_once('.'))
+                .is_some_and(|(whole, part)| {
+                    (1..=2).contains(&whole.len())
+                        && number(whole)
+                        && part.len() == 2
+                        && number(part)
+                })
+    };
+    let side = |text: &str| matches!(text, "LOW" | "HIGH");
+    // The part after `ON,` or `OFF,`, if the value starts with one of them.
+    let trigger = value
+        .strip_prefix("ON,")
+        .or_else(|| value.strip_prefix("OFF,"));
+    let lasting = |text: &str, word: &str, unit: &str, first: &dyn Fn(&str) -> bool| {
+        text.split_once(word)
+            .is_some_and(|(what, time)| first(what) && time.strip_suffix(unit).is_some_and(number))
+    };
+    match name {
+        "CTRLMODE" => matches!(value, "NATIVE" | "ELM327"),
+        "PWR_CTRL" => value.strip_prefix("LOWPWR=").is_some_and(side),
+        "EXTINPUT" => value.strip_suffix("=SLEEP").is_some_and(side),
+        "UARTSLEEP" => trigger.is_some_and(|rest| rest.strip_suffix('s').is_some_and(number)),
+        "UARTWAKE" => trigger.is_some_and(|rest| {
+            rest.strip_suffix("us")
+                .and_then(|pulse| pulse.split_once('-'))
+                .is_some_and(|(least, most)| number(least) && number(most))
+        }),
+        "EXTSLEEP" | "EXTWAKE" => trigger.is_some_and(|rest| lasting(rest, "FOR", "ms", &side)),
+        "VLSLEEP" | "VLWAKE" => trigger.is_some_and(|rest| {
+            lasting(rest, "FOR", "s", &|what| {
+                what.strip_prefix(['<', '>']).is_some_and(level)
+            })
+        }),
+        "VCHGWAKE" => trigger.is_some_and(|rest| {
+            lasting(rest, "IN", "ms", &|what| {
+                level(what.strip_prefix(['+', '-']).unwrap_or(what))
+            })
+        }),
+        "PASLEEP" => trigger.is_some_and(|rest| lasting(rest, "FOR", "s", &hex)),
+        "PAWAKE" => trigger.is_some_and(hex),
+        _ => false,
+    }
 }
 
 /// Whether a line could be a frame as the adapter prints one: hex digits, perhaps with

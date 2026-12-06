@@ -559,6 +559,48 @@ fn the_adapter_module_exposes_exactly_these_functions() {
 }
 
 #[test]
+fn every_line_is_written_in_one_place_that_checks_its_shape_first() {
+    // The channel writes to the link twice: a line, and the single space that starts a
+    // resynchronisation. A third write would be a way past the check of a line's shape.
+    let channel = include_str!("../src/channel.rs");
+    assert_eq!(channel.matches("link.write_all(").count(), 2);
+    assert_eq!(channel.matches("self.link.write_all(b\" \")").count(), 1);
+    let start = channel.find("fn write_line(").expect("the function");
+    let body = &channel[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    let checked = body.find("check_shape(line, self.shaped)?;");
+    let written = body.find("self.link.write_all(&bytes)?;");
+    assert!(
+        matches!((checked, written), (Some(checked), Some(written)) if checked < written),
+        "{body}"
+    );
+    // The check: with batching on, exactly one command and the no-op. Before that, only
+    // the lines listed.
+    assert!(channel.contains("const NO_OPERATION: &str = \"ATSS\";"));
+    assert!(channel.contains("const SEPARATOR: char = '|';"));
+    assert!(channel.contains("const UNSHAPED_LINES: [&str; 3] = [\"ATI\", \"ATWS\", BATCHING_ON];"));
+    assert!(channel.contains("pub(crate) const BATCHING_ON: &str = \"STBC 1\";"));
+    // Nothing else in the crate writes to a link that reaches an adapter: the adapter
+    // module goes through the channel, and only the recorder passes writes on.
+    for (name, source) in [
+        ("adapter.rs", include_str!("../src/adapter.rs")),
+        ("powersave.rs", include_str!("../src/powersave.rs")),
+        ("request.rs", include_str!("../src/request.rs")),
+        ("isotp.rs", include_str!("../src/isotp.rs")),
+        ("scrub.rs", include_str!("../src/recording/scrub.rs")),
+        ("format.rs", include_str!("../src/recording/format.rs")),
+    ] {
+        assert!(!source.contains("write_all"), "{name}");
+    }
+    // A request is composed in one place, as a message with its identifier.
+    let adapter = include_str!("../src/adapter.rs");
+    assert_eq!(
+        adapter.matches("format!(\"STPX h:{}, d:{bytes}\"").count(),
+        1
+    );
+}
+
+#[test]
 fn the_link_and_the_channel_stay_private() {
     let library = include_str!("../src/lib.rs");
     let declarations: Vec<&str> = library

@@ -9,8 +9,9 @@ use crate::sim::{Ecu, Sim, SimLink};
 use crate::{Adapter, CanId, CanTarget, Message, Protocol, ReadRequest};
 use std::time::Duration;
 
-/// A raw recording of these writes (`>`) and reads (`<`), a millisecond apart.
-fn raw(exchanges: &[(char, &str)]) -> String {
+/// A raw recording of these writes (`>`) and reads (`<`), a millisecond apart, exactly
+/// as given.
+fn raw_exactly(exchanges: &[(char, &str)]) -> String {
     let mut text = format!("{}\n# Made for a test.\n", header(Kind::Raw));
     for (index, (way, bytes)) in exchanges.iter().enumerate() {
         let direction = match way {
@@ -23,6 +24,33 @@ fn raw(exchanges: &[(char, &str)]) -> String {
         text.push('\n');
     }
     text
+}
+
+/// A raw recording of these writes (`>`) and reads (`<`), a millisecond apart. A write
+/// that is a whole line is recorded as the driver writes a command: followed by the
+/// terminator, unless it is one of the three lines an initialisation writes without it.
+/// The reads are recorded as given: an answer need not be followed by the `OK` of the
+/// terminator, since the adapter ends a line at an error.
+fn raw(exchanges: &[(char, &str)]) -> String {
+    let written: Vec<String> = exchanges
+        .iter()
+        .map(|(way, bytes)| match bytes.strip_suffix('\r') {
+            Some(command)
+                if *way == '>'
+                    && !command.trim().is_empty()
+                    && !["ATI", "ATWS", "STBC 1"].contains(&command) =>
+            {
+                format!("{command}|ATSS\r")
+            }
+            _ => bytes.to_string(),
+        })
+        .collect();
+    let exchanges: Vec<(char, &str)> = exchanges
+        .iter()
+        .zip(&written)
+        .map(|((way, _), bytes)| (*way, bytes.as_str()))
+        .collect();
+    raw_exactly(&exchanges)
 }
 
 /// The settings a frame line depends on, then `rest`.
@@ -98,8 +126,9 @@ fn a_serial_number_never_comes_out() {
         vec![('<', "110098765432\r\r>")],
         // Split across reads, where a search of the file line by line would miss it.
         vec![('<', "1100"), ('<', "98765"), ('<', "432\r\r>")],
-        // With the command echoed first.
-        vec![('<', "STSN\r110098765432\r\r>")],
+        // With the line echoed first, and the `OK` of the terminator after it.
+        vec![('<', "STSN|ATSS\r110098765432\r\r|OK\r\r>")],
+        vec![('<', "110098765432\r\r|OK\r\r>")],
     ] {
         let mut exchanges = vec![
             ('>', "STDI\r"),
@@ -121,7 +150,10 @@ fn a_serial_number_never_comes_out() {
         );
         let after = read(&scrubbed.text);
         assert!(!after.contains(serial) && !after.contains("1100") && !after.contains("432"));
-        assert!(after.contains("XXXXXXXXXXXX\r\r>"), "{after}");
+        assert!(
+            after.contains("XXXXXXXXXXXX\r\r>") || after.contains("XXXXXXXXXXXX\r\r|OK\r\r>"),
+            "{after}"
+        );
         assert!(after.starts_with("OBDLink EX r2.7.1\r\r>") && after.ends_with("12.6V\r\r>"));
         assert_eq!(scrubbed.replaced.len(), 1);
         assert!(scrubbed.replaced[0].contains("the reply to `STSN`, 12 characters"));
@@ -205,78 +237,114 @@ fn a_recording_with_a_frame_in_it_is_refused() {
         // Bytes after the declared length of a single frame.
         (
             "STP 33\r",
-            "22F190\r",
+            "STPX h:7E0, d:22F190\r",
             "7E8 03 7F 22 31 57 41 55 5A".to_string(),
         ),
-        ("STP 33\r", "22F190\r", "7E8037F223157415555".to_string()),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:22F190\r",
+            "7E8037F223157415555".to_string(),
+        ),
         // A first frame whose length is shorter than what follows it.
         (
             "STP 33\r",
-            "0902\r",
+            "STPX h:7E0, d:0902\r",
             format!("7E8100649020141\r7E821{}", hex(&vin.as_bytes()[..7])),
         ),
         // The 32-bit length escape of a first frame.
         (
             "STP 33\r",
-            "0902\r",
+            "STPX h:7E0, d:0902\r",
             format!("7E81000000000\r7E821{}", hex(&vin.as_bytes()[..7])),
         ),
         // A long answer as a control unit sends it.
-        ("STP 33\r", "0902\r", long_answer.clone()),
+        ("STP 33\r", "STPX h:7E0, d:0902\r", long_answer.clone()),
         // Flow control shaped frames.
-        ("STP 33\r", "0100\r", "7E0300000".to_string()),
+        ("STP 33\r", "STPX h:7E0, d:0100\r", "7E0300000".to_string()),
         (
             "STP 33\r",
-            "0100\r",
+            "STPX h:7E0, d:0100\r",
             "7E8 30 00 00 41 42 43 44 45".to_string(),
         ),
         // An answer shaped like the supported PIDs, in answer to something else.
         (
             "STP 33\r",
-            "22F190\r",
+            "STPX h:7E0, d:22F190\r",
             // Put together so that the leak scanner does not take it for a number.
             ["7E80641203157", "5641AA"].concat(),
         ),
         // The supported PIDs themselves, a negative response and tester present.
-        ("STP 33\r", "0100\r", "7E8064100BE3FA813AA".to_string()),
-        ("STP 33\r", "22F190\r", "7E8037F227855555555".to_string()),
-        ("STP 33\r", "3E00\r", "7E8027E005555555555".to_string()),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:0100\r",
+            "7E8064100BE3FA813AA".to_string(),
+        ),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:22F190\r",
+            "7E8037F227855555555".to_string(),
+        ),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:3E00\r",
+            "7E8027E005555555555".to_string(),
+        ),
         // 29-bit, with and without the length digit, with spaces, in lower case.
         (
             "STP 34\r",
-            "22F190\r",
+            "STPX h:7E0, d:22F190\r",
             "18DAF110 03 7F 22 31 57 41 55 5A".to_string(),
         ),
         (
             "STP 34\r",
-            "010C\r",
+            "STPX h:7E0, d:010C\r",
             "18DAF110804410C1AF8AAAAAA".to_string(),
         ),
-        ("STP 33\r", "010C\r", "7E8804410C1AF8AAAAAA".to_string()),
-        ("STP 33\r", "010C\r", "7e8 04 41 0c 1a f8".to_string()),
-        // Without headers: data bytes only.
-        ("STP 33\r", "010C\r", "41 0C 1A F8".to_string()),
-        ("STP 33\r", "010C\r", "410C".to_string()),
-        // With a fault after the data on the same line, and alone after a message.
-        ("STP 33\r", "010C\r", "7E804410C1AF8 <RX ERROR".to_string()),
-        ("STP 33\r", "010C\r", "7E804410C1AF8<DATA ERROR".to_string()),
         (
             "STP 33\r",
-            "010C\r",
+            "STPX h:7E0, d:010C\r",
+            "7E8804410C1AF8AAAAAA".to_string(),
+        ),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:010C\r",
+            "7e8 04 41 0c 1a f8".to_string(),
+        ),
+        // Without headers: data bytes only.
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:010C\r",
+            "41 0C 1A F8".to_string(),
+        ),
+        ("STP 33\r", "STPX h:7E0, d:010C\r", "410C".to_string()),
+        // With a fault after the data on the same line, and alone after a message.
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:010C\r",
+            "7E804410C1AF8 <RX ERROR".to_string(),
+        ),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:010C\r",
+            "7E804410C1AF8<DATA ERROR".to_string(),
+        ),
+        (
+            "STP 33\r",
+            "STPX h:7E0, d:010C\r",
             "7E804410C1AF8 BUFFER FULL".to_string(),
         ),
         (
             "STP 33\r",
-            "0100\r",
+            "STPX h:7E0, d:0100\r",
             "SEARCHING...\r7E8064100BE3FA813AA".to_string(),
         ),
         (
             "STP 33\r",
-            "0100\r",
+            "STPX h:7E0, d:0100\r",
             "7E8064100BE3FA813AA\rNO DATA".to_string(),
         ),
         // The identifier alone.
-        ("STP 33\r", "0100\r", "7E8".to_string()),
+        ("STP 33\r", "STPX h:7E0, d:0100\r", "7E8".to_string()),
     ] {
         let reply = format!("{frames}\r\r>");
         for pieces in [vec![reply.as_str()], reply.split_inclusive('\r').collect()] {
@@ -315,12 +383,21 @@ fn a_frame_anywhere_else_is_refused_too() {
 fn a_request_answered_by_the_adapter_alone_passes() {
     // With no bus, all that comes back is the echo and the adapter's messages.
     for (request, reply) in [
-        ("0100\r", "CAN ERROR\r\r>"),
-        ("0100\r", "NO DATA\r\r>"),
-        ("0100\r", "SEARCHING...\rUNABLE TO CONNECT\r\r>"),
-        ("0100\r", "0100\rCAN ERROR\r\r>"),
-        ("22F190\r", "BUS ERROR\r\r>"),
-        ("3E00\r", "?\r\r>"),
+        ("STPX h:7E0, d:0100\r", "CAN ERROR\r\r>"),
+        ("STPX h:7E0, d:0100\r", "NO DATA\r\r>"),
+        (
+            "STPX h:7E0, d:0100\r",
+            "SEARCHING...\rUNABLE TO CONNECT\r\r>",
+        ),
+        // The whole line echoed, and the answer of each of its commands.
+        (
+            "STPX h:7E0, d:0100\r",
+            "STPX h:7E0, d:0100|ATSS\rCAN ERROR\r\r|OK\r\r>",
+        ),
+        ("STPX h:7E0, d:0100\r", "CAN ERROR\r\r|OK\r\r>"),
+        ("STPX h:7E0, d:0100\r", "NO DATA\r\r|OK\r\r>"),
+        ("STPX h:7E0, d:22F190\r", "BUS ERROR\r\r>"),
+        ("STPX h:7E0, d:3E00\r", "?\r\r>"),
     ] {
         let recording = on_a_bus("STP 33\r", &[('>', request), ('<', reply)]);
         let scrubbed = scrub(&recording).unwrap();
@@ -448,7 +525,8 @@ fn a_command_the_scrubber_does_not_know_is_refused() {
         "ATMA",
         "STMA",
         "ATPPS",
-        "STSLCS",
+        "STSLLT",
+        "STSLEEP",
         "ATE2",
         "ATAT3",
         "ATH",
@@ -458,8 +536,22 @@ fn a_command_the_scrubber_does_not_know_is_refused() {
         "STFFCA 7E8",
         "STFFCA 7E8, 7F",
         "STCFCPA 7E0, 18DAF110",
+        // A line of hex digits is not how the driver sends a request.
         "010",
+        "0100",
+        "22F190",
         "0100000000000000",
+        // A message without its identifier, with half a byte, with another parameter.
+        "STPX d:0100",
+        "STPX h:7E0",
+        "STPX h:7E0, d:010",
+        "STPX h:7E, d:0100",
+        "STPX h:7E0, d:0100, t:50",
+        "STPX h:7E0,d:0100",
+        // The commands of batching itself, anywhere but where the driver writes them.
+        "ATSS",
+        "STBC 0",
+        "STBCOF 1",
         "XYZ",
     ] {
         let written = format!("{command}\r");
@@ -503,7 +595,8 @@ fn every_command_the_driver_sends_is_known() {
         "STCFCPA 18DA10F1, 18DAF110",
     ] {
         let written = format!("{command}\r");
-        for reply in ["OK\r\r>", "?\r\r>"] {
+        // Accepted, with and without the `OK` of the terminator, and refused.
+        for reply in ["OK\r\r|OK\r\r>", "OK\r\r>", "?\r\r>"] {
             let recording = raw(&[
                 ('>', &written),
                 ('<', reply),
@@ -513,6 +606,253 @@ fn every_command_the_driver_sends_is_known() {
             assert!(scrub(&recording).is_ok(), "{command}");
         }
     }
+    // The queries and the requests, answered with one of the adapter's messages.
+    for command in [
+        "STI",
+        "STIX",
+        "STDI",
+        "STSN",
+        "ATRV",
+        "STPRS",
+        "STSLCS",
+        "STPX h:7DF, d:0100",
+        "STPX h:18DB33F1, d:03",
+        "STPX h:18DA10F1, d:22F190",
+        "STPX h:7E0, d:22F100F101F102F103",
+    ] {
+        let written = format!("{command}\r");
+        for reply in ["CAN ERROR\r\r|OK\r\r>", "?\r\r>"] {
+            let recording = raw(&[('>', &written), ('<', reply)]);
+            assert!(scrub(&recording).is_ok(), "{command}");
+        }
+    }
+    // The longest message the driver sends: 65 bytes.
+    let longest = format!("STPX h:18DA10F1, d:22{}\r", "F100".repeat(32));
+    assert!(scrub(&raw(&[('>', &longest), ('<', "CAN ERROR\r\r|OK\r\r>")])).is_ok());
+    let longer = format!("STPX h:18DA10F1, d:22{}\r", "F100".repeat(33));
+    assert!(refusal(&raw(&[('>', &longer), ('<', "?\r\r>")])).contains("is not one the scrubber"));
+}
+
+/// What an OBDLink EX printed for `STSLCS`.
+const POWER_SAVE: &str = "CTRL MODE:  NATIVE\rPWR_CTRL:   LOW PWR = LOW\r\
+                          UART SLEEP: OFF, 1200 s\rUART WAKE:  ON,  0-30000 us\r\
+                          EXT INPUT:  HIGH = SLEEP\rEXT SLEEP:  OFF, HIGH FOR 3000 ms\r\
+                          EXT WAKE:   ON,  LOW FOR 2000 ms\rVL SLEEP:   OFF, <13.00V FOR 600 s\r\
+                          VL WAKE:    OFF, >13.20V FOR 1 s\rVCHG WAKE:  OFF, 0.20V IN 1000 ms";
+
+#[test]
+fn the_lines_of_an_initialisation_pass_as_the_driver_writes_them() {
+    let summary = format!("{POWER_SAVE}\r\r|OK\r\r>");
+    let recording = raw_exactly(&[
+        ('>', " "),
+        ('>', "ATI\r"),
+        ('<', "ELM327 v1.4b\r\r>"),
+        ('>', "ATWS\r"),
+        ('<', "\r\rELM327 v1.4b\r\r>"),
+        ('>', "STBC 1\r"),
+        ('<', "STBC 1\rOK\r\r>"),
+        // Echo is still on: the line comes back whole, with its separator.
+        ('>', "ATE0|ATSS\r"),
+        ('<', "ATE0|ATSS\rOK\r\r|OK\r\r>"),
+        ('>', "STI|ATSS\r"),
+        ('<', "STN2232 v5.13.1\r\r|OK\r\r>"),
+        ('>', "STSLCS|ATSS\r"),
+        ('<', &summary),
+        // A resynchronisation in the middle of a session.
+        ('>', " "),
+        ('>', "ATI|ATSS\r"),
+        ('<', "ELM327 v1.4b\r\r|OK\r\r>"),
+        ('>', "STSN|ATSS\r"),
+        ('<', "110098765432\r\r|OK\r\r>"),
+        ('>', "STPX h:7DF, d:0100|ATSS\r"),
+        ('<', "CAN ERROR\r\r|OK\r\r>"),
+    ]);
+    let scrubbed = scrub(&recording).unwrap();
+    let after = read(&scrubbed.text);
+    assert!(after.contains("\r\r>XXXXXXXXXXXX\r\r|OK\r\r>"), "{after}");
+    assert!(after.contains("VL WAKE:    OFF, >13.20V FOR 1 s\r"));
+    assert_eq!(scrubbed.secrets, ["110098765432"]);
+    // The same in pieces, cut at the separators and inside the lines.
+    let pieces = raw_exactly(&[
+        ('>', "ATRV|ATSS\r"),
+        ('<', "12."),
+        ('<', "6V\r\r"),
+        ('<', "|"),
+        ('<', "O"),
+        ('<', "K\r\r>"),
+    ]);
+    assert!(scrub(&pieces).is_ok());
+}
+
+#[test]
+fn a_line_that_is_not_written_as_the_driver_writes_it_is_refused() {
+    for line in [
+        // A command the scrubber knows, without the terminator.
+        "ATE0",
+        "ATRV",
+        "STSN",
+        "STP 33",
+        "ATSH 7E0",
+        "STPX h:7DF, d:0100",
+        "0100",
+        // With something else in the terminator's place, or after it.
+        "ATRV|ATI",
+        "ATRV|0100",
+        "ATRV|ATSS|ATSS",
+        "ATRV|ATSS|0100",
+        "ATRV|",
+        "ATRV|ATSS ",
+        // Two commands before the terminator, a request among them.
+        "ATSH 7E0|0100|ATSS",
+        "ATRV|STSN|ATSS",
+        // Nothing before the terminator, and the lines that are only written alone.
+        "|ATSS",
+        "ATSS|ATSS",
+        "ATWS|ATSS",
+        "STBC 1|ATSS",
+    ] {
+        let written = format!("{line}\r");
+        let message = refusal(&raw_exactly(&[('>', &written), ('<', "?\r\r>")]));
+        assert!(
+            message.contains("is not one the scrubber knows"),
+            "{line}: {message}"
+        );
+    }
+}
+
+#[test]
+fn every_answer_of_a_reply_is_checked_against_its_own_command() {
+    let serial = "110098765432";
+    for (line, reply, why) in [
+        // The second answer belongs to `ATSS`, which only says `OK`.
+        (
+            "ATRV|ATSS\r",
+            "12.6V\r\r|12.6V\r\r>",
+            "the reply to `ATSS` has a line of a kind",
+        ),
+        (
+            "ATRV|ATSS\r",
+            "12.6V\r\r|7E8064100BE3FA813AA\r\r>",
+            "issues/81",
+        ),
+        ("STSN|ATSS\r", "OK\r\r|110098765432\r\r>", "issues/81"),
+        (
+            "STSN|ATSS\r",
+            "OK\r\r|SN-0042/7\r\r>",
+            "the reply to `ATSS` has a line of a kind",
+        ),
+        // The first answer belongs to the command, not to the terminator.
+        ("STPX h:7E0, d:0100|ATSS\r", "OK\r\r|OK\r\r>", "issues/81"),
+        (
+            "STPX h:7E0, d:0100|ATSS\r",
+            "7E8064100BE3FA813AA\r\r|OK\r\r>",
+            "issues/81",
+        ),
+        (
+            "ATE0|ATSS\r",
+            "FINE\r\r|OK\r\r>",
+            "the reply to `ATE0` has a line of a kind",
+        ),
+        // More answers than the line has commands.
+        (
+            "ATRV|ATSS\r",
+            "12.6V\r\r|OK\r\r|OK\r\r>",
+            "more answers than its line has commands",
+        ),
+        (
+            "ATI\r",
+            "ELM327 v1.4b\r\r|OK\r\r>",
+            "more answers than its line has commands",
+        ),
+        (
+            "STBC 1\r",
+            "OK\r\r|OK\r\r>",
+            "more answers than its line has commands",
+        ),
+        // A separator inside a line is part of the line, which is then of no known kind.
+        (
+            "ATRV|ATSS\r",
+            "12.6V|OK\r\r>",
+            "the reply to `ATRV` has a line of a kind",
+        ),
+        (
+            "ATRV|ATSS\r",
+            "12.6V\r\r|OK|OK\r\r>",
+            "the reply to `ATSS` has a line of a kind",
+        ),
+        // An echo that is not the line, or the end of the line that a restarted adapter read.
+        (
+            "ATRV|ATSS\r",
+            "ATRV\r12.6V\r\r|OK\r\r>",
+            "the reply to `ATRV` has a line of a kind",
+        ),
+        (
+            "ATRV|ATSS\r",
+            "TSS\r?\r\r>",
+            "the reply to `ATRV` has a line of a kind",
+        ),
+        (
+            "ATRV|ATSS\r",
+            "ATRV|ATSS\rATRV|ATSS\r12.6V\r\r>",
+            "the reply to `ATRV` has a line",
+        ),
+    ] {
+        let message = refusal(&raw_exactly(&[('>', line), ('<', reply)]));
+        assert!(message.contains(why), "{line} {reply}: {message}");
+        assert!(!message.contains(serial), "{message}");
+    }
+    // A restarted adapter echoes the whole line and refuses it: nothing in that to hide.
+    let restarted = raw_exactly(&[('>', "ATRV|ATSS\r"), ('<', "ATRV|ATSS\r?\r\r>")]);
+    assert!(scrub(&restarted).is_ok());
+}
+
+#[test]
+fn only_the_lines_of_the_power_save_summary_pass_in_answer_to_it() {
+    let passes = |line: &str| {
+        let reply = format!("{line}\r\r|OK\r\r>");
+        scrub(&raw(&[('>', "STSLCS\r"), ('<', &reply)])).is_ok()
+    };
+    for line in POWER_SAVE.split('\r').chain([
+        // The forms of the manual that the recorded adapter did not print.
+        "CTRL MODE: ELM327",
+        "PWR_CTRL: LOW PWR = HIGH",
+        "UART SLEEP:ON, 600 s",
+        "EXT INPUT: LOW = SLEEP",
+        "VL SLEEP: OFF, <0x8C1 FOR 600 s",
+        "VL SLEEP: ON, <!13.00V FOR 600 s",
+        "VL WAKE: OFF, >0x8E3 FOR 1 s",
+        "VCHG WAKE:OFF, 0x022 IN 1000 ms",
+        "VCHG WAKE: ON, +0.20V IN 1000 ms",
+        "VCHG WAKE: ON, -!0.20V IN 1000 ms",
+        "PA SLEEP: OFF, 0x01 FOR 300 s",
+        "PA WAKE: ON, 0x01",
+    ]) {
+        assert!(passes(line), "{line}");
+    }
+    let vin = number();
+    let named = format!("CTRL MODE: {vin}");
+    for line in [
+        "CTRL MODE: OTHER",
+        named.as_str(),
+        "UART SLEEP: OFF, 110098765432 s",
+        "UART SLEEP: OFF, 1200",
+        "UART SLEEP: MAYBE, 1200 s",
+        "UART WAKE: ON, 0-30000",
+        "EXT SLEEP: OFF, SIDEWAYS FOR 3000 ms",
+        "VL SLEEP: OFF, <13.00V FOR 600 s 110098765432",
+        "VL SLEEP: OFF, 13.00V FOR 600 s",
+        "VL WAKE: OFF, >1100.98V FOR 1 s",
+        "VL WAKE: OFF, >0x110098 FOR 1 s",
+        "PA SLEEP: OFF, 0x110098 FOR 300 s",
+        "SERIAL: 110098765432",
+        "110098765432",
+        "OK",
+    ] {
+        assert!(!passes(line), "{line}");
+    }
+    // In answer to any other command such a line is not known.
+    let reply = "CTRL MODE:  NATIVE\r\r|OK\r\r>";
+    assert!(refusal(&raw(&[('>', "ATRV\r"), ('<', reply)])).contains("of a kind"));
 }
 
 #[test]
@@ -553,8 +893,9 @@ fn a_reply_the_scrubber_does_not_know_is_refused() {
         ("STPRS\r", "110098765432\r\r>"),
         ("STPRS\r", name.as_str()),
         ("STPRS\r", "7E8064100BE3FA813\r\r>"),
-        ("0100\r", "OK\r\r>"),
-        ("0100\r", "7E8064100BE3FA813 and more\r\r>"),
+        ("STPX h:7E0, d:0100\r", "OK\r\r>"),
+        ("STPX h:7E0, d:0100\r", "OK\r\r|OK\r\r>"),
+        ("STPX h:7E0, d:0100\r", "7E8064100BE3FA813 and more\r\r>"),
     ] {
         let recording = on_a_bus("STP 33\r", &[('>', command), ('<', reply)]);
         let message = refusal(&recording);
@@ -684,10 +1025,14 @@ fn every_tracked_fixture_is_scrubbed_and_scrubbing_it_again_changes_nothing() {
             .collect();
         let asked = String::from_utf8(written)
             .unwrap()
-            .matches("STSN\r")
+            .matches("STSN|ATSS\r")
             .count();
         let after = read(text);
-        assert_eq!(after.matches(">XXXXXXXXXXXX\r\r>").count(), asked, "{name}");
+        assert_eq!(
+            after.matches(">XXXXXXXXXXXX\r\r|OK\r\r>").count(),
+            asked,
+            "{name}"
+        );
         assert_eq!(after.matches("XXXX").count(), 3 * asked, "{name}");
     }
 }
