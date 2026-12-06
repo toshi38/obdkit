@@ -675,19 +675,20 @@ fn every_tracked_fixture_is_scrubbed_and_scrubbing_it_again_changes_nothing() {
         let again = scrub(text).unwrap_or_else(|refused| panic!("{name}: {refused}"));
         assert_eq!(again.text, text, "{name}");
         assert!(!text.lines().any(vin_shaped), "{name}");
-        // The serial number is asked for only in `info`, and is only ever X.
-        for line in text.lines().filter(|line| line.contains("XXXX")) {
-            assert!(
-                line.ends_with(" rx \"XXXXXXXXXXXX\\r\\r>\""),
-                "{name}: {line}"
-            );
-        }
-        let asked = text.matches("tx \"STSN\\r\"").count();
-        assert_eq!(
-            text.matches("rx \"XXXXXXXXXXXX\\r\\r>\"").count(),
-            asked,
-            "{name}"
-        );
+        // The serial number is asked for only in `info`, and its reply is only ever X,
+        // in however many reads it came. No other X stands in what was read.
+        let written: Vec<u8> = entries(text)
+            .into_iter()
+            .filter(|(_, way, _)| *way == Direction::Written)
+            .flat_map(|(_, _, bytes)| bytes)
+            .collect();
+        let asked = String::from_utf8(written)
+            .unwrap()
+            .matches("STSN\r")
+            .count();
+        let after = read(text);
+        assert_eq!(after.matches(">XXXXXXXXXXXX\r\r>").count(), asked, "{name}");
+        assert_eq!(after.matches("XXXX").count(), 3 * asked, "{name}");
     }
 }
 

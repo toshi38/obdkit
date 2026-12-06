@@ -13,7 +13,9 @@
 # pre-commit hook reads. See docs/driver.md, "Recording and replay".
 #
 # Run it with no vehicle attached: the fixtures expect every request to end in the
-# adapter's CAN error. It opens the serial port, so nothing else may be using it.
+# adapter's CAN error. It opens the serial port, so nothing else may be using it. Before
+# recording, it runs the probe once without recording, so that every fixture starts from
+# an initialised adapter (echo off, preset 33), whatever the adapter was doing before.
 set -eu
 
 root=$(git rev-parse --show-toplevel)
@@ -51,19 +53,17 @@ for device in /dev/cu.usbserial-*; do
     fi
 done
 
-# record NAME [SCENARIO]: one scenario (by default the one called NAME) into the fixture
-# NAME, raw and then scrubbed. A scenario may end with a failed
-# call only if every failure is the adapter's CAN error, which is what an adapter with
-# no bus answers a request with. Anything else stops the script.
-record() {
+# play NAME SCENARIO [OPTION...]: runs the scenario. It may end with a failed call only
+# if every failure is the adapter's CAN error, which is what an adapter with no bus
+# answers a request with. Anything else stops the script. What the calls printed is not
+# shown: `info` prints the serial number.
+play() {
     name=$1
-    scenario=${2:-$1}
-    rm -f "$captures/$name.raw.rec"
-    echo "== $name"
+    scenario=$2
+    shift 2
     out=$captures/$name.out
     status=0
-    # What the calls printed is not shown: `info` prints the serial number.
-    "$tool" run "$scenario" --record "$captures/$name.raw.rec" >"$out" || status=$?
+    "$tool" run "$scenario" "$@" >"$out" || status=$?
     unexpected=$(grep -F ': error: ' "$out" | grep -vF "$can_error" || true)
     if [ -n "$unexpected" ] || { [ "$status" -ne 0 ] && ! grep -qF ': error: ' "$out"; }; then
         rm -f "$out"
@@ -74,24 +74,55 @@ record() {
         exit 1
     fi
     rm -f "$out"
+}
+
+# echo_at_start RAW: `on` or `off`, by whether the adapter echoed the driver's first
+# `ATI` in the raw recording RAW. It looks at the first byte read after that write, so
+# it does not matter how the reply was split across reads.
+echo_at_start() {
+    first=$(awk '/^[0-9.]* tx "ATI\\r"$/ { asked = 1; next }
+        asked && /^[0-9.]* rx "/ { sub(/^[0-9.]* rx "/, ""); print substr($0, 1, 1); exit }' "$1")
+    case "$first" in
+        A) echo on ;;
+        E) echo off ;;
+        *) echo unknown ;;
+    esac
+}
+
+# record NAME [SCENARIO [ECHO]]: one scenario (by default the one called NAME) into the
+# fixture NAME, raw and then scrubbed. The adapter must start with echo ECHO (default
+# off); if it did not, no fixture is written.
+record() {
+    name=$1
+    scenario=${2:-$1}
+    expected=${3:-off}
+    rm -f "$captures/$name.raw.rec"
+    echo "== $name"
+    play "$name" "$scenario" --record "$captures/$name.raw.rec"
+    started=$(echo_at_start "$captures/$name.raw.rec")
+    if [ "$started" != "$expected" ]; then
+        echo "record-fixtures: $name started with echo $started, not $expected; nothing written" >&2
+        exit 1
+    fi
     "$tool" scrub "$captures/$name.raw.rec" "$fixtures/$name.rec" --never-publish "$never_publish"
 }
 
 if [ "${1:-}" = "--replugged" ]; then
-    record info-echo-on info
-    if ! grep -q '^[0-9.]* rx "ATI\\r' "$captures/info-echo-on.raw.rec"; then
-        rm -f "$fixtures/info-echo-on.rec"
-        echo "record-fixtures: the adapter did not start with echo on; unplug it first" >&2
-        exit 1
-    fi
+    record info-echo-on info on
 fi
+
+# Every other fixture starts from the same state: an adapter that the driver has
+# initialised (echo off) with the 500 kbps 11-bit preset selected. A probe that is not
+# recorded puts it there, whatever state it was left in.
+echo "== putting the adapter in its starting state"
+play warm-up probe
 record info
 record reset
 record timing
 record unit
 record unit-29bit
 record probe-29bit
-# Last, so that the adapter is left on the 11-bit preset.
+# Last, so that the adapter is left in the starting state again.
 record probe
 
 echo "Now run: cargo test -p obdkit-stn"

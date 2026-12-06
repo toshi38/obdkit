@@ -6,7 +6,7 @@
 //! and checks how each ended. The replay link fails the test if the driver writes anything
 //! else, or stops before the end.
 
-use super::format::{Direction, Recording};
+use super::format::{quote, Direction, Recording};
 use super::replay::{ReplayLink, WRITE_TOLERANCE};
 use super::RecordingLink;
 use crate::link::Link;
@@ -169,6 +169,23 @@ fn there_is_a_fixture_for_every_scenario_of_the_tool() {
     assert_eq!(Scenario::named("flash"), None);
 }
 
+/// The index of the first entry that went `direction` with exactly `bytes`.
+fn position(recording: &Recording, direction: Direction, bytes: &[u8]) -> usize {
+    recording
+        .entries
+        .iter()
+        .position(|entry| entry.direction == direction && entry.bytes == bytes)
+        .unwrap_or_else(|| panic!("no entry {direction:?} {}", quote(bytes)))
+}
+
+/// The recording in `text` with the entries in `range` taken out, whatever the pieces
+/// its reads came in.
+fn without(text: &str, range: std::ops::Range<usize>) -> String {
+    let mut recording = Recording::parse(text).unwrap();
+    recording.entries.drain(range);
+    recording.to_text(&[])
+}
+
 fn fixture(name: &str) -> Fixture {
     *FIXTURES
         .iter()
@@ -230,6 +247,17 @@ fn every_fixture_starts_with_an_initialisation_and_a_warm_reset_banner() {
 }
 
 #[test]
+fn every_fixture_starts_from_an_adapter_with_echo_off() {
+    // `tools/record-fixtures.sh` initialises the adapter once before it records, so every
+    // fixture starts with the driver's `ATI` answered without an echo. The comparison
+    // with the simulated adapter below starts it in the same state.
+    for (name, text, _) in FIXTURES {
+        let read = stream(text, Direction::Read);
+        assert!(read.starts_with("ELM327 v1.4b\r\r>"), "{name}: {read:?}");
+    }
+}
+
+#[test]
 fn a_driver_that_writes_something_else_fails_with_both_sides_shown() {
     let (name, text, calls) = fixture("probe");
     // The recording now has headers turned off where the driver turns them on.
@@ -237,12 +265,11 @@ fn a_driver_that_writes_something_else_fails_with_both_sides_shown() {
     assert_ne!(altered, text);
     let message = failure(|| calls(&mut replay(name, &altered)));
     for part in [
-        "replay of probe, 0.",
+        "replay of probe, ",
         "the driver did not write what was recorded",
         "recorded: \"ATH0\\r\"",
         "written:  \"ATH1\\r\"",
         "the first difference is at byte 3: recorded \"0\", written \"1\"",
-        "tx \"ATS0\\r\"",
         "next, line ",
     ] {
         assert!(message.contains(part), "missing `{part}` in:\n{message}");
@@ -267,14 +294,17 @@ fn a_request_other_than_the_recorded_one_fails() {
 #[test]
 fn a_driver_that_stops_early_fails() {
     let (name, text, _) = fixture("info");
+    let recording = Recording::parse(text).unwrap();
+    // Everything from the voltage request on is left.
+    let left = recording.entries.len() - position(&recording, Direction::Written, b"ATRV\r");
     let message = failure(|| {
         let mut adapter = replay(name, text);
         adapter.identity().unwrap();
     });
     assert!(
-        message
-            .contains("the driver stopped before the end of the recording, with 4 entries to go")
-            && message.contains("next, line ")
+        message.contains(&format!(
+            "the driver stopped before the end of the recording, with {left} entries to go"
+        )) && message.contains("next, line ")
             && message.contains("tx \"ATRV\\r\""),
         "{message}"
     );
@@ -283,8 +313,10 @@ fn a_driver_that_stops_early_fails() {
 #[test]
 fn a_recording_that_ends_early_fails() {
     let (name, text, calls) = fixture("info");
-    let lines: Vec<&str> = text.lines().collect();
-    let shortened = lines[..lines.len() - 2].join("\n");
+    // Without the last command and its reply, however many reads that took.
+    let recording = Recording::parse(text).unwrap();
+    let last = position(&recording, Direction::Written, b"STPRS\r");
+    let shortened = without(text, last..recording.entries.len());
     let message = failure(|| calls(&mut replay(name, &shortened)));
     assert!(
         message.contains("the driver wrote \"STPRS\\r\" after the end of the recording")
@@ -296,11 +328,21 @@ fn a_recording_that_ends_early_fails() {
 #[test]
 fn a_reply_missing_from_the_recording_is_a_timeout_on_the_clock_of_the_replay() {
     let (name, text, _) = fixture("info");
-    let reply = text
-        .lines()
-        .find(|line| line.ends_with("rx \"0.0V\\r\\r>\""))
-        .expect("the voltage reply");
-    let without = text.replace(&format!("{reply}\n"), "");
+    // Every read between the voltage request and the next command, in however many
+    // pieces the reply came.
+    let recording = Recording::parse(text).unwrap();
+    let asked = position(&recording, Direction::Written, b"ATRV\r");
+    let next = position(&recording, Direction::Written, b"STPRS\r");
+    let removed = &recording.entries[asked + 1..next];
+    assert!(removed
+        .iter()
+        .all(|entry| entry.direction == Direction::Read));
+    let reply: Vec<u8> = removed
+        .iter()
+        .flat_map(|entry| entry.bytes.clone())
+        .collect();
+    assert_eq!(reply, b"0.0V\r\r>");
+    let without = without(text, asked + 1..next);
     let mut adapter = replay(name, &without);
     adapter.identity().unwrap();
     assert!(matches!(adapter.voltage(), Err(Error::Timeout { .. })));
@@ -309,7 +351,7 @@ fn a_reply_missing_from_the_recording_is_a_timeout_on_the_clock_of_the_replay() 
         let _ = adapter.protocol_description();
     });
     assert!(
-        message.contains("replay of info, 3.5")
+        message.contains("replay of info, ")
             && message.contains("recorded: \"STPRS\\r\"")
             && message.contains("written:  \" \""),
         "{message}"
@@ -454,7 +496,8 @@ fn a_driver_that_waits_more_or_less_than_it_did_fails_on_every_fixture() {
         );
         // The recording waited 200 ms longer after the first write than the driver does,
         // as if the driver had left out part of its quiet period.
-        let first = Recording::parse(text).unwrap().entries[1].line;
+        let recording = Recording::parse(text).unwrap();
+        let first = recording.entries[position(&recording, Direction::Written, b"ATI\r")].line;
         let longer = shifted(text, first, Duration::from_millis(200));
         let message = failure(|| calls(&mut replay(name, &longer)));
         assert!(
@@ -673,8 +716,9 @@ fn the_simulated_adapter_says_what_the_real_one_said() {
     // did with the real one. Only the timing and the pieces replies arrive in may differ.
     for (name, text, calls) in FIXTURES {
         let link = crate::sim::SimLink::new(simulated_without_a_bus());
-        // Every fixture was recorded from an adapter that an earlier run had left with
-        // echo off and the 500 kbps preset stored.
+        // Every fixture starts from an adapter the driver has initialised, with echo off
+        // and the 500 kbps 11-bit preset selected: `tools/record-fixtures.sh` puts it
+        // there with a probe it does not record, as this does.
         let mut earlier = Adapter::with_link(Box::new(link.clone())).unwrap();
         earlier.set_protocol(Protocol::HsCan500Kbps).unwrap();
         drop(earlier);

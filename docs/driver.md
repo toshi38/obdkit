@@ -537,9 +537,10 @@ Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attache
 
   All of it is the adapter talking to the driver with no bus: every command was accepted
   and every request ended in `CAN ERROR`. No frame was received, so no frame line has
-  been seen, with the length digit or without. In every recording the adapter had been
-  left with echo off by an earlier run. An adapter that starts with echo on, as after
-  power-on, is not among the fixtures.
+  been seen, with the length digit or without. Every recording starts from an adapter
+  that the driver had initialised before (echo off, preset 33 selected); the recording
+  script puts it there first with a probe it does not record. An adapter that starts with
+  echo on, as after power-on, is not among the fixtures (#82).
 - With the bytes of the recordings the simulated adapter agrees: a test makes the same
   calls against it and compares what was written and what was read. Times are not
   compared.
@@ -798,15 +799,26 @@ tools/record-fixtures.sh
 cargo test -p obdkit-stn
 ```
 
-The script records each scenario into `local/captures/` of the main checkout and scrubs
-it into `tests/fixtures`. A scenario may end with failed calls only if each failure is the
+The script first runs the probe without recording it, so that every fixture starts from
+the same state whatever the adapter was doing before: initialised by the driver, with echo
+off and the 500 kbps 11-bit preset (33) selected. The tests take that state as given
+(`every_fixture_starts_from_an_adapter_with_echo_off`, and the comparison with the
+simulated adapter, which is brought to the same state first). It then records each
+scenario into `local/captures/` of the main checkout and scrubs it into `tests/fixtures`.
+It checks how the adapter answered the first `ATI` of each recording, and writes no fixture
+if the echo was not as expected. A scenario may end with failed calls only if each failure is the
 adapter's CAN error; anything else stops the script. It does not show what the calls
 printed, since `info` prints the serial number. If a recording shows the adapter doing something new, the
 replay tests or the comparison with the simulated adapter say so. Do not edit a fixture
 by hand to make a test pass. `tools/record-fixtures.sh --replugged`, run right after
 unplugging the adapter and plugging it in again, also records `info-echo-on`, the `info`
-scenario on an adapter that starts with echo on. That fixture needs an entry in the table
-in `replay_tests.rs`.
+scenario on an adapter that starts with echo on, before the probe that sets the starting
+state. That fixture needs an entry in the table in `replay_tests.rs`, and an exception in
+the tests that take echo off as the starting state.
+
+No test depends on how a recording happens to be laid out: the times, how replies were
+split across reads, or which line an entry is on. Tests find entries by their bytes and
+compare streams, so a fresh recording of the same exchanges passes the same tests.
 
 ## Tests
 
