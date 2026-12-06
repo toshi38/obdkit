@@ -66,6 +66,30 @@ impl Failure {
         }
     }
 
+    /// Whether the failure ended the command in a way that stops the procedure of
+    /// `docs/first-vehicle.md` on a vehicle (its step 3, "What stops the procedure"):
+    /// the port, an adapter restart, a CAN error, a timeout of the adapter, a framing
+    /// that the proving read did not prove, any other error of the driver, and any
+    /// failure of a command whose `01 00` was not answered with a proof of the framing
+    /// (`proving_read_unproven`).
+    ///
+    /// Not among them, because the procedure calls them findings: a control unit that
+    /// does not support a service or answers with an error, a request nobody answers
+    /// once the framing is proven or that needs no proof, a report with failed reads
+    /// in it, a file that was refused, and output that could not be written.
+    pub fn stops_the_procedure(&self, proving_read_unproven: bool) -> bool {
+        match self.kind {
+            Kind::Port
+            | Kind::AdapterRestart
+            | Kind::CanError
+            | Kind::Timeout
+            | Kind::FramingUnproven
+            | Kind::Driver => true,
+            Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
+            Kind::Usage | Kind::Input | Kind::Output => false,
+        }
+    }
+
     /// A failure of the driver. A restart, a CAN error and a timeout each have their own
     /// wording, because each calls for something different from the person at the keyboard.
     pub fn driver(error: &obdkit_stn::Error, privacy: &Privacy) -> Failure {
@@ -73,7 +97,9 @@ impl Failure {
             obdkit_stn::Error::AdapterReset => Failure::new(
                 Kind::AdapterRestart,
                 "the adapter restarted and lost its settings (its supply voltage dipped, or \
-                 it was unplugged). Nothing more was sent. Run the command again.",
+                 it was unplugged). Nothing more was sent. On a vehicle this stops the \
+                 procedure of docs/first-vehicle.md: do not run the command again to see \
+                 whether it works. With no vehicle connected the command can be run again.",
             ),
             obdkit_stn::Error::Fault {
                 fault: Fault::CanError,
@@ -91,8 +117,11 @@ impl Failure {
             obdkit_stn::Error::Timeout { command } => Failure::new(
                 Kind::Timeout,
                 format!(
-                    "timeout: the adapter did not finish `{command}` in time. Check --port \
-                     and --baud, and unplug and replug the adapter if it stays silent."
+                    "timeout: the adapter did not finish `{command}` in time. On a vehicle \
+                     this stops the procedure of docs/first-vehicle.md: pull the adapter \
+                     out of the diagnostic connector, and do not try again with other \
+                     settings. With no vehicle connected, check --port and --baud, and \
+                     unplug and replug the adapter if it stays silent."
                 ),
             ),
             obdkit_stn::Error::FramingUnproven(why) => Failure::new(
@@ -148,6 +177,24 @@ mod tests {
         );
         assert_eq!(restart.kind, Kind::AdapterRestart);
         assert!(restart.message.contains("restarted") && restart.message.contains("again"));
+        // No hint tells the reader to do what the procedure forbids on a vehicle.
+        for failure in [&restart, &can, &timeout] {
+            assert!(
+                failure
+                    .message
+                    .contains("On a vehicle this stops the procedure of docs/first-vehicle.md"),
+                "{}",
+                failure.message
+            );
+        }
+        assert!(restart.message.contains("do not run the command again"));
+        assert!(!restart.message.contains(". Run the command again"));
+        assert!(timeout
+            .message
+            .contains("do not try again with other settings"));
+        assert!(timeout
+            .message
+            .contains("With no vehicle connected, check --port and --baud"));
         assert_eq!(can.kind, Kind::CanError);
         assert!(can.message.contains("CAN error") && can.message.contains("no bus connected"));
         assert_eq!(timeout.kind, Kind::Timeout);

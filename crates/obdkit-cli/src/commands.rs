@@ -10,6 +10,7 @@ use crate::failure::Failure;
 use crate::privacy::Privacy;
 use crate::reader::Plan;
 use crate::report::{Body, InfoType, Report};
+use crate::session::Session;
 use obdkit_defs::Definitions;
 use obdkit_diag::obd::{CodeKind, Supported};
 use obdkit_diag::{DtcStatus, Obd, Stray, Transport, Uds, UnitResult};
@@ -58,6 +59,9 @@ impl<'d> Job<'d> {
         let needs_protocol = || Failure::usage("the command needs --protocol");
         Ok(match command {
             Command::Help | Command::Adapter => Job::Adapter,
+            Command::Watch { .. } => {
+                return Err(Failure::usage("watch serves a page and reads nothing"))
+            }
             Command::ObdPids => Job::ObdPids,
             Command::ObdData(pids) => Job::ObdData(pids.clone()),
             Command::ObdCodes { kinds, named } => Job::ObdCodes {
@@ -162,12 +166,13 @@ impl<'d> Job<'d> {
     ///
     /// When the driver refuses a request until the framing is proven, the proving read
     /// `01 00` is made to the same target first, and `notes` is told before it is sent
-    /// and how it ended ([`Proving`]).
+    /// and how it ended ([`Proving`]), and so is `session`.
     pub fn run<D: Device>(
         self,
         device: &mut D,
         bus: Option<Bus>,
         privacy: &Privacy,
+        session: &Session,
         notes: &mut dyn std::io::Write,
     ) -> Result<Report<'d>, Failure> {
         let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
@@ -188,7 +193,7 @@ impl<'d> Job<'d> {
         };
         let diag = |error: obdkit_diag::Error| Failure::diag(&error, privacy);
         let mut paced = Paced::new(device, bus.interval);
-        let mut paced = Proving::new(&mut paced, notes);
+        let mut paced = Proving::new(&mut paced, notes, session);
         let mut strays = Vec::new();
         let mut stopped = None;
         let body = match self {

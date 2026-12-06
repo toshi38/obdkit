@@ -37,6 +37,10 @@ with a request to `7DF` (#129).
   which git ignores, with a name ending in `.raw.rec`, and nowhere else.
 - Output of `obdkit` goes under `local/` too. Identifiers in it are masked unless
   `--show-identifiers` is given.
+- `obdkit` appends what each of its commands did to a session log under
+  `local/sessions/`, masked like its output, and `obdkit watch` shows that log live to
+  the person at the vehicle (`docs/cli.md`, "The session log" and "The operator page").
+  `obdkit-adapter` writes no such log.
 - The scrubber passes no recording with a frame from a bus in it (#81), so no recording
   of these steps can be published. What goes into an issue is written by hand: which
   step, how it ended, and the shape of what was seen (an identifier, the length digit,
@@ -83,9 +87,16 @@ none is made.
 
 ```sh
 cargo run --bin obdkit-adapter -- info
+cargo run --bin obdkit -- adapter
 ```
 
-- First with nothing on the plug: the identity, `0.0 V`, the selected protocol.
+- Either command is the step: both make the same calls. `obdkit-adapter info` prints
+  the adapter's serial number in full. `obdkit adapter` masks it unless
+  `--show-identifiers` is given, puts the reading in the session log and on the
+  operator page, and is the one to use when somebody or something else runs the
+  commands for the operator (#133).
+- First with nothing on the plug: the identity, `0.0 V` (`obdkit adapter` prints
+  `0 V`, and `0.0` with `--json`), the selected protocol.
 - Then plugged into the vehicle: the same identity and the battery's voltage.
 - What is written: the initialisation (`docs/driver.md`, "Initialisation"), then
   `STDI`, `STIX`, `STSN`, `ATRV` and `STPRS`.
@@ -94,7 +105,8 @@ cargo run --bin obdkit-adapter -- info
 - Stops the procedure: any error, a voltage under 12.0 V or over 15.0 V, a firmware
   other than the one in `docs/driver.md`, "Status" (the measurements there are for that
   firmware; another one starts again from the adapter with no bus).
-- Kept under `local/`: the output. It holds the adapter's serial number.
+- Kept under `local/`: the output. That of `obdkit-adapter info` holds the adapter's
+  serial number.
 - Reported: to #76, that the adapter identified itself on a vehicle's supply, and the
   voltage rounded to a volt.
 
@@ -122,7 +134,8 @@ cargo run --bin obdkit-adapter -- probe --record local/captures/first-vehicle-2.
   and understood), that a control unit is there, and that a frame line with the length
   digit reads as the driver expects (#65): the driver returns no answer at all from a
   line whose digit and bytes disagree.
-- What stops the procedure:
+- What stops the procedure, each with exit status 1 and the line on standard error
+  as an error:
   - `CAN error`: nothing acknowledged the frame. The bus is not this one or not at
     this rate, or nothing on it is awake. Pull the adapter. Do not select another
     protocol to see whether it works.
@@ -186,6 +199,14 @@ codes, then a few values, then one request to one control unit at `7E0`.
   timeout of the adapter, or `bad response framing`. A value that does not decode, a
   unit that does not support a service, and a kind of trouble code nobody answers do
   not stop it: they are findings.
+- `obdkit` marks which of the two a failure is. When a command fails in a way that
+  stops the procedure, the last line of standard error starts `stop:`, and the
+  session log has `"stop": true` for it: the port, an adapter restart, a CAN error, a
+  timeout, an unproven framing, any other error of the driver, and any failure of a
+  command whose `01 00` was not answered as service 01 PID 00 (for `obd-pids` that
+  request is the proving read). A failure without the line is a finding. A hint in an
+  error message is for an adapter with no vehicle on it and never permits what this
+  document forbids.
 - Kept under `local/`: the outputs and the recording. The vehicle information holds the
   vehicle identification number, masked in the output unless asked for. `obdkit` makes
   no recording of its own (#125), so the bytes of these commands are not kept.
@@ -265,7 +286,7 @@ cargo run --bin obdkit-adapter -- run raw-session --record local/captures/first-
 - What proves it worked: `the bus was heard, and nothing was sent`, then `01 00`
   answered with `framing proven`.
 - What stops the procedure: `refused: ...` (nothing was heard: the session would not
-  have been allowed to send), or any error.
+  have been allowed to send), or any error. Either way the exit status is 1.
 - Reported: to #116, that entering and leaving ran on a live bus and the bit rate check
   heard frames.
 

@@ -8,6 +8,7 @@ use crate::privacy::Privacy;
 use crate::reader::{Plan, Selection};
 use crate::report::{Body, Report};
 use crate::run;
+use crate::session::Env;
 use obdkit_defs::{Definitions, Interpretation};
 use obdkit_diag::Transport;
 use obdkit_stn::{CanId, CanTarget, Fault, Identity, Message, Protocol, ReadRequest};
@@ -59,6 +60,10 @@ impl Device for Shared {
 
     fn set_response_timeout(&mut self, milliseconds: u16) -> obdkit_stn::error::Result<()> {
         self.0.borrow_mut().set_response_timeout(milliseconds)
+    }
+
+    fn framing_proven_for(&self, request: &ReadRequest) -> bool {
+        self.0.borrow().framing_proven_for(request)
     }
 }
 
@@ -116,8 +121,13 @@ impl Outcome {
 }
 
 /// Runs the tool with `words` against `fake`, and checks that every request the fake
-/// expected was made.
+/// expected was made. No session log is kept.
 fn obdkit(words: &[&str], fake: Fake) -> Outcome {
+    obdkit_in(words, fake, &Env::without_session_log())
+}
+
+/// Like [`obdkit`], in the surroundings `env`.
+fn obdkit_in(words: &[&str], fake: Fake, env: &Env) -> Outcome {
     let log = Rc::clone(&fake.log);
     let fake = Rc::new(RefCell::new(fake));
     let mut opened = None;
@@ -129,6 +139,7 @@ fn obdkit(words: &[&str], fake: Fake) -> Outcome {
     };
     let code = run(
         words.iter().map(OsString::from),
+        env,
         |port: Option<&str>, baud: u32, _: &Privacy| {
             opened = Some((port.map(str::to_owned), baud));
             Ok(Shared(Rc::clone(&fake)))
@@ -1437,6 +1448,7 @@ fn a_port_that_cannot_be_opened_is_an_error_and_nothing_is_announced() {
     let mut stderr = Vec::new();
     let code = run(
         ["obd-pids", "--protocol", "hs-can-500"].map(OsString::from),
+        &Env::without_session_log(),
         |_: Option<&str>, _: u32, _: &Privacy| -> Result<Shared, Failure> {
             Err(Failure::new(crate::failure::Kind::Port, "no such device"))
         },
@@ -1447,7 +1459,7 @@ fn a_port_that_cannot_be_opened_is_an_error_and_nothing_is_announced() {
     assert!(stdout.is_empty());
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
-        "error: no such device\n"
+        format!("error: no such device\n{}\n", crate::STOP)
     );
 }
 
@@ -1503,6 +1515,7 @@ fn output_that_cannot_be_written_is_an_error() {
     let mut stderr = Vec::new();
     let code = run(
         ["adapter"].map(OsString::from),
+        &Env::without_session_log(),
         |_: Option<&str>, _: u32, _: &Privacy| Ok(Shared(Rc::clone(&fake))),
         &mut Closed,
         &mut stderr,
@@ -1515,6 +1528,7 @@ fn output_that_cannot_be_written_is_an_error() {
     // With standard error gone as well there is still an exit code and no panic.
     let code = run(
         ["nonsense"].map(OsString::from),
+        &Env::without_session_log(),
         |_: Option<&str>, _: u32, _: &Privacy| Ok(Shared(Rc::clone(&fake))),
         &mut Closed,
         &mut Closed,
@@ -1577,6 +1591,10 @@ impl Device for Recorder {
     fn set_response_timeout(&mut self, _: u16) -> obdkit_stn::error::Result<()> {
         Ok(())
     }
+
+    fn framing_proven_for(&self, _: &ReadRequest) -> bool {
+        true
+    }
 }
 
 /// Runs the tool against a [`Recorder`] and returns every request it made.
@@ -1586,6 +1604,7 @@ fn recorded(args: &[String]) -> Requests {
     args.extend(["--interval", "0"].map(OsString::from));
     let _ = run(
         args,
+        &Env::without_session_log(),
         |_: Option<&str>, _: u32, _: &Privacy| Ok(Recorder(Rc::clone(&requests))),
         &mut Vec::new(),
         &mut Vec::new(),
@@ -2680,3 +2699,6 @@ fn nothing_is_said_or_sent_about_the_framing_when_the_driver_does_not_ask() {
     assert_eq!(outcome.sent, [(0x7DF, vec![0x01, 0x00])]);
     assert!(!outcome.stderr.contains("framing"), "{}", outcome.stderr);
 }
+
+mod session_log;
+mod skill;

@@ -29,6 +29,7 @@ cargo run --bin obdkit -- obd-pids --protocol hs-can-500
 | `uds-data DID...` | Data records from one control unit, one identifier per request | UDS 22 |
 | `uds-dtcs` | Trouble codes with their status from one control unit | UDS 19, sub-function 02 |
 | `values FILE [ID...]` | Values described by a definitions file (`docs/definitions.md`) | The request of each definition: service 01, 09, 1A, 21 or 22 |
+| `watch` | Nothing from an adapter: it serves the operator page, which shows the session log ("The operator page") | None. It does not open the adapter |
 
 PIDs are two hex digits, data identifiers four. Naming one twice is refused.
 
@@ -45,6 +46,9 @@ PIDs are two hex digits, data identifiers four. Naming one twice is refused.
 | `--model-year YEAR` | For `values`: the vehicle's model year. |
 | `--timeout MS` | How long the adapter waits for answers, 1 to 65535. Default: the adapter's own (see `docs/driver.md`). |
 | `--interval MS` | The shortest pause between two requests, 0 to 60000. Default 100. |
+| `--session-log DIR` | The directory of the session log ("The session log"). Default `local/sessions`, or the environment variable `OBDKIT_SESSION_LOG`. |
+| `--no-session-log` | Keep no session log. `OBDKIT_SESSION_LOG=off` does the same. |
+| `--listen ADDRESS` | For `watch`: `127.0.0.1` and a port. Default `127.0.0.1:7837`. No other address is accepted. |
 | `--json` | Print JSON instead of text. |
 | `--show-identifiers` | Print VINs and serial numbers in full. |
 
@@ -277,6 +281,168 @@ whatever `--protocol` says. A definition limited to some model years is used whe
 PID that `obdkit-diag` does not decode, nothing says how long its data is, so trailing
 bytes in its answer cannot be told from data and the answer is taken as received.
 
+## The session log
+
+Every command whose arguments parse appends what it does to a log, as it happens: one
+file per day (UTC), `local/sessions/YYYY-MM-DD.jsonl`, one JSON object per line. The
+operator page shows it live, and it is the record of a session afterwards.
+
+| `event` | When | Fields |
+| ------- | ---- | ------ |
+| `command-started` | The arguments have parsed | `command`, `arguments` (as given, but for the value of `--port`, below), `identifiers_shown` |
+| `adapter` | `adapter` has read the adapter | `device`, `firmware`, `serial`, `voltage`, `adapter_protocol` |
+| `protocol-selected` | The adapter has accepted the protocol | `protocol`, `description`, `announcement` (the two `obdkit:` lines of standard error), `timeout_ms` |
+| `request` | A request has ended | `to`, `answers_from`, `request`, then `answers` (each with `from` and `message`; empty when nothing answered) or `error`, and `framing_proven` |
+| `refusal` | The driver refused a request and sent nothing | `to`, `request`, `why`, `framing_proven` |
+| `framing-check` | The tool says something about the proving read | `stage` (`needed`, `passed`, `failed`, `not-made`), `text` (the line on standard error) |
+| `report` | The report is ready | `text` and `json` (the report as standard output has it without and with `--json`), `reads`, `failed_reads` |
+| `command-finished` | The command ends | `exit_code`, and after a failure `error` (as standard error has it) and `kind`. `stop` |
+
+Every event also has `v` (the format, 1), `run` (one value per invocation), `seq` (0,
+1, 2 and so on within the run) and `time` (UTC, to the millisecond).
+
+- `framing_proven` is what the driver says after the request: whether an answer has
+  shown the framing for a request like this one (`Adapter::framing_proven_for`). The
+  proving read is an ordinary `request` event for `01 00`.
+- `stop` is true when the command failed in a way that stops the procedure of
+  `docs/first-vehicle.md` on a vehicle ("Errors and exit codes"). Standard error then
+  ends in the `stop:` line, with or without a log.
+- Not in the log: a command line that does not parse (exit code 2) and `--help`,
+  which run nothing, and `watch`. A command that is killed writes no
+  `command-finished` (#134).
+- `obdkit-adapter` writes no log (#132).
+
+**The log holds what standard output and standard error hold under the same
+options, and nothing else of what was read.** Identifiers are masked in it unless
+`--show-identifiers` is given, by the same functions ("Privacy"): the serial number of
+the adapter, every answer (masked as a message is wherever it is printed), every
+error. The value of `--port` among the arguments is masked more than an error on
+standard error masks it: what follows `usbserial-`, and for any other name the whole
+name of the device with its directory kept, because a device name can hold the
+adapter's serial number in other forms (a `by-id` name on Linux) and standard output
+never shows the port of a command that succeeds. A definitions file and the directory
+of the log are written as given, as standard error quotes them. Text is written as it is
+on standard error, with the characters listed under "Values from a definitions file"
+as escapes; the `json` of a report is the report's JSON, and the file as a whole is
+written with those characters as JSON escapes. There is no second, unmasked copy for
+the operator: one file with one rule is what a reader of the log, the page and an
+agent can all be given, and an operator who needs an identifier in full asks for it
+with `--show-identifiers`, which the log then holds like standard output does. What
+the log masks is counted apart from what the report masks, so the log never changes
+the report's `identifiers_masked` or the note about masking.
+
+Logging changes nothing else about a command:
+
+- It asks the adapter nothing. The identity and the voltage are in the log only for
+  `adapter`, the one command that reads them (#131). Whether the framing is proven is asked
+  of the driver, which sends nothing for it.
+- **A log that cannot be written never fails a command.** The reason is written to
+  standard error once (`note: no session log: ...`), before the adapter is opened if
+  the log cannot be opened and at the end if writing fails part way, and the command
+  carries on as it would without a log. A read is still worth having when a disk is
+  full, a write failure part way could not be turned into a refusal anyway, and one
+  rule is easier to rely on than two. The cost is that such a command is not on the
+  operator page: the note says so.
+- No log is written where git would track it. A place inside a git work tree that
+  git does not ignore is treated like a log that cannot be written: nothing is
+  created there, and the note says to keep the log under `local/`. git is asked
+  (`git rev-parse` and `git check-ignore`, without the `GIT_` variables that name a
+  repository). A place counts as outside a work tree only when git says that there is
+  no repository. If git cannot be run, or fails in any other way (a repository it does
+  not trust or cannot read), no log is written.
+- The default place is `local/sessions` from the current directory, which is ignored
+  in a checkout when the tool is run from its root, as the examples here are.
+- The directory is made for its owner only (mode 0700) and so is the file (0600); a
+  file that is there and readable by others is closed to them before it is written
+  to. The file is opened without following a link and without waiting, and what was
+  opened must be a regular file of this user: a link, a named pipe, a directory or
+  somebody else's file in its place is a log that cannot be written. Each event is appended with one write
+  to a file opened for appending, so two commands that run at once do not cut each
+  other's lines; their events are told apart by `run`.
+
+## The operator page
+
+```sh
+cargo run --bin obdkit -- watch
+```
+
+`watch` serves one page at `http://127.0.0.1:7837/` that shows the session log as it
+is written, for the person at the vehicle while somebody or something else runs the
+commands. It never opens the adapter and has no way to send anything: it reads the
+log files of one directory.
+
+The page shows:
+
+- Whether a command is running, and how the latest one ended. A command that ended
+  before its reads (`stop`) is shown as stopped, with the tool's own error.
+- The adapter, its firmware and its supply voltage, as the latest `adapter` command
+  read them, with the voltage held against the limits of step 1 of
+  `docs/first-vehicle.md` (12.0 V and 15.0 V).
+- The protocol of the latest command, and whether the driver held the framing proof
+  after that command's latest request.
+- What the log shows of the steps of `docs/first-vehicle.md`: that `adapter`
+  answered, that the framing was proven in some command, and how each read of step 3
+  last ended. It does not say that a step is done. The log does not know whether a
+  vehicle was connected, and `obdkit-adapter`, which runs steps 2, 4 and 5, writes no
+  log (#127).
+- Every command, newest first, with its requests and answers, refusals and their
+  reasons, the lines about the proving read, the report as text, and how it ended.
+
+How it is served:
+
+- On the loopback address only. `--listen` takes `127.0.0.1` and a port and nothing
+  else, and the server refuses to bind any other address. Nothing on the network can
+  reach the page, and nothing authenticates a reader: every program of every user on
+  the same computer can read it.
+- `GET` only, and four fixed paths: `/`, `/watch.css`, `/watch.js` and `/events`.
+  Nothing in a request names a file. A request of more than 8 KiB, a request with a
+  body and a request that is not well formed are refused.
+- A request is answered only when its `Host` is `127.0.0.1` or `localhost` with the
+  port served, so a web page that points a name of its own at the loopback address
+  cannot read the log through a browser. A request that names another origin
+  (`Origin`, `Sec-Fetch-Site`) is refused, and no answer has a header that lets
+  another origin read it.
+- `/events` sends the newest log file and then each line added to it, as server-sent
+  events. Of a file longer than 8 MiB only the end is sent, and the page says how
+  much is left out. Each line is parsed and written again before it is sent; a line
+  that is not a JSON object, and a line longer than 1 MiB (a very long report), is
+  counted, said on the page and not passed on.
+- When the file of a later day appears, the page is told, keeps what it shows, and
+  gets the lines of both files from then on: a command that started the day before
+  still writes to that day's file. A page loaded afterwards gets the newest file
+  only.
+- At most 16 requests are read at once and at most 8 event streams are held. One
+  stream more ends the oldest, which is told so and does not come back by itself, so
+  streams left open by something else on the computer cannot keep the operator's
+  page out. A page whose connection was refused or lost tries again every few
+  seconds.
+- Only the command that started last is shown as running. An earlier one without an
+  end in the log is marked `NO END LOGGED`, and the stop of the command that ended
+  last stays on the page until another command has ended.
+- The page loads nothing from anywhere else and works with no network. Its script
+  puts text from the log on the page only as text, never as markup, after writing
+  the characters the command line escapes as escapes. Every answer carries a
+  Content-Security-Policy that allows scripts and styles from the server itself and
+  nothing inline.
+- The responder is written on the standard library's `TcpListener`. The page adds no
+  dependency. The session log adds `libc`, which the driver's serial port already
+  brings in, for the two flags its file is opened with.
+
+## Driving the tool with an agent
+
+`.claude/skills/obdkit/` is a skill for an agent that runs the tool for an operator:
+which commands, how to read each report and exit code, the order of
+`docs/first-vehicle.md` with its stop conditions as rules, and what is never done. It
+adds no way to reach the adapter: the agent gets what the command line gives, masked
+as the command line masks it, and the operator watches on the page. A test holds
+every command line and option in the skill against the argument parsers of `obdkit`
+and `obdkit-adapter`.
+
+Nothing in the tool asks for a confirmation today. One that must come from a person
+(#20) is not something a command run by an agent can give, and the page has no way to
+give one (#135). A server that holds the adapter open across commands is a later
+option (#136).
+
 ## Privacy
 
 A VIN and a serial number identify a vehicle, a control unit or an adapter, and with them
@@ -294,6 +460,8 @@ error when it has masked or withheld something, also when the command fails:
 | Any other bytes: records, messages set aside, messages quoted in errors | Every run of eight or more printable characters, all of it, as `**` |
 | What a driver error quotes of the adapter: an unexpected reply to any command (a request, a setting, the serial number command), a damaged frame, a flow control frame, the reply to a long request | Withheld: the error names the command the driver wrote and says that the rest is withheld |
 | An error of a kind the tool does not know | Its text is withheld: the error says so |
+| The session log | What standard output and standard error hold under the same options, masked by the rows above: the adapter's serial number, a `--port` path among the arguments, every answer as a message, every error. In full only with `--show-identifiers` |
+| The operator page (`watch`) | What the session log holds, and nothing else. It is served on the loopback address only |
 
 A message is masked by its first bytes wherever it is printed: as a record, among the
 messages set aside, or quoted in an error. The world manufacturer identifier of a VIN is
@@ -329,6 +497,10 @@ Not masked:
 - Labels and other text from a definitions file.
 - A `--port` path that has no `usbserial-` in it is echoed as given.
 
+The session log of a command run with `--show-identifiers` holds the identifiers in
+full, like its output. It stays under `local/`, and the tool writes no log where git
+would track it.
+
 Output with identifiers in full belongs under `local/`, which git ignores, and nowhere
 else in this repository: not in an issue, a pull request, a test or a document. The same
 holds for a definitions file made from third-party data (`docs/definitions.md`).
@@ -344,7 +516,7 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 - A failure of the adapter or the bus ends the command with nothing on standard output,
   also when some requests had already been answered, except for `values`, which prints
   what it read with the failure in place (see above). Four have their own wording: the
-  adapter restarted (run the command again), a CAN error (no bus connected or powered,
+  adapter restarted, a CAN error (no bus connected or powered,
   or the wrong protocol), a timeout of the adapter itself (port, baud rate), and a
   framing that the proving read did not prove ("The proving read").
 - Every line of an error is written with the characters listed under "Values from a
@@ -358,6 +530,27 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 - When some reads fail and others do not (one control unit of several, one identifier,
   one value), the whole report is printed, each failure in its place, and the command ends
   with exit code 1 and `error: N of M reads failed`.
+
+**The `stop:` line.** When a command fails in a way that stops the procedure of
+`docs/first-vehicle.md` on a vehicle, the last line of standard error is
+
+```text
+stop: on a vehicle this stops the procedure of docs/first-vehicle.md. Nothing after it is tried, and the command is not run again, with these settings or others.
+```
+
+- It is written for: a port that cannot be opened, an adapter restart, a CAN error, a
+  timeout of the adapter, a framing the proving read did not prove, any other error
+  of the driver (`bad response framing` among them), and any failure of a command
+  whose `01 00` was carried and not answered as service 01 PID 00. For `obd-pids`
+  that request is the proving read, so nobody answering it stops.
+- It is not written for what the procedure calls findings: a control unit that does
+  not support a service or answers with an error, a request nobody answers once the
+  framing is proven or that needs no proof (`obd-info`, permanent trouble codes), a
+  report with failed reads, a definitions file that was refused, arguments that do
+  not parse.
+- The hints in the messages for a restart and a timeout (run it again, check
+  `--port` and `--baud`) are worded for an adapter with no vehicle on it and say that
+  on a vehicle the procedure stops. The line is the same whatever the hint says.
 
 What is not supported is printed as such and is not a failed read:
 
@@ -390,12 +583,26 @@ the driver sends such a request only after an answer has shown that the byte is 
 and the tool asks for that answer first ("The proving read"). That, too, has only run
 against the scripted adapter here and the simulated adapter of the driver.
 
-Nothing in this tool has run on a real adapter. Everything, the `adapter` command and
-the implementation of `Device` for `obdkit_stn::Adapter` included, has only run against
-the scripted adapter inside the crate (`src/fake.rs`), which plays back answers written
-by hand. It shares no code with the driver's simulated adapter or with the scripted
-transports of `obdkit-diag`. What the driver underneath has done on a real adapter is in
-`docs/driver.md`, "Status". Running the commands below on a real adapter with no bus is
+On a real adapter (OBDLink EX, STN2232 firmware v5.13.1) with nothing on its OBD plug,
+these have run, each with the session log on and the operator page open:
+
+- `adapter` and `adapter --json`: the device, the firmware, a serial number of `*`
+  only, 0 V, the protocol description `HS CAN (ISO 15765, 500K/11B)`, the note about
+  masked identifiers, exit code 0.
+- `obd-pids --protocol hs-can-500` and `obd-info --protocol hs-can-500`: the two
+  `obdkit:` lines, then `error: CAN error on ...` for the first request (`01 00` and
+  `09 00`), nothing on standard output, exit code 1.
+- The session log held each of these as it ran (`command-started`, `adapter`,
+  `protocol-selected`, `request` with the error, `report`, `command-finished`), with
+  the serial number masked, and `watch` showed them in a browser on the same
+  computer.
+
+Everything else has only run against the scripted adapter inside the crate
+(`src/fake.rs`), which plays back answers written by hand: every answer of a control
+unit, the proving read, every report, `refusal` and `framing-check` events, and every
+command not named above. The scripted adapter shares no code with the driver's
+simulated adapter or with the scripted transports of `obdkit-diag`. What the driver
+underneath has done on a real adapter is in `docs/driver.md`, "Status". A vehicle is
 open (#76).
 
 - Everything the tool prints rests on `obdkit-diag` and `obdkit-defs`, whose own status
@@ -413,12 +620,18 @@ cargo run --bin obdkit -- obd-pids --protocol hs-can-500
 cargo run --bin obdkit -- obd-info --protocol hs-can-500
 ```
 
-Expected: `adapter` prints the device, the firmware, a serial number of `*` only, the
+This is what ran, as described above. Expected: `adapter` prints the device, the firmware, a serial number of `*` only, the
 voltage and the protocol description, with the note about masked identifiers on standard
 error, and exits with 0. `obd-pids` and `obd-info` write the two `obdkit:` lines and then
 `error: CAN error on ...`, with nothing on standard output and exit code 1.
 
-Not supported: discovering control units, reading repeatedly or logging, freeze frame
+The operator page has been looked at in one browser. Its script is run by the tests
+in node, against a document that holds only text, and not in a browser: what a
+browser does with the page under other settings has not been checked (#130). The
+`stop:` line, the stricter opening of the log file and the day change have only run
+in tests.
+
+Not supported: discovering control units, reading repeatedly, freeze frame
 data, the other sub-functions of UDS service 19, KWP2000 commands outside a definitions
 file, trouble code text from a definitions file, several identifiers in one request, and
 anything that writes.
@@ -433,6 +646,28 @@ The proving read is tested with the scripted adapter refusing as the driver does
 read announced before it is sent, the request sent after it and the report unchanged,
 a read that proves nothing and one that fails, each ending the command with the request
 unsent, and no word about framing when the driver does not refuse.
+
+The session log is tested against the scripted adapter: every kind of event and its
+order, that the report in the log is standard output to the letter, masking with and
+without `--show-identifiers`, escaping of hostile text, that a command says, sends and
+asks the adapter the same with and without the log, a log that cannot be opened, a log
+that fails part way, a place git would track or cannot speak for, a link, a pipe and a
+readable file where the log should be, the masked name of a serial device, which
+failures stop the procedure and which are findings, and two invocations appending at
+once.
+
+The operator page is tested without a browser: which request gets which answer (paths,
+methods, `Host`, other origins, requests that are not well formed, too long or never
+finished), that no address but the loopback address is bound, the event stream from a
+log as it is appended to, hostile text in a log reaching the stream as data on one
+line, the limits on requests and streams, the day change, the end of a long log, and
+the page's own text: no asset from elsewhere, nothing inline, no function that turns
+text into markup, and the same characters escaped as on the command line. The page's
+script is run in node (`src/watch/harness.js`) against a document on which anything
+but text, a class and a hidden flag is an error: a command with no end in the log, a
+stop that stays, run names such as `__proto__`, the day change, hostile text, and a
+connection that is refused. Without node those tests say that they were skipped; in
+CI, where `CI` is set, they fail instead.
 
 The tool reaches a vehicle only through `obdkit_diag::Transport`, which takes a driver
 `ReadRequest`, so the driver's list of read-only services already rules out every service

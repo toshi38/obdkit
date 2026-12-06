@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode};
 #[path = "../recording/scenarios.rs"]
 mod scenarios;
 
-use scenarios::{play, Scenario};
+use scenarios::{play, Scenario, ANSWERED_NOT_PROVEN, NOT_PROVEN, REFUSED};
 
 const USAGE: &str =
     "usage: obdkit-adapter <info|probe|run SCENARIO> [--port DEVICE] [--baud RATE] [--record FILE]
@@ -212,17 +212,43 @@ fn run(options: Options) -> Result<(), String> {
     let (mut calls, mut failed) = (0, 0);
     play(&mut adapter, scenario, &mut |what, result| {
         calls += 1;
-        match result {
-            Ok(text) => println!("{what}: {text}"),
-            Err(error) => {
-                failed += 1;
-                println!("{what}: error: {}", masked(&error.to_string()));
+        let (line, stops) = outcome(what, &result);
+        println!("{line}");
+        if stops {
+            failed += 1;
+            if result.is_ok() {
+                eprintln!("error: {line}");
             }
         }
     });
     match failed {
         0 => Ok(()),
-        _ => Err(format!("{failed} of {calls} calls failed")),
+        _ => Err(format!(
+            "{failed} of {calls} calls failed or did not end as docs/first-vehicle.md \
+             requires. On a vehicle this stops the procedure."
+        )),
+    }
+}
+
+/// Whether `outcome`, the text of a call that ended without an error, is one that
+/// stops the procedure of `docs/first-vehicle.md`: a raw session that was refused, or
+/// a proving request that did not prove the framing.
+fn stops_the_procedure(outcome: &str) -> bool {
+    outcome.starts_with(REFUSED)
+        || outcome.ends_with(NOT_PROVEN)
+        || outcome.contains(ANSWERED_NOT_PROVEN)
+}
+
+/// The line printed for a call, and whether the call counts against the exit status:
+/// an error, and an outcome that the procedure of `docs/first-vehicle.md` stops on
+/// (a raw session that was refused, a proving request that did not prove the framing).
+fn outcome(what: &str, result: &Result<String, obdkit_stn::Error>) -> (String, bool) {
+    match result {
+        Ok(text) => (format!("{what}: {text}"), stops_the_procedure(text)),
+        Err(error) => (
+            format!("{what}: error: {}", masked(&error.to_string())),
+            true,
+        ),
     }
 }
 
@@ -614,5 +640,105 @@ mod tests {
             body,
             "#[cfg(feature = \"bench\")]eprintln!(\"{BENCH_NOTICE}\");"
         );
+    }
+
+    /// The skill that tells an agent how to drive the tools (`.claude/skills/obdkit`)
+    /// runs this program only in ways it has.
+    #[test]
+    fn every_line_of_the_skill_that_runs_this_tool_parses() {
+        const START: &str = "cargo run -q --bin obdkit-adapter -- ";
+        let mut scenarios = Vec::new();
+        for text in [
+            include_str!("../../../../.claude/skills/obdkit/SKILL.md"),
+            include_str!("../../../../.claude/skills/obdkit/COMMANDS.md"),
+        ] {
+            let mut inside = false;
+            for line in text.lines().map(str::trim) {
+                if line.starts_with("```") {
+                    inside = !inside;
+                    continue;
+                }
+                let Some(arguments) = line.strip_prefix(START).filter(|_| inside) else {
+                    continue;
+                };
+                let words: Vec<&str> = arguments.split_whitespace().collect();
+                let options =
+                    parse(&args(&words)).unwrap_or_else(|error| panic!("`{line}`: {error}"));
+                // The skill reads and records. It never scrubs, and a recording it
+                // names is a raw one under local/captures/.
+                let Action::Play(scenario) = options.action else {
+                    panic!("`{line}` is not a scenario");
+                };
+                if let Some(record) = &options.record {
+                    assert!(record.starts_with("local/captures/"), "`{line}`");
+                }
+                scenarios.push(scenario);
+            }
+        }
+        // The four it runs, and not `info`, which prints the serial number in full.
+        let allowed = [
+            Scenario::Probe,
+            Scenario::Unit,
+            Scenario::Listen,
+            Scenario::RawSession,
+        ];
+        for expected in allowed {
+            assert!(scenarios.contains(&expected), "{expected:?}");
+        }
+        assert!(scenarios.iter().all(|scenario| allowed.contains(scenario)));
+    }
+
+    #[test]
+    fn the_lines_the_skill_waits_for_are_the_ones_the_scenarios_print() {
+        let skill = include_str!("../../../../.claude/skills/obdkit/SKILL.md");
+        let scenarios = include_str!("../recording/scenarios.rs");
+        for phrase in [
+            "framing proven",
+            "the bus was heard, and nothing was sent",
+            "ended by the {}",
+            "frame limit",
+            "time limit",
+        ] {
+            assert!(scenarios.contains(phrase), "{phrase}");
+        }
+        for phrase in [
+            "`framing proven`",
+            "`the bus was heard, and nothing was sent`",
+            "`ended by the frame limit`",
+            "`by the time limit`",
+            &format!("`no answer; {NOT_PROVEN}`"),
+            &format!("`{ANSWERED_NOT_PROVEN}`"),
+            &format!("`{}`", REFUSED.trim_end_matches(": ")),
+        ] {
+            assert!(skill.contains(phrase), "the skill does not say {phrase}");
+        }
+    }
+
+    #[test]
+    fn an_outcome_the_procedure_stops_on_counts_against_the_exit_status() {
+        let ok = |text: &str| outcome("request 01 00 to everyone", &Ok(text.to_string()));
+        for (text, stops) in [
+            ("7E8: 41 00 BE 3F A8 13; framing proven", false),
+            (
+                "7E8: 41 00 BE 3F A8 13, 7E9: 41 00 80 00 00 01; framing proven",
+                false,
+            ),
+            ("the bus was heard, and nothing was sent", false),
+            ("12 frames, ended by the time limit", false),
+            ("OK", false),
+            ("no answer; framing not proven", true),
+            (
+                "7E8: 7F 00 11; framing NOT proven: no answer is a response to service 01 PID 00",
+                true,
+            ),
+            ("refused: nothing was heard on the bus", true),
+        ] {
+            let (line, counted) = ok(text);
+            assert_eq!(line, format!("request 01 00 to everyone: {text}"));
+            assert_eq!(counted, stops, "{text}");
+        }
+        let (line, counted) = outcome("select 500 kbps CAN", &Err(obdkit_stn::Error::AdapterReset));
+        assert!(line.starts_with("select 500 kbps CAN: error: "), "{line}");
+        assert!(counted);
     }
 }

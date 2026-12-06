@@ -9,6 +9,8 @@
 //! - [`privacy`]: masking vehicle identification numbers and serial numbers.
 //! - [`device`]: what the tool needs from an adapter.
 //! - [`failure`]: what is said when a command does not succeed.
+//! - [`session`]: the session log, which every command appends to.
+//! - [`watch`]: the operator page, which shows the session log as it is written.
 //!
 //! The tool reaches a vehicle only through [`obdkit_diag::Transport`], which takes an
 //! [`obdkit_stn::ReadRequest`] and nothing else. It has no command that writes.
@@ -20,6 +22,8 @@ pub mod failure;
 pub mod privacy;
 pub mod reader;
 pub mod report;
+pub mod session;
+pub mod watch;
 
 #[cfg(test)]
 mod fake;
@@ -33,48 +37,113 @@ use failure::{Failure, Kind};
 use obdkit_defs::Definitions;
 use obdkit_stn::Adapter;
 use privacy::Privacy;
+use session::{Env, Session};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-/// Runs the tool: `args` are the arguments after the program name, `open` opens the
-/// adapter on a serial device (`None`: find it) at a baud rate. Returns the exit code.
+/// Runs the tool: `args` are the arguments after the program name, `env` is what it
+/// takes from its surroundings, `open` opens the adapter on a serial device (`None`:
+/// find it) at a baud rate. Returns the exit code.
 ///
 /// The arguments are parsed, a definitions file is loaded and every request that can be
 /// built beforehand is built before `open` is called. Before the first request, the
 /// protocol and the target are written to `stderr`.
+///
+/// A command whose arguments parse is put in the session log from there on
+/// ([`session`]). A log that cannot be written is said on `stderr` once and changes
+/// nothing else.
 pub fn run<D: Device>(
     args: impl IntoIterator<Item = OsString>,
+    env: &Env,
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    match attempt(args, open, stdout, stderr) {
+    let mut stop = false;
+    match attempt(args, env, open, stdout, stderr, &mut stop) {
         Ok(()) => 0,
         Err(failure) => {
             // The message can quote the arguments, a file and the adapter. Nothing more
             // can be done if standard error is gone too.
             let _ = writeln!(stderr, "error: {}", report::escaped_lines(&failure.message));
+            if stop {
+                let _ = writeln!(stderr, "{STOP}");
+            }
             failure.exit_code()
         }
     }
 }
 
+/// The last line of standard error when a command ended in a way that stops the
+/// procedure of `docs/first-vehicle.md` ([`Failure::stops_the_procedure`]). Whoever
+/// reads the output, a person or a program, has one line to look for, whatever a hint
+/// in the error says.
+pub const STOP: &str = "stop: on a vehicle this stops the procedure of \
+    docs/first-vehicle.md. Nothing after it is tried, and the command is not run \
+    again, with these settings or others.";
+
+/// Runs the tool up to its error message. `stop` is set when the command failed in a
+/// way that stops the procedure of `docs/first-vehicle.md`.
 fn attempt<D: Device>(
     args: impl IntoIterator<Item = OsString>,
+    env: &Env,
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    stop: &mut bool,
 ) -> Result<(), Failure> {
-    let invocation: Invocation = args::parse(args)?;
-    if invocation.command == Command::Help {
-        return writeln!(stdout, "{}", args::USAGE).map_err(output);
+    let args: Vec<OsString> = args.into_iter().collect();
+    let invocation: Invocation = args::parse(args.iter().cloned())?;
+    let place = session::place(&invocation.session_log, env);
+    match invocation.command {
+        Command::Help => return writeln!(stdout, "{}", args::USAGE).map_err(output),
+        Command::Watch { port } => return watch::run(port, &place, stdout),
+        _ => {}
     }
     let privacy = Privacy::new(invocation.show_identifiers);
+    let session = Session::start(&place, invocation.show_identifiers);
+    say_log_problem(&session, stderr);
+    session.command_started(invocation.command.name(), &args);
     let mut printed = false;
-    let outcome = execute(&invocation, open, &privacy, stdout, stderr, &mut printed);
-    // Also after a failure: its message may have been masked, or a report printed.
+    let outcome = execute(
+        &invocation,
+        open,
+        &privacy,
+        &session,
+        stdout,
+        stderr,
+        &mut printed,
+    );
+    let outcome = notes(&privacy, printed, stderr).and(outcome);
+    match &outcome {
+        Ok(()) => session.finished(0, None, false),
+        Err(failure) => {
+            *stop = failure.stops_the_procedure(session.proving_read_unproven());
+            session.finished(failure.exit_code(), Some(failure), *stop);
+        }
+    }
+    say_log_problem(&session, stderr);
+    outcome
+}
+
+/// Says on `stderr` that the session log is not written, if that has not been said.
+/// Nothing more can be done if standard error is gone too.
+fn say_log_problem(session: &Session, stderr: &mut dyn Write) {
+    if let Some(problem) = session.take_problem() {
+        let _ = writeln!(
+            stderr,
+            "note: no session log: {}. The command is not affected. --no-session-log \
+             turns the log off.",
+            report::escaped_lines(&problem)
+        );
+    }
+}
+
+/// The notes after a command about identifiers, also after a failure: its message may
+/// have been masked, or a report printed.
+fn notes(privacy: &Privacy, printed: bool, stderr: &mut dyn Write) -> Result<(), Failure> {
     if privacy.masked_anything() {
         writeln!(
             stderr,
@@ -91,7 +160,7 @@ fn attempt<D: Device>(
         )
         .map_err(output)?;
     }
-    outcome
+    Ok(())
 }
 
 fn output(error: std::io::Error) -> Failure {
@@ -103,6 +172,7 @@ fn execute<D: Device>(
     invocation: &Invocation,
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     privacy: &Privacy,
+    session: &Session,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     printed: &mut bool,
@@ -130,9 +200,11 @@ fn execute<D: Device>(
             job.run_without_adapter(bus.protocol)?
         }
         _ => {
-            let mut device = open(invocation.port.as_deref(), invocation.baud, privacy)?;
+            let mut device =
+                session.device(open(invocation.port.as_deref(), invocation.baud, privacy)?);
             if let Some(bus) = bus {
-                for line in job.announcement(bus.protocol) {
+                let announcement = job.announcement(bus.protocol);
+                for line in &announcement {
                     writeln!(stderr, "obdkit: {line}").map_err(output)?;
                 }
                 let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
@@ -140,8 +212,9 @@ fn execute<D: Device>(
                 if let Some(timeout) = bus.timeout_ms {
                     device.set_response_timeout(timeout).map_err(driver)?;
                 }
+                session.protocol_selected(bus.protocol, &announcement, bus.timeout_ms);
             }
-            job.run(&mut device, bus, privacy, stderr)?
+            job.run(&mut device, bus, privacy, session, stderr)?
         }
     };
 
@@ -151,6 +224,7 @@ fn execute<D: Device>(
     } else {
         report.text(privacy)
     };
+    session.report(&report);
     stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.flush())

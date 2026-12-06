@@ -82,6 +82,23 @@
   crates above. All logic is in its library and tested against the scripted adapter in
   `src/fake.rs`. Every command reads, and output that can hold a VIN or a serial number goes
   through `src/privacy.rs`; keep both.
+  - The session log (`src/session.rs`) holds what standard output and standard error
+    hold, masked by a `Privacy` of its own, and nothing unmasked. It asks the adapter
+    nothing, never fails a command, and is not written where git would track it. Keep
+    all four.
+  - A command that fails in a way that stops the procedure of `docs/first-vehicle.md`
+    ends standard error with the `stop:` line and has `stop` in the log
+    (`Failure::stops_the_procedure`). Keep that rule, the procedure's step 3 and the
+    skill in step, and keep hints in error messages from saying what the procedure
+    forbids on a vehicle.
+  - `obdkit watch` (`src/watch.rs`) serves the operator page on 127.0.0.1 only, reads
+    the session log and nothing else, and never opens the adapter. Its responder
+    answers `GET` on four fixed paths under a loopback `Host`, and the page's script
+    puts log text on the page only as text. Keep it that strict.
+- `.claude/skills/obdkit/`: the skill an agent follows to run `obdkit` for an operator.
+  Tests in `crates/obdkit-cli` and in `obdkit-adapter` parse every command line in it,
+  so a change to a command or an option changes the skill in the same pull request.
+  It restates the stop conditions of `docs/first-vehicle.md`; keep the two in step.
 - `tools/stnflash.py` with `tests/`: the Python firmware updater.
 - A change to what the driver sends during initialisation or a target setup makes the
   replay tests fail until the fixtures are recorded again from a real adapter with
