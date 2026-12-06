@@ -366,6 +366,12 @@ pub struct Sim {
 
     /// Every frame the adapter put on the bus: identifier and data.
     pub transmitted: Vec<(u32, Vec<u8>)>,
+    /// The data of every request that started an automatic protocol search. The manual:
+    /// with no protocol selected, a request makes the adapter try its protocols in turn
+    /// (`SEARCHING...`) and send the request on each until one answers. The frames of a
+    /// search are not modelled, so they are not in `transmitted`: an entry here stands for
+    /// a transmission on every bus and speed the adapter tries.
+    pub searches: Vec<Vec<u8>>,
     /// How long the adapter takes to answer anything.
     pub reply_delay: Duration,
     /// After this many more bytes, one read comes back empty, as a gap in delivery.
@@ -494,6 +500,7 @@ impl Sim {
             restart_in_request: None,
             pending_wait: None,
             transmitted: Vec::new(),
+            searches: Vec::new(),
             reply_delay: Duration::ZERO,
             stall_after: None,
             restart_on: None,
@@ -1190,9 +1197,12 @@ impl Sim {
             .map(|(_, tx, _)| *tx)
     }
 
-    /// What the adapter answers to a request when it has no protocol or no bus.
-    fn not_connected(&self) -> Option<Vec<String>> {
+    /// What the adapter answers to a request for `data` when it has no protocol or no
+    /// bus. With no protocol it searches for one with the request, which is recorded, and
+    /// the search finds nothing.
+    fn not_connected(&mut self, data: &[u8]) -> Option<Vec<String>> {
         if self.protocol.is_none() {
+            self.searches.push(data.to_vec());
             return Some(vec!["SEARCHING...".into(), "UNABLE TO CONNECT".into()]);
         }
         if self.bus.is_none() {
@@ -1210,12 +1220,12 @@ impl Sim {
             return vec!["?".into()];
         }
         let digits = &digits[..digits.len() - digits.len() % 2];
-        if let Some(reply) = self.not_connected() {
-            return reply;
-        }
         let Some(payload) = hex_bytes(digits) else {
             return vec!["?".into()];
         };
+        if let Some(reply) = self.not_connected(&payload) {
+            return reply;
+        }
         if payload.len() > 7 && !self.segment_transmit {
             return vec!["?".into()];
         }
@@ -1261,7 +1271,7 @@ impl Sim {
         let Some(data) = data else {
             return unknown;
         };
-        if let Some(reply) = self.not_connected() {
+        if let Some(reply) = self.not_connected(&data) {
             return reply;
         }
         self.send(header.unwrap_or(self.header()), data, timeout)
@@ -2343,6 +2353,34 @@ mod tests {
         link.write_all(b"221101\r").unwrap();
         assert_eq!(read_raw(&mut link), "1101\rNO DATA\r\r>");
         assert_eq!(transmitted(&link), [(0x7DF, hex("0211010000000000"))]);
+    }
+
+    #[test]
+    fn a_request_with_no_protocol_selected_starts_a_search_that_is_recorded() {
+        // A new adapter: nothing stored, so nothing selected after a reset.
+        let mut link = SimLink::new(Sim::new());
+        link.0.borrow_mut().bus = Some(Vec::new());
+        assert_eq!(
+            bytes(&mut link, "0100"),
+            "0100\rSEARCHING...\rUNABLE TO CONNECT\r\r>"
+        );
+        // An odd number of digits: the last one is a count of responses.
+        bytes(&mut link, "BC 1");
+        bytes(&mut link, "STPX h:7DF, d:0902");
+        // Not requests, so no search: a single digit and an unknown command.
+        bytes(&mut link, "1");
+        bytes(&mut link, "TBC 1");
+        assert_eq!(
+            link.0.borrow().searches,
+            [vec![0x01, 0x00], vec![0xBC], vec![0x09, 0x02]]
+        );
+        // The frames of a search are not modelled.
+        assert!(link.0.borrow().transmitted.is_empty());
+        // With a protocol selected a request is sent and no search starts.
+        bytes(&mut link, "STP 33");
+        bytes(&mut link, "0100");
+        assert_eq!(link.0.borrow().searches.len(), 3);
+        assert_eq!(transmitted(&link).len(), 1);
     }
 
     #[test]

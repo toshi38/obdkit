@@ -4193,24 +4193,50 @@ fn a_restart_during_an_initialisation_transmits_only_what_two_ends_of_one_line_a
 }
 
 #[test]
-fn a_restart_while_the_adapter_is_first_taken_over_transmits_nothing_without_a_stored_protocol() {
-    // A new adapter has no protocol stored. The simulated one then answers a line of hex
-    // digits with a failed search and transmits nothing. A real one searches, which puts
-    // frames on more than one bus: see the status section of `docs/driver.md`.
+fn a_restart_while_an_adapter_with_no_stored_protocol_is_taken_over_starts_a_search_at_two_ends_of_one_line(
+) {
+    // A new adapter has no protocol stored, so on its defaults a line of hex digits
+    // starts an automatic search: the adapter sends the request on one bus and speed
+    // after another. The simulated adapter records that a search started and with which
+    // bytes, and does not model its frames. The first initialisation is cut at every byte
+    // of every line. The two ends of `STBC 1` that are hex digits, `BC 1` and `C 1`, each
+    // start a search, and no end of any other line does.
+    let mut residual = Vec::new();
     for (index, line) in INIT.iter().enumerate() {
+        // The space ahead of the first line is written long before it.
+        let space = usize::from(line.starts_with(' '));
+        let line = &line[space..];
         for lost in 0..=line.len() + 1 {
+            let case = format!("`{line}` with {lost} bytes lost");
             let mut sim = Sim::new();
             sim.bus = Some(vec![engine()]);
-            sim.restart_at = Some((
-                index,
-                usize::from(index == 0),
-                STREAM_BYTE_TIME * lost as u32,
-            ));
+            sim.restart_at = Some((index, space, STREAM_BYTE_TIME * lost as u32));
             let link = SimLink::new(sim);
-            let _ = Adapter::with_link(Box::new(link.clone()));
-            assert!(link.0.borrow().transmitted.is_empty());
+            let result = Adapter::with_link(Box::new(link.clone()));
+            let searches = link.0.borrow().searches.clone();
+            // The restart happened, so the case is the one it says it is.
+            assert!(link.0.borrow().restart_at.is_none(), "{case}");
+            // No protocol is selected at any point, so no frame goes out as on a bus
+            // the adapter is set to.
+            assert!(link.0.borrow().transmitted.is_empty(), "{case}");
+            // A restart before a line that a restarted adapter takes as it is changes
+            // nothing. Any other makes the initialisation fail.
+            if result.is_ok() {
+                assert!(index < 3 && searches.is_empty(), "{case}");
+            }
+            if !searches.is_empty() {
+                assert!(result.is_err(), "{case}");
+                residual.push((line, lost, searches));
+            }
         }
     }
+    assert_eq!(
+        residual,
+        [
+            ("STBC 1", 2, vec![vec![0xBC]]),
+            ("STBC 1", 3, vec![vec![0xC1]]),
+        ]
+    );
 }
 
 #[test]
