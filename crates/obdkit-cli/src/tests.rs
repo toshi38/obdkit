@@ -2578,7 +2578,7 @@ fn a_refused_request_is_preceded_by_the_proving_read_and_the_tool_says_so() {
          to 7DF first.",
     );
     let proving = outcome.at("request 7DF [01, 00]");
-    let passed = outcome.at("stderr: obdkit: framing check passed: `01 00` to 7DF was answered");
+    let passed = outcome.at("stderr: obdkit: framing check passed: `01 00` to 7DF was answered with a positive response to service 01 PID 00.");
     assert!(announced < proving && proving < passed);
     assert_eq!(outcome.stderr.matches("framing check").count(), 2);
 }
@@ -2606,6 +2606,9 @@ fn a_proving_read_that_proves_nothing_ends_the_command_and_the_request_is_not_se
             "{}",
             outcome.stderr
         );
+        assert!(outcome
+            .stderr
+            .contains("The proving read `01 00` to the same target was not answered"));
         assert!(outcome.stderr.contains("docs/first-vehicle.md, step 2"));
     }
 }

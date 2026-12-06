@@ -137,9 +137,12 @@
 //! describes for formatting off and for raw CAN, as they are given, eight to a frame, a
 //! millisecond apart, each frame filled up with a padding byte or left as long as its
 //! data. A control unit reads every frame of a request as ISO 15765-2 has a receiver
-//! read it: a single frame of 1 to 7 bytes that the frame holds is a message, a first
-//! frame draws a flow control frame from a unit addressed by its own identifier, and
-//! everything else is ignored. What the units took is kept for the tests.
+//! read it: a single frame of 1 to 7 bytes that the frame holds is a message; a first
+//! frame draws a flow control frame from a unit addressed by its own identifier, which
+//! then takes consecutive frames in sequence for a second each and has a message when
+//! the announced bytes are there; a consecutive frame with no message in progress or
+//! out of sequence, a flow control frame and every other first byte are ignored. What
+//! the units took, and how many frames they ignored, is kept for the tests.
 //!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
@@ -412,6 +415,20 @@ enum SegmentedEnd {
 
 /// How long the adapter waits for a flow control frame (`STCTOR`, first value).
 const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_millis(75);
+/// How long a control unit waits for the next consecutive frame of a message it is
+/// receiving before it gives the message up (N_Cr in ISO 15765-2).
+const CONSECUTIVE_FRAME_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// A message of several frames that a control unit is part way through receiving.
+struct Receiving {
+    /// How many bytes the first frame announced.
+    announced: usize,
+    data: Vec<u8>,
+    /// The sequence number the next consecutive frame must have.
+    next: u8,
+    /// Until when that frame is waited for.
+    until: Instant,
+}
 /// What the adapter makes of a message on an ISO 15765 preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestFraming {
@@ -544,6 +561,13 @@ pub struct Sim {
     /// Every message a control unit took from the frames of a request, read as ISO
     /// 15765-2 has a receiver read them, with the identifier the unit answers on.
     pub taken_by_units: Vec<(u32, Vec<u8>)>,
+    /// The messages that control units are part way through receiving from frames the
+    /// adapter sent with no control bytes of its own, by the identifier they came on.
+    receiving: Vec<(u32, Receiving)>,
+    /// How many of those frames no control unit made anything of: a single frame with
+    /// a length the standard has a receiver ignore, a consecutive frame with no message
+    /// in progress or out of sequence, a flow control frame, a reserved frame type.
+    pub frames_ignored_by_units: usize,
     /// How many times the adapter became a node on the bus.
     pub node_opened: usize,
     /// Control units that speak a framing of their own on raw CAN.
@@ -743,6 +767,8 @@ impl Sim {
             raw_units: Vec::new(),
             request_framing: RequestFraming::ControlBytes,
             taken_by_units: Vec::new(),
+            receiving: Vec::new(),
+            frames_ignored_by_units: 0,
             raw_transmit_adds_pci: false,
             raw_transmit_pads: false,
             raw_answers: RawAnswers::AsOnTheBus,
@@ -2185,6 +2211,9 @@ impl Sim {
         // it reads as the first frame of a longer message.
         let mut heard: Vec<Vec<u8>> = Vec::new();
         let mut first_frames = 0;
+        // The messages of several frames that the unit addressed by `header` put
+        // together from them.
+        let mut completed: Vec<Vec<u8>> = Vec::new();
         if let RequestFraming::None { padding } = self.request_framing {
             let gap = Duration::from_millis(1);
             for (index, chunk) in payload.chunks(8).enumerate() {
@@ -2192,18 +2221,58 @@ impl Sim {
                 if let Some(padding) = padding {
                     frame.resize(8, padding);
                 }
+                sent = started + gap * index as u32;
                 // What ISO 15765-2 has a receiver make of the first byte.
                 let length = usize::from(frame[0] & 0x0F);
+                let in_progress = self.receiving.iter().position(|(id, _)| *id == header);
                 match frame[0] >> 4 {
                     0 if (1..=7).contains(&length) && frame.len() > length => {
+                        // A new message ends one that was being received.
+                        self.receiving.retain(|(id, _)| *id != header);
                         heard.push(frame[1..=length].to_vec());
                     }
                     1 if frame.len() == 8 && (length << 8 | usize::from(frame[1])) >= 8 => {
+                        self.receiving.retain(|(id, _)| *id != header);
                         first_frames += 1;
+                        self.receiving.push((
+                            header,
+                            Receiving {
+                                announced: length << 8 | usize::from(frame[1]),
+                                data: frame[2..].to_vec(),
+                                next: 1,
+                                until: sent + CONSECUTIVE_FRAME_TIMEOUT,
+                            },
+                        ));
                     }
-                    _ => {}
+                    2 => match in_progress {
+                        Some(at)
+                            if sent <= self.receiving[at].1.until
+                                && frame[0] & 0x0F == self.receiving[at].1.next =>
+                        {
+                            let message = &mut self.receiving[at].1;
+                            message.data.extend_from_slice(&frame[1..]);
+                            message.next = (message.next + 1) & 0x0F;
+                            message.until = sent + CONSECUTIVE_FRAME_TIMEOUT;
+                            if message.data.len() >= message.announced {
+                                let (_, mut message) = self.receiving.remove(at);
+                                message.data.truncate(message.announced);
+                                completed.push(message.data);
+                            }
+                        }
+                        // Out of sequence or too late: the message is given up. With
+                        // none in progress the frame means nothing.
+                        _ => {
+                            self.receiving.retain(|(id, _)| *id != header);
+                            self.frames_ignored_by_units += 1;
+                        }
+                    },
+                    // A flow control frame means something only to a unit that is
+                    // waiting for one from this identifier, and none is: a unit waits
+                    // for the adapter's flow control frame only inside the request it
+                    // is answering. Every other first byte is a single frame with a
+                    // length to ignore, a first frame too short, or a reserved type.
+                    _ => self.frames_ignored_by_units += 1,
                 }
-                sent = started + gap * index as u32;
                 transmissions.push((sent, header, frame));
             }
         } else if payload.len() <= 7 {
@@ -2288,7 +2357,8 @@ impl Sim {
                         .collect(),
                 );
             }
-            for payload in &heard {
+            let assembled = completed.iter().filter(|_| ecu.request_id == header);
+            for payload in heard.iter().chain(assembled) {
                 taken.push((ecu.response_id, payload.clone()));
                 let answer = ecu
                     .answers
@@ -3361,6 +3431,42 @@ mod tests {
             std::mem::take(&mut link.0.borrow_mut().taken_by_units),
             [(0x7E8, vec![0xF1, 0x04, 0xF1])]
         );
+        // Frames that read as a message of several frames. A first frame that
+        // announces more than can follow is never completed: the consecutive frames
+        // are taken in, and nothing comes of them.
+        link.0.borrow_mut().taken_by_units.clear();
+        link.0.borrow_mut().frames_ignored_by_units = 0;
+        run(&mut link, "STPX h:7E0, d:1902FF");
+        for consecutive in ["2101", "22F190"] {
+            let (lines, _) = run(&mut link, &format!("STPX h:7E0, d:{consecutive}"));
+            assert_eq!(lines, ["NO DATA"]);
+        }
+        assert_eq!(link.0.borrow().frames_ignored_by_units, 0);
+        // The next one is out of sequence, which ends the message, and after that a
+        // consecutive frame and a flow control frame mean nothing.
+        for stray in ["22F190", "2101", "3E00", "3000"] {
+            let (lines, _) = run(&mut link, &format!("STPX h:7E0, d:{stray}"));
+            assert_eq!(lines, ["NO DATA"], "{stray}");
+        }
+        assert_eq!(link.0.borrow().frames_ignored_by_units, 4);
+        assert!(link.0.borrow().taken_by_units.is_empty());
+        // A first frame that announces ten bytes is completed by one frame in
+        // sequence, and the unit has a message that no request was. This is why a long
+        // request with a byte `10` in it is not sent unproven.
+        run(&mut link, "STPX h:7E0, d:100A2EF190414243");
+        run(&mut link, "STPX h:7E0, d:2144454647");
+        assert_eq!(
+            std::mem::take(&mut link.0.borrow_mut().taken_by_units),
+            [(0x7E8, hex("2EF19041424344454647"))]
+        );
+        // Not if the frame comes after the unit has given the message up, and not on
+        // the functional address, where a first frame is addressed to nobody.
+        run(&mut link, "STPX h:7E0, d:100A2EF190414243");
+        pass(&link, 1500);
+        run(&mut link, "STPX h:7E0, d:2144454647");
+        run(&mut link, "STPX h:7DF, d:100A2EF190414243");
+        run(&mut link, "STPX h:7DF, d:2144454647");
+        assert!(link.0.borrow().taken_by_units.is_empty());
         // With the control bytes the same message is the request it was meant to be.
         link.0.borrow_mut().request_framing = RequestFraming::ControlBytes;
         link.0.borrow_mut().transmitted.clear();

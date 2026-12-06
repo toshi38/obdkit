@@ -99,10 +99,7 @@ impl Failure {
                 Kind::FramingUnproven,
                 format!(
                     "the framing is not proven, so the request was not sent: {why}.\n\
-                     The proving read `01 00` to the same target was not answered as \
-                     service 01. Either nothing there answers OBD service 01, or the \
-                     adapter does not put the length byte in front of a request. Stop \
-                     here and see docs/first-vehicle.md, step 2."
+                     Stop here and see docs/first-vehicle.md, step 2."
                 ),
             ),
             // What the error quotes of the adapter is left out.

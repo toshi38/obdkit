@@ -368,10 +368,34 @@ is gathered there, in the order that changes least first.
   the dry run report prints it. A changed definition needs the evidence again. A unit
   with another part or software number has no evidence and so no operation (decisions
   D2 and D8).
-- G8.5 What this does not give, and a bench rig would (issue #4): the fault injection
-  of G8.1 through a real adapter on a real bus, a second interface that shows the
-  frames of a write as they are on the wire, and a unit that may be lost. None of these
-  is a condition. Each is a reason to keep the first write as small as G8.3 makes it.
+- G8.5 **What is given up without a bench**, stated so that nobody takes G8.3 for
+  more than it is. A bench rig (issue #4) would give the fault injection of G8.1
+  through a real adapter on a real bus, a second interface that shows the frames of a
+  write as they are on the wire, and a unit that may be lost. None of these is a
+  condition, and so:
+  - The first write ever sent on a bus is the first real exercise of the gate, the
+    record store and the terminated line, and by the build order of section 6 it is a
+    code clear (stage 1), which has no reversible form. "The smallest reversible one"
+    describes the first write of an operation that has such a form. It does not
+    describe the first write of all. A clear is irreversible in what it erases, which
+    is why everything it erases is read and recorded first (G2.3), and why it comes
+    first all the same: it carries no data that can be wrong, needs no session and no
+    security access, and a clear that reaches a unit it was not meant for is bounded.
+  - Where a vehicle offers a reversible write that needs no security access and no
+    session change, on a unit whose loss would not stop the vehicle, that write is
+    made before the first clear, changed and put back as G8.3 says, so that the gate's
+    first exercise on a bus can be undone. Where it offers none, the first exercise is
+    the clear, and the dry run report says so.
+  - What a restarted adapter does with a write line on a bus is not confirmed before
+    the first write (#99). What bounds it: the sweeps on the real adapter with no bus,
+    in which a line as the driver writes it was refused whole or in part and never
+    transmitted (`docs/driver.md`, Status); the `OK` of the terminator in the reply to
+    the write itself, which only an adapter that has not restarted prints (G6.3); and
+    the rule that every reply without that `OK`, other than the whole line echoed and
+    refused, is an unknown outcome and never a retry (G6.4, G9.1, section 8).
+  - Characters lost from the middle of a write line (#100) are not bounded by any of
+    that. Decision D6.
+  Each of these is a reason to keep the first write as small as it can be.
 
 ### G9. Sequence, timing and "never retry"
 
@@ -626,9 +650,11 @@ outcomes that describe what the unit may now contain. Dry run stops at `Planned`
 ## 6. Stages: the order capabilities are built and proven
 
 The stages are a build order. Each one is built, tested as section 4 requires, and
-used on a vehicle as G8 requires (read-only evidence, then the smallest reversible
-write) before the next is started, because each adds a class of failure the one before
-did not have. They are not switches: once a stage is
+used on a vehicle as G8 requires (read-only evidence, then the smallest write the
+stage has, reversible where the stage has a reversible one) before the next is
+started, because each adds a class of failure the one before did not have. The first
+stage is a code clear, which is not reversible: G8.5 says what follows from that for
+the order on a vehicle. They are not switches: once a stage is
 built it is part of the tool.
 
 ### Today
@@ -643,6 +669,9 @@ The driver sends read-only services, can listen on a raw preset without transmit
   2 is the proof that a request of one frame gets its length byte, which the driver
   enforces before any other request (#99), and no write is transmitted without the
   terminated-line rule (G6).
+- Not a precondition, and open all the same: the confirmations of the terminated-line
+  rule on a bus (#99), which need a second node. G8.5 says what bounds a write
+  without them.
 - The driver verified on that vehicle's bus (#3), including multi-frame answers and the
   setup for a single control unit, which have only run against the simulator.
 - Errors that do not print adapter lines (#94), so the write path cannot leak a VIN
@@ -675,6 +704,10 @@ framing, that framing's clear service addressed to one unit.
 - Never OBD service 04: on the functional address it clears every emissions unit at
   once and conflicts with G4.4 (decision D10). Not the airbag unit, whatever the service
   (see "Never").
+- Order on a vehicle: the clear is the first write that is built. It is the first
+  write sent on a vehicle only if that vehicle offers no reversible write without
+  security access and without a session change. Where it offers one, the single frame
+  form of stage 2 is built and used for that value first (G8.5).
 - Before the first clear on a unit type: the read-only evidence of G8.2. A clear has no
   reversible form, so what it resets besides the codes is known for a unit type only
   after the first clear on it, and is read and recorded then (G8.3, decision D2). The
@@ -875,7 +908,10 @@ mirror and read back (G8.3). This holds for a code clear as far as it can: a cle
 reset learned values besides the codes, only a real unit shows what it resets, and it
 cannot be undone, so its first use on a unit type is on record as the evidence for
 that type. Stage 1 is built first and proves the gate, the record store and the
-terminated line.
+terminated line. That makes the first write of all a clear, which is irreversible in
+what it erases: this is why everything it erases is read and recorded first, and why,
+where a vehicle offers a reversible write that needs no security access, that write
+is made before the first clear (G8.5).
 
 **D3. Every stage keeps a backup and an audit record, and a restore comes from the
 tool's own record only.** The record store is one configured location with a directory

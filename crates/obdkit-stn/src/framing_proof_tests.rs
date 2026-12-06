@@ -719,6 +719,47 @@ fn an_adapter_that_generates_no_control_bytes_is_never_made_to_send_another_requ
 }
 
 #[test]
+fn frames_that_read_as_parts_of_a_longer_message_come_to_nothing_on_such_an_adapter() {
+    let (link, mut adapter) = vehicle_with(|sim| {
+        sim.request_framing = RequestFraming::None {
+            padding: Some(0x00),
+        }
+    });
+    // `19 02 FF` reads as a first frame: the unit answers it with a flow control
+    // frame, which is an error for the driver, and waits for the rest.
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &read(&[0x19, 0x02, 0xFF])),
+        Err(Error::Reassembly(_))
+    ));
+    // `21 ..` and `22 ..` read as the consecutive frames that follow it, in sequence.
+    // The unit takes them in, and the message it was told to expect never completes.
+    for request in [&[0x21, 0x01][..], &[0x22, 0xF1, 0x90]] {
+        assert_eq!(
+            adapter
+                .can_request(&engine_target(), &read(request))
+                .unwrap(),
+            []
+        );
+    }
+    assert_eq!(link.0.borrow().frames_ignored_by_units, 0);
+    // Out of sequence, with nothing in progress, and a flow control frame nobody
+    // waits for (`3E 00`): ignored.
+    for request in [&[0x22, 0xF1, 0x90][..], &[0x21, 0x01], &[0x3E, 0x00]] {
+        assert_eq!(
+            adapter
+                .can_request(&engine_target(), &read(request))
+                .unwrap(),
+            []
+        );
+    }
+    let sim = link.0.borrow();
+    assert_eq!(sim.frames_ignored_by_units, 3);
+    assert!(sim.taken_by_units.is_empty());
+    drop(sim);
+    assert_eq!(proven(&adapter), (false, false));
+}
+
+#[test]
 fn without_the_rule_the_same_adapter_would_have_sent_the_request_the_rule_is_for() {
     // The hazard, shown on the simulated adapter with the proof taken as given: `01 04`
     // reaches the control units as service 04, and the reply reads as an answer.

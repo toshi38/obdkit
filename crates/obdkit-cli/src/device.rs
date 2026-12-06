@@ -93,6 +93,9 @@ impl<T: Transport + ?Sized> Transport for Paced<'_, T> {
 /// it is service 00, which no diagnostic protocol defines.
 pub const PROVING_REQUEST: [u8; 2] = [0x01, 0x00];
 
+/// The longest request that fits one frame, in bytes.
+const LONGEST_SINGLE_FRAME: usize = 7;
+
 /// A transport that makes the proving read when the driver asks for one.
 ///
 /// The driver refuses a request that could be another request without its ISO 15765-2
@@ -100,7 +103,9 @@ pub const PROVING_REQUEST: [u8; 2] = [0x01, 0x00];
 /// (`obdkit_stn::Error::FramingUnproven`, `docs/driver.md`, "The framing proof"). When
 /// it does, this transport sends `01 00` to the same target and then the request again.
 /// It says so on `notes` before the proving read, and says how the read ended. If the
-/// driver still refuses, the refusal is returned and the request is not sent.
+/// driver still refuses, the refusal is returned and the request is not sent. A refused
+/// request longer than one frame gets no proving read, because `01 00` proves nothing
+/// about how the adapter segments: the refusal is returned with that said.
 ///
 /// It holds no state of its own: whether the framing is proven is the driver's to say,
 /// each time.
@@ -132,31 +137,68 @@ impl<T: Transport + ?Sized> Transport for Proving<'_, T> {
         }
         let to = target.request_id();
         let asked = hex(request.bytes());
+        if request.bytes().len() > LONGEST_SINGLE_FRAME {
+            // `01 00` is a request of one frame, and the driver holds the proof for
+            // longer requests apart: it cannot help here.
+            self.note(format_args!(
+                "framing check: `{asked}` is longer than one frame, and no answer has \
+                 shown that the adapter segments such a request with the ISO 15765-2 \
+                 control bytes. `01 00` cannot show that, so no proving read is made. \
+                 `{asked}` was not sent."
+            ));
+            return Err(obdkit_stn::Error::FramingUnproven(format!(
+                "`{asked}` to {to} is longer than one frame. The proof for such \
+                 requests is an answer to a long request with no byte from 01 to 07 and \
+                 no byte 10 in it, which this tool does not send"
+            )));
+        }
         self.note(format_args!(
             "framing check: `{asked}` is not sent until an answer has shown that the \
              adapter puts the ISO 15765-2 length byte in front of a request. Sending \
              `01 00` to {to} first."
         ));
         let proving = ReadRequest::new(&PROVING_REQUEST)?;
-        if let Err(error) = self.transport.request(target, &proving) {
-            self.note(format_args!(
-                "framing check failed: `01 00` to {to} ended in an error. `{asked}` was \
-                 not sent."
-            ));
-            return Err(error);
-        }
+        let answers = match self.transport.request(target, &proving) {
+            Ok(answers) => answers,
+            Err(error) => {
+                self.note(format_args!(
+                    "framing check failed: `01 00` to {to} ended in an error. `{asked}` \
+                     was not sent."
+                ));
+                return Err(error);
+            }
+        };
         match self.transport.request(target, request) {
-            Err(obdkit_stn::Error::FramingUnproven(why)) => {
+            Err(obdkit_stn::Error::FramingUnproven(_)) => {
                 self.note(format_args!(
                     "framing check failed: `01 00` to {to} was not answered with a \
                      response to service 01 PID 00. `{asked}` was not sent."
                 ));
-                Err(obdkit_stn::Error::FramingUnproven(why))
+                Err(obdkit_stn::Error::FramingUnproven(format!(
+                    "`{asked}` to {to}. The proving read `01 00` to the same target was \
+                     not answered as service 01: either nothing there answers OBD \
+                     service 01, or the adapter does not put the ISO 15765-2 length \
+                     byte in front of a request"
+                )))
             }
             other => {
-                self.note(format_args!(
-                    "framing check passed: `01 00` to {to} was answered as service 01."
-                ));
+                // The driver went on, so it took one of the answers as proof. Say
+                // which kind it was.
+                let how = if answers
+                    .iter()
+                    .any(|answer| answer.data.starts_with(&[0x41, 0x00]))
+                {
+                    "was answered with a positive response to service 01 PID 00"
+                } else if answers
+                    .iter()
+                    .any(|answer| matches!(answer.data[..], [0x7F, 0x01, _]))
+                {
+                    "was answered with a negative response that names service 01, so \
+                     it was read as service 01"
+                } else {
+                    "drew an answer that the driver took as proof"
+                };
+                self.note(format_args!("framing check passed: `01 00` to {to} {how}."));
                 other
             }
         }
@@ -357,6 +399,71 @@ mod tests {
         assert!(lines[2].starts_with("obdkit: framing check: `01 0C`"));
         assert!(lines[3].starts_with("obdkit: framing check failed"));
         assert!(lines[3].ends_with("`01 0C` was not sent."));
+    }
+
+    #[test]
+    fn a_refused_request_longer_than_one_frame_gets_no_proving_read() {
+        let several: &[u8] = &[0x22, 0xF1, 0x01, 0xF1, 0x02, 0xF1, 0x03, 0xF1, 0x04];
+        let mut fake = Fake::new().fails(
+            engine(),
+            several,
+            obdkit_stn::Error::FramingUnproven("unproven".into()),
+        );
+        let mut notes = Vec::new();
+        let mut proving = Proving::new(&mut fake, &mut notes);
+        let request = ReadRequest::new(several).unwrap();
+        let Err(obdkit_stn::Error::FramingUnproven(why)) = proving.request(&engine(), &request)
+        else {
+            panic!("sent");
+        };
+        // Nothing but the refused request was asked of the driver.
+        fake.finish();
+        assert_eq!(fake.sent.len(), 1);
+        assert!(why.contains("longer than one frame"), "{why}");
+        assert!(!why.contains("was not answered"), "{why}");
+        let notes = String::from_utf8(notes).unwrap();
+        assert_eq!(notes.lines().count(), 1, "{notes}");
+        assert!(notes.contains("no proving read is made"), "{notes}");
+        assert!(notes.contains("was not sent"), "{notes}");
+        assert!(!notes.contains("Sending `01 00`"), "{notes}");
+        let failure = crate::failure::Failure::driver(
+            &obdkit_stn::Error::FramingUnproven(why),
+            &crate::privacy::Privacy::new(false),
+        );
+        assert!(failure.message.contains("longer than one frame"));
+        assert!(!failure.message.contains("proving read `01 00`"));
+    }
+
+    #[test]
+    fn a_proof_is_said_to_be_the_kind_of_answer_it_was() {
+        let refusal = || obdkit_stn::Error::FramingUnproven("unproven".into());
+        let speed: &[u8] = &[0x01, 0x0C];
+        for (answer, said) in [
+            (
+                &[0x7F, 0x01, 0x12][..],
+                "was answered with a negative response that names service 01",
+            ),
+            (
+                &[0x41, 0x00, 0, 0, 0, 0],
+                "was answered with a positive response to service 01 PID 00",
+            ),
+            (&[0x55], "drew an answer that the driver took as proof"),
+        ] {
+            let mut fake = Fake::new()
+                .fails(engine(), speed, refusal())
+                .on(engine(), &PROVING_REQUEST, &[(0x7E8, answer)])
+                .on(engine(), speed, &[]);
+            let mut notes = Vec::new();
+            let mut proving = Proving::new(&mut fake, &mut notes);
+            let request = ReadRequest::new(speed).unwrap();
+            proving.request(&engine(), &request).unwrap();
+            let notes = String::from_utf8(notes).unwrap();
+            assert!(notes.contains("framing check passed"), "{notes}");
+            assert!(notes.contains(said), "{notes}");
+            if answer[0] == 0x7F {
+                assert!(!notes.contains("positive response"), "{notes}");
+            }
+        }
     }
 
     #[test]

@@ -1077,8 +1077,11 @@ impl Adapter {
 
     /// Starts a raw CAN session under `sanction`, which lasts at most `limit`.
     ///
-    /// **Not for a vehicle yet**: what the adapter puts on a bus for a raw transmit
-    /// line has not been seen (`docs/raw-can.md`, section 4).
+    /// **On a vehicle it is step 5 of `docs/first-vehicle.md`**, after the steps before
+    /// it. What the adapter puts on a bus for a raw transmit line has not been seen:
+    /// the first frame is one read of one unit, and an answer in the framing from that
+    /// unit is what shows that the frame went out as written (`docs/raw-can.md`,
+    /// section 4).
     ///
     /// A raw session is the one way this crate sends frames that are not ISO 15765
     /// requests, and it sends only what the sanction covers: frames that a
@@ -1405,7 +1408,9 @@ impl Adapter {
 
     /// Takes the framing as proven without an answer, for tests of other things whose
     /// requests the proof would stand in front of. It exists only in the tests of this
-    /// crate. The tests of the proof itself do not use it.
+    /// crate. Among the tests of the proof itself one uses it, to show what the rule
+    /// prevents: the request the rule is for, sent to an adapter that generates no
+    /// control bytes.
     #[cfg(test)]
     pub(crate) fn take_framing_as_proven(&mut self) {
         self.framing = FramingProof {

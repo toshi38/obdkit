@@ -90,14 +90,19 @@ before the proving read is sent, and says how it ended:
 
 ```text
 obdkit: framing check: `01 0C` is not sent until an answer has shown that the adapter puts the ISO 15765-2 length byte in front of a request. Sending `01 00` to 7DF first.
-obdkit: framing check passed: `01 00` to 7DF was answered as service 01.
+obdkit: framing check passed: `01 00` to 7DF was answered with a positive response to service 01 PID 00.
 ```
 
 - Which commands this is: `obd-data` always, `obd-codes` for stored and pending codes,
   and `values` for a value read with service 01, where the proving read goes to that
   value's control unit. `obd-pids` starts with `01 00` itself, and `obd-info`,
   `uds-data` and `uds-dtcs` send nothing that needs the proof.
-- The answer to the proving read is not part of the report.
+- The answer to the proving read is not part of the report. The line that says the
+  check passed says which kind of answer proved it: a positive response to service 01
+  PID 00, or a negative response that names service 01.
+- A refused request longer than one frame gets no proving read: `01 00` proves nothing
+  about how the adapter segments, and the driver holds that proof apart. The tool says
+  so and ends with the request unsent. No command sends such a request today.
 - If the proving read is not answered with a response to service 01 PID 00, the
   request is not sent, by the driver, and the command ends with exit code 1:
   `framing check failed` and then `error: the framing is not proven, so the request

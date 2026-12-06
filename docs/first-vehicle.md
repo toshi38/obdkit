@@ -20,11 +20,15 @@ What software enforces, and what only this procedure does:
 - The order of the steps, and stopping, are the operator's. No tool knows which steps
   have been done on a vehicle (#127).
 
-The procedure is for a vehicle whose legislated OBD is ISO 15765-4 CAN at 500 kbit/s
-with 11-bit identifiers on pins 6 and 14 of the diagnostic connector. Find that out
-from the vehicle's documentation or another public source before starting, not by
-trying. For 500 kbit/s with 29-bit identifiers, read `probe-29bit` for `probe` and
-`hs-can-500-29bit` for `hs-can-500` throughout. Any other bus is outside this document.
+**The procedure is only for a vehicle whose legislated OBD is ISO 15765-4 CAN at
+500 kbit/s with 11-bit identifiers** on pins 6 and 14 of the diagnostic connector: the
+request goes to `7DF` and the control units answer from `7E8` to `7EF`. How to tell,
+before starting and never by trying: the vehicle's documentation, or another public
+source for the model and year, that names the protocol as "ISO 15765-4 CAN (11 bit ID,
+500 kbaud)". A generic scan tool that has been on the vehicle before names it the same
+way. A vehicle with 29-bit identifiers on that bus, or with 250 kbit/s, is outside this
+document: the scenarios of steps 4 and 5 select the 11-bit 500 kbit/s preset and end
+with a request to `7DF` (#129).
 
 ## What is kept, and where
 
@@ -44,8 +48,10 @@ trying. For 500 kbit/s with 29-bit identifiers, read `probe-29bit` for `probe` a
 - The vehicle is stationary, parking brake on, in a place where it can stay.
 - Ignition on, engine off. No other tester, dongle or logger on the diagnostic
   connector or elsewhere on the bus.
-- Battery: rested at 12.4 V or more. For a session longer than a few minutes, a
-  battery maintainer on the battery. Ignition on without the engine draws the battery
+- Battery: rested at 12.4 V or more, measured with a meter across the battery. Without
+  a meter, the adapter's reading in step 1 is the only figure, and its accuracy is not
+  known (#117). For a session longer than a few minutes, a battery maintainer on the
+  battery. Ignition on without the engine draws the battery
   down, and control units misbehave on a low supply. The voltages here and in step 1
   are chosen on the careful side and have no measurement behind them, and the accuracy
   of the adapter's own reading is not known (#117).
@@ -121,9 +127,17 @@ cargo run --bin obdkit-adapter -- probe --record local/captures/first-vehicle-2.
     this rate, or nothing on it is awake. Pull the adapter. Do not select another
     protocol to see whether it works.
   - `no answer; framing not proven`: the frame was acknowledged and nothing answered.
-  - `framing NOT proven`: something answered, and not as service 01 PID 00. If the
-    recording shows a negative response naming service 00, the adapter left the length
-    byte out. Report it to #99 and stop for good: the driver has to change first.
+    **On a vehicle known to have legislated OBD on this bus, this is what an adapter
+    that leaves the length byte out is expected to look like.** A control unit sends
+    no negative response on the functional address for a service it does not support,
+    so service 00 draws silence, where `01 00` with its length byte draws an answer
+    from every emissions unit. Stop. Do not run the command again, and do not take the
+    adapter to another vehicle to try there. Report it to #99: the driver has to
+    change first.
+  - `framing NOT proven: no answer is a response to service 01 PID 00`: something
+    answered, and not as service 01 PID 00. That is the other signature of a missing
+    length byte, from a unit that does answer an unknown service on the functional
+    address (with `7F 00` and a code). Stop and report it to #99 in the same way.
   - Any other error, among them `bad response framing` (the frame line is not what the
     driver reads, #65).
 - Kept under `local/captures/`: the recording.
@@ -138,9 +152,12 @@ and nothing else, and that a request of another length is framed the same way. S
 ## Step 3. Ordinary reads
 
 Reads a scan tool makes, on the same preset. Each `obdkit` command initialises the
-adapter, so the framing is proven again in each: where the first request of a command
-is not `01 00`, the tool sends `01 00` to the same target first and says so
-(`docs/cli.md`, "The proving read").
+adapter, so each starts with the framing unproven. The tool sends `01 00` to the same
+target first, and says so, only when the driver refuses a request for that reason
+(`docs/cli.md`, "The proving read"): `obd-data` always, and `obd-codes` for stored and
+pending codes. `obd-pids` starts with `01 00` itself. `obd-info` and
+`obd-codes permanent` send only requests that would do nothing unframed (services 09
+and 0A), so they make no proving read and print no `framing check` line.
 
 ```sh
 cargo run --bin obdkit -- obd-pids --protocol hs-can-500 > local/first-vehicle-3-pids.txt
@@ -159,8 +176,8 @@ codes, then a few values, then one request to one control unit at `7E0`.
   PIDs named, and for the last command `01 00` to `7E0` with the setup for one unit.
   All on `7DF` except the last.
 - What proves it worked: each command prints what it read and exits with 0, or prints
-  each failure in its place. `framing check passed` on standard error where a proving
-  read was needed. An engine speed of 0 rpm and a coolant temperature near the
+  each failure in its place. `framing check passed` on standard error for `obd-codes`
+  (unless only `permanent` is named) and `obd-data`, and for no other command above. An engine speed of 0 rpm and a coolant temperature near the
   weather's with the engine off and cold are a plausibility check of the decoding.
 - Response pending (#32): a unit that needs time answers `7F`, the service, `78`. If
   one does, note which command, and whether the answer came or the tool reported it

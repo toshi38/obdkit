@@ -397,28 +397,144 @@ mod tests {
     #[test]
     fn every_first_byte_is_inert_exactly_when_no_unit_would_read_a_message_from_it() {
         for first in 0u8..=0xFF {
-            for length in 1..=7usize {
-                let mut bytes = request_of(first, length);
-                bytes[1..].fill(0x04);
-                let Ok(request) = ReadRequest::new(&bytes) else {
-                    continue;
-                };
-                let reads_as_a_message = unframed(&bytes)
-                    .iter()
-                    .any(|frame| matches!(read_frame(frame), Read::Message(_)));
-                assert_eq!(
-                    request.inert_if_unframed(),
-                    !reads_as_a_message,
-                    "{bytes:02X?}"
-                );
-                // A first frame is never completed by one frame.
-                for frame in unframed(&bytes) {
-                    if let Read::First(announced) = read_frame(&frame) {
-                        assert!(announced > 6, "{bytes:02X?}");
+            for second in 0u8..=0xFF {
+                for length in 1..=7usize {
+                    let mut bytes = request_of(first, length);
+                    bytes[1..].fill(second);
+                    if bytes == [0x01, 0x00] {
+                        // The one request that reads as a message and is inert: below.
+                        continue;
+                    }
+                    let Ok(request) = ReadRequest::new(&bytes) else {
+                        continue;
+                    };
+                    let reads_as_a_message = unframed(&bytes)
+                        .iter()
+                        .any(|frame| matches!(read_frame(frame), Read::Message(_)));
+                    assert_eq!(
+                        request.inert_if_unframed(),
+                        !reads_as_a_message,
+                        "{bytes:02X?}"
+                    );
+                    // A first frame is never completed by one frame.
+                    for frame in unframed(&bytes) {
+                        if let Read::First(announced) = read_frame(&frame) {
+                            assert!(announced > 6, "{bytes:02X?}");
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// A control unit receiving frames on one identifier under ISO 15765-2: what it
+    /// has of a message of several frames, and every message it has taken.
+    #[derive(Default)]
+    struct Receiver {
+        /// The bytes announced, the bytes so far and the next sequence number.
+        in_progress: Option<(usize, Vec<u8>, u8)>,
+        messages: Vec<Vec<u8>>,
+        ignored: usize,
+    }
+
+    impl Receiver {
+        fn feed(&mut self, frame: &[u8]) {
+            match (read_frame(frame), frame[0] >> 4) {
+                (Read::Message(message), _) => {
+                    self.in_progress = None;
+                    self.messages.push(message);
+                }
+                (Read::First(announced), _) => {
+                    self.in_progress = Some((announced, frame[2..].to_vec(), 1));
+                }
+                (Read::Nothing, 2) => match self.in_progress.take() {
+                    Some((announced, mut data, next)) if frame[0] & 0x0F == next => {
+                        data.extend_from_slice(&frame[1..]);
+                        if data.len() >= announced {
+                            data.truncate(announced);
+                            self.messages.push(data);
+                        } else {
+                            self.in_progress = Some((announced, data, (next + 1) & 0x0F));
+                        }
+                    }
+                    // Out of sequence, or no message in progress.
+                    _ => self.ignored += 1,
+                },
+                // A flow control frame to a unit that is sending nothing, a length
+                // to ignore, a reserved type.
+                (Read::Nothing, _) => self.ignored += 1,
+            }
+        }
+    }
+
+    #[test]
+    fn no_run_of_inert_requests_adds_up_to_a_message_for_a_unit_that_hears_them_unframed() {
+        // Every request of one frame that is sent unproven, with a few second bytes,
+        // as a unit would receive it without the length byte.
+        let mut inert: Vec<Vec<u8>> = Vec::new();
+        for service in READ_ONLY_SERVICES.iter().map(|(service, _)| *service) {
+            for second in [0x00u8, 0x01, 0x10, 0x22, 0xFF] {
+                for length in [2usize, 7] {
+                    let mut bytes = request_of(service, length);
+                    bytes[1..].fill(second);
+                    let request = ReadRequest::new(&bytes).unwrap();
+                    if request.inert_if_unframed() && bytes != [0x01, 0x00] {
+                        inert.push(bytes);
+                    }
+                }
+            }
+        }
+        assert!(inert.len() > 100);
+        // A first frame followed by consecutive frames in sequence, a consecutive
+        // frame with nothing in progress, a flow control frame nobody waits for: each
+        // is among the runs of three, with every padding.
+        let firsts: Vec<&Vec<u8>> = inert.iter().filter(|bytes| bytes[0] >> 4 == 1).collect();
+        let (mut runs, mut taken_in, mut ignored) = (0u32, 0u32, 0usize);
+        for padding in [0x00u8, 0xAA] {
+            let padded = |bytes: &[u8]| {
+                let mut frame = bytes.to_vec();
+                frame.resize(8, padding);
+                frame
+            };
+            for first in &firsts {
+                for second in &inert {
+                    for third in &inert {
+                        let mut unit = Receiver::default();
+                        unit.feed(&padded(first));
+                        let after_first = unit.in_progress.is_some();
+                        unit.feed(&padded(second));
+                        unit.feed(&padded(third));
+                        assert!(
+                            unit.messages.is_empty(),
+                            "{first:02X?} {second:02X?} {third:02X?}: {:02X?}",
+                            unit.messages
+                        );
+                        assert!(after_first, "{first:02X?} is a first frame");
+                        runs += 1;
+                        ignored += unit.ignored;
+                        if let Some((_, data, _)) = &unit.in_progress {
+                            taken_in += u32::from(data.len() > 6);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(runs > 100_000, "{runs}");
+        // Consecutive frames were taken into a message that never completed, and
+        // frames were ignored: both paths ran.
+        assert!(taken_in > 1000 && ignored > 1000, "{taken_in} {ignored}");
+        // The model can complete a message: a first frame that announces ten bytes
+        // and one consecutive frame. No request on the read-only list starts with 10.
+        let mut unit = Receiver::default();
+        unit.feed(&[0x10, 0x0A, 0x2E, 0xF1, 0x90, 0x41, 0x42, 0x43]);
+        unit.feed(&[0x21, 0x44, 0x45, 0x46, 0x47, 0x00, 0x00, 0x00]);
+        assert_eq!(unit.messages.len(), 1);
+        assert!(ReadRequest::new(&[0x10, 0x0A]).is_err());
+        // `01 00` after anything is service 00 and nothing else.
+        let mut unit = Receiver::default();
+        unit.feed(&[0x19, 0x02, 0xFF, 0, 0, 0, 0, 0]);
+        unit.feed(&[0x01, 0x00, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(unit.messages, [vec![0x00]]);
     }
 
     #[test]

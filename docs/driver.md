@@ -744,11 +744,23 @@ closing the protocol.
 held for the protocol, not for a target.
 
 *What it does not show.* The proof is an inference from an answer. It does not show
-the padding, the data length code or that one frame went out and no other. It assumes
-that the adapter treats every request of one frame alike, and that control units
-follow ISO 15765-2 for the frames they must ignore. It covers an adapter that leaves
-the bytes out, not one that puts others in. It has run against the simulated adapter
-only. #126 keeps these, and `docs/first-vehicle.md`, step 6, says what needs a second
+the padding, the data length code or that one frame went out and no other. What it
+assumes:
+
+- That the adapter treats every request of one frame alike.
+- That control units follow ISO 15765-2 for the frames they must ignore.
+- That the units which hear the request use normal addressing. A unit with extended
+  addressing on the identifier a request goes to reads the first byte of every frame
+  as an address and the second as the protocol control byte: to a unit at address `22`
+  the unframed request `22 03 14 FF 00` is a single frame of three bytes, `14 FF 00`.
+  Such a unit reads a framed request in its own way as well, and the driver has no
+  targets with extended addressing (#9).
+- That every answer on the bus was caused by this adapter. A second tester that sends
+  `01 00` at the same moment causes an answer that counts as proof.
+  `docs/first-vehicle.md`, step 0, rules other testers out by instruction only.
+- It covers an adapter that leaves the bytes out, not one that puts others in.
+
+It has run against the simulated adapter only. #126 keeps these, and `docs/first-vehicle.md`, step 6, says what needs a second
 node on the bus.
 
 *The layers above.* `obdkit-diag` sends what it is asked to and passes the refusal on
