@@ -615,4 +615,56 @@ mod tests {
             "#[cfg(feature = \"bench\")]eprintln!(\"{BENCH_NOTICE}\");"
         );
     }
+
+    /// The skill that tells an agent how to drive the tools (`.claude/skills/obdkit`)
+    /// runs this program only in ways it has.
+    #[test]
+    fn every_line_of_the_skill_that_runs_this_tool_parses() {
+        const START: &str = "cargo run -q --bin obdkit-adapter -- ";
+        let mut scenarios = Vec::new();
+        for text in [
+            include_str!("../../../../.claude/skills/obdkit/SKILL.md"),
+            include_str!("../../../../.claude/skills/obdkit/COMMANDS.md"),
+        ] {
+            let mut inside = false;
+            for line in text.lines().map(str::trim) {
+                if line.starts_with("```") {
+                    inside = !inside;
+                    continue;
+                }
+                let Some(arguments) = line.strip_prefix(START).filter(|_| inside) else {
+                    continue;
+                };
+                let words: Vec<&str> = arguments.split_whitespace().collect();
+                let options =
+                    parse(&args(&words)).unwrap_or_else(|error| panic!("`{line}`: {error}"));
+                // The skill reads and records. It never scrubs, and a recording it
+                // names is a raw one under local/captures/.
+                let Action::Play(scenario) = options.action else {
+                    panic!("`{line}` is not a scenario");
+                };
+                if let Some(record) = &options.record {
+                    assert!(record.starts_with("local/captures/"), "`{line}`");
+                }
+                scenarios.push(scenario);
+            }
+        }
+        for expected in [
+            Scenario::Info,
+            Scenario::Probe,
+            Scenario::Unit,
+            Scenario::Listen,
+            Scenario::RawSession,
+        ] {
+            assert!(scenarios.contains(&expected), "{expected:?}");
+        }
+        assert!(scenarios.iter().all(|scenario| [
+            Scenario::Info,
+            Scenario::Probe,
+            Scenario::Unit,
+            Scenario::Listen,
+            Scenario::RawSession,
+        ]
+        .contains(scenario)));
+    }
 }

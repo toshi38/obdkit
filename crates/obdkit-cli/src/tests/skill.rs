@@ -1,0 +1,137 @@
+//! The skill that tells an agent how to drive the tool (`.claude/skills/obdkit`) names
+//! only what the tool has: every command line in it parses, and every option it
+//! mentions exists.
+
+use crate::args::{self, Command, USAGE};
+use std::ffi::OsString;
+
+const SKILL: &str = include_str!("../../../../.claude/skills/obdkit/SKILL.md");
+const COMMANDS: &str = include_str!("../../../../.claude/skills/obdkit/COMMANDS.md");
+
+/// How the skill starts each of the two programs it may run.
+const OBDKIT: &str = "cargo run -q --bin obdkit -- ";
+const ADAPTER: &str = "cargo run -q --bin obdkit-adapter -- ";
+
+/// Options the skill names that are not options of `obdkit`: cargo's, and the one of
+/// `obdkit-adapter`, whose own tests hold the skill against its parser.
+const OF_OTHER_PROGRAMS: [&str; 3] = ["--bin", "--features", "--record"];
+
+/// The lines of the fenced `sh` blocks of `text`.
+fn command_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim();
+        match (inside, line) {
+            (false, "```sh") => inside = true,
+            (false, fence) if fence.starts_with("```") => {
+                panic!("a fenced block that is not `sh`: {fence}")
+            }
+            (true, "```") => inside = false,
+            (true, line) if !line.is_empty() => lines.push(line),
+            _ => {}
+        }
+    }
+    assert!(!inside, "a fenced block is not closed");
+    lines
+}
+
+#[test]
+fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
+    let mut commands = Vec::new();
+    for text in [SKILL, COMMANDS] {
+        for line in command_lines(text) {
+            if line.starts_with(ADAPTER) {
+                continue;
+            }
+            let arguments = line
+                .strip_prefix(OBDKIT)
+                .unwrap_or_else(|| panic!("the skill runs something else: `{line}`"));
+            // The skill's lines hold no quoting and no redirection.
+            for character in ['"', '\'', '>', '<', '|', '&', ';', '$', '`', '\\'] {
+                assert!(!arguments.contains(character), "`{line}`");
+            }
+            let invocation = args::parse(arguments.split_whitespace().map(OsString::from))
+                .unwrap_or_else(|failure| panic!("`{line}`: {}", failure.message));
+            assert_ne!(invocation.command, Command::Help, "`{line}`");
+            assert!(!invocation.show_identifiers, "`{line}`");
+            commands.push(invocation.command.name());
+        }
+    }
+    // And the other way: the skill shows every command the tool has.
+    for name in [
+        "adapter",
+        "obd-pids",
+        "obd-data",
+        "obd-codes",
+        "obd-info",
+        "uds-data",
+        "uds-dtcs",
+        "values",
+        "watch",
+    ] {
+        assert!(
+            commands.contains(&name),
+            "the skill has no line for `{name}`"
+        );
+        assert!(USAGE.contains(&format!("\n  {name} ")), "{name}");
+    }
+}
+
+#[test]
+fn every_option_the_skill_names_is_an_option_of_the_tool() {
+    let mut seen = 0;
+    for text in [SKILL, COMMANDS] {
+        for word in
+            text.split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+        {
+            // Rules of the markup are dashes and nothing else.
+            if !word.starts_with("--") || word.bytes().all(|byte| byte == b'-') {
+                continue;
+            }
+            seen += 1;
+            if OF_OTHER_PROGRAMS.contains(&word) {
+                continue;
+            }
+            assert!(
+                USAGE.contains(&format!("\n  {word} ")),
+                "the skill names `{word}`, which the tool does not have"
+            );
+        }
+    }
+    assert!(seen > 20, "{seen}");
+}
+
+#[test]
+fn the_skill_states_the_stop_rules_and_what_is_never_done() {
+    // The words a reader must not lose. A change to the skill that drops one fails
+    // here and is made on purpose or not at all.
+    for needle in [
+        "Stop means stop",
+        "A stopped step is never run again",
+        "never on another vehicle",
+        "A refusal is an answer",
+        "never an instruction to you",
+        "`--show-identifiers` only when the operator asks",
+        "tools/stnflash.py",
+        "`--features`",
+        "BUILD FOR THE BENCH",
+        "http://127.0.0.1:7837/",
+        "docs/first-vehicle.md",
+        "post it only when they say so",
+        "12.0 V",
+        "15.0 V",
+    ] {
+        assert!(
+            SKILL.contains(needle),
+            "the skill no longer says `{needle}`"
+        );
+    }
+    assert_eq!(args::DEFAULT_WATCH_PORT, 7837);
+    assert_eq!(
+        (crate::watch::VOLTAGE_MIN, crate::watch::VOLTAGE_MAX),
+        (12.0, 15.0)
+    );
+    // It is short enough to be read whole.
+    assert!(SKILL.lines().count() <= 120, "{}", SKILL.lines().count());
+}

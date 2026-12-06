@@ -1,6 +1,7 @@
 //! What the tool needs from an adapter, the pause it keeps between requests, and the
 //! proving read it makes when the driver asks for one.
 
+use crate::session::Session;
 use obdkit_diag::Transport;
 use obdkit_stn::{Adapter, CanTarget, Identity, Message, Protocol, ReadRequest};
 use std::io::Write;
@@ -22,6 +23,9 @@ pub trait Device: Transport {
     fn set_protocol(&mut self, protocol: Protocol) -> obdkit_stn::error::Result<()>;
     /// Sets how long the adapter waits for answers, in milliseconds.
     fn set_response_timeout(&mut self, milliseconds: u16) -> obdkit_stn::error::Result<()>;
+    /// Whether an answer has shown that the adapter frames a request like `request` as
+    /// ISO 15765-2 requires (`docs/driver.md`, "The framing proof"). Sends nothing.
+    fn framing_proven_for(&self, request: &ReadRequest) -> bool;
 }
 
 impl Device for Adapter {
@@ -43,6 +47,10 @@ impl Device for Adapter {
 
     fn set_response_timeout(&mut self, milliseconds: u16) -> obdkit_stn::error::Result<()> {
         Adapter::set_response_timeout(self, milliseconds)
+    }
+
+    fn framing_proven_for(&self, request: &ReadRequest) -> bool {
+        Adapter::framing_proven_for(self, request)
     }
 }
 
@@ -102,7 +110,8 @@ const LONGEST_SINGLE_FRAME: usize = 7;
 /// length byte until an answer has shown that the adapter adds that byte
 /// (`obdkit_stn::Error::FramingUnproven`, `docs/driver.md`, "The framing proof"). When
 /// it does, this transport sends `01 00` to the same target and then the request again.
-/// It says so on `notes` before the proving read, and says how the read ended. If the
+/// It says so on `notes` before the proving read, and says how the read ended, and puts
+/// the same lines in the session log. If the
 /// driver still refuses, the refusal is returned and the request is not sent. A refused
 /// request longer than one frame gets no proving read, because `01 00` proves nothing
 /// about how the adapter segments: the refusal is returned with that said.
@@ -112,16 +121,25 @@ const LONGEST_SINGLE_FRAME: usize = 7;
 pub struct Proving<'t, T: Transport + ?Sized> {
     transport: &'t mut T,
     notes: &'t mut dyn Write,
+    session: &'t Session,
 }
 
 impl<'t, T: Transport + ?Sized> Proving<'t, T> {
-    pub fn new(transport: &'t mut T, notes: &'t mut dyn Write) -> Self {
-        Proving { transport, notes }
+    pub fn new(transport: &'t mut T, notes: &'t mut dyn Write, session: &'t Session) -> Self {
+        Proving {
+            transport,
+            notes,
+            session,
+        }
     }
 
-    /// Writes a line to the notes. Nothing more can be done if they cannot be written.
-    fn note(&mut self, line: std::fmt::Arguments<'_>) {
+    /// Writes a line to the notes and to the session log, where `stage` says which
+    /// point of the check it is. Nothing more can be done if the notes cannot be
+    /// written.
+    fn note(&mut self, stage: &str, line: std::fmt::Arguments<'_>) {
+        let line = line.to_string();
         let _ = writeln!(self.notes, "obdkit: {line}");
+        self.session.framing_check(stage, &line);
     }
 }
 
@@ -140,40 +158,52 @@ impl<T: Transport + ?Sized> Transport for Proving<'_, T> {
         if request.bytes().len() > LONGEST_SINGLE_FRAME {
             // `01 00` is a request of one frame, and the driver holds the proof for
             // longer requests apart: it cannot help here.
-            self.note(format_args!(
-                "framing check: `{asked}` is longer than one frame, and no answer has \
-                 shown that the adapter segments such a request with the ISO 15765-2 \
-                 control bytes. `01 00` cannot show that, so no proving read is made. \
-                 `{asked}` was not sent."
-            ));
+            self.note(
+                "not-made",
+                format_args!(
+                    "framing check: `{asked}` is longer than one frame, and no answer \
+                     has shown that the adapter segments such a request with the ISO \
+                     15765-2 control bytes. `01 00` cannot show that, so no proving \
+                     read is made. `{asked}` was not sent."
+                ),
+            );
             return Err(obdkit_stn::Error::FramingUnproven(format!(
                 "`{asked}` to {to} is longer than one frame. The proof for such \
                  requests is an answer to a long request with no byte from 01 to 07 and \
                  no byte 10 in it, which this tool does not send"
             )));
         }
-        self.note(format_args!(
-            "framing check: `{asked}` is not sent until an answer has shown that the \
-             adapter puts the ISO 15765-2 length byte in front of a request. Sending \
-             `01 00` to {to} first."
-        ));
+        self.note(
+            "needed",
+            format_args!(
+                "framing check: `{asked}` is not sent until an answer has shown that \
+                 the adapter puts the ISO 15765-2 length byte in front of a request. \
+                 Sending `01 00` to {to} first."
+            ),
+        );
         let proving = ReadRequest::new(&PROVING_REQUEST)?;
         let answers = match self.transport.request(target, &proving) {
             Ok(answers) => answers,
             Err(error) => {
-                self.note(format_args!(
-                    "framing check failed: `01 00` to {to} ended in an error. `{asked}` \
-                     was not sent."
-                ));
+                self.note(
+                    "failed",
+                    format_args!(
+                        "framing check failed: `01 00` to {to} ended in an error. \
+                         `{asked}` was not sent."
+                    ),
+                );
                 return Err(error);
             }
         };
         match self.transport.request(target, request) {
             Err(obdkit_stn::Error::FramingUnproven(_)) => {
-                self.note(format_args!(
-                    "framing check failed: `01 00` to {to} was not answered with a \
-                     response to service 01 PID 00. `{asked}` was not sent."
-                ));
+                self.note(
+                    "failed",
+                    format_args!(
+                        "framing check failed: `01 00` to {to} was not answered with a \
+                         response to service 01 PID 00. `{asked}` was not sent."
+                    ),
+                );
                 Err(obdkit_stn::Error::FramingUnproven(format!(
                     "`{asked}` to {to}. The proving read `01 00` to the same target was \
                      not answered as service 01: either nothing there answers OBD \
@@ -198,7 +228,10 @@ impl<T: Transport + ?Sized> Transport for Proving<'_, T> {
                 } else {
                     "drew an answer that the driver took as proof"
                 };
-                self.note(format_args!("framing check passed: `01 00` to {to} {how}."));
+                self.note(
+                    "passed",
+                    format_args!("framing check passed: `01 00` to {to} {how}."),
+                );
                 other
             }
         }
@@ -206,7 +239,7 @@ impl<T: Transport + ?Sized> Transport for Proving<'_, T> {
 }
 
 /// Bytes as hex with spaces between them.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let digits: Vec<String> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
     digits.join(" ")
 }
@@ -350,7 +383,8 @@ mod tests {
             .fails(engine(), &[0x01, 0x0C], obdkit_stn::Error::AdapterReset)
             .on(engine(), &[0x01, 0x0C], &[]);
         let mut notes = Vec::new();
-        let mut proving = Proving::new(&mut fake, &mut notes);
+        let session = Session::off();
+        let mut proving = Proving::new(&mut fake, &mut notes, &session);
         let record = ReadRequest::new(&[0x22, 0xF1, 0x00]).unwrap();
         let speed = ReadRequest::new(&[0x01, 0x0C]).unwrap();
         assert_eq!(proving.request(&engine(), &record).unwrap().len(), 1);
@@ -382,7 +416,8 @@ mod tests {
             .on(engine(), &PROVING_REQUEST, &[])
             .fails(engine(), speed, refusal());
         let mut notes = Vec::new();
-        let mut proving = Proving::new(&mut fake, &mut notes);
+        let session = Session::off();
+        let mut proving = Proving::new(&mut fake, &mut notes, &session);
         let request = ReadRequest::new(speed).unwrap();
         assert_eq!(proving.request(&engine(), &request).unwrap().len(), 1);
         assert!(matches!(
@@ -410,7 +445,8 @@ mod tests {
             obdkit_stn::Error::FramingUnproven("unproven".into()),
         );
         let mut notes = Vec::new();
-        let mut proving = Proving::new(&mut fake, &mut notes);
+        let session = Session::off();
+        let mut proving = Proving::new(&mut fake, &mut notes, &session);
         let request = ReadRequest::new(several).unwrap();
         let Err(obdkit_stn::Error::FramingUnproven(why)) = proving.request(&engine(), &request)
         else {
@@ -454,7 +490,8 @@ mod tests {
                 .on(engine(), &PROVING_REQUEST, &[(0x7E8, answer)])
                 .on(engine(), speed, &[]);
             let mut notes = Vec::new();
-            let mut proving = Proving::new(&mut fake, &mut notes);
+            let session = Session::off();
+            let mut proving = Proving::new(&mut fake, &mut notes, &session);
             let request = ReadRequest::new(speed).unwrap();
             proving.request(&engine(), &request).unwrap();
             let notes = String::from_utf8(notes).unwrap();

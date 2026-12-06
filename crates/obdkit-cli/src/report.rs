@@ -731,6 +731,20 @@ pub(crate) fn json_text(value: &Json) -> serde_json::Result<String> {
     Ok(text)
 }
 
+/// `value` as JSON on one line, without a line break at its end, with the characters
+/// that [`hidden`] names written as JSON escapes like [`json_text`] writes them.
+pub(crate) fn json_line(value: &Json) -> serde_json::Result<String> {
+    let mut text = String::new();
+    for character in serde_json::to_string(value)?.chars() {
+        if hidden(character) {
+            write!(text, "\\u{:04x}", u32::from(character)).expect("writing to a string");
+        } else {
+            text.push(character);
+        }
+    }
+    Ok(text)
+}
+
 /// Whether `character` is never printed as it is: a control character (Unicode category
 /// Cc), a line or paragraph separator, a character that marks or changes the direction of
 /// text, one of the deprecated format characters U+206A to U+206F, or a character of no
@@ -739,7 +753,7 @@ pub(crate) fn json_text(value: &Json) -> serde_json::Result<String> {
 /// It covers every character `obdkit-defs` refuses in the free text of a definitions file
 /// (`docs/definitions.md`, "Text"). A loaded file holds none of them. Text that reaches
 /// the screen another way, such as an adapter's reply, is not checked by anything else.
-fn hidden(character: char) -> bool {
+pub(crate) fn hidden(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
@@ -753,7 +767,7 @@ fn hidden(character: char) -> bool {
 }
 
 /// The adapter's voltage, to the hundredth of a volt it is measured in.
-fn volts(voltage: f32) -> f64 {
+pub(crate) fn volts(voltage: f32) -> f64 {
     (f64::from(voltage) * 100.0).round() / 100.0
 }
 

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>obdkit watch</title>
+<link rel="stylesheet" href="/watch.css">
+</head>
+<body>
+<header>
+  <p id="state" class="state waiting" role="status">Connecting to obdkit watch</p>
+  <p id="state-detail" class="detail"></p>
+</header>
+<main>
+  <section id="stop" class="stop" hidden>
+    <h2>Stop</h2>
+    <p>The latest command ended before its reads were made. On a vehicle this stops the
+    procedure of docs/first-vehicle.md: nothing after it is tried, and it is not tried
+    again with other settings.</p>
+    <p id="stop-error" class="data"></p>
+  </section>
+  <section aria-labelledby="facts-title">
+    <h2 id="facts-title">Adapter and bus</h2>
+    <dl id="facts" class="facts"></dl>
+  </section>
+  <section aria-labelledby="steps-title">
+    <h2 id="steps-title">First connection to a vehicle: what this log shows</h2>
+    <ul id="steps" class="steps"></ul>
+    <p class="small">The log does not know whether a vehicle was connected, and the
+    steps that are run with obdkit-adapter write no log. Which steps have been shown on
+    which vehicle is the operator's to keep.</p>
+  </section>
+  <section aria-labelledby="commands-title">
+    <h2 id="commands-title">Commands, newest first</h2>
+    <div id="commands"></div>
+    <p id="no-commands" class="small">No command in this log yet.</p>
+  </section>
+</main>
+<footer>
+  <p id="source" class="small"></p>
+  <p class="small">This page only reads the session log. It opens no adapter and sends
+  nothing. Identifiers are masked here as they are on the command line.</p>
+</footer>
+<script src="/watch.js"></script>
+</body>
+</html>

@@ -44,6 +44,10 @@ pub(crate) struct Fake {
     pub(crate) sent: Vec<(CanTarget, Vec<u8>)>,
     pub(crate) identity: obdkit_stn::error::Result<Identity>,
     pub(crate) protocol_failure: Option<obdkit_stn::Error>,
+    /// Whether an answer to `01 00` has been played back that proves the framing, as
+    /// `docs/driver.md` describes the proof: a positive response to service 01 PID 00,
+    /// or a negative response that names service 01.
+    pub(crate) framing_proven: bool,
 }
 
 impl Fake {
@@ -58,6 +62,7 @@ impl Fake {
                 serial: "FAKE-0001".into(),
             }),
             protocol_failure: None,
+            framing_proven: false,
         }
     }
 
@@ -128,6 +133,11 @@ impl Transport for Fake {
             .unwrap_or_else(|| panic!("unexpected request {:02X?}", request.bytes()));
         assert_eq!(request.bytes(), step.request, "request bytes");
         assert_eq!(*target, step.target, "target of {:02X?}", step.request);
+        if let (Ok(messages), [0x01, 0x00]) = (&step.outcome, request.bytes()) {
+            self.framing_proven |= messages.iter().any(|message| {
+                message.data.starts_with(&[0x41, 0x00]) || message.data.starts_with(&[0x7F, 0x01])
+            });
+        }
         step.outcome
     }
 }
@@ -150,6 +160,7 @@ impl Device for Fake {
 
     fn set_protocol(&mut self, protocol: Protocol) -> obdkit_stn::error::Result<()> {
         self.note(format!("select {protocol:?}"));
+        self.framing_proven = false;
         match self.protocol_failure.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -159,6 +170,10 @@ impl Device for Fake {
     fn set_response_timeout(&mut self, milliseconds: u16) -> obdkit_stn::error::Result<()> {
         self.note(format!("timeout {milliseconds}"));
         Ok(())
+    }
+
+    fn framing_proven_for(&self, _: &ReadRequest) -> bool {
+        self.framing_proven
     }
 }
 

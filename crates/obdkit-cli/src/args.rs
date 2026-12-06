@@ -7,6 +7,7 @@
 use crate::device::PROTOCOLS;
 use crate::failure::Failure;
 use crate::reader::Selection;
+use crate::session::Choice;
 use obdkit_diag::obd::CodeKind;
 use obdkit_stn::{CanId, Protocol};
 use std::collections::HashSet;
@@ -33,6 +34,9 @@ docs/first-vehicle.md, step by step and in order.
                         19, sub-function 02); needs --request and --response
   values FILE [ID...]   read values described by a definitions file: the named ones, or
                         all values of one control unit with --unit
+  watch                 serve the operator page, which shows the session log as it is
+                        written. It opens no adapter and sends nothing. It takes only
+                        --listen and --session-log
 
   --port DEVICE         serial device (default: the only /dev/cu.usbserial-* device)
   --baud RATE           baud rate the adapter is set to (default 115200)
@@ -48,6 +52,12 @@ docs/first-vehicle.md, step by step and in order.
                         read (values)
   --timeout MS          how long the adapter waits for answers (default: the adapter's own)
   --interval MS         shortest pause between two requests (default 100)
+  --session-log DIR     where the session log is kept: what every command did, one file
+                        per day (default: local/sessions, or OBDKIT_SESSION_LOG). Not
+                        written inside a git work tree unless git ignores the place
+  --no-session-log      keep no session log (also: OBDKIT_SESSION_LOG=off)
+  --listen ADDRESS      where watch serves the page: 127.0.0.1 and a port (default
+                        127.0.0.1:7837). No other address is accepted
   --json                print JSON instead of text
   --show-identifiers    print VINs and serial numbers in full. They are masked otherwise.
                         Keep saved output that contains them under local/
@@ -57,6 +67,8 @@ docs/first-vehicle.md, step by step and in order.
 pub const DEFAULT_INTERVAL_MS: u64 = 100;
 const MAX_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_BAUD: u32 = 115_200;
+/// The port `watch` serves the operator page on when `--listen` is not given.
+pub const DEFAULT_WATCH_PORT: u16 = 7837;
 
 /// What to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +98,28 @@ pub enum Command {
         selection: Selection,
         model_year: Option<u16>,
     },
+    /// Serve the operator page on this port of 127.0.0.1.
+    Watch {
+        port: u16,
+    },
+}
+
+impl Command {
+    /// The word the command is chosen by.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Help => "--help",
+            Command::Adapter => "adapter",
+            Command::ObdPids => "obd-pids",
+            Command::ObdData(_) => "obd-data",
+            Command::ObdCodes { .. } => "obd-codes",
+            Command::ObdInfo => "obd-info",
+            Command::UdsData { .. } => "uds-data",
+            Command::UdsDtcs { .. } => "uds-dtcs",
+            Command::Values { .. } => "values",
+            Command::Watch { .. } => "watch",
+        }
+    }
 }
 
 /// A parsed command line.
@@ -100,6 +134,8 @@ pub struct Invocation {
     pub interval_ms: u64,
     pub json: bool,
     pub show_identifiers: bool,
+    /// What the command line says about the session log.
+    pub session_log: Choice,
 }
 
 /// Parses the arguments after the program name.
@@ -118,6 +154,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
             "--help" | "-h" => given.help = true,
             "--json" => set_flag(&mut given.json, word)?,
             "--show-identifiers" => set_flag(&mut given.show_identifiers, word)?,
+            "--no-session-log" => set_flag(&mut given.no_session_log, word)?,
             option if option.starts_with('-') && option.len() > 1 => {
                 let Some(known) = OPTIONS.iter().find(|known| **known == option) else {
                     return Err(Failure::usage(format!(
@@ -140,7 +177,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
 }
 
 /// The options that take a value.
-const OPTIONS: [&str; 10] = [
+const OPTIONS: [&str; 12] = [
     "--port",
     "--baud",
     "--protocol",
@@ -151,6 +188,8 @@ const OPTIONS: [&str; 10] = [
     "--model-year",
     "--timeout",
     "--interval",
+    "--session-log",
+    "--listen",
 ];
 
 fn set_flag(flag: &mut bool, name: &str) -> Result<(), Failure> {
@@ -167,6 +206,7 @@ struct Given {
     help: bool,
     json: bool,
     show_identifiers: bool,
+    no_session_log: bool,
     options: Vec<(&'static str, String)>,
     words: Vec<String>,
 }
@@ -204,6 +244,7 @@ impl Given {
                 interval_ms: DEFAULT_INTERVAL_MS,
                 json: false,
                 show_identifiers: false,
+                session_log: Choice::Unset,
             });
         }
         let mut words = std::mem::take(&mut self.words).into_iter();
@@ -307,6 +348,27 @@ impl Given {
                     model_year,
                 }
             }
+            "watch" => {
+                nothing_more(&words)?;
+                for (flag, given) in [
+                    ("--json", self.json),
+                    ("--show-identifiers", self.show_identifiers),
+                    ("--no-session-log", self.no_session_log),
+                ] {
+                    if given {
+                        return Err(Failure::usage(format!("{flag} does not apply to watch")));
+                    }
+                }
+                let port = self
+                    .take_as(
+                        "--listen",
+                        "127.0.0.1 and a port, as in 127.0.0.1:7837. The page is served \
+                         on the loopback address and on no other",
+                        loopback_port,
+                    )?
+                    .unwrap_or(DEFAULT_WATCH_PORT);
+                Command::Watch { port }
+            }
             other => {
                 return Err(Failure::usage(format!(
                     "unknown command `{other}`\n{USAGE}"
@@ -314,6 +376,35 @@ impl Given {
             }
         };
 
+        let session_log = match (self.take("--session-log"), self.no_session_log) {
+            (Some(_), true) => {
+                return Err(Failure::usage(
+                    "--session-log and --no-session-log are given together",
+                ))
+            }
+            (Some(directory), false) if directory.is_empty() => {
+                return Err(Failure::usage("--session-log takes a directory, not ``"))
+            }
+            (Some(directory), false) => Choice::Directory(directory),
+            (None, true) => Choice::Off,
+            (None, false) => Choice::Unset,
+        };
+        if let Command::Watch { .. } = command {
+            if let Some((option, _)) = self.options.first() {
+                return Err(Failure::usage(format!("{option} does not apply to {name}")));
+            }
+            return Ok(Invocation {
+                command,
+                port: None,
+                baud: DEFAULT_BAUD,
+                protocol: None,
+                timeout_ms: None,
+                interval_ms: DEFAULT_INTERVAL_MS,
+                json: false,
+                show_identifiers: false,
+                session_log,
+            });
+        }
         let port = self.take("--port");
         let baud = self
             .take_as("--baud", "a baud rate above zero", |text| {
@@ -370,6 +461,7 @@ impl Given {
             interval_ms,
             json: self.json,
             show_identifiers: self.show_identifiers,
+            session_log,
         })
     }
 
@@ -421,6 +513,15 @@ fn hex(text: &str, digits: usize) -> Option<u32> {
         .flatten()
 }
 
+/// The port of an address `127.0.0.1:PORT`. No other host is read, whatever it would
+/// resolve to: not `localhost`, not `0.0.0.0`, not an IPv6 address.
+fn loopback_port(text: &str) -> Option<u16> {
+    let port = text.strip_prefix("127.0.0.1:")?;
+    (!port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
 /// An identifier: three hex digits for an 11-bit one, eight for a 29-bit one.
 fn can_id(text: &str) -> Option<CanId> {
     match text.len() {
@@ -462,6 +563,7 @@ mod tests {
                 interval_ms: DEFAULT_INTERVAL_MS,
                 json: false,
                 show_identifiers: false,
+                session_log: Choice::Unset,
             }
         );
         let full = parse_words(&[
@@ -809,5 +911,174 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, Kind::Usage);
         assert!(error.message.contains("not Unicode"));
+    }
+
+    #[test]
+    fn the_session_log_is_chosen_by_two_options_that_exclude_each_other() {
+        assert_eq!(
+            parse_words(&["adapter"]).unwrap().session_log,
+            Choice::Unset
+        );
+        assert_eq!(
+            parse_words(&["adapter", "--no-session-log"])
+                .unwrap()
+                .session_log,
+            Choice::Off
+        );
+        assert_eq!(
+            parse_words(&with_protocol(&["obd-pids", "--session-log", "local/x"]))
+                .unwrap()
+                .session_log,
+            Choice::Directory("local/x".into())
+        );
+        for (words, said) in [
+            (
+                &["adapter", "--session-log", "x", "--no-session-log"][..],
+                "are given together",
+            ),
+            (
+                &["adapter", "--no-session-log", "--no-session-log"],
+                "given twice",
+            ),
+            (
+                &["adapter", "--session-log", "x", "--session-log", "y"],
+                "given twice",
+            ),
+            (&["adapter", "--session-log"], "needs a value"),
+            (&["adapter", "--session-log", ""], "takes a directory"),
+        ] {
+            let error = parse_words(words).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{words:?}");
+            assert!(error.message.contains(said), "{words:?}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn watch_takes_a_port_of_the_loopback_address_and_the_place_of_the_log() {
+        let watch = parse_words(&["watch"]).unwrap();
+        assert_eq!(watch.command, Command::Watch { port: 7837 });
+        assert_eq!(watch.session_log, Choice::Unset);
+        let watch = parse_words(&[
+            "watch",
+            "--listen",
+            "127.0.0.1:8080",
+            "--session-log",
+            "/tmp/x",
+        ])
+        .unwrap();
+        assert_eq!(watch.command, Command::Watch { port: 8080 });
+        assert_eq!(watch.session_log, Choice::Directory("/tmp/x".into()));
+        assert_eq!(
+            command(&["watch", "--listen", "127.0.0.1:0"]),
+            Command::Watch { port: 0 }
+        );
+        assert_eq!(
+            command(&["watch", "--listen", "127.0.0.1:65535"]),
+            Command::Watch { port: 65535 }
+        );
+    }
+
+    #[test]
+    fn watch_refuses_every_address_but_the_loopback_address() {
+        for address in [
+            "0.0.0.0:7837",
+            "localhost:7837",
+            "[::1]:7837",
+            "::1",
+            "192.168.1.10:7837",
+            "127.0.0.2:7837",
+            "127.0.0.1",
+            "127.0.0.1:",
+            "127.0.0.1:65536",
+            "127.0.0.1:-1",
+            "127.0.0.1:+80",
+            "127.0.0.1:80 ",
+            "127.0.0.1:8a",
+            "127.0.0.1:7837:1",
+            "7837",
+            ":7837",
+            "",
+        ] {
+            let error = parse_words(&["watch", "--listen", address]).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{address}");
+            assert!(
+                error
+                    .message
+                    .contains("--listen takes 127.0.0.1 and a port"),
+                "{address}: {}",
+                error.message
+            );
+            assert!(error.message.contains("on no other"), "{address}");
+        }
+    }
+
+    #[test]
+    fn watch_takes_nothing_that_belongs_to_an_adapter_or_a_report() {
+        for (words, option) in [
+            (&["watch", "--port", "/dev/x"][..], "--port"),
+            (&["watch", "--baud", "9600"], "--baud"),
+            (&["watch", "--protocol", "hs-can-500"], "--protocol"),
+            (&["watch", "--timeout", "100"], "--timeout"),
+            (&["watch", "--interval", "100"], "--interval"),
+            (&["watch", "--request", "7E0"], "--request"),
+            (&["watch", "--unit", "x"], "--unit"),
+            (&["watch", "--json"], "--json"),
+            (&["watch", "--show-identifiers"], "--show-identifiers"),
+            (&["watch", "--no-session-log"], "--no-session-log"),
+        ] {
+            let error = parse_words(words).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{words:?}");
+            assert!(
+                error
+                    .message
+                    .contains(&format!("{option} does not apply to watch")),
+                "{words:?}: {}",
+                error.message
+            );
+        }
+        let error = parse_words(&["watch", "now"]).unwrap_err();
+        assert!(error
+            .message
+            .contains("unexpected argument `now` after watch"));
+        // And --listen belongs to nothing else.
+        for words in [
+            &["adapter", "--listen", "127.0.0.1:7837"][..],
+            &[
+                "obd-pids",
+                "--protocol",
+                "hs-can-500",
+                "--listen",
+                "127.0.0.1:7837",
+            ],
+        ] {
+            let error = parse_words(words).unwrap_err();
+            assert!(
+                error.message.contains("--listen does not apply to"),
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_and_option_is_in_the_usage_text() {
+        for option in OPTIONS {
+            assert!(USAGE.contains(&format!("\n  {option} ")), "{option}");
+        }
+        for flag in ["--json", "--show-identifiers", "--no-session-log", "--help"] {
+            assert!(USAGE.contains(&format!("\n  {flag} ")), "{flag}");
+        }
+        for name in [
+            "adapter",
+            "obd-pids",
+            "obd-data",
+            "obd-codes",
+            "obd-info",
+            "uds-data",
+            "uds-dtcs",
+            "values",
+            "watch",
+        ] {
+            assert!(USAGE.contains(&format!("\n  {name} ")), "{name}");
+        }
     }
 }

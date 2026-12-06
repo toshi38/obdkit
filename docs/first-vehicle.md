@@ -37,6 +37,10 @@ with a request to `7DF` (#129).
   which git ignores, with a name ending in `.raw.rec`, and nowhere else.
 - Output of `obdkit` goes under `local/` too. Identifiers in it are masked unless
   `--show-identifiers` is given.
+- `obdkit` appends what each of its commands did to a session log under
+  `local/sessions/`, masked like its output, and `obdkit watch` shows that log live to
+  the person at the vehicle (`docs/cli.md`, "The session log" and "The operator page").
+  `obdkit-adapter` writes no such log.
 - The scrubber passes no recording with a frame from a bus in it (#81), so no recording
   of these steps can be published. What goes into an issue is written by hand: which
   step, how it ended, and the shape of what was seen (an identifier, the length digit,
