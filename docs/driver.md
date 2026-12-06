@@ -47,7 +47,11 @@ let everyone = CanTarget::obd_functional_29bit();
   Clearing fault codes, session changes, security access, writes, I/O control, routines and
   transfers are refused before anything is sent. Tester present does not change a control
   unit, but it does keep alive a session that another tester has opened.
-- **Size.** Requests are limited to 7 bytes, an ISO 15765-2 single frame.
+- **Size.** A request of 1 to 7 bytes, an ISO 15765-2 single frame, can be any service on
+  the list. Longer requests exist for one service only: UDS 22 (read data by identifier)
+  with 4 to 32 whole data identifiers, which is 9, 11, 13 and so on up to 65 bytes. They go
+  to one control unit only, never to a functional address. See "Requests longer than one
+  frame" below for why the limit is 32 and why length gives no service a writing form.
 - **Identifiers.** Targets are diagnostic identifiers only.
   - 11-bit: 700 to 7FF. One control unit by request and response identifier, or the
     legislated OBD functional address (7DF, with answers from 7E8 to 7EF). For one
@@ -104,7 +108,11 @@ adapter that is back on its defaults. It broadcasts the request on the functiona
 answering identifier minus 8. (On a 29-bit protocol the manual gives the defaults as the
 functional address `18DB33F1`, and flow control on `18DA tt F1` for a long answer from
 `18DA F1 tt`.) The reply then reveals the restart and everything stops. The
-request is still one of the read-only services. This needs either a restart of which no
+request is still one of the read-only services. A request longer than one frame is not
+broadcast: its command names its own transmit identifier and turns segmentation on for
+itself (see "Requests longer than one frame"), so a restarted adapter still sends it to
+the one control unit it was meant for, or stops with `FC RX TIMEOUT` if its defaults keep
+out that unit's flow control frame. This needs either a restart of which no
 byte reached the driver, or a banner arriving in the instant between the driver's last
 look at the line and its write. See "Adapter restarts" below.
 
@@ -129,7 +137,81 @@ other units on it.
 the flow control frame that lets a control unit continue a long answer; both are timing
 sensitive. The host only puts the received frames back together, which has no timing in it.
 The adapter runs with headers on, so every received frame is printed with its identifier and
-protocol control byte.
+protocol control byte. A request longer than one frame is segmented by the adapter too: the
+host never builds a first or consecutive frame.
+
+**Requests longer than one frame.** What is accepted, and why length opens nothing:
+
+- Only UDS 22 (read data by identifier) has a longer form. In ISO 14229-1 every two bytes
+  after the service are one more data identifier to read; the service has no sub-function,
+  so no suppress-positive-response bit, and nothing follows the identifiers. A long
+  request is accepted only as the service and 4 to 32 whole identifiers (an odd length
+  from 9 to 65 bytes). Up to three identifiers fit one frame.
+- No other service on the list has a request above seven bytes. OBD services 01 to 0A take
+  at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
+  answer, the read is the same), then a mask, a trouble code or a record number, seven
+  bytes at most. Tester present (3E) is one sub-function byte. The KWP2000 services take a
+  record number, a group, a code, a status, an option or a local identifier, and service
+  21 an optional transmission mode; none is longer than five bytes. So every one of them
+  is refused above seven bytes, whatever follows the service, including sub-functions with
+  bit 7 set.
+- Service 22 is also KWP2000 read data by common identifier, with one identifier. A
+  KWP2000 control unit has no form with several, so it is expected to refuse a long one
+  with a negative response; the service is still a read.
+- No request of eight bytes can be built (service 22 with whole identifiers has an odd
+  length).
+- The limit of 32 identifiers is what grouping values for a read needs, far below the 4095
+  bytes ISO 15765-2 allows and the "4k" the manual gives as the largest `STPX` message on
+  an OBDLink EX. At 65 bytes the request is a first frame and nine consecutive frames,
+  and the command line is at most 149 characters.
+
+The tests that pin this are in `src/request.rs` and `tests/public_api.rs`.
+
+How it is sent. The manual offers two ways: `STCSEGT 1`, a setting after which a line of
+hex digits longer than seven bytes is segmented, or `STPX h:<identifier>, d:<data>`, one
+command that "will turn on segmentation but will revert segmentation back to its previous
+state (on or off) after sending the message", with the header given in the command ("If
+omitted, the value set by ATSH is used"). The driver uses `STPX` with both `h:` and `d:`,
+and nothing else (`t:`, `r:`, `l:`, `x:` and `f:` are never sent). With `STCSEGT` what goes
+on the bus would depend on a setting that a restart turns off, and the transmit identifier
+on `ATSH`, which a restart sets back to the functional address. With `STPX` neither
+depends on the adapter's state. A request of one frame is still sent as plain hex digits.
+
+What the manual says the adapter does while it transmits: it inserts the protocol control
+bytes, waits for the control unit's flow control frame (`STCTOR`, "fcTimeout = 75 ms" by
+default, which the driver does not change) and spaces the consecutive frames by the STmin
+the unit gives ("The total separation time will never exceed 127 milliseconds"). If no
+flow control frame comes, it prints `FC RX TIMEOUT` (`Fault::FlowControlTimeout`); the
+manual names a filter that blocks the frame and a missing flow control pair as causes, and
+the per-target setup provides both (`STFFCA` and `STCFCPA`). `OUT OF MEMORY` and the other
+fault messages end a long request as they end any. The manual says nothing about the block
+size, the "wait" status or the "overflow" status of a flow control frame, and documents no
+message for them.
+
+Whether the adapter prints the control unit's flow control frames is not in the manual.
+Its reception flowchart sends frames that pass the flow control filter on to the block
+filters and then to the serial port, which suggests it does. The driver accepts either:
+
+- After a long request, flow control frames from the target that stand before every other
+  frame of the reply are checked and not returned. Each must carry three bytes and the
+  status "continue" or "wait", and the last must be "continue". "Overflow" is
+  `Error::FlowControlOverflow`; an unknown status, a short frame or a run ending in "wait"
+  is `Error::Reassembly`. Flow control frames and then a prompt, with no answer and no
+  `NO DATA`, is `Error::UnexpectedReply`.
+- A flow control frame anywhere else, and any flow control frame after a request of one
+  frame, is still `Error::Reassembly`.
+
+If the adapter does not print them, an overflow the control unit answers is not visible:
+the reply is whatever the adapter prints then, `NO DATA` (an empty list) most likely.
+
+A long request is refused on the functional targets (7DF and `18DB33F1`) before anything
+is written: ISO 15765-2 allows only single frames to a functional address.
+
+A long request that ends early (a fault message, a timeout of the host, a restart, a
+character that interrupts the adapter) may have put the first frame and some consecutive
+frames on the bus. A control unit discards an incomplete segmented message, so nothing
+acts on part of it, and the whole of it would only have read. The driver ends in an error,
+resynchronises where it always does, and sets the target up again before the next request.
 
 **Initialisation.** A warm reset (`ATWS`), then every setting the driver depends on is set
 explicitly, because the adapter's power-on defaults are programmable: echo off (`ATE0`),
@@ -304,8 +386,9 @@ message is an error that says what was received:
   is that fault (`Error::Fault`), and together with a line that is not a frame it is the
   error for that line (`Error::Reassembly`).
 - A flow control frame, alone or among other frames (`Error::Reassembly`, with the
-  frame). A control unit sends one in answer to the first frame of a long request, and
-  every request this driver sends is a single frame.
+  frame). A control unit sends one in answer to the first frame of a long request. After
+  a request of one frame none is expected; after a long request only those at the start
+  of the reply are taken off, as described under "Requests longer than one frame".
 
 So a list of messages is empty only after `NO DATA`, and never because frames were
 passed over.
@@ -396,6 +479,14 @@ or after the silence allowed if that is longer, which it is for a response timeo
 and the target is set up again. This assumes the adapter prints each frame as it receives
 it. An adapter that held its output back until the end, or that waited longer than five
 seconds in silence, would produce a timeout, not a short answer.
+
+While it transmits a long request the adapter may print nothing, so for such a request
+the silence and the whole wait are each longer by the most the transmission can take: 75
+ms for a flow control frame after the first frame and after every consecutive frame (a
+control unit may ask for blocks of one), and 127 ms of separation before every consecutive
+frame. That is 1893 ms for the longest request. "Wait" frames that the adapter does not
+print are not allowed for: a control unit that holds a request back longer than that
+produces a timeout.
 
 ## Status
 
@@ -493,16 +584,35 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
   survives a loss of power has not been checked. If it does not, a restarted adapter would
   search for a protocol when it receives a request, which transmits on more than one bus
   speed.
+- Requests longer than one frame. Nothing about `STPX` has run on the real adapter or a
+  bus. The simulated adapter follows the manual for `STPX` (`h`, `d` and `t`; the others
+  are answered `?` there), `STCSEGT`, the inserted protocol control bytes, the 75 ms wait
+  for a flow control frame ending in `FC RX TIMEOUT`, the filter and the flow control pair
+  that frame must pass, and the STmin spacing. Its own choices, which the manual does not
+  settle: block sizes are obeyed with a flow control frame before each block; "wait"
+  starts the 75 ms again, without limit; after "overflow" nothing more is sent and the
+  adapter prints `NO DATA` after the response timeout; the response timeout runs from the
+  last consecutive frame; the header given to `STPX` holds for that message only; and the
+  control unit's flow control frames are printed like any received frame, with a setting
+  that leaves them out. The driver is tested both with and without them printed, with
+  block sizes and separation times up to the slowest a control unit can ask for, with no
+  flow control frame, a request to an identifier nobody listens on, overflow, wait frames
+  printed and not, a control unit that stops between blocks, a restart part way through
+  and an unseen restart before the request. The simulated adapter's own tests add a flow
+  control frame that comes too late, one the filter blocks and one from an identifier that
+  is not paired with the header.
 
-Not modelled by the simulated adapter, so untested: the receive timeouts for flow control
-and consecutive frames (`STCTOR`), the transmission timeout (`STPTOT`), a long answer
+Not modelled by the simulated adapter, so untested: changing the flow control and
+consecutive frame timeouts (`STCTOR`, used at its defaults) and the separation added by
+`STCSTM`, the transmission timeout (`STPTOT`), a long answer
 whose first frame arrives after the adapter has stopped listening for one request and
 while it is listening for the next, and frames that reach the bus while the adapter is
 restarting.
 
 Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing with the
 tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on
-medium speed CAN, extended addressing, requests longer than one frame, raw CAN, K-line and
+medium speed CAN, extended addressing, requests longer than one frame other than service
+22 with several identifiers, long requests to a functional address, raw CAN, K-line and
 J1850 protocols, bus monitoring, and changing the adapter's baud rate.
 
 The serial link is tested over a pseudo-terminal, not a real serial port. The command-line

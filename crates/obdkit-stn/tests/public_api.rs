@@ -37,22 +37,34 @@ impl Random {
 
 // ---- requests
 
+/// Whether a request of `length` bytes exists for `service`. Written out from
+/// `docs/driver.md`: one frame (1 to 7 bytes) for every read-only service, and beyond that
+/// only service 22 with 4 to 32 whole identifiers, which is 9, 11, 13 and so on to 65
+/// bytes.
+fn a_request_exists(service: u8, length: usize) -> bool {
+    let one_frame = (1..=7).contains(&length);
+    let several_identifiers = service == 0x22 && (9..=65).contains(&length) && length % 2 == 1;
+    READ_ONLY.contains(&service) && (one_frame || several_identifiers)
+}
+
 #[test]
-fn a_request_exists_only_for_a_read_only_service_of_one_to_seven_bytes() {
+fn a_request_exists_only_for_a_read_only_service_in_one_frame_or_as_several_identifiers() {
     let mut random = Random(0x0BD0_1001);
+    let mut long = 0;
     for service in 0u8..=0xFF {
-        for length in 0usize..=12 {
-            for _ in 0..8 {
+        for length in 0usize..=70 {
+            for _ in 0..4 {
                 let mut bytes = vec![service];
                 bytes.extend(random.bytes(length.saturating_sub(1)));
                 bytes.truncate(length);
-                let allowed = READ_ONLY.contains(&service) && (1..=7).contains(&length);
+                let allowed = a_request_exists(service, length);
                 match ReadRequest::new(&bytes) {
                     Ok(request) => {
                         assert!(allowed, "{bytes:02X?} was accepted");
                         assert_eq!(request.bytes(), bytes);
                         assert_eq!(request.service(), service);
                         assert_eq!(request.clone(), request);
+                        long += usize::from(length > 7);
                     }
                     Err(Error::RequestRefused(_)) => {
                         assert!(!allowed, "{bytes:02X?} was refused");
@@ -61,6 +73,64 @@ fn a_request_exists_only_for_a_read_only_service_of_one_to_seven_bytes() {
                 }
             }
         }
+    }
+    // 29 lengths from 9 to 65, four requests each, all of them service 22.
+    assert_eq!(long, 29 * 4);
+}
+
+#[test]
+fn the_lengths_of_a_request_are_these_and_no_others() {
+    // Every accepted length, written out for each kind of service.
+    let lengths = |service: u8| -> Vec<usize> {
+        (0..=4200usize)
+            .filter(|&length| ReadRequest::new(&vec![service; length]).is_ok())
+            .collect()
+    };
+    let one_frame: Vec<usize> = vec![1, 2, 3, 4, 5, 6, 7];
+    let with_identifiers: Vec<usize> = vec![
+        1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43,
+        45, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65,
+    ];
+    for service in 0u8..=0xFF {
+        let expected = match service {
+            0x22 => &with_identifiers,
+            _ if READ_ONLY.contains(&service) => &one_frame,
+            _ => &Vec::new(),
+        };
+        assert_eq!(&lengths(service), expected, "service 0x{service:02X}");
+    }
+}
+
+#[test]
+fn a_longer_request_gives_no_other_service_a_form_of_its_own() {
+    // What follows the service in a request above seven bytes is refused whatever it is:
+    // sub-functions with and without the bit that suppresses the positive response, the
+    // tester present variants, local identifiers with a transmission mode, lists of
+    // parameter identifiers.
+    let mut random = Random(0x0BD0_1003);
+    for service in READ_ONLY {
+        if service == 0x22 {
+            continue;
+        }
+        for length in 8usize..=70 {
+            for second in [0x00u8, 0x01, 0x02, 0x80, 0x81, 0x82, 0xFF] {
+                let mut bytes = vec![service, second];
+                bytes.extend(random.bytes(length - 2));
+                match ReadRequest::new(&bytes) {
+                    Err(Error::RequestRefused(why)) => {
+                        assert!(why.contains("has no request longer than 7 bytes"), "{why}")
+                    }
+                    other => panic!("{bytes:02X?}: {other:?}"),
+                }
+            }
+        }
+    }
+    // Service 22 with whole identifiers has an odd length and no other service goes beyond
+    // seven bytes: no request of eight bytes exists, for any service.
+    for service in 0u8..=0xFF {
+        let mut bytes = vec![service];
+        bytes.extend(random.bytes(7));
+        assert!(ReadRequest::new(&bytes).is_err(), "{bytes:02X?}");
     }
 }
 
@@ -79,14 +149,19 @@ fn services_that_change_a_vehicle_are_refused_whatever_follows_them() {
     for service in writers {
         assert!(!READ_ONLY.contains(&service));
         assert!(ReadRequest::service_name(service).is_none());
-        for length in 1usize..=7 {
-            for _ in 0..50 {
+        // One frame, and every length a request for several identifiers can have.
+        for length in 1usize..=70 {
+            for _ in 0..20 {
                 let mut bytes = vec![service];
                 bytes.extend(random.bytes(length - 1));
                 assert!(
                     matches!(ReadRequest::new(&bytes), Err(Error::RequestRefused(_))),
                     "{bytes:02X?}"
                 );
+                // Dressed as identifiers of service 22 after the first byte.
+                let mut dressed = vec![service];
+                dressed.resize(length, 0x22);
+                assert!(ReadRequest::new(&dressed).is_err(), "{dressed:02X?}");
             }
         }
     }
@@ -475,6 +550,11 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/request.rs")),
         ["new", "bytes", "service", "service_name"]
     );
+    // These only read what the adapter printed.
+    assert_eq!(
+        public_functions(include_str!("../src/isotp.rs")),
+        ["format_id", "parse_line", "reassemble"]
+    );
 }
 
 #[test]
@@ -607,6 +687,7 @@ fn every_fault_and_error_describes_itself() {
         },
         Error::RequestRefused("why".into()),
         Error::Reassembly("why".into()),
+        Error::FlowControlOverflow("which".into()),
         Error::AdapterReset,
     ];
     let texts: HashSet<String> = errors.iter().map(|error| error.to_string()).collect();

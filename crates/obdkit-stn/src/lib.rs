@@ -6,7 +6,9 @@
 //! nothing else, and the only targets it accepts are diagnostic identifiers: 11-bit ones
 //! from 700 to 7FF, and 29-bit ones in ISO 15765-4 normal fixed addressing with the tester
 //! at address F1 (`18DA tt F1` answered on `18DA F1 tt`, and the functional `18DB33F1`). A
-//! target is only used on a protocol with identifiers of the same length.
+//! target is only used on a protocol with identifiers of the same length. A request fits one
+//! frame (up to 7 bytes), except UDS read data by identifier with 4 to 32 identifiers, which
+//! the adapter segments and which goes to one control unit only.
 //!
 //! Inside:
 //!
@@ -14,7 +16,8 @@
 //! - `channel`: one command in, one reply out, ending at the adapter's `>` prompt. Private.
 //! - [`adapter`]: typed operations and per-target setup.
 //! - [`isotp`]: reassembly of ISO 15765-2 frames into messages. The adapter sends the flow
-//!   control frames; the host only puts the frames back together.
+//!   control frames and segments long requests; the host only puts the frames back
+//!   together.
 //! - [`request`]: the read-only request type.
 //!
 //! The link and the channel are private so that code using this crate has no way to send

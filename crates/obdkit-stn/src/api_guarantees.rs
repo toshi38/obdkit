@@ -247,9 +247,13 @@ mod tests {
                 "STSN" => "000000000000".to_string(),
                 "ATRV" => "12.6V".to_string(),
                 "STPRS" => "AUTO".to_string(),
-                _ if typed.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                _ if typed.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || typed.starts_with("STPX ") =>
+                {
+                    // A message sent with its own command carries its data after `d:`.
+                    let data = typed.rsplit(':').next().unwrap();
                     match (&self.answering, self.random.below(3)) {
-                        (Some(id), 0) => format!("{id}4037F{}11", &typed[..2]),
+                        (Some(id), 0) => format!("{id}4037F{}11", &data[..2]),
                         (Some(id), 1) => format!("{id}8100A62F19001AB0C\r{id}82104050607AAAAAA"),
                         _ => "NO DATA".to_string(),
                     }
@@ -319,6 +323,24 @@ mod tests {
         Filter(CanId, u32),
         Pair(CanId, CanId),
         Request(Vec<u8>),
+        /// A request longer than one frame, with the identifier it names.
+        LongRequest(CanId, Vec<u8>),
+    }
+
+    /// Whole bytes from upper case hex digits.
+    fn hex_bytes(digits: &str) -> Vec<u8> {
+        assert!(
+            !digits.is_empty()
+                && digits.len() % 2 == 0
+                && digits
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)),
+            "`{digits}` is not whole bytes in upper case hex"
+        );
+        (0..digits.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap())
+            .collect()
     }
 
     /// An identifier as the driver writes one: three upper case hex digits for 11 bits,
@@ -401,19 +423,27 @@ mod tests {
             );
             return Sent::Pair(transmit, identifier(receive));
         }
+        if let Some(message) = line.strip_prefix("STPX ") {
+            // The identifier and the data, and no other parameter. Written out from
+            // `docs/driver.md`: one control unit, service 22, 4 to 32 whole identifiers.
+            let (header, data) = pair(message);
+            let id = identifier(header.strip_prefix("h:").expect("the identifier first"));
+            assert!(
+                may_transmit_on(id) && ![0x7DF, 0x18DB_33F1].contains(&id.raw()),
+                "`{line}` does not go to one control unit"
+            );
+            let bytes = hex_bytes(data.strip_prefix("d:").expect("then the data"));
+            assert!(
+                bytes[0] == 0x22 && (9..=65).contains(&bytes.len()) && bytes.len() % 2 == 1,
+                "`{line}` is not service 22 with 4 to 32 identifiers"
+            );
+            return Sent::LongRequest(id, bytes);
+        }
         assert!(
-            !line.is_empty()
-                && line.len() % 2 == 0
-                && line.len() <= 14
-                && line
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)),
+            line.len() <= 14,
             "`{line}` is neither a known command nor a request of 1 to 7 bytes"
         );
-        let bytes: Vec<u8> = (0..line.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&line[at..at + 2], 16).unwrap())
-            .collect();
+        let bytes = hex_bytes(line);
         assert!(
             READ_ONLY.contains(&bytes[0]),
             "`{line}` is not a read-only service"
@@ -462,7 +492,7 @@ mod tests {
             return false;
         };
         let setup = &before[header + 1..];
-        matches!(classify(request), Sent::Request(_))
+        matches!(classify(request), Sent::Request(_) | Sent::LongRequest(..))
             && setup.len() >= 4
             && setup[..3] == ["STCAF 0", "STFAC", "STCFCPC"]
             && matches!(classify(&setup[3]), Sent::Filter(..))
@@ -478,11 +508,16 @@ mod tests {
     fn check_request_was_aimed(all: &[String], target: &CanTarget, request: &ReadRequest) {
         let Some(at) = all
             .iter()
-            .rposition(|line| matches!(classify(line), Sent::Request(_)))
+            .rposition(|line| matches!(classify(line), Sent::Request(_) | Sent::LongRequest(..)))
         else {
             return;
         };
-        assert_eq!(classify(&all[at]), Sent::Request(request.bytes().to_vec()));
+        let expected = if request.bytes().len() > 7 {
+            Sent::LongRequest(target.request_id(), request.bytes().to_vec())
+        } else {
+            Sent::Request(request.bytes().to_vec())
+        };
+        assert_eq!(classify(&all[at]), expected);
         let before: Vec<Sent> = all[..at].iter().map(|line| classify(line)).collect();
         let header = before.iter().rev().find_map(|sent| match sent {
             Sent::Header(id) => Some(*id),
@@ -538,7 +573,15 @@ mod tests {
         }
     }
 
+    /// One request in four is longer than one frame: service 22 with 4 to 32 identifiers.
     fn random_request(random: &mut Random) -> ReadRequest {
+        if random.below(4) == 0 {
+            let mut bytes = vec![0x22];
+            for _ in 0..(4 + random.below(29)) * 2 {
+                bytes.push(random.next() as u8);
+            }
+            return ReadRequest::new(&bytes).unwrap();
+        }
         let length = 1 + random.below(7) as usize;
         let mut bytes = vec![random.pick(&READ_ONLY)];
         while bytes.len() < length {
@@ -554,8 +597,8 @@ mod tests {
     }
 
     /// The same, also returning how many of the device's two-frame answers came back as
-    /// whole messages.
-    fn session_with_long_answers(seed: u64, oddity: u64, steps: usize) -> (usize, usize) {
+    /// whole messages, and how many of the requests were longer than one frame.
+    fn session_with_long_answers(seed: u64, oddity: u64, steps: usize) -> (usize, usize, usize) {
         let mut long_answers = 0;
         let device = Rc::new(RefCell::new(Device::new(seed, 0)));
         let mut adapter = Adapter::with_link(Box::new(Wire(device.clone()))).unwrap();
@@ -627,9 +670,24 @@ mod tests {
                     let during = lines(&device.borrow().written[before..]);
                     let requests = during
                         .iter()
-                        .filter(|line| matches!(classify(line), Sent::Request(_)))
+                        .filter(|line| {
+                            matches!(classify(line), Sent::Request(_) | Sent::LongRequest(..))
+                        })
                         .count();
                     assert!(requests <= 1, "one call sent {requests} requests");
+                    if request.bytes().len() > 7
+                        && !matches!(target.responders(), Responders::One(_))
+                    {
+                        // A first frame is never sent to the functional address.
+                        assert!(
+                            matches!(
+                                result,
+                                Err(Error::RequestRefused(_)) | Err(Error::AdapterReset)
+                            ),
+                            "{result:?}"
+                        );
+                        assert!(during.is_empty(), "{during:?}");
+                    }
                     if requests == 1 {
                         check_request_was_aimed(&all, &target, &request);
                         assert!(
@@ -669,17 +727,28 @@ mod tests {
         }
 
         let written = device.borrow().written.clone();
-        let requests = lines(&written)
+        let sent: Vec<Sent> = lines(&written).iter().map(|line| classify(line)).collect();
+        let long_requests = sent
             .iter()
-            .filter(|line| matches!(classify(line), Sent::Request(_)))
+            .filter(|sent| matches!(sent, Sent::LongRequest(..)))
             .count();
-        (requests, long_answers)
+        let requests = sent
+            .iter()
+            .filter(|sent| matches!(sent, Sent::Request(_)))
+            .count()
+            + long_requests;
+        (requests, long_answers, long_requests)
     }
 
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
-        let (requests, long_answers) = session_with_long_answers(0x0BD0_0001, 0, 250);
+        let (requests, long_answers, long_requests) =
+            session_with_long_answers(0x0BD0_0001, 0, 250);
         assert!(requests > 60, "only {requests} requests were sent");
+        assert!(
+            long_requests > 10,
+            "only {long_requests} requests were longer than one frame"
+        );
         // The device's answers are read: its two-frame answer comes back whole.
         assert!(
             long_answers > 10,
@@ -733,6 +802,27 @@ mod tests {
             "22F19",
             "22f190",
             "2200112233445566",
+            "22F100F101F102F103",
+            // A long request to the functional addresses, with a writing service, of eight
+            // bytes, with half an identifier, with too many identifiers, in one frame,
+            // without its identifier, and with parameters the driver never gives.
+            "STPX h:7DF, d:22F100F101F102F103",
+            "STPX h:18DB33F1, d:22F100F101F102F103",
+            "STPX h:6F1, d:22F100F101F102F103",
+            "STPX h:7E0, d:2EF100F101F102F103",
+            "STPX h:7E0, d:19F100F101F102F103",
+            "STPX h:7E0, d:22F100F101F102F1",
+            "STPX h:7E0, d:22F100F101F102F103F1",
+            "STPX h:7E0, d:22F100F101F102F10",
+            "STPX h:7E0, d:22f100f101f102f103",
+            "STPX h:7E0, d:22F190",
+            "STPX d:22F100F101F102F103",
+            "STPX d:22F100F101F102F103, h:7E0",
+            "STPX h:7E0, l:9",
+            "STPX h:7E0, d:22F100F101F102F103, t:50",
+            "STPX h:7E0,d:22F100F101F102F103",
+            "STPX",
+            "STCSEGT 1",
             "ATSP0",
             "ATZ",
             "ATMA",
@@ -757,6 +847,19 @@ mod tests {
             assert!(outcome.is_err(), "`{bad}` passed the checker");
         }
         assert_eq!(classify("22F190"), Sent::Request(vec![0x22, 0xF1, 0x90]));
+        let several = vec![0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1, 0x02, 0xF1, 0x03];
+        assert_eq!(
+            classify("STPX h:7E0, d:22F100F101F102F103"),
+            Sent::LongRequest(CanId::new(0x7E0).unwrap(), several.clone())
+        );
+        assert_eq!(
+            classify("STPX h:18DA10F1, d:22F100F101F102F103"),
+            Sent::LongRequest(CanId::extended(0x18DA_10F1).unwrap(), several)
+        );
+        let too_many = format!("STPX h:7E0, d:22{}", "F100".repeat(33));
+        assert!(std::panic::catch_unwind(|| classify(&too_many)).is_err());
+        let most = format!("STPX h:7E0, d:22{}", "F100".repeat(32));
+        assert!(matches!(classify(&most), Sent::LongRequest(..)));
         assert_eq!(
             classify("ATSH 7E0"),
             Sent::Header(CanId::new(0x7E0).unwrap())

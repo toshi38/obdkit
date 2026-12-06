@@ -1,7 +1,7 @@
 //! The driver against the simulated adapter.
 
 use crate::link::Link;
-use crate::sim::{Ecu, Sim, SimLink};
+use crate::sim::{Ecu, Reception, Sim, SimLink};
 use crate::{Adapter, CanId, CanTarget, Error, Fault, Message, Protocol, ReadRequest};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -2799,4 +2799,722 @@ fn adaptive_timing_is_not_switched_on_an_adapter_that_has_restarted() {
         ));
     }
     assert_eq!(link.0.borrow().written.len(), written);
+}
+
+// ---- requests longer than one frame
+
+/// The answer of the engine to a request that starts with the identifier F100.
+const SEVERAL_ANSWER: [u8; 4] = [0x62, 0xF1, 0x00, 0xAA];
+
+/// Service 22 with `count` data identifiers counting up from `first`.
+fn identifiers(first: u16, count: u16) -> ReadRequest {
+    let mut bytes = vec![0x22];
+    for identifier in first..first + count {
+        bytes.extend(identifier.to_be_bytes());
+    }
+    read(&bytes)
+}
+
+/// The frames ISO 15765-2 makes of a message longer than seven bytes, padded with zeros.
+fn segments(payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut first = vec![0x10 | (payload.len() >> 8) as u8, payload.len() as u8];
+    first.extend_from_slice(&payload[..6]);
+    let mut frames = vec![first];
+    for (index, chunk) in payload[6..].chunks(7).enumerate() {
+        let mut frame = vec![0x20 | ((index + 1) % 16) as u8];
+        frame.extend_from_slice(chunk);
+        frame.resize(8, 0);
+        frames.push(frame);
+    }
+    frames
+}
+
+/// The frames of `request` as sent on `id`.
+fn segments_on(id: u32, request: &ReadRequest) -> Vec<(u32, Vec<u8>)> {
+    segments(request.bytes())
+        .into_iter()
+        .map(|frame| (id, frame))
+        .collect()
+}
+
+fn upper_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// The vehicle, with an engine that answers a request for the identifiers from F100.
+fn vehicle_reading_several(prepare: impl FnOnce(&mut Sim)) -> (SimLink, Adapter) {
+    vehicle_with(|sim| {
+        sim.bus.as_mut().unwrap()[0]
+            .answers
+            .push((vec![0x22, 0xF1, 0x00], SEVERAL_ANSWER.to_vec()));
+        prepare(sim);
+    })
+}
+
+/// The engine of the simulated vehicle.
+fn engine_unit(sim: &mut Sim) -> &mut Ecu {
+    &mut sim.bus.as_mut().unwrap()[0]
+}
+
+fn taken(link: &SimLink) -> Vec<(u32, Vec<u8>)> {
+    std::mem::take(&mut link.0.borrow_mut().transmitted)
+}
+
+#[test]
+fn a_long_request_is_handed_to_the_adapter_whole_and_sent_as_several_frames() {
+    // Whether or not the adapter prints the control unit's flow control frame.
+    for printed in [true, false] {
+        let (link, mut adapter) =
+            vehicle_reading_several(|sim| sim.print_request_flow_control = printed);
+        let from = mark(&link);
+        let request = identifiers(0xF100, 4);
+        assert_eq!(
+            request.bytes(),
+            [0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1, 0x02, 0xF1, 0x03]
+        );
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(
+            messages,
+            [Message {
+                id: 0x7E8,
+                data: SEVERAL_ANSWER.to_vec()
+            }],
+            "printed: {printed}"
+        );
+        assert_eq!(
+            sent(&link, from),
+            [
+                "ATSH 7E0",
+                "STCAF 0",
+                "STFAC",
+                "STCFCPC",
+                "STFFCA 7E8, 7FF",
+                "STCFCPA 7E0, 7E8",
+                "STPX h:7E0, d:22F100F101F102F103",
+            ]
+        );
+        // Written out: the first frame with the length 009, and one consecutive frame.
+        assert_eq!(
+            taken(&link),
+            [
+                (0x7E0, vec![0x10, 0x09, 0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1]),
+                (0x7E0, vec![0x21, 0x02, 0xF1, 0x03, 0x00, 0x00, 0x00, 0x00]),
+            ]
+        );
+
+        // The setup is kept: the next request, long or short, is the only line sent.
+        let from = mark(&link);
+        adapter.can_request(&engine_target(), &request).unwrap();
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        assert_eq!(
+            sent(&link, from),
+            ["STPX h:7E0, d:22F100F101F102F103", "0100"]
+        );
+    }
+}
+
+#[test]
+fn long_requests_of_every_accepted_length_arrive_whole() {
+    let (link, mut adapter) = vehicle_reading_several(|_| {});
+    for count in 4..=32u16 {
+        let request = identifiers(0xF100, count);
+        let from = mark(&link);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(messages.len(), 1, "{count} identifiers");
+        assert_eq!(
+            sent(&link, from).last().unwrap(),
+            &format!("STPX h:7E0, d:{}", upper_hex(request.bytes()))
+        );
+        assert_eq!(taken(&link), segments_on(0x7E0, &request), "{count}");
+    }
+    // The longest is a first frame and nine consecutive frames.
+    assert_eq!(segments(identifiers(0xF100, 32).bytes()).len(), 10);
+}
+
+#[test]
+fn a_long_request_goes_to_a_unit_whose_identifiers_are_not_eight_apart() {
+    let (link, mut adapter) = vehicle();
+    let charger = CanTarget::physical(id(0x744), id(0x7AE)).unwrap();
+    let request = identifiers(0x1DD0, 5);
+    let messages = adapter.can_request(&charger, &request).unwrap();
+    assert_eq!(messages[0].id, 0x7AE);
+    assert_eq!(messages[0].data.len(), 23);
+    // The request, then the adapter's flow control frame for the long answer.
+    let mut expected = segments_on(0x744, &request);
+    expected.push((0x744, FLOW_CONTROL.to_vec()));
+    assert_eq!(taken(&link), expected);
+}
+
+#[test]
+fn a_long_request_on_a_29_bit_target_names_the_29_bit_identifier() {
+    for printed in [true, false] {
+        let (link, mut adapter) =
+            vehicle_29bit_with(|sim| sim.print_request_flow_control = printed);
+        let request = identifiers(0xF190, 6);
+        let from = mark(&link);
+        let messages = adapter
+            .can_request(&engine_target_29bit(), &request)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, 0x18DAF110);
+        assert_eq!(messages[0].data, [&[0x62, 0xF1, 0x90][..], NUMBER].concat());
+        assert_eq!(
+            sent(&link, from).last().unwrap(),
+            "STPX h:18DA10F1, d:22F190F191F192F193F194F195"
+        );
+        let mut expected = segments_on(0x18DA10F1, &request);
+        expected.push((0x18DA10F1, FLOW_CONTROL.to_vec()));
+        assert_eq!(taken(&link), expected);
+    }
+}
+
+#[test]
+fn a_long_request_is_refused_on_the_functional_targets_before_anything_is_sent() {
+    let (link, mut adapter) = vehicle();
+    adapter
+        .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().transmitted.clear();
+    let from = mark(&link);
+    let written = link.0.borrow().written.len();
+    for count in [4, 5, 32] {
+        match adapter.can_request(&CanTarget::obd_functional(), &identifiers(0xF100, count)) {
+            Err(Error::RequestRefused(why)) => {
+                assert!(why.contains("functional address 7DF"), "{why}")
+            }
+            other => panic!("{count}: {other:?}"),
+        }
+    }
+    assert_eq!(mark(&link), from);
+    assert_eq!(link.0.borrow().written.len(), written);
+    assert!(link.0.borrow().transmitted.is_empty());
+    // The refusal does not cost the setup: a short request goes straight out.
+    adapter
+        .can_request(&CanTarget::obd_functional(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from), ["0100"]);
+
+    let (link, mut adapter) = vehicle_29bit();
+    let written = link.0.borrow().written.len();
+    match adapter.can_request(&CanTarget::obd_functional_29bit(), &identifiers(0xF100, 4)) {
+        Err(Error::RequestRefused(why)) => {
+            assert!(why.contains("functional address 18DB33F1"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(link.0.borrow().written.len(), written);
+    assert!(link.0.borrow().transmitted.is_empty());
+}
+
+#[test]
+fn a_long_request_obeys_the_block_size_and_separation_the_control_unit_asks_for() {
+    for (block_size, separation) in [(0u8, 0u8), (0, 0x7F), (1, 0x7F), (2, 5), (3, 0xF5), (9, 20)] {
+        for printed in [true, false] {
+            let (link, mut adapter) = vehicle_reading_several(|sim| {
+                sim.print_request_flow_control = printed;
+                *engine_unit(sim) = engine()
+                    .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                    .receiving(block_size, separation, 70);
+            });
+            let request = identifiers(0xF100, 32);
+            let messages = adapter.can_request(&engine_target(), &request).unwrap();
+            assert_eq!(
+                messages[0].data, SEVERAL_ANSWER,
+                "{block_size} {separation:02X}"
+            );
+            assert_eq!(taken(&link), segments_on(0x7E0, &request));
+        }
+    }
+}
+
+#[test]
+fn the_slowest_reception_a_control_unit_can_ask_for_fits_the_hosts_wait() {
+    // Blocks of one frame, the longest separation and each flow control frame at the
+    // last moment, with nothing printed meanwhile: 75 ms before each of the nine
+    // consecutive frames. The host allows no more silence than the response timeout and
+    // 10 ms of slack on top of the time for the transmission.
+    let (link, mut adapter) = vehicle_reading_several(|sim| {
+        sim.print_request_flow_control = false;
+        *engine_unit(sim) = engine()
+            .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+            .receiving(1, 0x7F, 75);
+    });
+    adapter.set_host_timing(Duration::ZERO, ms(10), Duration::from_secs(60));
+    let started = link.now();
+    let messages = adapter
+        .can_request(&engine_target(), &identifiers(0xF100, 32))
+        .unwrap();
+    assert_eq!(messages[0].data, SEVERAL_ANSWER);
+    assert!(link.now() - started >= ms(9 * 75));
+}
+
+#[test]
+fn a_control_unit_that_sends_no_flow_control_frame_is_a_fault_of_its_own() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            engine_unit(sim).reception = Reception::StopsAfter(0);
+        });
+        let request = identifiers(0xF100, 16);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Fault { command, fault }) => {
+                assert_eq!(fault, Fault::FlowControlTimeout);
+                assert_eq!(
+                    command,
+                    format!("STPX h:7E0, d:{}", upper_hex(request.bytes()))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Only the first frame went out.
+        assert_eq!(taken(&link), segments_on(0x7E0, &request)[..1]);
+
+        // The target is set up again for the next request, which works.
+        engine_unit(&mut link.0.borrow_mut()).reception = Reception::Accepts;
+        let from = mark(&link);
+        adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+        assert_eq!(sent(&link, from).len(), 7);
+    }
+}
+
+#[test]
+fn a_long_request_to_an_identifier_nobody_listens_on_is_a_flow_control_timeout() {
+    let (link, mut adapter) = vehicle();
+    let nobody = CanTarget::physical(id(0x700), id(0x708)).unwrap();
+    assert!(matches!(
+        adapter.can_request(&nobody, &identifiers(0xF100, 4)),
+        Err(Error::Fault {
+            fault: Fault::FlowControlTimeout,
+            ..
+        })
+    ));
+    assert_eq!(taken(&link).len(), 1);
+}
+
+#[test]
+fn a_control_unit_that_stops_receiving_part_way_is_a_flow_control_timeout() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine().receiving(2, 0, 10);
+            engine_unit(sim).reception = Reception::StopsAfter(2);
+        });
+        let request = identifiers(0xF100, 32);
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &request),
+            Err(Error::Fault {
+                fault: Fault::FlowControlTimeout,
+                ..
+            })
+        ));
+        // The first frame and two blocks of two consecutive frames, and no more.
+        assert_eq!(taken(&link), segments_on(0x7E0, &request)[..5]);
+        let from = mark(&link);
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+    }
+}
+
+#[test]
+fn a_control_unit_with_no_room_for_the_request_is_an_error_of_its_own() {
+    let (link, mut adapter) = vehicle_reading_several(|sim| {
+        engine_unit(sim).reception = Reception::Overflow;
+    });
+    let request = identifiers(0xF100, 8);
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::FlowControlOverflow(which)) => assert_eq!(
+            which,
+            "from 7E8: flow control frame `32 00 00 55 55 55 55 55`"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(taken(&link), segments_on(0x7E0, &request)[..1]);
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+
+    // An adapter that does not print the frame says only that nothing answered.
+    link.0.borrow_mut().print_request_flow_control = false;
+    assert!(adapter
+        .can_request(&engine_target(), &request)
+        .unwrap()
+        .is_empty());
+    assert_eq!(taken(&link).len(), 2);
+}
+
+#[test]
+fn wait_frames_from_the_control_unit_are_waited_out() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine()
+                .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                .receiving(2, 0, 60);
+            engine_unit(sim).reception = Reception::Waits { block: 1, waits: 3 };
+        });
+        let request = identifiers(0xF100, 16);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(messages[0].data, SEVERAL_ANSWER);
+        assert_eq!(taken(&link), segments_on(0x7E0, &request));
+    }
+}
+
+#[test]
+fn printed_wait_frames_keep_the_host_waiting_and_silent_ones_end_in_a_timeout() {
+    // Thirty wait frames 60 ms apart before the second block: 1.8 seconds, where the
+    // host allows about one second of silence.
+    let waiting = |printed: bool| {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine()
+                .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                .receiving(2, 0, 60);
+            engine_unit(sim).reception = Reception::Waits {
+                block: 1,
+                waits: 30,
+            };
+        });
+        adapter.set_host_timing(Duration::ZERO, ms(100), Duration::from_secs(5));
+        (link, adapter)
+    };
+    let request = identifiers(0xF100, 16);
+
+    let (_, mut adapter) = waiting(true);
+    let messages = adapter.can_request(&engine_target(), &request).unwrap();
+    assert_eq!(messages[0].data, SEVERAL_ANSWER);
+
+    let (link, mut adapter) = waiting(false);
+    let started = link.now();
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Timeout { .. })
+    ));
+    // The response timeout, the slack, and for the four consecutive frames five waits
+    // for a flow control frame and four separations.
+    // That silence is counted from the moment the request is written, after the setup.
+    let silence = ms(102 + 100 + 5 * 75 + 4 * 127);
+    let waited = link.now() - started;
+    assert!(waited >= silence && waited < silence + ms(20), "{waited:?}");
+    // The first frame and the first block were sent. The adapter is still waiting.
+    assert_eq!(taken(&link), segments_on(0x7E0, &request)[..3]);
+    assert_eq!(link.0.borrow().interrupted, 0);
+
+    // The next request interrupts it, sets the target up again and is answered. Nothing
+    // more of the interrupted request goes out.
+    engine_unit(&mut link.0.borrow_mut()).reception = Reception::Accepts;
+    let from = mark(&link);
+    let messages = adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(link.0.borrow().interrupted, 1);
+    let commands = sent(&link, from);
+    assert!(commands.contains(&"ATSH 7E0".to_string()), "{commands:?}");
+    assert_eq!(commands.last().unwrap(), "0100");
+    assert_eq!(taken(&link), [(0x7E0, single_frame(&[0x01, 0x00]))]);
+}
+
+#[test]
+fn an_adapter_restart_part_way_through_a_long_request_stops_everything() {
+    for printed in [true, false] {
+        let (link, mut adapter) = vehicle_reading_several(|sim| {
+            sim.print_request_flow_control = printed;
+            *engine_unit(sim) = engine()
+                .answer(&[0x22, 0xF1, 0x00], &SEVERAL_ANSWER)
+                .receiving(0, 20, 10);
+        });
+        adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap();
+        link.0.borrow_mut().transmitted.clear();
+        // 10 ms: the flow control frame and one consecutive frame. 30 ms: the second.
+        link.0.borrow_mut().restart_in_request = Some(ms(35));
+        let request = identifiers(0xF100, 32);
+        assert!(matches!(
+            adapter.can_request(&engine_target(), &request),
+            Err(Error::AdapterReset)
+        ));
+        assert_eq!(taken(&link), segments_on(0x7E0, &request)[..3]);
+
+        // Nothing is sent until the adapter has been initialised again.
+        let written = link.0.borrow().written.len();
+        for _ in 0..3 {
+            assert!(matches!(
+                adapter.can_request(&engine_target(), &request),
+                Err(Error::AdapterReset)
+            ));
+        }
+        assert_eq!(link.0.borrow().written.len(), written);
+        assert!(link.0.borrow().transmitted.is_empty());
+
+        adapter.reinitialise().unwrap();
+        adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+        let from = mark(&link);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        assert_eq!(messages[0].data, SEVERAL_ANSWER);
+        assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+        assert_eq!(taken(&link), segments_on(0x7E0, &request));
+    }
+}
+
+#[test]
+fn a_long_request_to_an_adapter_that_restarted_unseen_still_goes_to_its_target() {
+    let (link, mut adapter) = vehicle_reading_several(|_| {});
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    link.0.borrow_mut().silent_restart();
+    link.0.borrow_mut().transmitted.clear();
+
+    // The target setup is cached, so the request is the first thing sent. It names its
+    // identifier and is segmented by the command itself, so the restarted adapter sends
+    // it as it was meant: to 7E0, in frames, and not to the functional address of its
+    // defaults. The echo in its reply then gives the restart away.
+    let request = identifiers(0xF100, 4);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(taken(&link), segments_on(0x7E0, &request));
+    let written = link.0.borrow().written.len();
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(link.0.borrow().written.len(), written);
+}
+
+#[test]
+fn a_long_request_is_not_sent_on_a_line_that_is_not_idle_or_a_stale_setup() {
+    let (link, mut adapter) = vehicle_reading_several(|_| {});
+    link.0.borrow_mut().noise_after =
+        Some(("STCFCPA7E0,7E8".into(), b"7E8 03 41 0C 00\r\r>".to_vec()));
+    let request = identifiers(0xF100, 4);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::UnexpectedReply { .. })
+    ));
+    assert_eq!(link.0.borrow().count("STPX"), 0);
+    assert!(link.0.borrow().transmitted.is_empty());
+
+    // A resynchronisation during another command: the target is set up again first.
+    adapter.can_request(&engine_target(), &request).unwrap();
+    link.0.borrow_mut().inject(b"7E8 03 41 0C 00\r\r>");
+    adapter.voltage().unwrap();
+    let from = mark(&link);
+    adapter.can_request(&engine_target(), &request).unwrap();
+    let commands = sent(&link, from);
+    assert_eq!(commands[0], "ATSH 7E0");
+    assert_eq!(commands.len(), 7);
+}
+
+#[test]
+fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
+    let (link, mut adapter) = vehicle();
+    let request = identifiers(0xF100, 4);
+    let command = "STPXH:7E0,D:22F100F101F102F103";
+    let answer_with = |link: &SimLink, lines: &[&str]| {
+        let mut sim = link.0.borrow_mut();
+        sim.overrides.clear();
+        sim.overrides.push((
+            command.into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        ));
+    };
+    let go = "7E883000005555555555";
+    let wait = "7E883100005555555555";
+    let answer = "7E880462F100AA555555";
+    let payloads = |messages: Vec<Message>| -> Vec<Vec<u8>> {
+        messages.into_iter().map(|message| message.data).collect()
+    };
+
+    // At the start of the reply they are passed over, however many there are.
+    for lines in [
+        &[answer][..],
+        &[go, answer],
+        &[wait, wait, go, answer],
+        &[go, go, go, answer, answer],
+    ] {
+        answer_with(&link, lines);
+        let messages = adapter.can_request(&engine_target(), &request).unwrap();
+        let answers = lines.iter().filter(|line| **line == answer).count();
+        assert_eq!(
+            payloads(messages),
+            vec![SEVERAL_ANSWER.to_vec(); answers],
+            "{lines:?}"
+        );
+    }
+    // With `NO DATA` after them, nothing answered.
+    for lines in [&["NO DATA"][..], &[go, "NO DATA"], &[wait, go, "NO DATA"]] {
+        answer_with(&link, lines);
+        assert!(
+            adapter
+                .can_request(&engine_target(), &request)
+                .unwrap()
+                .is_empty(),
+            "{lines:?}"
+        );
+    }
+
+    // Flow control frames and nothing else: the adapter did not say that nothing answered.
+    for lines in [&[go][..], &[wait, go]] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::UnexpectedReply { reply, .. }) => assert_eq!(reply, lines.join(" | ")),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // `NO DATA` anywhere but alone at the end, or next to an answer.
+    for lines in [
+        &["NO DATA", go][..],
+        &[go, "NO DATA", go],
+        &[go, "NO DATA", "NO DATA"],
+        &[go, answer, "NO DATA"],
+        &[go, "NO DATA", answer],
+    ] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::UnexpectedReply { reply, .. }) => assert_eq!(reply, lines.join(" | ")),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // One that comes after the answer has begun, alone or inside a long answer.
+    for lines in [
+        &[go, answer, go][..],
+        &[answer, go],
+        &[go, "7E88100A62F100010203", go, "7E882104050607555555"],
+    ] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Reassembly(text)) => assert!(
+                text.contains("does not answer the start of a long request"),
+                "{text}"
+            ),
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    // One that refuses the request, with an unknown status, or cut short.
+    answer_with(&link, &["7E883200005555555555", "NO DATA"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::FlowControlOverflow(_))
+    ));
+    answer_with(&link, &[wait, "7E883200005555555555", answer]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::FlowControlOverflow(_))
+    ));
+    // The last of them says wait: the request was not sent in full, whatever follows.
+    for lines in [&[wait, "NO DATA"][..], &[go, wait, answer], &[wait]] {
+        answer_with(&link, lines);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Reassembly(text)) => {
+                assert!(text.contains("says wait"), "{lines:?}: {text}")
+            }
+            other => panic!("{lines:?}: {other:?}"),
+        }
+    }
+    answer_with(&link, &["7E883300005555555555", answer]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Reassembly(text)) if text.contains("unknown status 3")
+    ));
+    answer_with(&link, &["7E823000", answer]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Reassembly(text)) if text.contains("where 3 are needed")
+    ));
+    // One from an identifier that is not the target's.
+    answer_with(&link, &["7E983000005555555555", answer]);
+    match adapter.can_request(&engine_target(), &request) {
+        Err(Error::UnexpectedReply { reply, .. }) => {
+            assert_eq!(reply, "frame from 7E9, which is not part of the target")
+        }
+        other => panic!("{other:?}"),
+    }
+    // The adapter's own message comes first, whatever stands around it.
+    answer_with(&link, &[go, "FC RX TIMEOUT"]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::Fault {
+            fault: Fault::FlowControlTimeout,
+            ..
+        })
+    ));
+    for (line, fault) in [
+        ("OUT OF MEMORY", Fault::OutOfMemory),
+        ("?", Fault::UnknownCommand),
+        ("STOPPED", Fault::Stopped),
+        ("BUS BUSY", Fault::BusBusy),
+        ("CAN ERROR", Fault::CanError),
+    ] {
+        answer_with(&link, &[line]);
+        match adapter.can_request(&engine_target(), &request) {
+            Err(Error::Fault { fault: got, .. }) => assert_eq!(got, fault, "{line}"),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+    // A reply with nothing in it.
+    answer_with(&link, &[]);
+    assert!(matches!(
+        adapter.can_request(&engine_target(), &request),
+        Err(Error::UnexpectedReply { reply, .. }) if reply == "nothing before the prompt"
+    ));
+
+    // Each of these was followed by a fresh setup, and so is the last.
+    link.0.borrow_mut().overrides.clear();
+    let from = mark(&link);
+    adapter
+        .can_request(&engine_target(), &read(&[0x01, 0x00]))
+        .unwrap();
+    assert_eq!(sent(&link, from)[0], "ATSH 7E0");
+}
+
+#[test]
+fn a_flow_control_frame_in_the_reply_to_a_single_frame_request_stays_an_error() {
+    // The same lines that a long request passes over, after a request of one frame.
+    let (link, mut adapter) = vehicle();
+    for lines in [
+        &["7E883000005555555555", "7E88064100BE3FA81355"][..],
+        &["7E883000005555555555", "NO DATA"],
+        &[
+            "7E883100005555555555",
+            "7E883000005555555555",
+            "7E88064100BE3FA81355",
+        ],
+    ] {
+        link.0.borrow_mut().overrides = vec![(
+            "0100".into(),
+            lines.iter().map(|line| line.to_string()).collect(),
+        )];
+        let result = adapter.can_request(&engine_target(), &read(&[0x01, 0x00]));
+        if lines.contains(&"NO DATA") {
+            assert!(
+                matches!(result, Err(Error::UnexpectedReply { .. })),
+                "{lines:?}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(Error::Reassembly(text)) if text.contains("flow control frame")),
+                "{lines:?}: {result:?}"
+            );
+        }
+    }
+    // The longest request of one frame is still sent as plain bytes.
+    link.0.borrow_mut().overrides.clear();
+    let from = mark(&link);
+    adapter
+        .can_request(
+            &engine_target(),
+            &read(&[0x22, 0xF1, 0x00, 0xF1, 0x01, 0xF1, 0x02]),
+        )
+        .unwrap();
+    assert_eq!(sent(&link, from).last().unwrap(), "22F100F101F102");
 }
