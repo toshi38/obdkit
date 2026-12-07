@@ -27,6 +27,7 @@ impl TempDir {
     pub(super) fn env(&self) -> Env {
         Env {
             session_log: Some(self.0.join("sessions").into()),
+            ..Env::default()
         }
     }
 
@@ -879,6 +880,7 @@ fn no_log_is_written_where_git_would_track_it() {
     std::fs::write(directory.path().join(".gitignore"), "/local/\n").unwrap();
     let env = Env {
         session_log: Some(directory.path().join("local/sessions").into()),
+        ..Env::default()
     };
     let outcome = obdkit_in(&["adapter"], Fake::new(), &env);
     assert_eq!(outcome.code, 0);

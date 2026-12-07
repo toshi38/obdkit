@@ -17,16 +17,17 @@
 use crate::commands::obd_target;
 use crate::device::{
     bus_of, describe_raw_protocol, protocol_name, raw_bus_of, raw_protocol_name,
-    raw_protocol_named, Device, Paced, RawEnd, RawExchange,
+    raw_protocol_named, Device, Paced, RawEnd, RawExchange, PROVING_REQUEST,
 };
 use crate::failure::{Failure, Kind};
-use crate::listen::plural;
+use crate::listen::{plural, prove_read_path, together, ReadPath};
 use crate::privacy::Privacy;
 use crate::report::{escaped, escaped_lines};
-use crate::session::Session;
+use crate::session::{Interrupt, Session};
 use obdkit_diag::Obd;
 use obdkit_stn::{
-    CanId, Framing, IdBits, IdFilter, Protocol, RawFrame, RawProtocol, RawSanction, UnitReads,
+    CanId, Framing, FramingRead, IdBits, IdFilter, Protocol, RawFrame, RawProtocol, RawSanction,
+    ReadRequest, UnitReads,
 };
 use serde_json::{json, Map, Value as Json};
 use std::fmt::Write as _;
@@ -50,21 +51,16 @@ const INFO_VIN: u8 = 0x02;
 
 /// The name a sanctions file gives the one framing the driver knows.
 const P1_NAME: &str = "volvo-p1";
-/// The P1 framing as `docs/raw-can.md`, section 5, has it from public descriptions: a
-/// request is eight bytes, byte 0 is this plus the number of bytes that count after
-/// it, byte 1 the unit address, byte 2 the service, then its parameters, then `00`. A
-/// positive answer carries the unit address and then the service plus `40`.
-const P1_MARKER: u8 = 0xC8;
-const P1_READ_BY_IDENTIFIER: u8 = 0xA6;
-const P1_READ_BY_IDENTIFIER_ENDING: u8 = 0x01;
-const P1_READ_TROUBLE_CODES: u8 = 0xAE;
-const P1_LIST_TROUBLE_CODES: u8 = 0x1B;
-const P1_READ_DATA_BLOCK: u8 = 0xB9;
-const POSITIVE_ANSWER: u8 = 0x40;
-
-/// Whether `text` can be the name of an entry: 1 to 64 letters, digits, `-`, `_`, `.`.
+/// Whether `text` can be the name of an entry: 1 to 64 letters, digits, `-`, `_`, `.`,
+/// and not seventeen characters that a vehicle identification number could be. A name
+/// is printed as it is, and nothing that looks like such a number is.
 pub fn is_entry_name(text: &str) -> bool {
+    let like_a_vin = text.len() == 17
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() && !matches!(byte.to_ascii_uppercase(), b'I' | b'O' | b'Q')
+        });
     (1..=64).contains(&text.len())
+        && !like_a_vin
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -115,53 +111,34 @@ impl Read {
         }
     }
 
-    /// The service of the read, and the parameters a request carries after it.
-    fn service(&self) -> (u8, Vec<u8>) {
+    /// The read as the driver names it.
+    fn of_framing(&self) -> FramingRead {
         match self.what {
-            What::Block(block) => (P1_READ_DATA_BLOCK, vec![block]),
-            What::Identifier(identifier) => {
-                let [high, low] = identifier.to_be_bytes();
-                (
-                    P1_READ_BY_IDENTIFIER,
-                    vec![high, low, P1_READ_BY_IDENTIFIER_ENDING],
-                )
-            }
-            What::TroubleCodes => (P1_READ_TROUBLE_CODES, vec![P1_LIST_TROUBLE_CODES]),
+            What::Block(block) => FramingRead::Block(block),
+            What::Identifier(identifier) => FramingRead::Identifier(identifier),
+            What::TroubleCodes => FramingRead::TroubleCodes,
         }
     }
 
-    /// The request frame of the read in the P1 framing. Whether it is sent is the
-    /// driver's decision: it checks the frame against its own read list and the
-    /// session's sanction.
-    fn frame(&self) -> [u8; 8] {
-        let (service, parameters) = self.service();
-        let mut frame = [0; 8];
-        frame[0] = P1_MARKER + 2 + parameters.len() as u8;
-        frame[1] = self.unit;
-        frame[2] = service;
-        frame[3..3 + parameters.len()].copy_from_slice(&parameters);
-        frame
+    /// The request frame of the read, built by the driver next to its read list.
+    /// Whether it is sent is the driver's decision as well: it checks the frame
+    /// against that list and the session's sanction.
+    fn frame(&self, framing: Framing) -> Vec<u8> {
+        framing.read_request(self.unit, self.of_framing())
     }
 
     /// What the first frame of an answer must carry after its first byte for the answer
     /// to be the addressed unit's, in the framing's form: the unit address, the service
     /// plus `40`, and the block or identifier that was asked for. The trouble code list
     /// names neither, so only the first two are looked for.
-    fn expected(&self) -> Vec<u8> {
-        let (service, parameters) = self.service();
-        let mut expected = vec![self.unit, service.wrapping_add(POSITIVE_ANSWER)];
-        match self.what {
-            What::Block(_) => expected.extend_from_slice(&parameters),
-            What::Identifier(_) => expected.extend_from_slice(&parameters[..2]),
-            What::TroubleCodes => {}
-        }
-        expected
+    fn expected(&self, framing: Framing) -> Vec<u8> {
+        framing.positive_answer_start(self.unit, self.of_framing())
     }
 
     /// [`Read::expected`] in words.
-    fn expected_words(&self) -> String {
-        let (service, _) = self.service();
-        let answer = service.wrapping_add(POSITIVE_ANSWER);
+    fn expected_words(&self, framing: Framing) -> String {
+        let service = framing.read_service(self.of_framing());
+        let answer = self.expected(framing)[1];
         let head = format!(
             "the unit address {:02X}, {answer:02X} (service {service:02X} plus 40)",
             self.unit
@@ -253,6 +230,9 @@ pub struct Sanctions {
 enum Node {
     Null,
     Bool(bool),
+    /// A number written as a whole number that is not negative.
+    Whole(u64),
+    /// Any other number.
     Number(f64),
     Text(String),
     List(Vec<Node>),
@@ -278,7 +258,7 @@ impl<'de> serde::Deserialize<'de> for Node {
             }
 
             fn visit_u64<E>(self, value: u64) -> Result<Node, E> {
-                Ok(Node::Number(value as f64))
+                Ok(Node::Whole(value))
             }
 
             fn visit_i64<E>(self, value: i64) -> Result<Node, E> {
@@ -386,7 +366,7 @@ impl Sanctions {
                 format!("the sanctions file is not read where git would track it: {why}"),
             )
         })?;
-        let text = crate::read_file(Path::new(path), MAX_SANCTIONS_BYTES).map_err(refused)?;
+        let text = read_unlinked(Path::new(path)).map_err(refused)?;
         Sanctions::from_json(&text).map_err(refused)
     }
 
@@ -399,9 +379,9 @@ impl Sanctions {
         if root.text("format")? != FORMAT {
             return Err(format!("`format` is not `{FORMAT}`"));
         }
-        if root.need("version")? != Node::Number(VERSION as f64) {
+        if root.need("version")? != Node::Whole(VERSION) {
             return Err(format!(
-                "`version` is not {VERSION}, the one version this tool reads"
+                "`version` is not the whole number {VERSION}, the one version this tool reads"
             ));
         }
         let Node::List(nodes) = root.need("entries")? else {
@@ -429,6 +409,7 @@ impl Sanctions {
         reads: &[Read],
         protocol: Protocol,
         limit: Duration,
+        prove_read_path: bool,
     ) -> Result<RawPlan, Failure> {
         let refused = |why: String| {
             Failure::new(
@@ -520,8 +501,56 @@ impl Sanctions {
                 .collect(),
             sanction: Some(sanction),
             limit,
+            prove_read_path,
+            interval: Duration::ZERO,
         })
     }
+}
+
+/// The text of the sanctions file at `path`: a regular file, not a link to one, of at
+/// most [`MAX_SANCTIONS_BYTES`]. Whether git tracks the file is asked for its name, so
+/// a name that git ignores must not lead to a file that it tracks.
+fn read_unlinked(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let io = |error: std::io::Error| error.to_string();
+    let link = "a link, and a sanctions file is read only as the file it is";
+    if std::fs::symlink_metadata(path).map_err(io)?.is_symlink() {
+        return Err(link.into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The name may be a link by now, and a pipe with no writer must not hold the
+        // command up.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|error| {
+        if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+            link.to_owned()
+        } else {
+            io(error)
+        }
+    })?;
+    let metadata = file.metadata().map_err(io)?;
+    if !metadata.is_file() {
+        return Err("not a regular file".into());
+    }
+    let too_long =
+        || format!("a sanctions file of more than {MAX_SANCTIONS_BYTES} bytes is not read");
+    if metadata.len() > MAX_SANCTIONS_BYTES {
+        return Err(too_long());
+    }
+    let mut text = String::new();
+    let read = file
+        .take(MAX_SANCTIONS_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(io)?;
+    if read as u64 > MAX_SANCTIONS_BYTES {
+        return Err(too_long());
+    }
+    Ok(text)
 }
 
 /// Why the driver refused, without the words every refusal starts with.
@@ -538,7 +567,8 @@ fn entry(node: Node, number: usize) -> Result<Entry, String> {
     let name = fields.text("name")?;
     if !is_entry_name(&name) {
         return Err(format!(
-            "the name of entry {number} is not 1 to 64 letters, digits, `-`, `_` and `.`"
+            "the name of entry {number} is not 1 to 64 letters, digits, `-`, `_` and `.`, \
+             or is seventeen characters that could be a vehicle identification number"
         ));
     }
     fields.place = format!("entry `{name}`");
@@ -700,6 +730,10 @@ pub struct RawPlan {
     /// Used up by the session.
     sanction: Option<RawSanction>,
     limit: Duration,
+    /// Whether `01 00` is sent after the session, to show that the read path is back.
+    prove_read_path: bool,
+    /// The shortest pause between two requests and between two frames.
+    pub(crate) interval: Duration,
 }
 
 impl RawPlan {
@@ -737,7 +771,7 @@ impl RawPlan {
         for (read, answers_from) in &self.reads {
             lines.push(format!(
                 "raw frame `{}` to {} ({}); answers are taken from {answers_from}",
-                crate::device::hex(&read.frame()),
+                crate::device::hex(&read.frame(self.framing)),
                 self.framing.request_id(),
                 read.name()
             ));
@@ -777,13 +811,14 @@ enum Outcome {
     Answered { frames: Vec<RawFrame>, form: Form },
     /// The exchange failed. The frame may have been sent.
     Failed(obdkit_stn::Error),
-    /// The frame was not sent, because an earlier read of the session stopped it.
-    NotSent,
+    /// The frame was not sent, for this reason.
+    NotSent(&'static str),
 }
 
 /// One read of a raw session.
 #[derive(Debug)]
 struct Exchange {
+    framing: Framing,
     read: Read,
     answers_from: CanId,
     outcome: Outcome,
@@ -803,6 +838,10 @@ pub struct RawReport {
     closed: Result<(), obdkit_stn::Error>,
     /// The protocol that leaving selects again.
     protocol: Protocol,
+    /// What the request after the session showed.
+    read_path: ReadPath,
+    /// Whether the process was told to stop while the command ran.
+    interrupted: bool,
 }
 
 /// Holds the answer to `read` against the framing's form: every frame from the unit's
@@ -810,14 +849,14 @@ pub struct RawReport {
 /// what was asked for after its first byte. The first byte is a marker and a count
 /// whose values for a long answer the public descriptions do not agree on (#118), so
 /// it is not looked at.
-fn form(read: &Read, answers_from: CanId, frames: &[RawFrame]) -> Form {
+fn form(framing: Framing, read: &Read, answers_from: CanId, frames: &[RawFrame]) -> Form {
     let Some(first) = frames.first() else {
         return Form::Empty;
     };
     if frames.iter().any(|frame| frame.id != answers_from) {
         return Form::OtherIdentifier;
     }
-    let expected = read.expected();
+    let expected = read.expected(framing);
     match first.data.get(1..1 + expected.len()) {
         None => Form::TooShort,
         Some(bytes) if bytes == expected => Form::Shown,
@@ -833,24 +872,32 @@ pub fn run<D: Device>(
     plan: &mut RawPlan,
     device: &mut D,
     protocol: Protocol,
-    interval: Duration,
     privacy: &Privacy,
     session: &Session,
+    interrupt: &Interrupt,
     notes: &mut dyn std::io::Write,
 ) -> Result<(RawReport, Option<Failure>), Failure> {
+    let interval = plan.interval;
     let identified = identify(plan, device, protocol, interval, privacy)?;
     if identified == Identified::NotIdentified {
         let _ = writeln!(
             notes,
             "obdkit: no control unit offers a vehicle identification number. The vehicle \
-             is not identified"
+             is NOT identified: nothing has held it against the entry"
         );
+    }
+    if interrupt.raised() {
+        return Err(Failure::new(
+            Kind::Interrupted,
+            "interrupted before the raw session was entered. Nothing was sent in one.",
+        ));
     }
     let sanction = plan
         .sanction
         .take()
         .ok_or_else(|| Failure::input("the sanction of this session has been used"))?;
-    let request_id = plan.framing.request_id();
+    let framing = plan.framing;
+    let request_id = framing.request_id();
     let mut exchanges: Vec<Exchange> = Vec::new();
     let reads = plan.reads.clone();
     let end = device.raw_session(sanction, plan.limit, &mut |raw: &mut dyn RawExchange| {
@@ -862,30 +909,38 @@ pub fn run<D: Device>(
                 "text": "Bit rate check: the bus was heard",
             })
         });
-        let mut stopped = false;
+        let mut stopped = None;
         for (at, (read, answers_from)) in reads.iter().enumerate() {
-            let outcome = if stopped {
-                Outcome::NotSent
+            if stopped.is_none() && interrupt.raised() {
+                stopped = Some("the command was interrupted");
+            }
+            let outcome = if let Some(why) = stopped {
+                Outcome::NotSent(why)
             } else {
                 if at > 0 && !interval.is_zero() {
                     std::thread::sleep(interval);
                 }
-                match raw.exchange(request_id, &read.frame()) {
+                match raw.exchange(request_id, &read.frame(framing)) {
                     Ok(frames) => {
-                        let form = form(read, *answers_from, &frames);
+                        let form = form(framing, read, *answers_from, &frames);
                         Outcome::Answered { frames, form }
                     }
                     Err(error) => Outcome::Failed(error),
                 }
             };
-            stopped |= !matches!(
-                outcome,
-                Outcome::Answered {
-                    form: Form::Shown,
-                    ..
-                }
-            );
+            if stopped.is_none()
+                && !matches!(
+                    outcome,
+                    Outcome::Answered {
+                        form: Form::Shown,
+                        ..
+                    }
+                )
+            {
+                stopped = Some("an earlier read of the session stopped it");
+            }
             let exchange = Exchange {
+                framing,
                 read: *read,
                 answers_from: *answers_from,
                 outcome,
@@ -895,7 +950,7 @@ pub fn run<D: Device>(
                 let _ = exchange.write_text(&mut text, request_id, privacy);
                 json!({
                     "to": request_id.to_string(),
-                    "frame": crate::device::hex(&exchange.read.frame()),
+                    "frame": crate::device::hex(&exchange.read.frame(framing)),
                     "answers_from": exchange.answers_from.to_string(),
                     "in_form": exchange.in_form(),
                     "text": text.trim_end(),
@@ -919,7 +974,7 @@ pub fn run<D: Device>(
         }
         RawEnd::Closed(closed) => closed,
     };
-    let report = RawReport {
+    let mut report = RawReport {
         file: plan.file.clone(),
         entry: plan.entry.clone(),
         identified,
@@ -929,6 +984,8 @@ pub fn run<D: Device>(
         exchanges,
         closed,
         protocol,
+        read_path: ReadPath::NotChecked,
+        interrupted: interrupt.raised(),
     };
     session.step("raw-session", |privacy| {
         json!({
@@ -937,8 +994,39 @@ pub fn run<D: Device>(
             "text": report.closed_text(privacy),
         })
     });
-    let failure = report.failure(privacy);
-    Ok((report, failure))
+    let mut failures = report.failures_of_the_session(privacy);
+    if plan.prove_read_path {
+        // The request goes out only after a session that went as it must. After
+        // anything else the procedure has stopped, and nothing more is sent.
+        if !failures.is_empty() {
+            report.read_path = ReadPath::NotSent(
+                "the session did not go as it must, and nothing more is sent".into(),
+            );
+        } else if interrupt.raised() {
+            report.read_path =
+                ReadPath::NotSent("the command was interrupted, and sends nothing more".into());
+        } else {
+            let (read_path, failure) =
+                prove_read_path(device, protocol, privacy, "the raw session");
+            report.read_path = read_path;
+            failures.extend(failure);
+        }
+    }
+    if interrupt.raised() {
+        report.interrupted = true;
+        failures.push(Failure::new(
+            Kind::Interrupted,
+            match &report.closed {
+                Ok(()) => format!(
+                    "interrupted: the raw session was left and the adapter is back on {}. \
+                     Nothing more was sent.",
+                    protocol_name(protocol)
+                ),
+                Err(_) => "interrupted, and leaving the raw session was not confirmed.".to_owned(),
+            },
+        ));
+    }
+    Ok((report, together(failures)))
 }
 
 /// A session the driver did not enter. Nothing was sent.
@@ -1000,7 +1088,35 @@ fn identify<D: Device>(
         }
     }
     match (&plan.vehicle, listing.is_empty()) {
-        (Vehicle::OffersNoVin, true) => Ok(Identified::NotIdentified),
+        (Vehicle::OffersNoVin, true) => {
+            // That no control unit lists the number says something only if a control
+            // unit answered. If none answered service 09, one has to answer `01 00`:
+            // silence on this protocol is what a vehicle whose units answer on other
+            // identifiers gives, whatever they offer.
+            if supported.is_empty() {
+                if !interval.is_zero() {
+                    std::thread::sleep(interval);
+                }
+                let target = obd_target(protocol);
+                let request = ReadRequest::new(&PROVING_REQUEST)
+                    .map_err(|error| Failure::driver(&error, privacy))?;
+                let answers = device
+                    .request(&target, &request)
+                    .map_err(|error| Failure::driver(&error, privacy))?;
+                if answers.is_empty() || !device.framing_proven_for(&request) {
+                    return Err(refused(format!(
+                        "entry `{}` says that the vehicle offers no vehicle identification \
+                         number, and no control unit answered on --protocol {}: neither \
+                         `09 00` nor `01 00` to {}. Silence does not say that no number is \
+                         offered, and no answered request has shown the bit rate of this bus",
+                        plan.entry,
+                        protocol_name(protocol),
+                        target.request_id()
+                    )));
+                }
+            }
+            Ok(Identified::NotIdentified)
+        }
         (Vehicle::OffersNoVin, false) => Err(refused(format!(
             "entry `{}` says that the vehicle offers no vehicle identification number, \
              and {} offers one. An entry for this vehicle has to carry it",
@@ -1078,7 +1194,7 @@ impl Exchange {
 
     /// What the form check found, in words.
     fn form_words(&self, form: &Form) -> String {
-        let expected = self.read.expected_words();
+        let expected = self.read.expected_words(self.framing);
         match form {
             Form::Shown => format!(
                 "Answered by the addressed unit in the framing's form: yes. The first \
@@ -1117,12 +1233,10 @@ impl Exchange {
         writeln!(
             out,
             "{name}: `{}` to {to}",
-            crate::device::hex(&self.read.frame())
+            crate::device::hex(&self.read.frame(self.framing))
         )?;
         match &self.outcome {
-            Outcome::NotSent => {
-                writeln!(out, "  not sent: an earlier read of the session stopped it")
-            }
+            Outcome::NotSent(why) => writeln!(out, "  not sent: {why}"),
             Outcome::Failed(error) => writeln!(
                 out,
                 "  error: {}",
@@ -1169,12 +1283,13 @@ impl Exchange {
         object.insert("to".into(), json!(to.to_string()));
         object.insert(
             "frame".into(),
-            json!(crate::device::hex(&self.read.frame())),
+            json!(crate::device::hex(&self.read.frame(self.framing))),
         );
         object.insert("answers_from".into(), json!(self.answers_from.to_string()));
         match &self.outcome {
-            Outcome::NotSent => {
+            Outcome::NotSent(why) => {
                 object.insert("sent".into(), json!(false));
+                object.insert("not_sent".into(), json!(why));
             }
             Outcome::Failed(error) => {
                 object.insert(
@@ -1229,10 +1344,11 @@ impl RawReport {
         (failed, self.exchanges.len())
     }
 
-    /// The failure the command ends with, if the session did not go as it must: an
-    /// exchange that failed, a leave that was not confirmed, or a read that was not
-    /// answered by the addressed unit in the framing's form.
-    fn failure(&self, privacy: &Privacy) -> Option<Failure> {
+    /// What went wrong in the session, in the order it happened: an exchange that
+    /// failed and a leave that was not confirmed, both if both did, or else a read
+    /// that was not answered by the addressed unit in the framing's form.
+    fn failures_of_the_session(&self, privacy: &Privacy) -> Vec<Failure> {
+        let mut failures = Vec::new();
         let failed = self
             .exchanges
             .iter()
@@ -1240,9 +1356,9 @@ impl RawReport {
                 Outcome::Failed(error) => Some((exchange, error)),
                 _ => None,
             });
-        if let Some((exchange, error)) = failed {
-            if let obdkit_stn::Error::RequestRefused(why) = error {
-                return Some(Failure::new(
+        match failed {
+            Some((exchange, obdkit_stn::Error::RequestRefused(why))) => {
+                failures.push(Failure::new(
                     Kind::Driver,
                     format!(
                         "refused: the driver did not send the raw read of {}: {why}. The \
@@ -1251,20 +1367,25 @@ impl RawReport {
                     ),
                 ));
             }
-            let failure = Failure::driver(error, privacy);
-            return Some(Failure::new(
-                failure.kind,
-                format!(
-                    "the raw read of {} failed. The frame may have been sent. The session \
-                     sent nothing after it.\n{}",
-                    exchange.read.name(),
-                    failure.message
-                ),
-            ));
+            Some((exchange, error)) => {
+                let failure = Failure::driver(error, privacy);
+                failures.push(Failure::new(
+                    failure.kind,
+                    format!(
+                        "the raw read of {} failed. The frame may have been sent. The \
+                         session sent nothing after it.\n{}",
+                        exchange.read.name(),
+                        failure.message
+                    ),
+                ));
+            }
+            None => {}
         }
+        // Said whatever else went wrong: an adapter that did not confirm the leave may
+        // still be a node on the bus.
         if let Err(error) = &self.closed {
             let failure = Failure::driver(error, privacy);
-            return Some(Failure::new(
+            failures.push(Failure::new(
                 failure.kind,
                 format!(
                     "leaving the raw session was not confirmed, so the adapter is not as \
@@ -1274,24 +1395,32 @@ impl RawReport {
                 ),
             ));
         }
-        let exchange = self.exchanges.iter().find(|exchange| !exchange.in_form())?;
-        let why = match &exchange.outcome {
-            Outcome::Answered {
-                form: Form::Empty, ..
-            } => {
-                "no frame was heard in the response window, which does not show that \
-                  the unit was asked"
-            }
-            _ => "the answer is not the addressed unit's in the framing's form",
-        };
-        Some(Failure::new(
-            Kind::NotShown,
-            format!(
-                "the raw read of {} did not show that the frame went out as written: \
-                 {why}. Do not send a second read to find out.",
-                exchange.read.name()
-            ),
-        ))
+        if !failures.is_empty() {
+            return failures;
+        }
+        let unshown = self.exchanges.iter().find(|exchange| {
+            matches!(exchange.outcome, Outcome::Answered { .. }) && !exchange.in_form()
+        });
+        if let Some(exchange) = unshown {
+            let why = match &exchange.outcome {
+                Outcome::Answered {
+                    form: Form::Empty, ..
+                } => {
+                    "no frame was heard in the response window, which does not show that \
+                     the unit was asked"
+                }
+                _ => "the answer is not the addressed unit's in the framing's form",
+            };
+            failures.push(Failure::new(
+                Kind::NotShown,
+                format!(
+                    "the raw read of {} did not show that the frame went out as written: \
+                     {why}. Do not send a second read to find out.",
+                    exchange.read.name()
+                ),
+            ));
+        }
+        failures
     }
 
     fn identified_text(&self, privacy: &Privacy) -> String {
@@ -1339,7 +1468,22 @@ impl RawReport {
         for exchange in &self.exchanges {
             exchange.write_text(out, self.framing.request_id(), privacy)?;
         }
-        writeln!(out, "{}", self.closed_text(privacy))
+        writeln!(out, "{}", self.closed_text(privacy))?;
+        match &self.read_path {
+            // Requests were sent, so the words of a listen do not fit.
+            ReadPath::NotChecked => writeln!(
+                out,
+                "Read path check: not made (--prove-read-path makes it)"
+            )?,
+            other => writeln!(out, "{}", other.text())?,
+        }
+        if self.interrupted {
+            writeln!(
+                out,
+                "Interrupted: the command sent nothing more once it was told to stop"
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn json(&self, object: &mut Map<String, Json>, privacy: &Privacy) {
@@ -1365,6 +1509,8 @@ impl RawReport {
             .map(|exchange| exchange.json(self.framing.request_id(), privacy))
             .collect();
         object.insert("reads".into(), json!(reads));
+        object.insert("read_path_check".into(), self.read_path.json());
+        object.insert("interrupted".into(), json!(self.interrupted));
         object.insert(
             "session_closed".into(),
             match &self.closed {

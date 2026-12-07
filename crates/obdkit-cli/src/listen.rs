@@ -14,11 +14,11 @@
 use crate::commands::{obd_target, responders};
 use crate::device::{
     bus_of, describe_protocol, describe_raw_protocol, protocol_name, raw_bus_of, raw_protocol_name,
-    Device, PROVING_REQUEST,
+    Device, Wire, PROVING_REQUEST,
 };
 use crate::failure::{Failure, Kind};
 use crate::privacy::Privacy;
-use crate::session::{self, Opening, Session};
+use crate::session::{self, Interrupt, Opening, Session};
 use obdkit_stn::{
     CanId, Capture, Ended, Fault, IdBits, IdFilter, Listen, ListenLimits, Protocol, RawFrame,
     RawProtocol, ReadRequest,
@@ -136,25 +136,43 @@ impl ListenPlan {
         })
     }
 
-    /// Refuses a listen on another bus than the one of `protocol` unless the command
-    /// line says that its bit rate is not proven, and that statement where it does not
-    /// apply.
+    /// Holds the listen against the bus of `protocol`.
+    ///
+    /// A request on `protocol` proves the bit rate of the high speed bus at 500 kbit/s
+    /// and of no other. So a medium speed preset, whatever `protocol` is, and a preset
+    /// on another bus than the one of `protocol`, are refused unless the command line
+    /// says that the bit rate is not proven. The statement is refused where it is not
+    /// true. And the request of `--prove-read-path` is refused on the medium speed
+    /// protocol: `docs/first-vehicle.md` sends nothing on that bus.
+    ///
+    /// The two refusals that keep something off a bus are not about how the command
+    /// was typed: they end the command with exit code 1 and start `refused:`.
     pub fn check_bus(&self, protocol: Protocol) -> Result<(), Failure> {
-        match (
-            raw_bus_of(self.raw) == bus_of(protocol),
-            self.unproven_bit_rate,
-        ) {
-            (true, false) | (false, true) => Ok(()),
-            (true, true) => Err(Failure::usage(format!(
-                "--unproven-bit-rate does not apply: {} is on the bus of --protocol {}",
+        let unproven =
+            raw_bus_of(self.raw) != Wire::HighSpeed500 || raw_bus_of(self.raw) != bus_of(protocol);
+        if self.prove_read_path && bus_of(protocol) == Wire::MediumSpeed125 {
+            return Err(Failure::input(format!(
+                "refused: --prove-read-path would send `01 00` on the medium speed bus of \
+                 --protocol {}, and docs/first-vehicle.md sends nothing on a bus whose bit \
+                 rate no answered request has proven. Nothing was opened.",
+                protocol_name(protocol)
+            )));
+        }
+        match (unproven, self.unproven_bit_rate) {
+            (false, false) | (true, true) => Ok(()),
+            (false, true) => Err(Failure::usage(format!(
+                "--unproven-bit-rate does not apply: {} is on the bus of --protocol {}, \
+                 whose bit rate a request on that protocol proves",
                 raw_protocol_name(self.raw),
                 protocol_name(protocol)
             ))),
-            (false, false) => Err(Failure::usage(format!(
-                "{} is not on the bus of --protocol {}, so no request on that protocol \
-                 proves its bit rate. docs/first-vehicle.md listens on such a bus last, \
+            (true, false) => Err(Failure::input(format!(
+                "refused: no request of this tool proves the bit rate of the bus of {} \
+                 (--protocol is {}). docs/first-vehicle.md listens on such a bus last, once, \
                  and only with a bit rate that a public source states for the vehicle. \
-                 --unproven-bit-rate says that this is the case",
+                 Whether that is the case is for the person at the vehicle to say, with \
+                 --unproven-bit-rate: it is not an option to add in order to get past \
+                 this. Nothing was opened.",
                 raw_protocol_name(self.raw),
                 protocol_name(protocol)
             ))),
@@ -216,7 +234,7 @@ impl ListenPlan {
             stamp.replace(['-', ':', '.'], ""),
             raw_protocol_name(self.raw)
         );
-        let mut file = session::open(Path::new(directory), &name, Opening::New)
+        let mut sink = session::open(Path::new(directory), &name, Opening::New)
             .map_err(|why| Failure::input(format!("the capture cannot be written: {why}")))?;
         let mut head = format!(
             "{CAPTURE_HEADER}\n\
@@ -232,10 +250,13 @@ impl ListenPlan {
         let _ = writeln!(head, "time-limit-ms {}", self.duration_ms);
         let _ = writeln!(head, "started {stamp}");
         let path = Path::new(directory).join(&name).display().to_string();
-        file.write_all(head.as_bytes()).map_err(|error| {
+        sink.write_all(head.as_bytes()).map_err(|error| {
             Failure::input(format!("the capture cannot be written: {path}: {error}"))
         })?;
-        Ok(CaptureFile { file, path })
+        Ok(CaptureFile {
+            sink: Box::new(sink),
+            path,
+        })
     }
 }
 
@@ -283,14 +304,30 @@ fn filter(word: &str, bits: IdBits) -> Result<(IdFilter, String), Failure> {
 }
 
 /// The capture file of one listen, open and with its head written.
-#[derive(Debug)]
 pub struct CaptureFile {
-    file: std::fs::File,
+    sink: Box<dyn std::io::Write>,
     /// The file as the directory was given, for the report.
     path: String,
 }
 
+impl std::fmt::Debug for CaptureFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureFile")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CaptureFile {
+    /// A capture that is written to `sink` and reported as `path`.
+    #[cfg(test)]
+    pub(crate) fn to_sink(sink: Box<dyn std::io::Write>, path: &str) -> CaptureFile {
+        CaptureFile {
+            sink,
+            path: path.to_owned(),
+        }
+    }
+
     /// Writes every frame in full and how the listen ended.
     fn keep(&mut self, capture: &Capture) -> std::io::Result<()> {
         let mut text = String::new();
@@ -309,14 +346,15 @@ impl CaptureFile {
             );
         }
         let _ = writeln!(text, "ended {}", ended_name(capture.ended));
-        self.file.write_all(text.as_bytes())
+        self.sink.write_all(text.as_bytes())
     }
 
-    /// Writes that the listen failed, in the words standard error has.
-    fn keep_failure(&mut self, failure: &Failure) {
+    /// Writes that the listen failed, or was never made, in the words standard error
+    /// has.
+    pub(crate) fn keep_failure(&mut self, failure: &Failure) {
         let line = failure.message.replace('\n', " ");
         // The failure is reported whether or not this line can be written.
-        let _ = writeln!(self.file, "failed {}", crate::report::escaped(&line));
+        let _ = writeln!(self.sink, "failed {}", crate::report::escaped(&line));
     }
 }
 
@@ -337,6 +375,49 @@ pub enum ReadPath {
     Proven { to: CanId, answered_by: Vec<String> },
     /// It was not. The text is the failure as standard error has it.
     NotShown { to: CanId, why: String },
+    /// It was asked for and not sent, for this reason.
+    NotSent(String),
+}
+
+impl ReadPath {
+    /// The line of a report about the request after a listen or a raw session.
+    pub(crate) fn text(&self) -> String {
+        match self {
+            ReadPath::NotChecked => {
+                "Read path check: not made. No request was sent (--prove-read-path makes it)".into()
+            }
+            ReadPath::Proven { to, answered_by } => format!(
+                "Read path check: `01 00` to {to} was answered by {}; framing proven",
+                answered_by.join(", ")
+            ),
+            ReadPath::NotShown { why, .. } => format!(
+                "Read path check: FAILED: {}",
+                crate::report::escaped_lines(why).replace('\n', "\n  ")
+            ),
+            ReadPath::NotSent(why) => format!("Read path check: not made: {why}"),
+        }
+    }
+
+    pub(crate) fn json(&self) -> Json {
+        match self {
+            ReadPath::NotChecked => json!({ "made": false }),
+            ReadPath::Proven { to, answered_by } => json!({
+                "made": true,
+                "request": "01 00",
+                "to": to.to_string(),
+                "answered_by": answered_by,
+                "framing_proven": true,
+            }),
+            ReadPath::NotShown { to, why } => json!({
+                "made": true,
+                "request": "01 00",
+                "to": to.to_string(),
+                "framing_proven": false,
+                "error": why,
+            }),
+            ReadPath::NotSent(why) => json!({ "made": false, "not_sent": why }),
+        }
+    }
 }
 
 /// What a listen heard.
@@ -349,11 +430,15 @@ pub struct Heard {
     capture: Capture,
     /// The capture file.
     file: String,
+    /// Why the frames are not in the capture file, if they could not be written.
+    lost: Option<String>,
     read_path: ReadPath,
 }
 
 /// Runs `plan` on `device`, on which `protocol` is selected. Returns what was heard,
-/// and the failure of the request afterwards if it did not show what it must.
+/// and the failure the command ends with if something after the listen did not go as
+/// it must: the frames could not be kept, the request afterwards did not show what it
+/// must, or the process was told to stop.
 pub fn run<D: Device>(
     plan: &ListenPlan,
     mut file: CaptureFile,
@@ -361,7 +446,16 @@ pub fn run<D: Device>(
     protocol: Protocol,
     privacy: &Privacy,
     session: &Session,
+    interrupt: &Interrupt,
 ) -> Result<(Heard, Option<Failure>), Failure> {
+    if interrupt.raised() {
+        let failure = Failure::new(
+            Kind::Interrupted,
+            "interrupted before the listen was started. The adapter was not told to listen.",
+        );
+        file.keep_failure(&failure);
+        return Err(failure);
+    }
     let capture = match device.listen(&plan.listen, plan.limits) {
         Ok(capture) => capture,
         Err(error) => {
@@ -379,39 +473,68 @@ pub fn run<D: Device>(
             return Err(failure);
         }
     };
-    file.keep(&capture).map_err(|error| {
-        Failure::new(
-            Kind::Output,
-            format!(
-                "the capture could not be written, and its {} frames are lost: {}: {error}",
-                capture.frames.len(),
-                file.path
-            ),
-        )
-    })?;
+    let count = capture.frames.len();
+    // The frames exist only here until they are written.
+    let lost = file
+        .keep(&capture)
+        .err()
+        .map(|error| format!("{}: {error}", file.path));
     session.step("listen", |_| {
         json!({
             "raw_protocol": raw_protocol_name(plan.raw),
             "filters": plan.filters,
-            "frames": capture.frames.len(),
+            "frames": count,
             "ended": ended_name(capture.ended),
             "capture": crate::report::escaped(&file.path),
+            "capture_written": lost.is_none(),
             "text": format!(
-                "{} {}, ended by the {}. Nothing was sent",
-                capture.frames.len(),
-                plural(capture.frames.len(), "frame"),
+                "{count} {}, ended by the {}. Nothing was sent{}",
+                plural(count, "frame"),
                 match capture.ended {
                     Ended::FrameLimit => "frame limit",
                     Ended::TimeLimit => "time limit",
+                },
+                if lost.is_some() {
+                    ". The capture could NOT be written: the frames are lost"
+                } else {
+                    ""
                 }
             ),
         })
     });
-    let (read_path, stopped) = if plan.prove_read_path {
-        prove_read_path(device, protocol, privacy)
+    let mut failures: Vec<Failure> = Vec::new();
+    if let Some(why) = &lost {
+        failures.push(Failure::new(
+            Kind::CaptureLost,
+            format!(
+                "the capture could not be written, so the {count} {} that were heard are \
+                 lost: {why}. On a vehicle this stops the procedure of \
+                 docs/first-vehicle.md: the listen is not made again to get them.",
+                plural(count, "frame")
+            ),
+        ));
+    }
+    let read_path = if !plan.prove_read_path {
+        ReadPath::NotChecked
+    } else if interrupt.raised() {
+        ReadPath::NotSent("the command was interrupted, and sends nothing more".into())
     } else {
-        (ReadPath::NotChecked, None)
+        // Also after a capture that was lost: whether the read path is back does not
+        // depend on the file.
+        let (read_path, failure) = prove_read_path(device, protocol, privacy, "the listen");
+        failures.extend(failure);
+        read_path
     };
+    if interrupt.raised() {
+        failures.push(Failure::new(
+            Kind::Interrupted,
+            format!(
+                "interrupted: the listen had ended and the adapter is back on {}. Nothing \
+                 more was sent.",
+                protocol_name(protocol)
+            ),
+        ));
+    }
     Ok((
         Heard {
             raw: plan.raw,
@@ -420,18 +543,32 @@ pub fn run<D: Device>(
             time_limit_ms: plan.duration_ms,
             capture,
             file: file.path,
+            lost,
             read_path,
         },
-        stopped,
+        together(failures),
     ))
 }
 
+/// One failure for several: the kind of the first, which is the one that happened
+/// first, and every message.
+pub(crate) fn together(failures: Vec<Failure>) -> Option<Failure> {
+    let kind = failures.first()?.kind;
+    let messages: Vec<String> = failures
+        .into_iter()
+        .map(|failure| failure.message)
+        .collect();
+    Some(Failure::new(kind, messages.join("\n")))
+}
+
 /// Sends `01 00` to the OBD functional address of `protocol` and says whether an answer
-/// proved the framing, in the words of `docs/first-vehicle.md`, step 2.
-fn prove_read_path<D: Device>(
+/// proved the framing, in the words of `docs/first-vehicle.md`, step 2. `after` is what
+/// the request follows: `the listen`, `the raw session`.
+pub(crate) fn prove_read_path<D: Device>(
     device: &mut D,
     protocol: Protocol,
     privacy: &Privacy,
+    after: &str,
 ) -> (ReadPath, Option<Failure>) {
     let target = obd_target(protocol);
     let to = target.request_id();
@@ -455,7 +592,7 @@ fn prove_read_path<D: Device>(
             return not_shown(Failure::new(
                 failure.kind,
                 format!(
-                    "the request after the listen failed, so the adapter is not as the \
+                    "the request after {after} failed, so the adapter is not as the \
                      driver believes. On a vehicle: pull the adapter out of the \
                      diagnostic connector.\n{}",
                     failure.message
@@ -467,7 +604,7 @@ fn prove_read_path<D: Device>(
         return not_shown(Failure::new(
             Kind::NotShown,
             format!(
-                "`01 00` to {to} after the listen: no answer; framing not proven. The \
+                "`01 00` to {to} after {after}: no answer; framing not proven. The \
                  read path is not shown to be back"
             ),
         ));
@@ -476,7 +613,7 @@ fn prove_read_path<D: Device>(
         return not_shown(Failure::new(
             Kind::NotShown,
             format!(
-                "`01 00` to {to} after the listen: framing NOT proven: no answer is a \
+                "`01 00` to {to} after {after}: framing NOT proven: no answer is a \
                  response to service 01 PID 00"
             ),
         ));
@@ -600,31 +737,28 @@ impl Heard {
             } else {
                 writeln!(
                     out,
-                    "Frame data is not shown: it can hold identifiers. It is in the capture"
+                    "Frame data is not shown: it can hold identifiers.{}",
+                    if self.lost.is_none() {
+                        " It is in the capture"
+                    } else {
+                        ""
+                    }
                 )?;
             }
         }
-        writeln!(
-            out,
-            "Capture: {} (raw: every frame in full. It stays under local/)",
-            crate::report::escaped(&self.file)
-        )?;
-        match &self.read_path {
-            ReadPath::NotChecked => writeln!(
+        match &self.lost {
+            None => writeln!(
                 out,
-                "Read path check: not made. No request was sent (--prove-read-path makes it)"
-            ),
-            ReadPath::Proven { to, answered_by } => writeln!(
+                "Capture: {} (raw: every frame in full. It stays under local/)",
+                crate::report::escaped(&self.file)
+            )?,
+            Some(why) => writeln!(
                 out,
-                "Read path check: `01 00` to {to} was answered by {}; framing proven",
-                answered_by.join(", ")
-            ),
-            ReadPath::NotShown { why, .. } => writeln!(
-                out,
-                "Read path check: FAILED: {}",
-                crate::report::escaped_lines(why).replace('\n', "\n  ")
-            ),
+                "Capture: NOT written, and the frames are lost: {}",
+                crate::report::escaped(why)
+            )?,
         }
+        writeln!(out, "{}", self.read_path.text())
     }
 
     pub(crate) fn json(&self, object: &mut Map<String, Json>, privacy: &Privacy) {
@@ -664,23 +798,8 @@ impl Heard {
             object.insert("frame_data".into(), json!(frames));
         }
         object.insert("capture".into(), json!(self.file));
-        let read_path = match &self.read_path {
-            ReadPath::NotChecked => json!({ "made": false }),
-            ReadPath::Proven { to, answered_by } => json!({
-                "made": true,
-                "request": "01 00",
-                "to": to.to_string(),
-                "answered_by": answered_by,
-                "framing_proven": true,
-            }),
-            ReadPath::NotShown { to, why } => json!({
-                "made": true,
-                "request": "01 00",
-                "to": to.to_string(),
-                "framing_proven": false,
-                "error": why,
-            }),
-        };
+        object.insert("capture_written".into(), json!(self.lost.is_none()));
+        let read_path = self.read_path.json();
         object.insert("read_path_check".into(), read_path);
     }
 }

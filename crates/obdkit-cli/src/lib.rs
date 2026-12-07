@@ -69,6 +69,10 @@ pub fn run<D: Device>(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if obdkit_stn::BENCH {
+        // Before anything else, on every run, as `obdkit-adapter` does.
+        let _ = writeln!(stderr, "{BENCH_NOTICE}");
+    }
     let mut stop = false;
     match attempt(args, env, open, stdout, stderr, &mut stop) {
         Ok(()) => 0,
@@ -83,6 +87,13 @@ pub fn run<D: Device>(
         }
     }
 }
+
+/// What the tool says first, on every run, when the driver it was built with has its
+/// cargo feature for the bench. The tool asks the driver for nothing that the feature
+/// adds, and a build with it is still not one for a vehicle.
+pub const BENCH_NOTICE: &str = "obdkit: THIS IS A BUILD FOR THE BENCH: the driver was built \
+    with its cargo feature `bench`. Never use it on a vehicle. Build the tool without \
+    that feature.";
 
 /// The last line of standard error when a command ended in a way that stops the
 /// procedure of `docs/first-vehicle.md` ([`Failure::stops_the_procedure`]). Whoever
@@ -117,6 +128,7 @@ fn attempt<D: Device>(
     let mut printed = false;
     let outcome = execute(
         &invocation,
+        env,
         open,
         &privacy,
         &session,
@@ -176,8 +188,10 @@ fn output(error: std::io::Error) -> Failure {
 }
 
 /// Runs the command of `invocation`. `printed` is set once the report is written.
+#[allow(clippy::too_many_arguments)]
 fn execute<D: Device>(
     invocation: &Invocation,
+    env: &Env,
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     privacy: &Privacy,
     session: &Session,
@@ -211,21 +225,41 @@ fn execute<D: Device>(
             job.run_without_adapter(bus.protocol)?
         }
         _ => {
-            let mut device =
-                session.device(open(invocation.port.as_deref(), invocation.baud, privacy)?);
-            if let Some(bus) = bus {
-                let announcement = job.announcement(bus.protocol);
-                for line in &announcement {
-                    writeln!(stderr, "obdkit: {line}").map_err(output)?;
-                }
-                let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
-                device.set_protocol(bus.protocol).map_err(driver)?;
-                if let Some(timeout) = bus.timeout_ms {
-                    device.set_response_timeout(timeout).map_err(driver)?;
-                }
-                session.protocol_selected(bus.protocol, &announcement, bus.timeout_ms);
+            // A listen and a raw read take the signals of the process from here on, so
+            // that being told to stop does not end them where they stand.
+            if let (true, Some(note)) = (env.signals, job.interrupt_note()) {
+                env.interrupt.arm(note).map_err(|why| {
+                    Failure::input(format!(
+                        "the command cannot be told to stop in order (signals: {why}), so \
+                         it is not started. Nothing was opened."
+                    ))
+                })?;
             }
-            job.run(&mut device, bus, privacy, session, stderr)?
+            let ready = (|| {
+                let mut device =
+                    session.device(open(invocation.port.as_deref(), invocation.baud, privacy)?);
+                if let Some(bus) = bus {
+                    let announcement = job.announcement(bus.protocol);
+                    for line in &announcement {
+                        writeln!(stderr, "obdkit: {line}").map_err(output)?;
+                    }
+                    let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
+                    device.set_protocol(bus.protocol).map_err(driver)?;
+                    if let Some(timeout) = bus.timeout_ms {
+                        device.set_response_timeout(timeout).map_err(driver)?;
+                    }
+                    session.protocol_selected(bus.protocol, &announcement, bus.timeout_ms);
+                }
+                Ok(device)
+            })();
+            let mut device = match ready {
+                Ok(device) => device,
+                Err(failure) => {
+                    job.failed_before_running(&failure);
+                    return Err(failure);
+                }
+            };
+            job.run(&mut device, bus, privacy, session, &env.interrupt, stderr)?
         }
     };
 

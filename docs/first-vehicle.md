@@ -297,6 +297,11 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
   proven, which is not this step.
 - `--prove-read-path` belongs to this step. Without it the tool sends nothing at all,
   and nothing shows that leaving gave the read path back.
+- Do not stop the command from outside. Told to stop (Ctrl-C), it lets the listen run
+  to its limit, puts the adapter back and sends nothing more, and the step is then not
+  shown. If the tool was killed, crashed, or lost its terminal while it listened:
+  pull the adapter out of the diagnostic connector, plug it in again, and run
+  `obdkit adapter` before anything else (`docs/cli.md`, "Being told to stop").
 - What is written: as in 4a, with the preset, the filters and the count that were
   named, and after leaving the request of step 2.
 - What is on the bus: nothing from the adapter while it listens. Then the one frame
@@ -310,8 +315,9 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
   response framing`, an unexpected reply (a frame outside the filters or of the other
   identifier length, #113), a restart, a timeout, and a request afterwards that fails
   or is not answered as service 01 PID 00 (`no answer; framing not proven`, `framing
-  NOT proven`). A listen is not run again with wider or narrower filters to see
-  whether it works then.
+  NOT proven`), and frames that could not be written to the capture file (they are
+  lost). A listen is not run again with wider or narrower filters to see whether it
+  works then.
 - Not on a vehicle before a narrower listen has shown what the bus carries:
   `--everything`, which passes every identifier of one length. On a busy bus it is
   more than the adapter can deliver, and on a bus with identifiers of both lengths it
@@ -368,7 +374,7 @@ identifier it answers from and the one block. Nothing else. The addresses and th
 block come from the public description of the platform, as above.
 
 ```sh
-cargo run --bin obdkit -- raw-read ENTRY 50:block:FB --protocol hs-can-500
+cargo run --bin obdkit -- raw-read ENTRY 50:block:FB --protocol hs-can-500 --prove-read-path
 ```
 
 `ENTRY` is the name of that entry. In this order, the command:
@@ -383,11 +389,24 @@ cargo run --bin obdkit -- raw-read ENTRY 50:block:FB --protocol hs-can-500
 3. Enters the raw session, which hears the bus first (5a).
 4. Sends the one frame and takes what is heard in its response window of 200 ms.
 5. Leaves the session, which selects `hs-can-500` again.
+6. With `--prove-read-path`, which belongs to this step, sends the request of step 2
+   and requires its answer to prove the framing: leaving gave the read path back. It
+   is sent only if everything before it went as described.
 
 A vehicle that offers no identification number over service 09 cannot be held against
 anything. An entry can say so (`"offers_no_vin": true`): the session is then entered
-only if no control unit offers a number, the tool says `NOT identified`, and that the
-vehicle is the one the entry was written for is the operator's word alone (#139).
+only if a control unit answers and none offers a number, and the tool says `NOT
+identified`. That means the vehicle was **not checked against the entry**: that it is
+the one the entry was written for is the operator's word alone (#139). The operator
+is told so and decides before anything else is done.
+
+Do not stop the command from outside. Told to stop (Ctrl-C), it sends no further
+frame, leaves the session and says `interrupted:`, and the step is then not shown. If
+the tool was killed, crashed, or lost its terminal after `Bit rate check: the bus was
+heard` would have been printed, the adapter may still be a node that acknowledges
+frames on the bus: pull the adapter out of the diagnostic connector, plug it in
+again, and run `obdkit adapter` before anything else (`docs/cli.md`, "Being told to
+stop").
 
 - What proves it worked: a well formed answer in the framing from the addressed unit.
   That is: frames from the answer identifier the sanction names, the first with the
@@ -416,21 +435,23 @@ vehicle is the one the entry was written for is the operator's word alone (#139)
     or with a service the description does not list, is not known.
 - What the tool prints when it worked: `Bit rate check: the bus was heard`, the frames
   of the answer as counts and lengths (their data only with `--show-identifiers`),
-  `Answered by the addressed unit in the framing's form: yes`, and `Session closed`.
-  Exit code 0.
+  `Answered by the addressed unit in the framing's form: yes`, `Session closed`, and
+  as the last line `Read path check: ... framing proven`. Exit code 0.
 - What stops the procedure: no answer (an empty list does not show that the unit was
   asked: the frame may have been another one), an answer that is not the one described,
   a CAN error, any other error. Do not send a second read to find out. The tool ends
   standard error with the `stop:` line for each of them: `refused: the raw session was
   not entered` (nothing was heard, or the driver did not take the sanction), `No frame
   was heard in the response window`, `Answered by the addressed unit in the framing's
-  form: NO`, a failed exchange, and a leave that was not confirmed (then the adapter
-  is not as the driver believes: pull it).
+  form: NO`, a failed exchange, a leave that was not confirmed (then the adapter
+  is not as the driver believes: pull it), and a request afterwards that fails or is
+  not answered as service 01 PID 00.
 - What ends the command without the `stop:` line, with nothing sent in a raw session:
   the vehicle does not give the number of the entry, or gives none, or the file does
   not name the read. That is the sanction doing its work. The entry is not changed,
   and no other entry is named, to get past it: whether the entry or the vehicle is
-  the wrong one is the owner's to find out.
+  the wrong one is the owner's to find out. A vehicle that gives another number is
+  another vehicle: for it the procedure starts at step 0.
 - What may be named next (#119): only what the answer and the public description
   support for that unit. One unit and one block at a time.
 - Kept under `local/`: the output. The session log holds what standard output holds.
@@ -462,11 +483,16 @@ cargo run --bin obdkit -- listen 01200021 --raw-protocol raw-ms-125-29bit --prot
 ```
 
 - `--unproven-bit-rate` is the operator's statement that the bit rate is from a public
-  source. Without it the tool refuses the command before the adapter is opened, and it
-  refuses the flag for a raw preset on the bus of `--protocol`. With it, the tool says
-  the risk on standard error before the adapter is told to listen.
+  source. Without it the tool refuses every listen on a medium speed preset, whatever
+  `--protocol` is, before the adapter is opened: `refused:`, exit code 1. That is a
+  refusal and not a mistake in the arguments, and the flag is added only by the
+  operator asking for this listen. The tool refuses the flag where it would not be
+  true. With it, the tool says the risk on standard error before the adapter is told
+  to listen.
 - `--protocol hs-can-500` is selected before and after, as in step 4, and the request
   of `--prove-read-path` goes out on that bus, not on the one that was listened to.
+  The tool refuses `--prove-read-path` with `--protocol ms-can-125`: this procedure
+  sends nothing on the medium speed bus.
 - What proves it worked, what stops the procedure, what is kept and what is reported
   are as in 4b. `CAN receive error` is the sign of a wrong bit rate: pull the adapter.
   An empty capture does not show that the bit rate is right: at a wrong one the

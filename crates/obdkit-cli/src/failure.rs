@@ -36,6 +36,12 @@ pub enum Kind {
     /// a listen was not answered as a proof of the framing, a raw read was not
     /// answered by the addressed unit in the framing's form.
     NotShown,
+    /// A listen heard frames and they could not be written to the capture file, so
+    /// they are lost.
+    CaptureLost,
+    /// The process was told to stop while it listened or was in a raw session. The
+    /// command sent nothing more and left as it always does.
+    Interrupted,
     /// The output could not be written.
     Output,
 }
@@ -94,9 +100,10 @@ impl Failure {
             | Kind::Timeout
             | Kind::FramingUnproven
             | Kind::Driver
-            | Kind::NotShown => true,
+            | Kind::NotShown
+            | Kind::CaptureLost => true,
             Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
-            Kind::Usage | Kind::Input | Kind::Sanction | Kind::Output => false,
+            Kind::Usage | Kind::Input | Kind::Sanction | Kind::Interrupted | Kind::Output => false,
         }
     }
 

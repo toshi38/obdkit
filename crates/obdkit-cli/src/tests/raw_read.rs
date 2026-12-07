@@ -132,6 +132,7 @@ fn a_raw_read_names_an_entry_and_what_to_read_now() {
             "local/other.json",
             "--session-limit",
             "30",
+            "--prove-read-path",
         ],
         &HS,
     ))
@@ -156,6 +157,7 @@ fn a_raw_read_names_an_entry_and_what_to_read_now() {
             ],
             sanctions: Some("local/other.json".into()),
             limit_s: 30,
+            prove_read_path: true,
         }
     );
     assert_eq!(invocation.command.name(), "raw-read");
@@ -170,6 +172,7 @@ fn a_raw_read_names_an_entry_and_what_to_read_now() {
             }],
             sanctions: None,
             limit_s: 5,
+            prove_read_path: false,
         }
     );
     assert_eq!(
@@ -351,7 +354,8 @@ fn one_read_of_one_unit_is_sent_under_a_sanction_that_names_only_that_read() {
              \x20 The data of the answer is not shown: it can hold identifiers\n\
              \x20 Answered by the addressed unit in the framing's form: yes. The first frame \
              carries the unit address 50, F9 (service B9 plus 40) and the block FB\n\
-             Session closed: the adapter is back on hs-can-500\n"
+             Session closed: the adapter is back on hs-can-500\n\
+             Read path check: not made (--prove-read-path makes it)\n"
         )
     );
     nothing_of_the_vehicle_in(&outcome.stdout);
@@ -441,6 +445,8 @@ fn a_raw_read_in_json_has_counts_and_lengths_and_the_proof() {
                          and the block FB",
             }],
             "session_closed": { "confirmed": true },
+            "read_path_check": { "made": false },
+            "interrupted": false,
             "strays": [],
             "identifiers_masked": true,
         })
@@ -1102,27 +1108,122 @@ fn a_vehicle_that_cannot_be_held_against_the_entry_gets_no_session() {
 }
 
 #[test]
-fn an_entry_without_a_number_is_only_for_a_vehicle_that_offers_none() {
+fn an_entry_without_a_number_is_only_for_a_vehicle_that_answers_and_offers_none() {
     let no_types: &[u8] = &[0x49, 0x00, 0x00, 0x00, 0x00, 0x00];
-    for (name, fake) in [
+    type Script = fn(Fake) -> Fake;
+    // A control unit answers service 09 and lists no number, or none answers service
+    // 09 and one answers `01 00`.
+    let lists_none: Script = |fake| {
+        fake.on(
+            functional(),
+            &[0x09, 0x00],
+            &[(0x7E8, &[0x49, 0, 0, 0, 0, 0])],
+        )
+    };
+    let answers_01: Script = |fake| {
+        fake.on(functional(), &[0x09, 0x00], &[]).on(
+            functional(),
+            &[0x01, 0x00],
+            &[(0x7E8, &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13])],
+        )
+    };
+    let _ = no_types;
+    for (name, script, sent) in [
+        ("types", lists_none, vec![(0x7DF, vec![0x09, 0x00])]),
         (
-            "types",
-            Fake::new().on(functional(), &[0x09, 0x00], &[(0x7E8, no_types)]),
+            "service-01",
+            answers_01,
+            vec![(0x7DF, vec![0x09, 0x00]), (0x7DF, vec![0x01, 0x00])],
         ),
-        ("silent", Fake::new().on(functional(), &[0x09, 0x00], &[])),
     ] {
         let (_directory, file) = with_file(&format!("raw-no-vin-{name}"), &sanctions());
-        let outcome = raw_read(&file, &["no-vin", "50:block:FB"], &[], fake.raw(answered()));
+        let outcome = raw_read(
+            &file,
+            &["no-vin", "50:block:FB"],
+            &[],
+            script(Fake::new()).raw(answered()),
+        );
         assert_eq!(outcome.code, 0, "{name}: {}", outcome.stderr);
         assert!(outcome.stdout.contains(
             "Vehicle: NOT identified. No control unit offers a vehicle identification number \
              over OBD service 09, as the entry says\n"
         ));
         // Said before anything, and again once the vehicle has been asked.
-        assert!(outcome.at("Nothing then identifies the vehicle: that it is the one the entry was written for is the operator's statement") < outcome.at("request 7DF"));
-        assert!(outcome.at("The vehicle is not identified") < outcome.at("raw session for"));
-        assert_eq!(outcome.sent, [(0x7DF, vec![0x09, 0x00])]);
+        assert!(
+            outcome.at(
+                "Nothing then identifies the vehicle: that it is the one the entry was \
+                 written for is the operator's statement"
+            ) < outcome.at("request 7DF")
+        );
+        assert!(
+            outcome.at("The vehicle is NOT identified: nothing has held it against the entry")
+                < outcome.at("raw session for")
+        );
+        assert_eq!(outcome.sent, sent, "{name}");
     }
+
+    // Silence is not a vehicle that offers no number. It is what a vehicle gives
+    // whose control units answer on other identifiers than the protocol's, whatever
+    // they offer, and it shows nothing about the bit rate of the bus either.
+    let silent: Script = |fake| {
+        fake.on(functional(), &[0x09, 0x00], &[])
+            .on(functional(), &[0x01, 0x00], &[])
+    };
+    let not_service_01: Script = |fake| {
+        fake.on(functional(), &[0x09, 0x00], &[]).on(
+            functional(),
+            &[0x01, 0x00],
+            &[(0x7E8, &[0x7F, 0x00, 0x11])],
+        )
+    };
+    for (name, script) in [("silent", silent), ("other", not_service_01)] {
+        let (_directory, file) = with_file(&format!("raw-no-vin-{name}"), &sanctions());
+        // No raw session is scripted: asking for one would fail the test.
+        let outcome = raw_read(&file, &["no-vin", "50:block:FB"], &[], script(Fake::new()));
+        assert_eq!(outcome.code, 1, "{name}");
+        assert!(
+            outcome.stderr.contains(
+                "error: entry `no-vin` says that the vehicle offers no vehicle \
+                 identification number, and no control unit answered on --protocol \
+                 hs-can-500: neither `09 00` nor `01 00` to 7DF. Silence does not say that \
+                 no number is offered, and no answered request has shown the bit rate of \
+                 this bus. The raw session was not entered, and nothing was sent in it."
+            ),
+            "{name}: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.sanctions.is_empty() && outcome.raw_sent.is_empty(),
+            "{name}"
+        );
+    }
+    // The same on a protocol with 29-bit identifiers, where the requests go to the
+    // 29-bit functional address.
+    let (_directory, file) = with_file("raw-no-vin-29bit", &sanctions());
+    let functional_29bit = CanTarget::obd_functional_29bit();
+    let fake = Fake::new().on(functional_29bit, &[0x09, 0x00], &[]).on(
+        functional_29bit,
+        &[0x01, 0x00],
+        &[],
+    );
+    let words = [
+        "raw-read",
+        "no-vin",
+        "50:block:FB",
+        "--sanctions",
+        &file,
+        "--interval",
+        "0",
+        "--protocol",
+        "hs-can-500-29bit",
+    ];
+    let outcome = obdkit(&words, fake);
+    assert_eq!(outcome.code, 1);
+    assert!(outcome
+        .stderr
+        .contains("no control unit answered on --protocol hs-can-500-29bit"));
+    assert!(outcome.sanctions.is_empty());
+
     let (_directory, file) = with_file("raw-no-vin-offered", &sanctions());
     let outcome = raw_read(&file, &["no-vin", "50:block:FB"], &["--json"], {
         Fake::new().on(functional(), &[0x09, 0x00], &[(0x7E8, &FOUR_TYPES)])
@@ -1145,9 +1246,7 @@ fn an_entry_without_a_number_is_only_for_a_vehicle_that_offers_none() {
         &file,
         &["no-vin", "50:block:FB"],
         &["--json"],
-        Fake::new()
-            .on(functional(), &[0x09, 0x00], &[])
-            .raw(answered()),
+        lists_none(Fake::new()).raw(answered()),
     );
     assert_eq!(outcome.json()["vehicle"], json!({ "identified_by": null }));
 }
@@ -1293,11 +1392,32 @@ fn a_file_that_is_not_a_sanctions_file_of_this_version_is_refused() {
         ),
         (
             changed(r#""version": 1"#, r#""version": 2"#),
-            "`version` is not 1",
+            "`version` is not the whole number 1",
         ),
         (
             changed(r#""version": 1"#, r#""version": "1""#),
-            "`version` is not 1",
+            "`version` is not the whole number 1",
+        ),
+        (
+            changed(r#""version": 1,"#, r#""version": 1.0,"#),
+            "`version` is not the whole number 1",
+        ),
+        (
+            changed(r#""version": 1,"#, r#""version": 1e0,"#),
+            "`version` is not the whole number 1",
+        ),
+        (
+            changed(r#""version": 1,"#, r#""version": -1,"#),
+            "`version` is not the whole number 1",
+        ),
+        (
+            changed(r#""version": 1,"#, r#""version": true,"#),
+            "`version` is not the whole number 1",
+        ),
+        // A name that would be printed as it is and could be a vehicle's number.
+        (
+            changed(r#""name": "example""#, r#""name": "ZZZFAKEFAKEFAKE12""#),
+            "or is seventeen characters that could be a vehicle identification number",
         ),
         (
             changed(r#""version": 1,"#, ""),
@@ -1980,4 +2100,343 @@ fn a_raw_read_says_and_does_the_same_with_and_without_the_session_log() {
     assert_eq!(logged.stderr, plain.stderr);
     assert_eq!(logged.log, plain.log);
     assert_eq!((logged.code, plain.code), (0, 0));
+}
+
+// ---- the request after the session
+
+#[test]
+fn the_read_path_is_proven_after_the_session_when_asked() {
+    let supported: &[u8] = &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13];
+    let (_directory, file) = with_file("raw-prove", &sanctions());
+    let fake = identified()
+        .raw(answered())
+        .on(functional(), &[0x01, 0x00], &[(0x7E8, supported)]);
+    let outcome = raw_read(
+        &file,
+        &["example", "50:block:FB"],
+        &["--prove-read-path"],
+        fake,
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.ends_with(
+            "Session closed: the adapter is back on hs-can-500\n\
+             Read path check: `01 00` to 7DF was answered by 7E8; framing proven\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    // After the session has been left, and not before.
+    assert!(outcome.at("raw session closed") < outcome.at("request 7DF [01, 00]"));
+    assert_eq!(outcome.sent.last().unwrap(), &(0x7DF, vec![0x01, 0x00]));
+
+    // Not answered as service 01 PID 00: the read path is not shown to be back.
+    let fake = identified()
+        .raw(answered())
+        .on(functional(), &[0x01, 0x00], &[]);
+    let outcome = raw_read(
+        &file,
+        &["example", "50:block:FB"],
+        &["--prove-read-path", "--json"],
+        fake,
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.stderr.contains(
+        "error: `01 00` to 7DF after the raw session: no answer; framing not proven. The read \
+         path is not shown to be back"
+    ));
+    assert_eq!(outcome.stderr.lines().last().unwrap(), crate::STOP);
+    let report = outcome.json();
+    assert_eq!(report["reads"][0]["answered_in_form"], true);
+    assert_eq!(report["read_path_check"]["made"], true);
+    assert_eq!(report["read_path_check"]["framing_proven"], false);
+
+    // After a session that did not go as it must, nothing more is sent: the request
+    // is not scripted here.
+    let fake = identified().raw(RawScript::entered().on(&READ_BLOCK, &[]));
+    let outcome = raw_read(
+        &file,
+        &["example", "50:block:FB"],
+        &["--prove-read-path"],
+        fake,
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome.stdout.ends_with(
+            "Read path check: not made: the session did not go as it must, and nothing more \
+             is sent\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(outcome.sent.len(), 2);
+}
+
+// ---- two things going wrong
+
+#[test]
+fn a_failed_exchange_and_a_failed_leave_are_both_said() {
+    let (directory, file) = with_file("raw-both", &sanctions());
+    let words = [
+        "raw-read",
+        "example",
+        "50:block:FB",
+        "--sanctions",
+        &file,
+        "--interval",
+        "0",
+        "--protocol",
+        "hs-can-500",
+        "--prove-read-path",
+    ];
+    let fake = identified().raw(
+        RawScript::entered()
+            .fails(&READ_BLOCK, can_error())
+            .closing_fails(obdkit_stn::Error::AdapterReset),
+    );
+    let outcome = obdkit_in(&words, fake, &directory.env());
+    assert_eq!(outcome.code, 1);
+    let first = outcome
+        .stderr
+        .find("error: the raw read of unit 50, block FB failed. The frame may have been sent.")
+        .expect("the exchange");
+    let second = outcome
+        .stderr
+        .find(
+            "leaving the raw session was not confirmed, so the adapter is not as the driver \
+             believes. On a vehicle: pull the adapter out of the diagnostic connector.",
+        )
+        .expect("the leave");
+    assert!(first < second, "{}", outcome.stderr);
+    assert!(outcome
+        .stderr
+        .contains("the adapter restarted and lost its settings"));
+    assert_eq!(outcome.stderr.lines().last().unwrap(), crate::STOP);
+    // The kind is that of what went wrong first.
+    let events = directory.events();
+    assert_eq!(events.last().unwrap()["kind"], "can-error");
+    assert!(outcome
+        .stdout
+        .contains("Leaving the session was NOT confirmed"));
+    assert!(outcome
+        .stdout
+        .contains("Read path check: not made: the session did not go"));
+}
+
+// ---- names and links
+
+#[test]
+fn an_entry_name_that_could_be_a_vehicle_identification_number_is_refused() {
+    use crate::rawread::is_entry_name;
+    for name in [
+        "ZZZFAKEFAKEFAKE12",
+        "zzzfakefakefake12",
+        "1234567890123456A",
+        "ABCDEFGHJKLMNPRST",
+    ] {
+        assert!(!is_entry_name(name), "{name}");
+        let error = parse(&with(&["raw-read", name, "50:block:FB"], &HS)).unwrap_err();
+        assert_eq!(error.kind, Kind::Usage);
+    }
+    // Seventeen characters that no such number has, and other lengths, are names.
+    for name in [
+        "ZZZFAKEFAKEFAKE-1",
+        "ZZZFAKEFAKEFAKEIO",
+        "ZZZFAKEFAKEFAKE1",
+        "ZZZFAKEFAKEFAKE123",
+        "a",
+        "my.car_1",
+    ] {
+        assert!(is_entry_name(name), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sanctions_file_that_is_a_link_is_refused() {
+    // A name git ignores that leads to a file git tracks.
+    let directory = TempDir::new("raw-link");
+    git(directory.path(), &["init", "-q"]);
+    std::fs::write(directory.path().join(".gitignore"), "/local/\n").unwrap();
+    std::fs::create_dir_all(directory.path().join("local")).unwrap();
+    let tracked = directory.path().join("tracked.json");
+    std::fs::write(&tracked, sanctions()).unwrap();
+    let link = directory.path().join("local/sanctions.json");
+    std::os::unix::fs::symlink(&tracked, &link).unwrap();
+    let file = link.display().to_string();
+    let outcome = raw_read(&file, &["example", "50:block:FB"], &[], Fake::new());
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.opened.is_none());
+    assert_eq!(
+        outcome.stderr,
+        format!("error: {file}: a link, and a sanctions file is read only as the file it is\n")
+    );
+    // A link outside any repository is refused the same way.
+    let directory = TempDir::new("raw-link-outside");
+    let real = directory.path().join("real.json");
+    std::fs::write(&real, sanctions()).unwrap();
+    let link = directory.path().join("sanctions.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let outcome = raw_read(
+        &link.display().to_string(),
+        &["example", "50:block:FB"],
+        &[],
+        Fake::new(),
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(outcome
+        .stderr
+        .contains("a link, and a sanctions file is read only"));
+    // The file itself is read.
+    let outcome = raw_read(
+        &real.display().to_string(),
+        &["example", "50:block:FB"],
+        &[],
+        identified().raw(answered()),
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+}
+
+// ---- being told to stop
+
+#[test]
+fn a_raw_read_that_is_told_to_stop_sends_no_further_frame_and_leaves_the_session() {
+    let (directory, file) = with_file("raw-interrupted", &sanctions());
+    let mut env = directory.env();
+    env.signals = false;
+    let interrupt = env.interrupt.clone();
+    let mut fake = identified().raw(RawScript::entered().on(&READ_BLOCK, &[(ANSWERS, &FIRST)]));
+    // The signal arrives while the first frame is out. The second read and the
+    // request afterwards are not scripted: sending either would fail the test.
+    fake.interrupted_after_frames = Some((1, interrupt.clone()));
+    let words = [
+        "raw-read",
+        "example",
+        "50:block:FB",
+        "50:block:F5",
+        "--sanctions",
+        &file,
+        "--interval",
+        "0",
+        "--protocol",
+        "hs-can-500",
+        "--prove-read-path",
+    ];
+    let outcome = obdkit_in(&words, fake, &env);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.raw_sent.len(), 1);
+    assert!(outcome.stdout.contains(
+        "Unit 50, block F5: `CB 50 B9 F5 00 00 00 00` to 000FFFFE\n  not sent: the command \
+         was interrupted\n"
+    ));
+    // The session is left like any other.
+    assert!(outcome.log.iter().any(|line| line == "raw session closed"));
+    assert!(outcome
+        .stdout
+        .contains("Session closed: the adapter is back on hs-can-500"));
+    assert!(outcome.stdout.contains(
+        "Read path check: not made: the command was interrupted, and sends nothing more"
+    ));
+    assert!(outcome
+        .stdout
+        .contains("Interrupted: the command sent nothing more"));
+    assert!(
+        outcome.stderr.contains(
+            "error: interrupted: the raw session was left and the adapter is back on \
+             hs-can-500. Nothing more was sent."
+        ),
+        "{}",
+        outcome.stderr
+    );
+    assert!(!outcome.stderr.contains("stop:"));
+    let events = directory.events();
+    assert_eq!(events.last().unwrap()["kind"], "interrupted");
+    assert_eq!(outcome.sent.len(), 2);
+}
+
+#[test]
+fn a_raw_read_that_is_told_to_stop_before_the_session_enters_none() {
+    let (_directory, file) = with_file("raw-interrupted-before", &sanctions());
+    let env = Env::without_session_log();
+    env.interrupt.raise();
+    let words = [
+        "raw-read",
+        "example",
+        "50:block:FB",
+        "--sanctions",
+        &file,
+        "--interval",
+        "0",
+        "--protocol",
+        "hs-can-500",
+    ];
+    // No raw session is scripted.
+    let outcome = obdkit_in(&words, identified(), &env);
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.sanctions.is_empty() && outcome.raw_sent.is_empty());
+    assert!(outcome.stderr.contains(
+        "error: interrupted before the raw session was entered. Nothing was sent in one."
+    ));
+}
+
+#[test]
+fn a_leave_that_fails_after_an_interrupt_is_said_with_what_to_do() {
+    let (_directory, file) = with_file("raw-interrupted-close", &sanctions());
+    let env = Env::without_session_log();
+    let mut fake = identified().raw(
+        RawScript::entered()
+            .on(&READ_BLOCK, &[(ANSWERS, &FIRST)])
+            .closing_fails(obdkit_stn::Error::AdapterReset),
+    );
+    fake.interrupted_after_frames = Some((1, env.interrupt.clone()));
+    let words = [
+        "raw-read",
+        "example",
+        "50:block:FB",
+        "--sanctions",
+        &file,
+        "--interval",
+        "0",
+        "--protocol",
+        "hs-can-500",
+    ];
+    let outcome = obdkit_in(&words, fake, &env);
+    assert_eq!(outcome.code, 1);
+    assert!(outcome
+        .stderr
+        .contains("pull the adapter out of the diagnostic connector"));
+    assert!(outcome
+        .stderr
+        .contains("interrupted, and leaving the raw session was not confirmed."));
+    assert_eq!(outcome.stderr.lines().last().unwrap(), crate::STOP);
+}
+
+// ---- a tool built on a driver for the bench
+
+#[test]
+fn a_tool_built_on_a_driver_for_the_bench_says_so_first_on_every_run() {
+    // `obdkit_in` holds every run of these tests to it: the notice is the first
+    // thing on standard error exactly when the driver has the feature.
+    assert!(crate::BENCH_NOTICE.contains("THIS IS A BUILD FOR THE BENCH"));
+    assert!(crate::BENCH_NOTICE.contains("Never use it on a vehicle"));
+    let outcome = obdkit(&["adapter"], Fake::new());
+    assert_eq!(outcome.code, 0);
+    let outcome = obdkit(&["nonsense"], Fake::new());
+    assert_eq!(outcome.code, 2);
+    // Also for `--help`, which opens nothing.
+    let mut stderr = Vec::new();
+    let code = run(
+        ["--help"].map(OsString::from),
+        &Env::without_session_log(),
+        |_: Option<&str>, _: u32, _: &Privacy| -> Result<Shared, Failure> { panic!("opened") },
+        &mut Vec::new(),
+        &mut stderr,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8(stderr)
+            .unwrap()
+            .contains("BUILD FOR THE BENCH"),
+        obdkit_stn::BENCH
+    );
 }

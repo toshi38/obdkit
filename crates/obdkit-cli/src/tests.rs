@@ -173,11 +173,21 @@ fn obdkit_in(words: &[&str], fake: Fake, env: &Env) -> Outcome {
     );
     let fake = fake.borrow();
     fake.finish();
-    let log = log.borrow().clone();
+    let mut log = log.borrow().clone();
+    // A tool built on a driver for the bench says so first, on every run. The tests
+    // go on with what follows it.
+    let mut stderr = String::from_utf8(stderr.text).unwrap();
+    let notice = format!("{}\n", crate::BENCH_NOTICE);
+    assert_eq!(stderr.starts_with(&notice), obdkit_stn::BENCH, "{stderr}");
+    if obdkit_stn::BENCH {
+        stderr = stderr[notice.len()..].to_owned();
+        assert_eq!(log.remove(0), format!("stderr: {}", crate::BENCH_NOTICE));
+    }
+    assert!(!stderr.contains("BUILD FOR THE BENCH"), "{stderr}");
     Outcome {
         code,
         stdout: String::from_utf8(stdout).unwrap(),
-        stderr: String::from_utf8(stderr.text).unwrap(),
+        stderr,
         log,
         opened,
         sent: fake
@@ -1487,9 +1497,15 @@ fn a_port_that_cannot_be_opened_is_an_error_and_nothing_is_announced() {
     );
     assert_eq!(code, 1);
     assert!(stdout.is_empty());
+    // A tool built on a driver for the bench says so first.
+    let notice = if obdkit_stn::BENCH {
+        format!("{}\n", crate::BENCH_NOTICE)
+    } else {
+        String::new()
+    };
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
-        format!("error: no such device\n{}\n", crate::STOP)
+        format!("{notice}error: no such device\n{}\n", crate::STOP)
     );
 }
 

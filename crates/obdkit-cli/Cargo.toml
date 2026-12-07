@@ -20,6 +20,9 @@ serde_json = "1"
 # pipe). Already in the workspace through the driver's serial port.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# For leaving a listen or a raw session in order when the process is told to stop: the
+# crate forbids unsafe code, and this registers a signal handler behind a safe interface.
+signal-hook = "0.3"
 
 [[bin]]
 name = "obdkit"

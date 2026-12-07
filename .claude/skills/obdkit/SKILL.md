@@ -86,12 +86,21 @@ of these steps takes `--protocol hs-can-500`: the procedure is for that bus only
   `obdkit-adapter run raw-session` must print `the bus was heard, and nothing was sent`
   and then `framing proven`. Stop: anything else, `refused` among it.
 - **Step 5b, one raw read.** Only when the operator asks, with the entry and the one
-  read they name: `obdkit raw-read` must print
-  `Answered by the addressed unit in the framing's form: yes` and `Session closed`.
-  Stop: anything else. Do not send a second read to find out. Exit 1 with no `stop:`
-  line is the sanctions file or the vehicle refusing: rule 3.
-- **Last, a bus whose bit rate no request has proven.** Only when the operator names
-  the public source of its bit rate: one `obdkit listen` with `--unproven-bit-rate`.
+  read they name: `obdkit raw-read` with `--prove-read-path` must print
+  `Answered by the addressed unit in the framing's form: yes`, `Session closed` and
+  `framing proven` in its last line. Stop: anything else. Do not send a second read
+  to find out. Exit 1 with no `stop:` line is the sanctions file or the vehicle
+  refusing: rule 3. A vehicle that gives another VIN is another vehicle: step 0.
+  `NOT identified` means the vehicle was not checked against the entry: say so to the
+  operator and wait.
+- **Last, a bus whose bit rate no request has proven.** Only when the operator asks
+  for the medium speed listen by name and names the public source of its bit rate:
+  one `obdkit listen` with `--unproven-bit-rate`. Never add that flag otherwise: a
+  line that starts `refused:` is a refusal (rule 3), not a mistake in the arguments.
+
+Never interrupt `obdkit listen` or `obdkit raw-read`. If one was killed, or ended
+without its last lines: have the operator pull the adapter, plug it in again, and
+run `obdkit adapter` before anything else.
 
 With nothing on the adapter's plug, every request ends in a CAN error. That is
 expected, and rule 2 still holds: report it once.

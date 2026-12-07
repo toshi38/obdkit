@@ -107,7 +107,8 @@
     `01 00` afterwards. It prints counts, identifiers and lengths, and a frame's data only
     with `--show-identifiers`. Every frame goes to the capture file, which is made before
     the adapter is opened and never where git would track it. A raw preset on another bus
-    than the one of `--protocol` needs `--unproven-bit-rate`. Keep all of it.
+    than the one of `--protocol`, and every medium speed preset, needs
+    `--unproven-bit-rate`, and nothing is sent on the medium speed bus. Keep all of it.
   - `raw-read` (`src/rawread.rs`) is the one place that asks the driver for a raw
     session, and the one place a `RawSanction` is built: from an entry of the sanctions
     file, naming the reads of that command and nothing else. Whatever the file does not
@@ -117,6 +118,12 @@
     crate neither has a cargo feature nor names `unclassified` or `on_a_quiet_bus`: a
     test reads the sources for that. Keep all of it, and never add an option that skips
     the check of the vehicle or of the bus.
+  - Both take the signals that end a process (`session::Interrupt`), so that a
+    session is left and a listen is ended in order, and send nothing once told to
+    stop. Keep it, and keep `docs/cli.md`, "Being told to stop", the procedure and
+    the skill saying what to do after what it cannot cover.
+  - A tool whose driver was built with the cargo feature `bench` says so first on
+    every run (`BENCH_NOTICE`, from the driver's `BENCH`). Keep it.
   - The session log (`src/session.rs`) holds what standard output and standard error
     hold, masked by a `Privacy` of its own, and nothing unmasked. It asks the adapter
     nothing, never fails a command, and is not written where git would track it. Keep
@@ -142,7 +149,9 @@
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`. A change to
   `crates/obdkit-stn` also runs clippy and the tests with the cargo feature `bench`, in
   a target directory of its own (`cargo test -p obdkit-stn --features bench --target-dir
-  target/bench`, and clippy likewise), as the `rust` jobs in CI do. Never build with
+  target/bench`, and clippy likewise), as the `rust` jobs in CI do. A change to
+  `crates/obdkit-cli` runs its tests against that driver as well (`cargo test -p
+  obdkit-cli --features obdkit-stn/bench --target-dir target/bench`). Never build with
   that feature into `target/debug`: the tool built with it can transmit a raw frame.
 - Test doubles for hardware (`tests/test_stnflash.py`, `crates/obdkit-stn/src/sim.rs`) are
   written from the vendor documentation and share no code with what they test.

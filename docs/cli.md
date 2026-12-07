@@ -54,8 +54,8 @@ PIDs are two hex digits, data identifiers four. Naming one twice is refused.
 | `--everything` | For `listen`: every identifier of the preset's length, instead of filters. |
 | `--frames COUNT`, `--duration MS` | For `listen`: stop after this many frames (1 to 32767) or after this time (100 to 600000), whichever comes first. Both are required. |
 | `--capture-dir DIR` | For `listen`: the directory of the capture file. Default `local/captures`. |
-| `--prove-read-path` | For `listen`: send `01 00` to the OBD functional address after the listen and require an answer that proves the framing. |
-| `--unproven-bit-rate` | For `listen`: the raw preset is on another bus than `--protocol`, with a bit rate from a public source. |
+| `--prove-read-path` | For `listen` and `raw-read`: send `01 00` to the OBD functional address after the listen, or after the raw session, and require an answer that proves the framing. |
+| `--unproven-bit-rate` | For `listen`: no request of the tool proves the bit rate of the raw preset's bus (a medium speed preset, or a preset on another bus than `--protocol`). It is known from a public source. |
 | `--sanctions FILE` | For `raw-read`: the sanctions file. Default `local/sanctions.json`. |
 | `--session-limit S` | For `raw-read`: how long the raw session may last, 1 to 600 seconds. Default 5. |
 | `--session-log DIR` | The directory of the session log ("The session log"). Default `local/sessions`, or the environment variable `OBDKIT_SESSION_LOG`. |
@@ -167,12 +167,22 @@ acknowledges nothing.
   it: the answer shows that leaving gave the read path back. Without the flag the tool
   writes `no request is sent` before the listen and `Read path check: not made` in
   the report.
-- **Another bus.** A raw preset that is not on the bus of `--protocol` (the medium
-  speed presets with `hs-can-500`) is refused, with exit code 2, unless
-  `--unproven-bit-rate` is given: no request of this tool proves the bit rate of that
-  bus. With the flag the tool says so on standard error before the adapter is told to
-  listen. The flag is refused where it does not apply. `docs/first-vehicle.md` says
+- **A bus whose bit rate no request proves.** A request of this tool proves the bit
+  rate of one bus: the high speed bus, by an answer on a 500 kbit/s protocol. So a
+  medium speed preset, whatever `--protocol` is, and a high speed preset with a
+  `--protocol` on another bus or at another bit rate, are refused unless
+  `--unproven-bit-rate` is given. The refusal is not about how the command was
+  typed: it ends with exit code 1, starts `refused:`, and says that the flag is the
+  statement of the person at the vehicle and not an option to add in order to get
+  past it. With the flag the tool says the risk on standard error before the adapter
+  is told to listen. Where the flag would not be true (a high speed preset with a
+  500 kbit/s protocol) it is refused with exit code 2. `docs/first-vehicle.md` says
   when such a listen may be made.
+- **Nothing is sent on the medium speed bus.** `--prove-read-path` with
+  `--protocol ms-can-125` would send `01 00` there, and is refused the same way
+  (`refused:`, exit code 1), with or without `--unproven-bit-rate`. After a listen on
+  the medium speed bus with `--protocol hs-can-500` the request goes out on the high
+  speed bus.
 - Everything the driver would refuse about a listen (a filter of the other length,
   a pattern with bits outside its mask, nine filters, a limit out of range) is refused
   when the arguments are read, with exit code 2 and nothing opened.
@@ -192,9 +202,10 @@ Read path check: not made. No request was sent (--prove-read-path makes it)
 
 With `--json` the report has `raw_protocol`, `preset`, `filters`, `frame_limit`,
 `time_limit_ms`, `frames`, `ended` (`frame-limit` or `time-limit`), `identifiers` (each
-with `identifier`, `frames`, `shortest_bytes` and `longest_bytes`), `capture` and
-`read_path_check` (`made`, and when made `request`, `to`, `framing_proven`, and
-`answered_by` or `error`). With `--show-identifiers` it also has `frame_data`: every
+with `identifier`, `frames`, `shortest_bytes` and `longest_bytes`), `capture`,
+`capture_written` and `read_path_check` (`made`, and when made `request`, `to`,
+`framing_proven`, and `answered_by` or `error`; when asked for and not made,
+`not_sent` with the reason). With `--show-identifiers` it also has `frame_data`: every
 frame with `at_ms`, `identifier` and `data`.
 
 **The capture file.** Every frame goes into a file of its own, whatever is printed:
@@ -216,9 +227,15 @@ frame with `at_ms`, `identifier` and `data`.
   started, one line each. Then one line for each frame (`frame`, the milliseconds
   since the listen started as the host read the line, the identifier, the number of
   data bytes, the data as hex digits) and a last line `ended frame-limit` or
-  `ended time-limit`. After a listen that failed the last line is `failed` and the
-  error as standard error has it, and there is no frame line: the driver returns no
-  frame of a capture that failed.
+  `ended time-limit`. After a listen that failed, and after a command that failed
+  before it listened (the adapter could not be opened, the protocol could not be
+  selected, the process was told to stop), the last line is `failed` and the error as
+  standard error has it, and there is no frame line: the driver returns no frame of a
+  capture that failed.
+- The frames are written when the listen has ended, not as they arrive (#144). If
+  that write fails, they are lost. The report then says `Capture: NOT written, and
+  the frames are lost`, the request of `--prove-read-path` is made all the same, and
+  the command ends with exit code 1 and the `stop:` line.
 - A capture is not a recording of the adapter: `obdkit-adapter scrub` does not read
   it, and no capture can be published (#81).
 
@@ -236,6 +253,9 @@ it names, and the command ends with exit code 1 and the `stop:` line.
 cargo run --bin obdkit -- raw-read ENTRY 50:block:FB --protocol hs-can-500
 ```
 
+`raw-read ENTRY READ... --prove-read-path` is the form step 5b of
+`docs/first-vehicle.md` uses.
+
 `raw-read` reads from control units that do not speak ISO 15765-2 but a manufacturer
 framing on raw CAN, in one raw session of the driver (`docs/driver.md`, "Raw
 sessions"). The driver sends a raw frame only under a sanction, which names the raw
@@ -252,9 +272,11 @@ A `READ` names one read of one unit, with the numbers in hex digits:
 | `UNIT:trouble-codes` | The list of the unit's trouble codes | `CB UNIT AE 1B 00 00 00 00` |
 
 One to sixteen reads, none twice. The frames are the framing's layout from the public
-descriptions cited in `docs/raw-can.md`, section 5. The tool builds them, and the
-driver checks each against its own read list and the session's sanction before it
-writes anything (#142).
+descriptions cited in `docs/raw-can.md`, section 5. The driver builds them
+(`Framing::read_request`), next to the read list it checks them against, and a test
+there holds every frame it can build against that check: admitted exactly when the
+read is on the list and the sanction names it. The driver checks each frame again,
+against the session's sanction, before it writes anything.
 
 What the command does, in this order:
 
@@ -272,11 +294,15 @@ What the command does, in this order:
      and every number that is given has to be the entry's. A vehicle that gives
      another number from any control unit, a control unit that lists the number and
      does not give it, and a vehicle that offers none get no session.
-   - An entry with `offers_no_vin`: no control unit may list the number. Then
-     **nothing identifies the vehicle**. The tool says `NOT identified`, and that the
-     vehicle is the one the entry was written for is the word of whoever named the
-     entry. If a control unit does list the number, the entry is refused: an entry for
-     such a vehicle has to carry it.
+   - An entry with `offers_no_vin`: a control unit has to answer, and none may list
+     the number. If none answers `09 00`, the tool sends `01 00` and requires an
+     answer that proves the framing: silence is what a vehicle gives whose control
+     units answer on other identifiers than the protocol's, whatever they offer, so
+     silence on both gets no session. Then **nothing identifies the vehicle**. The
+     tool says `NOT identified`, which means that the vehicle was not held against
+     the entry at all: that it is the one the entry was written for is the word of
+     whoever named the entry. If a control unit does list the number, the entry is
+     refused: an entry for such a vehicle has to carry it.
 3. **The session.** The sanction handed to the driver names the reads of this command
    and nothing else of the entry: not its other units, blocks or identifiers. The
    driver hears the bus at the preset's bit rate first and refuses on silence.
@@ -285,12 +311,21 @@ What the command does, in this order:
    addressed unit in the framing's form, is the last frame of the session: the reads
    after it are `not sent`.
 5. **Leaving**, which selects `--protocol` again, and what the driver said about it.
+6. **The request afterwards**, with `--prove-read-path`: `01 00` to the OBD
+   functional address, which has to be answered with a proof of the framing. It shows
+   that leaving gave the read path back, as after a listen. It is sent only after a
+   session in which everything went as it must: after a failed or unanswered read, or
+   a leave that was not confirmed, the procedure has stopped and nothing more is
+   sent, and the report says `Read path check: not made` with the reason.
 
 What is checked about the vehicle, and what is not:
 
 - Checked: the number a vehicle gives over OBD service 09 on the bus of `--protocol`
-  at the moment the command runs, against the entry. That request being answered is
-  also an answered request at that bit rate.
+  at the moment the command runs, against the entry.
+- An answered request on the bus, in the same command, before the session: with a
+  `vin` entry the answer that carries the number, with an `offers_no_vin` entry the
+  answer to `09 00` or the proving answer to `01 00`. No session is entered on
+  silence.
 - Not checked: that the units named in the entry are what the entry's author took
   them to be, and anything about a vehicle that offers no number. The design (R3)
   has such a vehicle give its number through the framing in the first exchange of the
@@ -326,6 +361,7 @@ Unit 50, block FB: `CB 50 B9 FB 00 00 00 00` to 000FFFFE
   The data of the answer is not shown: it can hold identifiers
   Answered by the addressed unit in the framing's form: yes. The first frame carries the unit address 50, F9 (service B9 plus 40) and the block FB
 Session closed: the adapter is back on hs-can-500
+Read path check: not made (--prove-read-path makes it)
 ```
 
 - **No frame heard** is reported as such, with the driver's caveat: it does not show
@@ -334,10 +370,11 @@ Session closed: the adapter is back on hs-can-500
   another frame on the bus, or dropped the answers.
 - With `--json` the report has `sanctions_file`, `entry`, `vehicle` (`identified_by`:
   `obd-vin` with the masked `vin`, or `null`), `raw_protocol`, `preset`, `framing`,
-  `session_limit_s`, `bus_heard`, `reads` and `session_closed` (`confirmed`, and
-  `error`). Each read has `unit`, one of `block`, `identifier` and `trouble_codes`,
+  `session_limit_s`, `bus_heard`, `reads`, `session_closed` (`confirmed`, and
+  `error`), `read_path_check` as for `listen`, and `interrupted`. Each read has `unit`, one of `block`, `identifier` and `trouble_codes`,
   `to`, `frame`, `answers_from`, and then `answers` (per identifier `frames` and
-  `bytes`), `answered_in_form` and `form`, or `error`, or `"sent": false`. With
+  `bytes`), `answered_in_form` and `form`, or `error`, or `"sent": false` with
+  `not_sent`, the reason. With
   `--show-identifiers` a read also has `frame_data`.
 
 How a raw read ends:
@@ -350,7 +387,9 @@ How a raw read ends:
 | The driver did not enter the session: `refused: the raw session was not entered`, when nothing was heard on the bus or it did not take the sanction, or a fault while it set up. Nothing was sent | 1 | Yes |
 | A read failed (a CAN error, an unexpected reply, a restart), or the driver refused its frame (the time limit) | 1, after the report | Yes |
 | No frame was heard for a read, or the answer is not the addressed unit's in the framing's form | 1, after the report | Yes |
-| Leaving was not confirmed. The adapter is then not as the driver believes | 1, after the report | Yes |
+| Leaving was not confirmed. The adapter is then not as the driver believes. Said also when a read failed before it: both errors are on standard error, the read's first | 1, after the report | Yes |
+| The request of `--prove-read-path` failed or did not prove the framing | 1, after the report | Yes |
+| The process was told to stop ("Being told to stop") | 1, after the report if the session was entered | No, unless leaving was not confirmed |
 
 ### The sanctions file
 
@@ -385,9 +424,10 @@ and the addresses the public sources of `docs/raw-can.md` give as examples:
 
 | Field | Meaning |
 | ----- | ------- |
-| `format`, `version` | `obdkit-sanctions` and `1`. |
+| `format` | `obdkit-sanctions`. |
+| `version` | The whole number `1`. `1.0` is refused. |
 | `entries` | The entries. Each has every field below. |
-| `name` | What the command line names the entry by: 1 to 64 letters, digits, `-`, `_` and `.`. No name twice. |
+| `name` | What the command line names the entry by: 1 to 64 letters, digits, `-`, `_` and `.`. No name twice. A name is printed as it is, so seventeen letters and digits that could be a vehicle identification number are refused as a name. |
 | `vehicle` | `{ "vin": "..." }` with the whole vehicle identification number, or `{ "offers_no_vin": true }` for a vehicle that gives none over OBD service 09. Nothing else. |
 | `raw_protocol` | The raw preset, by the names of `--raw-protocol`. |
 | `framing` | `volvo-p1`, the one framing the driver knows. |
@@ -415,9 +455,58 @@ This is what `UnitReads` of the driver holds, unit by unit, and nothing more:
   cannot grant more than the framing's read list, and the list is kept in one place.
 - **Where it lies.** The file holds a vehicle identification number. It is read only
   where git does not track it (outside a git work tree, or ignored by git, asked as
-  for the session log), and only if it is a regular file of at most 1 MiB. An error
-  about the file names a field or an entry and never quotes a value.
+  for the session log), and only if it is a regular file of at most 1 MiB. A link is
+  refused, and the file is opened without following one: whether git tracks the file
+  is asked for its name, and a name git ignores must not lead to a file it tracks. An
+  error about the file names a field or an entry and never quotes a value.
 - The tool reads the file and never writes it.
+
+## Being told to stop
+
+A signal ends a process where it stands. In the middle of a raw session that would
+leave the adapter a node that acknowledges every frame on the bus, with a raw preset
+stored, and in the middle of a listen it would leave the adapter monitoring. So
+`listen` and `raw-read` take SIGINT (Ctrl-C), SIGTERM and SIGHUP themselves, from
+before the adapter is opened:
+
+- The tool says at once, on standard error, that it was told to stop and what it will
+  do.
+- `raw-read` sends no further frame and no request, leaves the session as it always
+  does, prints its report with `not sent: the command was interrupted` for the reads
+  that were left, and ends with exit code 1 and `interrupted:`. Told to stop before
+  the session, it enters none.
+- `listen` cannot end a listen early: the driver has no way to (#144). The listen
+  runs to its frame or time limit, which can be ten minutes, the adapter is then put
+  back on its protocol, the frames are kept, and nothing is sent after it, the
+  request of `--prove-read-path` included. Told to stop before the listen, it does
+  not start one.
+- An interrupted command has not shown what its step must show. It has no `stop:`
+  line unless something failed as well: the adapter was left in order.
+
+What this does not cover: SIGKILL, a crash of the tool, a terminal or a computer that
+goes away with the process, and a cable that is pulled. After any of those during a
+`listen` or a `raw-read`, and whenever one of the two ended without its last lines:
+**pull the adapter out of the diagnostic connector, plug it in again, and run `obdkit
+adapter` before anything else.** Unplugged, the adapter has no bus and loses its
+power, and the next command initialises it from a reset. A `raw-read` that was killed
+after its first frame otherwise leaves the adapter acknowledging frames on the
+vehicle's bus until it loses power, and both leave a raw preset stored (#97, #120).
+
+The other commands do not take signals: a request is one line to the adapter and one
+answer, and the next command initialises the adapter again.
+
+## A build for the bench
+
+The driver has a cargo feature, `bench`, with which a raw session can be given whole
+frames that belong to no framing and can start on a bus where nothing is heard
+(`docs/driver.md`, "Raw sessions"). `obdkit` has no such feature and asks the driver
+for neither. A build of `obdkit` in which the driver has the feature all the same (a
+workspace build with features, `--features obdkit-stn/bench`) says so first, on
+standard error, on every run, `--help` included:
+
+```text
+obdkit: THIS IS A BUILD FOR THE BENCH: the driver was built with its cargo feature `bench`. Never use it on a vehicle. Build the tool without that feature.
+```
 
 ## Output
 
@@ -595,7 +684,7 @@ operator page shows it live, and it is the record of a session afterwards.
 | `request` | A request has ended | `to`, `answers_from`, `request`, then `answers` (each with `from` and `message`; empty when nothing answered) or `error`, and `framing_proven` |
 | `refusal` | The driver refused a request and sent nothing | `to`, `request`, `why`, `framing_proven` |
 | `framing-check` | The tool says something about the proving read | `stage` (`needed`, `passed`, `failed`, `not-made`), `text` (the line on standard error) |
-| `listen` | A listen has ended | `raw_protocol`, `filters`, then `frames`, `ended` and `capture`, or `error`. `text` |
+| `listen` | A listen has ended | `raw_protocol`, `filters`, then `frames`, `ended`, `capture` and `capture_written`, or `error`. `text` |
 | `raw-session` | A raw session was entered, was not entered, or was left | `stage` (`entered`, `not-entered`, `closed`), `text`, and for `closed` `confirmed` |
 | `raw-exchange` | One read of a raw session has ended | `to`, `frame`, `answers_from`, `in_form`, `text` (the lines of the report for this read) |
 | `report` | The report is ready | `text` and `json` (the report as standard output has it without and with `--json`), `reads`, `failed_reads` |
@@ -871,15 +960,20 @@ stop: on a vehicle this stops the procedure of docs/first-vehicle.md. Nothing af
   prove the framing. For `raw-read`: the adapter failing while the vehicle is asked, a
   session the driver did not enter (nothing heard on the bus among it), a read that
   failed or that the driver refused, a read that was not answered by the addressed
-  unit in the framing's form (no frame heard among it), and a leave that was not
-  confirmed. These are steps 4 and 5 of the procedure, where any error stops.
+  unit in the framing's form (no frame heard among it), a leave that was not
+  confirmed, and a request of `--prove-read-path` that fails or does not prove the
+  framing. For `listen` also frames that could not be written to the capture. These
+  are steps 4 and 5 of the procedure, where any error stops.
 - It is not written for what the procedure calls findings: a control unit that does
   not support a service or answers with an error, a request nobody answers once the
   framing is proven or that needs no proof (`obd-info`, permanent trouble codes), a
   report with failed reads, a definitions file that was refused, arguments that do
   not parse, a capture file that cannot be made, a sanctions file that was refused,
   a read the sanctions file does not name, and a vehicle that is not the one of the
-  entry. Nothing is sent in a raw session in any of the last three.
+  entry. Nothing is sent in a raw session in any of the last three. Nor is it written
+  for a `listen` that is `refused:` because no request proves the bit rate of its bus,
+  where nothing was opened, or for a command that was told to stop and left the
+  adapter in order.
 - The hints in the messages for a restart and a timeout (run it again, check
   `--port` and `--baud`) are worded for an adapter with no vehicle on it and say that
   on a vehicle the procedure stops. The line is the same whatever the hint says.
@@ -935,11 +1029,16 @@ these have run, each with the session log on and the operator page open:
   `--unproven-bit-rate`. Each ended with `0 frames, ended by the time limit`, exit
   code 0, and a capture file under `local/captures` that holds its head and `ended
   time-limit`. The medium speed preset without `--unproven-bit-rate` was refused with
-  exit code 2. `adapter` afterwards named `HS CAN (ISO 15765, 500K/11B)` as the
+  nothing opened. `adapter` afterwards named `HS CAN (ISO 15765, 500K/11B)` as the
   selected protocol each time.
 - `listen` with `--prove-read-path`: the report with `0 frames`, then `Read path
   check: FAILED` with `CAN error on ...` for `01 00`, exit code 1 and the `stop:`
   line.
+- Not run against the real adapter: taking a signal (it has run in the tests, where
+  the signals are raised in the test process and the adapter is the scripted one),
+  the request after a raw session, the `failed` line of a capture whose listen was
+  never made, and the refusal of a medium speed preset as `refused:` with exit code
+  1, which has only run with no adapter opened.
 - `raw-read` under an entry with a made-up vehicle identification number, and under
   one with `offers_no_vin`: the announcement, then `error: CAN error on ...` for
   `09 00`, the first request that asks the vehicle for its number, exit code 1 and the
@@ -1034,14 +1133,24 @@ nothing else of the entry), every refusal before the adapter is opened, the vehi
 giving the entry's number, another number, none, an error, and two control units that
 disagree, an entry without a number on a vehicle with and without one, a session the
 driver does not enter, every kind of failed exchange, an empty answer with its caveat,
-answers that are not in the framing's form, a leave that is not confirmed, each with
-its exit code, its `stop:` line or the absence of it, and what the log holds. The
+answers that are not in the framing's form, a leave that is not confirmed, a failed
+read and a failed leave together, the request afterwards answered, unanswered and
+withheld, each with its exit code, its `stop:` line or the absence of it, and what the
+log holds. Being told to stop is tested with the scripted adapter raising the
+interrupt while it listens and after a frame of a session: no further frame, no
+request, the session left, the report and the exit code. One test arms the handler
+and raises SIGTERM, SIGINT and SIGHUP in the test process. The frames themselves are
+not tested here: the driver builds them, and its tests hold every one against its
+read list. The
 sanctions file is tested field by field: what is malformed, a field the format does
 not have at every place one can stand (among them every way to write down whole frames
 or a quiet bus), a field given twice, a grant wider than the framing's read list, and
 a file where git would track it. One test reads every source file of the crate and
 finds that none names the two functions the driver has only with its cargo feature
 `bench`, that the sanction is built in one file, and that the crate has no feature.
+Every run of every test checks that the notice of a build for the bench is the first
+thing on standard error exactly when the driver has the feature, and CI runs the
+tool's tests against such a driver as well.
 `tests/test_pre_commit.py` runs the hook and the check of the tracked tree against a
 capture file.
 

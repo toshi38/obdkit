@@ -75,6 +75,8 @@ const P1_READABLE_BLOCKS: [u8; 3] = [0xF5, 0xFB, 0xFC];
 /// The first bytes of an `A6` identifier that are never admitted: the values the public
 /// descriptions give to the services of this framing.
 const P1_SERVICE_BYTES: std::ops::RangeInclusive<u8> = 0xA0..=0xBF;
+/// A positive P1 answer carries the service plus this.
+const P1_POSITIVE_ANSWER: u8 = 0x40;
 /// How long the adapter listens for answers to a P1 request.
 const P1_RESPONSE_WINDOW: Duration = Duration::from_millis(200);
 
@@ -132,7 +134,77 @@ impl UnitReads {
     }
 }
 
+/// One read of a framing, as [`Framing::read_request`] builds its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FramingRead {
+    /// One data block.
+    Block(u8),
+    /// The data of one identifier.
+    Identifier(u16),
+    /// The list of the unit's trouble codes.
+    TroubleCodes,
+}
+
 impl Framing {
+    /// The request frame of `read` for the unit at `unit`, in this framing's layout.
+    ///
+    /// This builds bytes and sends nothing, and it builds them for any block and any
+    /// identifier, on the read list or not. Whether a frame is sent is decided where
+    /// it always is: [`RawSession::exchange`](crate::RawSession::exchange) admits it
+    /// only if the framing's read list has the read and the session's sanction names
+    /// it for that unit. Building here, next to that check, keeps the layout written
+    /// down once.
+    ///
+    /// ```
+    /// use obdkit_stn::{Framing, FramingRead};
+    /// assert_eq!(
+    ///     Framing::VolvoP1.read_request(0x50, FramingRead::Block(0xFB)),
+    ///     [0xCB, 0x50, 0xB9, 0xFB, 0x00, 0x00, 0x00, 0x00]
+    /// );
+    /// ```
+    pub fn read_request(self, unit: u8, read: FramingRead) -> Vec<u8> {
+        match self {
+            Framing::VolvoP1 => {
+                let (service, parameters) = p1_service(read);
+                let mut frame = vec![
+                    P1_SINGLE_FRAME_MARKER + 2 + parameters.len() as u8,
+                    unit,
+                    service,
+                ];
+                frame.extend_from_slice(&parameters);
+                frame.resize(P1_FRAME_LENGTH, P1_PADDING);
+                frame
+            }
+        }
+    }
+
+    /// What the first frame of an answer to `read` from the unit at `unit` carries
+    /// after its first byte, by the public description of the framing: the unit
+    /// address, the service plus `40`, and the block or identifier that was asked for.
+    /// The trouble code list names neither, so for it these are the first two only.
+    /// The first byte is a marker and a count, which this does not describe.
+    pub fn positive_answer_start(self, unit: u8, read: FramingRead) -> Vec<u8> {
+        match self {
+            Framing::VolvoP1 => {
+                let (service, parameters) = p1_service(read);
+                let mut start = vec![unit, service.wrapping_add(P1_POSITIVE_ANSWER)];
+                match read {
+                    FramingRead::Block(_) => start.extend_from_slice(&parameters),
+                    FramingRead::Identifier(_) => start.extend_from_slice(&parameters[..2]),
+                    FramingRead::TroubleCodes => {}
+                }
+                start
+            }
+        }
+    }
+
+    /// The service byte of `read` in this framing.
+    pub fn read_service(self, read: FramingRead) -> u8 {
+        match self {
+            Framing::VolvoP1 => p1_service(read).0,
+        }
+    }
+
     /// The identifier requests of this framing are sent on.
     pub fn request_id(self) -> CanId {
         match self {
@@ -180,6 +252,21 @@ impl Framing {
         match self {
             Framing::VolvoP1 => p1_admits_read(frame, units),
         }
+    }
+}
+
+/// The service of a P1 read and the parameters a request carries after it.
+fn p1_service(read: FramingRead) -> (u8, Vec<u8>) {
+    match read {
+        FramingRead::Block(block) => (P1_READ_DATA_BLOCK, vec![block]),
+        FramingRead::Identifier(identifier) => {
+            let [high, low] = identifier.to_be_bytes();
+            (
+                P1_READ_BY_IDENTIFIER,
+                vec![high, low, P1_READ_BY_IDENTIFIER_ENDING],
+            )
+        }
+        FramingRead::TroubleCodes => (P1_READ_TROUBLE_CODES, vec![P1_LIST_TROUBLE_CODES]),
     }
 }
 
@@ -327,6 +414,135 @@ mod tests {
             Err(Error::RequestRefused(_)) => false,
             Err(other) => panic!("{other:?}"),
         }
+    }
+
+    /// Everything a sanction can be asked to name for `unit` except `read`.
+    fn everything_but(unit: u8, read: FramingRead) -> UnitReads {
+        let mut reads = UnitReads::of(unit);
+        for block in P1_READABLE_BLOCKS {
+            if read != FramingRead::Block(block) {
+                reads = reads.block(block);
+            }
+        }
+        reads = match read {
+            FramingRead::Identifier(identifier) => {
+                if identifier > 0 {
+                    reads = reads.identifiers(0..=identifier - 1);
+                }
+                if identifier < u16::MAX {
+                    reads = reads.identifiers(identifier + 1..=u16::MAX);
+                }
+                reads
+            }
+            _ => reads.identifiers(0..=u16::MAX),
+        };
+        if read != FramingRead::TroubleCodes {
+            reads = reads.trouble_codes();
+        }
+        reads
+    }
+
+    /// Only `read`, for `unit`.
+    fn only(unit: u8, read: FramingRead) -> UnitReads {
+        match read {
+            FramingRead::Block(block) => UnitReads::of(unit).block(block),
+            FramingRead::Identifier(identifier) => {
+                UnitReads::of(unit).identifiers(identifier..=identifier)
+            }
+            FramingRead::TroubleCodes => UnitReads::of(unit).trouble_codes(),
+        }
+    }
+
+    /// Holds the frame built for `read` against the check a session makes: admitted
+    /// exactly when the read is on the read list and the sanction names it for that
+    /// unit, and never under a sanction that names every other read of that unit and
+    /// every read of another.
+    fn judge(unit: u8, read: FramingRead, on_the_list: bool) {
+        let frame = Framing::VolvoP1.read_request(unit, read);
+        assert_eq!(frame.len(), 8, "{unit:02X} {read:?}");
+        assert_eq!(
+            admitted_under(&frame, &[only(unit, read)]),
+            on_the_list,
+            "{unit:02X} {read:?}"
+        );
+        let others = [everything_but(unit, read), everything(unit.wrapping_add(1))];
+        assert!(!admitted_under(&frame, &others), "{unit:02X} {read:?}");
+        assert!(!admitted_under(&frame, &[]), "{unit:02X} {read:?}");
+    }
+
+    #[test]
+    fn a_built_read_is_admitted_exactly_when_the_sanction_names_that_read() {
+        for unit in 0..=u8::MAX {
+            for block in 0..=u8::MAX {
+                judge(
+                    unit,
+                    FramingRead::Block(block),
+                    P1_READABLE_BLOCKS.contains(&block),
+                );
+            }
+            judge(unit, FramingRead::TroubleCodes, true);
+        }
+        for unit in [0x00, 0x40, 0x50, 0xFF] {
+            for identifier in 0..=u16::MAX {
+                let [first, _] = identifier.to_be_bytes();
+                judge(
+                    unit,
+                    FramingRead::Identifier(identifier),
+                    !P1_SERVICE_BYTES.contains(&first),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_built_frames_are_the_layout_of_the_public_description() {
+        let p1 = Framing::VolvoP1;
+        assert_eq!(
+            p1.read_request(0x50, FramingRead::Block(0xFB)),
+            [0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            p1.read_request(0x50, FramingRead::Identifier(0x01A0)),
+            [0xCD, 0x50, 0xA6, 0x01, 0xA0, 0x01, 0, 0]
+        );
+        assert_eq!(
+            p1.read_request(0x40, FramingRead::TroubleCodes),
+            [0xCB, 0x40, 0xAE, 0x1B, 0, 0, 0, 0]
+        );
+        // The same frames the tests of the read list write out by hand.
+        assert_eq!(
+            p1.read_request(UNIT, FramingRead::Block(0xF5)),
+            frame(UNIT, 0xB9, &[0xF5])
+        );
+        assert_eq!(
+            p1.read_request(UNIT, FramingRead::Identifier(0x1234)),
+            frame(UNIT, 0xA6, &[0x12, 0x34, 0x01])
+        );
+        assert_eq!(
+            p1.read_request(UNIT, FramingRead::TroubleCodes),
+            frame(UNIT, 0xAE, &[0x1B])
+        );
+        // What an answer starts with after its first byte.
+        assert_eq!(
+            p1.positive_answer_start(0x50, FramingRead::Block(0xFB)),
+            [0x50, 0xF9, 0xFB]
+        );
+        assert_eq!(
+            p1.positive_answer_start(0x50, FramingRead::Identifier(0x01A0)),
+            [0x50, 0xE6, 0x01, 0xA0]
+        );
+        assert_eq!(
+            p1.positive_answer_start(0x40, FramingRead::TroubleCodes),
+            [0x40, 0xEE]
+        );
+        assert_eq!(p1.read_service(FramingRead::Block(0)), 0xB9);
+        assert_eq!(p1.read_service(FramingRead::Identifier(0)), 0xA6);
+        assert_eq!(p1.read_service(FramingRead::TroubleCodes), 0xAE);
+    }
+
+    #[test]
+    fn the_bench_constant_says_whether_the_feature_is_on() {
+        assert_eq!(crate::BENCH, cfg!(feature = "bench"));
     }
 
     #[test]

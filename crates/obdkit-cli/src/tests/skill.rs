@@ -73,6 +73,7 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
                 } => {
                     assert_eq!(reads.len(), 1, "`{line}`");
                     assert!(sanctions.is_none(), "`{line}`");
+                    assert!(arguments.contains("--prove-read-path"), "`{line}`");
                 }
                 _ => {}
             }
@@ -145,7 +146,13 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "starts `stop:`",
         "`local/sanctions.json` is the owner's: you never change it",
         "Step 5b, one raw read.** Only when the operator asks",
-        "no request has proven.** Only when the operator names",
+        "Only when the operator asks\n  for the medium speed listen by name",
+        "Never add that flag otherwise",
+        "starts `refused:` is a refusal (rule 3), not a mistake in the arguments",
+        "`NOT identified` means the vehicle was not checked against the entry",
+        "A vehicle that gives another VIN is another vehicle: step 0",
+        "Never interrupt `obdkit listen` or `obdkit raw-read`",
+        "pull the adapter, plug it in again, and\nrun `obdkit adapter` before anything else",
         "only if the operator says so",
     ] {
         assert!(
@@ -161,7 +168,20 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         assert!(!text.contains("obdkit-adapter -- info"));
     }
     // It is short enough to be read whole.
-    assert!(SKILL.lines().count() <= 130, "{}", SKILL.lines().count());
+    assert!(SKILL.lines().count() <= 140, "{}", SKILL.lines().count());
+    // The first thing a build for the bench says is what the skill stops on.
+    assert!(crate::BENCH_NOTICE.contains("BUILD FOR THE BENCH"));
+    // And the text it tells its reader about is what the tool prints.
+    let printed = [include_str!("../rawread.rs"), include_str!("../listen.rs")]
+        .map(flowed)
+        .join(" ");
+    for words in ["NOT identified", "refused: ", "interrupted: "] {
+        assert!(printed.contains(words), "{words}");
+    }
+    for text in [SKILL, COMMANDS] {
+        assert!(flowed(text).contains("NOT identified"));
+    }
+    assert!(COMMANDS.contains("`\"identified_by\": null`"));
 }
 
 /// `text` with every run of white space as one space, so that a phrase is found
@@ -203,6 +223,8 @@ fn the_skill_and_the_procedure_name_the_same_outcomes_and_limits() {
         "Session closed",
         "Do not send a second read to find out",
         "a bus whose bit rate no request has proven",
+        "NOT identified",
+        "run `obdkit adapter` before anything else",
     ] {
         assert!(
             procedure.contains(phrase),

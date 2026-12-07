@@ -12,7 +12,7 @@ use crate::privacy::Privacy;
 use crate::rawread::{RawPlan, Sanctions, DEFAULT_SANCTIONS_FILE};
 use crate::reader::Plan;
 use crate::report::{Body, InfoType, Report};
-use crate::session::Session;
+use crate::session::{Interrupt, Session};
 use obdkit_defs::Definitions;
 use obdkit_diag::obd::{CodeKind, Supported};
 use obdkit_diag::{DtcStatus, Obd, Stray, Transport, Uds, UnitResult};
@@ -110,6 +110,7 @@ impl<'d> Job<'d> {
                 reads,
                 sanctions,
                 limit_s,
+                prove_read_path,
             } => {
                 let protocol = protocol.ok_or_else(needs_protocol)?;
                 let file = sanctions.as_deref().unwrap_or(DEFAULT_SANCTIONS_FILE);
@@ -119,6 +120,7 @@ impl<'d> Job<'d> {
                     reads,
                     protocol,
                     Duration::from_secs(*limit_s),
+                    *prove_read_path,
                 )?)
             }
             Command::Values {
@@ -149,6 +151,39 @@ impl<'d> Job<'d> {
             *capture = Some(plan.open_capture(*protocol)?);
         }
         Ok(())
+    }
+
+    /// Says in the capture of a listen that the listen was never made, because the
+    /// command failed before it: the adapter could not be opened, or the protocol not
+    /// selected.
+    pub fn failed_before_running(&mut self, failure: &Failure) {
+        if let Job::Listen {
+            capture: Some(capture),
+            ..
+        } = self
+        {
+            capture.keep_failure(failure);
+        }
+    }
+
+    /// What is written to standard error at once when the process is told to stop
+    /// while this job runs, if the job takes the signals itself: a listen and a raw
+    /// read do, so that the adapter is left in order.
+    pub fn interrupt_note(&self) -> Option<String> {
+        match self {
+            Job::Listen { .. } => Some(
+                "told to stop. The listen runs to its frame or time limit, then the \
+                 adapter is put back on its protocol, and nothing is sent after it. Do \
+                 not pull the plug of the computer: wait for the command to end"
+                    .into(),
+            ),
+            Job::RawRead(_) => Some(
+                "told to stop. No further frame is sent, and the raw session is left \
+                 before the command ends"
+                    .into(),
+            ),
+            _ => None,
+        }
     }
 
     /// Whether the job needs the adapter. A `values` job none of whose values can be asked
@@ -225,6 +260,7 @@ impl<'d> Job<'d> {
         bus: Option<Bus>,
         privacy: &Privacy,
         session: &Session,
+        interrupt: &Interrupt,
         notes: &mut dyn std::io::Write,
     ) -> Result<Report<'d>, Failure> {
         let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
@@ -248,8 +284,15 @@ impl<'d> Job<'d> {
             Job::Listen { plan, capture, .. } => {
                 let capture =
                     capture.ok_or_else(|| Failure::input("the capture file was not made"))?;
-                let (heard, stopped) =
-                    crate::listen::run(&plan, capture, device, bus.protocol, privacy, session)?;
+                let (heard, stopped) = crate::listen::run(
+                    &plan,
+                    capture,
+                    device,
+                    bus.protocol,
+                    privacy,
+                    session,
+                    interrupt,
+                )?;
                 return Ok(Report {
                     protocol: Some(bus.protocol),
                     body: Body::Listen(heard),
@@ -258,13 +301,14 @@ impl<'d> Job<'d> {
                 });
             }
             Job::RawRead(mut plan) => {
+                plan.interval = bus.interval;
                 let (read, stopped) = crate::rawread::run(
                     &mut plan,
                     device,
                     bus.protocol,
-                    bus.interval,
                     privacy,
                     session,
+                    interrupt,
                     notes,
                 )?;
                 return Ok(Report {

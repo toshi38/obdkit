@@ -35,6 +35,7 @@ jobs:
         run: |
           cargo clippy --all-targets --locked -p obdkit-stn --features bench --target-dir target/bench -- -D warnings
           cargo test --locked -p obdkit-stn --features bench --target-dir target/bench
+          cargo test --locked -p obdkit-cli --features obdkit-stn/bench --target-dir target/bench
 
   pytest-macos:
     name: pytest-macos
@@ -60,3 +61,4 @@ jobs:
         run: |
           cargo clippy --all-targets --locked -p obdkit-stn --features bench --target-dir target/bench -- -D warnings
           cargo test --locked -p obdkit-stn --features bench --target-dir target/bench
+          cargo test --locked -p obdkit-cli --features obdkit-stn/bench --target-dir target/bench

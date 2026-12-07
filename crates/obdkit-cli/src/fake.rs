@@ -2,6 +2,7 @@
 //! with the scripted transports of the diagnostic services layer.
 
 use crate::device::{Device, RawEnd, RawExchange};
+use crate::session::Interrupt;
 use obdkit_diag::Transport;
 use obdkit_stn::{
     CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol, RawFrame,
@@ -100,6 +101,8 @@ struct ScriptedSession<'f> {
     exchanges: &'f mut VecDeque<(Vec<u8>, Heard)>,
     log: Log,
     sent: &'f mut Vec<(CanId, Vec<u8>)>,
+    interrupted_after_frames: Option<(usize, Interrupt)>,
+    frames: usize,
 }
 
 impl RawExchange for ScriptedSession<'_> {
@@ -108,6 +111,12 @@ impl RawExchange for ScriptedSession<'_> {
             .borrow_mut()
             .push(format!("raw frame {id} {data:02X?}"));
         self.sent.push((id, data.to_vec()));
+        self.frames += 1;
+        if let Some((after, interrupt)) = &self.interrupted_after_frames {
+            if self.frames == *after {
+                interrupt.raise();
+            }
+        }
         let (expected, outcome) = self
             .exchanges
             .pop_front()
@@ -137,6 +146,10 @@ pub(crate) struct Fake {
     pub(crate) raw_sent: Vec<(CanId, Vec<u8>)>,
     /// Every sanction a raw session was asked for, as the driver's `Debug` prints it.
     pub(crate) sanctions: Vec<String>,
+    /// Raised while the adapter listens, as a signal that arrives during a listen is.
+    pub(crate) interrupted_while_listening: Option<Interrupt>,
+    /// Raised when this many raw frames have been sent in a session.
+    pub(crate) interrupted_after_frames: Option<(usize, Interrupt)>,
     pub(crate) log: Log,
     /// The requests made, as sent.
     pub(crate) sent: Vec<(CanTarget, Vec<u8>)>,
@@ -157,6 +170,8 @@ impl Fake {
             raw_sessions: VecDeque::new(),
             raw_sent: Vec::new(),
             sanctions: Vec::new(),
+            interrupted_while_listening: None,
+            interrupted_after_frames: None,
             log: Log::default(),
             sent: Vec::new(),
             identity: Ok(Identity {
@@ -312,6 +327,9 @@ impl Device for Fake {
         // A listen makes the driver forget the proof (`docs/driver.md`, "The framing
         // proof").
         self.framing_proven = false;
+        if let Some(interrupt) = &self.interrupted_while_listening {
+            interrupt.raise();
+        }
         self.listens
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected listen"))
@@ -338,6 +356,8 @@ impl Device for Fake {
             exchanges: &mut script.exchanges,
             log: Rc::clone(&self.log),
             sent: &mut self.raw_sent,
+            interrupted_after_frames: self.interrupted_after_frames.clone(),
+            frames: 0,
         });
         assert!(
             script.exchanges.is_empty(),

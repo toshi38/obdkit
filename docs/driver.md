@@ -1012,7 +1012,12 @@ section 5), on presets 32 and 52:
 
 - a request is eight bytes on `000FFFFE`: byte 0 is `C8` plus the number of bytes that
   count after it, byte 1 the unit address, byte 2 the service, then its parameters, then
-  `00` up to eight bytes;
+  `00` up to eight bytes. `Framing::read_request(unit, read)` builds that frame for a
+  block, an identifier or the trouble code list (`FramingRead`), and
+  `Framing::positive_answer_start` gives what the first frame of an answer carries
+  after its first byte. Both only make bytes: a frame is sent by
+  `RawSession::exchange` alone, which admits it or not as before, and a test holds
+  every frame that can be built against that check;
 - the reads: `A6` with an identifier of two bytes and then `01` (data by identifier),
   `AE 1B` (the list of a unit's active trouble codes), and `B9` with one of the blocks
   `F5`, `FB` and `FC` (software part number, identity, configuration);
@@ -1141,8 +1146,10 @@ before any request goes out.
 *The stored preset* is the raw one for the whole session, as while listening: see "The
 stored preset" above.
 
-*The cargo feature `bench`* adds two functions to `RawSanction`, and one scenario to
-the tool `obdkit-adapter`, and nothing else:
+*The cargo feature `bench`* is what the constant `obdkit_stn::BENCH` says, so that a
+tool built on the driver can say on every run that it is not a build for a vehicle
+(`obdkit` and `obdkit-adapter` both do). It adds two functions to `RawSanction`, and
+one scenario to the tool `obdkit-adapter`, and nothing else:
 `unclassified(id, frames)`, whole frames with exact length and bytes for a bus where no
 framing is known, on any of the four presets, and `on_a_quiet_bus()`, which lets a
 session start although nothing was heard. Without the feature neither exists, which

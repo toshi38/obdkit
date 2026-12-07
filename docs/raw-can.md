@@ -462,7 +462,13 @@ pub enum Framing { VolvoP1 }
 impl Framing {
     pub fn request_id(self) -> CanId;
     pub fn is_defined_on(self, protocol: RawProtocol) -> bool;
+    /// The frame of one read. It builds bytes, on the read list or not, and sends
+    /// nothing: `RawSession::exchange` admits a frame or refuses it.
+    pub fn read_request(self, unit: u8, read: FramingRead) -> Vec<u8>;
 }
+
+/// One read of a framing: a block, an identifier, the trouble code list.
+pub enum FramingRead { Block(u8), Identifier(u16), TroubleCodes }
 
 /// What may be read from one unit of a framing: nothing until it is named.
 pub struct UnitReads { /* address, identifiers, blocks, trouble codes */ }
@@ -782,12 +788,18 @@ As built (`obdkit raw-read`, `docs/cli.md`, "Raw reads" and "The sanctions file"
   of that command and nothing else of the entry.
 - The second form is not built: no read of the framing is known to return the VIN
   (#139). In its place an entry can say that the vehicle offers no VIN. The tool then
-  asks OBD service 09 all the same and enters the session only if no control unit
-  offers one, and nothing identifies the vehicle but the operator having named the
-  entry.
+  asks OBD service 09 all the same and enters the session only if a control unit
+  answers and none offers one. If none answers service 09, one has to answer `01 00`
+  with a proof of the framing: silence gets no session. Nothing then identifies the
+  vehicle but the operator having named the entry, and the tool says so.
 - The tool enters a session only on the bus of the protocol it makes its requests on,
-  so the request that asks for the VIN is an answered request at that bit rate. An
-  entry for a preset on another bus is refused (#141).
+  and only after a request on that protocol has been answered in the same command:
+  the answer that carries the VIN, or for a vehicle that offers none the answer to
+  `09 00` or to `01 00`. An entry for a preset on another bus is refused (#141).
+- The frame of a read is built by the driver (`Framing::read_request`), which sends
+  nothing by building it, and a test holds every frame it builds against the read
+  list. After the session the tool can send `01 00` and require the framing proven,
+  to show that the read path is back.
 
 **R4. On a vehicle a raw payload that is not a read always goes through the write
 gate.** The raw session refuses anything a framing does not accept as a read. Exploring

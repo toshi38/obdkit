@@ -72,11 +72,13 @@ docs/first-vehicle.md, step by step and in order.
   --capture-dir DIR     where the capture is written, as a new file whose name ends in
                         .raw.rec (listen; default local/captures). Not inside a git work
                         tree unless git ignores the directory
-  --prove-read-path     after listening, send `01 00` to the OBD functional address of
-                        --protocol and require an answer that proves the framing
-                        (listen). Without it nothing is sent
-  --unproven-bit-rate   listen on a bus other than the one of --protocol: its bit rate is
-                        known from a public source and no request has proven it (listen)
+  --prove-read-path     after listening, or after the raw session, send `01 00` to the
+                        OBD functional address of --protocol and require an answer
+                        that proves the framing (listen, raw-read). Without it a
+                        listen sends nothing
+  --unproven-bit-rate   listen on a bus whose bit rate no request of this tool proves
+                        (the medium speed bus, or another bus than the one of
+                        --protocol): it is known from a public source (listen)
   --sanctions FILE      the sanctions file (raw-read; default local/sanctions.json). Not
                         inside a git work tree unless git ignores it
   --session-limit S     how long the raw session may last, 1 to 600 seconds (raw-read;
@@ -146,6 +148,8 @@ pub enum Command {
         sanctions: Option<String>,
         /// How long the session may last, in seconds.
         limit_s: u64,
+        /// Send `01 00` after the session and require the framing proven.
+        prove_read_path: bool,
     },
     /// Serve the operator page on this port of 127.0.0.1.
     Watch {
@@ -422,7 +426,8 @@ impl Given {
                 if !crate::rawread::is_entry_name(entry) {
                     return Err(Failure::usage(format!(
                         "`{entry}` is not the name of an entry: 1 to 64 letters, digits, \
-                         `-`, `_` and `.`"
+                         `-`, `_` and `.`, and not seventeen characters that could be a \
+                         vehicle identification number"
                     )));
                 }
                 let reads = list(
@@ -458,6 +463,7 @@ impl Given {
                     reads,
                     sanctions,
                     limit_s,
+                    prove_read_path: self.prove_read_path,
                 }
             }
             "watch" => {
@@ -518,8 +524,14 @@ impl Given {
                 session_log,
             });
         }
-        if !matches!(command, Command::Listen(_)) {
-            self.no_listen_flags(&name)?;
+        match command {
+            Command::Listen(_) => {}
+            // The request afterwards is the one flag a raw read shares with a listen.
+            Command::RawRead { .. } => {
+                self.prove_read_path = false;
+                self.no_listen_flags(&name)?;
+            }
+            _ => self.no_listen_flags(&name)?,
         }
         let port = self.take("--port");
         let baud = self

@@ -413,19 +413,25 @@ fn a_listen_the_driver_would_refuse_is_refused_before_anything_is_opened() {
 
 #[test]
 fn the_options_of_a_listen_belong_to_no_other_command() {
+    let raw_read = [
+        "raw-read",
+        "example",
+        "50:block:FB",
+        "--protocol",
+        "hs-can-500",
+    ];
+    // The request afterwards is the one a raw read has as well.
+    assert!(parse(&with(&raw_read, &["--prove-read-path"])).is_ok());
     for flag in ["--everything", "--prove-read-path", "--unproven-bit-rate"] {
         for words in [
             &["adapter"][..],
             &["obd-pids", "--protocol", "hs-can-500"],
-            &[
-                "raw-read",
-                "example",
-                "50:block:FB",
-                "--protocol",
-                "hs-can-500",
-            ],
+            &raw_read,
             &["watch"],
         ] {
+            if flag == "--prove-read-path" && words[0] == "raw-read" {
+                continue;
+            }
             let error = parse(&with(words, &[flag])).unwrap_err();
             assert_eq!(error.kind, Kind::Usage);
             assert_eq!(
@@ -534,6 +540,7 @@ fn a_listen_prints_counts_and_identifiers_and_no_data() {
                 { "identifier": "18DAF110", "frames": 2, "shortest_bytes": 0, "longest_bytes": 3 },
             ],
             "capture": file.display().to_string(),
+            "capture_written": true,
             "read_path_check": { "made": false },
             "strays": [],
             "identifiers_masked": true,
@@ -1081,68 +1088,154 @@ fn a_protocol_that_cannot_be_selected_ends_a_listen_before_it_starts() {
 
 // ---- a bus whose bit rate no request has proven
 
-#[test]
-fn a_listen_on_another_bus_than_the_protocols_needs_the_statement_about_its_bit_rate() {
-    let directory = TempDir::new("listen-other-bus");
-    let mut words = listen_words(&directory);
-    let at = words
-        .iter()
-        .position(|word| word == "raw-hs-500-29bit")
-        .unwrap();
-    words[at] = "raw-ms-125-29bit".into();
-    let outcome = run_words(&words, &[], Fake::new());
-    assert_eq!(outcome.code, 2);
-    assert!(outcome.opened.is_none());
-    assert!(captures(&directory).is_empty());
-    assert!(
-        outcome.stderr.contains(
-            "raw-ms-125-29bit is not on the bus of --protocol hs-can-500, so no request on \
-             that protocol proves its bit rate"
-        ) && outcome
-            .stderr
-            .contains("--unproven-bit-rate says that this is the case"),
-        "{}",
-        outcome.stderr
-    );
+/// The words of [`listen_words`] with another raw preset and another protocol.
+fn on(directory: &TempDir, raw: &str, protocol: &str) -> Vec<String> {
+    let filter = if raw.ends_with("11bit") {
+        "7E8"
+    } else {
+        "01200021"
+    };
+    [
+        "listen",
+        filter,
+        "--raw-protocol",
+        raw,
+        "--protocol",
+        protocol,
+        "--frames",
+        "10",
+        "--duration",
+        "300",
+        "--capture-dir",
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .chain([directory.path().join("captures").display().to_string()])
+    .collect()
+}
 
+#[test]
+fn a_listen_on_a_bus_whose_bit_rate_no_request_proves_needs_the_statement_about_it() {
+    let directory = TempDir::new("listen-unproven");
+    // Every medium speed preset, whatever the protocol is, and a high speed preset
+    // with a protocol on another bus.
+    for (raw, protocol) in [
+        ("raw-ms-125-29bit", "hs-can-500"),
+        ("raw-ms-125-11bit", "hs-can-500"),
+        ("raw-ms-125-29bit", "ms-can-125"),
+        ("raw-ms-125-11bit", "ms-can-125"),
+        ("raw-ms-125-29bit", "hs-can-250"),
+        ("raw-hs-500-29bit", "ms-can-125"),
+        ("raw-hs-500-11bit", "hs-can-250"),
+        ("raw-hs-500-29bit", "hs-can-250-29bit"),
+    ] {
+        let directory = TempDir::new(&format!("listen-unproven-{raw}-{protocol}"));
+        let words = on(&directory, raw, protocol);
+        let outcome = run_words(&words, &[], Fake::new());
+        // Not a mistake in the arguments: a refusal, with the code of one.
+        assert_eq!(outcome.code, 1, "{raw} {protocol}");
+        assert!(outcome.opened.is_none(), "{raw} {protocol}");
+        assert!(captures(&directory).is_empty(), "{raw} {protocol}");
+        assert!(
+            outcome.stderr.starts_with(&format!(
+                "error: refused: no request of this tool proves the bit rate of the bus of \
+                 {raw} (--protocol is {protocol})."
+            )),
+            "{raw} {protocol}: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.stderr.contains(
+                "Whether that is the case is for the person at the vehicle to say, with \
+                 --unproven-bit-rate: it is not an option to add in order to get past this."
+            ),
+            "{}",
+            outcome.stderr
+        );
+        assert!(!outcome.stderr.contains("stop:"), "{raw} {protocol}");
+
+        let outcome = run_words(
+            &words,
+            &["--unproven-bit-rate"],
+            Fake::new().hears(Ok(heard(&[], Ended::TimeLimit))),
+        );
+        assert_eq!(outcome.code, 0, "{raw} {protocol}: {}", outcome.stderr);
+        // The risk is said before the adapter is told to listen.
+        let risk = outcome.at(
+            "no request has proven the bit rate of this bus (--unproven-bit-rate). The \
+             adapter manual does not say whether an adapter that only listens can put an \
+             error flag on a bus whose frames it cannot decode",
+        );
+        assert!(risk < outcome.at("listen Listen"), "{raw} {protocol}");
+        assert!(outcome.sent.is_empty(), "{raw} {protocol}");
+    }
+    let words = on(&directory, "raw-ms-125-29bit", "hs-can-500");
     let outcome = run_words(
         &words,
         &["--unproven-bit-rate"],
         Fake::new().hears(Ok(heard(&[], Ended::TimeLimit))),
     );
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    // The risk is said before the adapter is told to listen.
-    let risk = outcome.at(
-        "no request has proven the bit rate of this bus (--unproven-bit-rate). The adapter \
-         manual does not say whether an adapter that only listens can put an error flag on \
-         a bus whose frames it cannot decode",
-    );
-    assert!(risk < outcome.at("listen Listen"));
     assert!(outcome.log[outcome.at("listen Listen")].contains("MsCan125Kbps29Bit"));
     assert!(outcome
         .stdout
         .contains("raw medium speed CAN (pins 3 and 11), 125 kbps"));
 
-    // On the bus of the protocol the statement is refused: it would not be true.
-    let outcome = run_words(
-        &listen_words(&directory),
-        &["--unproven-bit-rate"],
-        Fake::new(),
+    // On the high speed bus of a 500 kbit/s protocol the statement is refused: it
+    // would not be true. That is a mistake in the arguments.
+    for (raw, protocol) in [
+        ("raw-hs-500-29bit", "hs-can-500"),
+        ("raw-hs-500-11bit", "hs-can-500"),
+        ("raw-hs-500-29bit", "hs-can-500-29bit"),
+    ] {
+        let outcome = run_words(
+            &on(&directory, raw, protocol),
+            &["--unproven-bit-rate"],
+            Fake::new(),
+        );
+        assert_eq!(outcome.code, 2, "{raw} {protocol}");
+        assert!(outcome.opened.is_none());
+        assert!(outcome
+            .stderr
+            .contains("--unproven-bit-rate does not apply"));
+    }
+}
+
+#[test]
+fn the_request_after_a_listen_is_never_sent_on_the_medium_speed_bus() {
+    let directory = TempDir::new("listen-ms-prove");
+    for raw in ["raw-ms-125-29bit", "raw-ms-125-11bit", "raw-hs-500-29bit"] {
+        for more in [
+            &["--prove-read-path"][..],
+            &["--prove-read-path", "--unproven-bit-rate"],
+        ] {
+            let outcome = run_words(&on(&directory, raw, "ms-can-125"), more, Fake::new());
+            assert_eq!(outcome.code, 1, "{raw} {more:?}");
+            assert!(outcome.opened.is_none(), "{raw} {more:?}");
+            assert!(
+                outcome.stderr.starts_with(
+                    "error: refused: --prove-read-path would send `01 00` on the medium \
+                     speed bus of --protocol ms-can-125"
+                ),
+                "{}",
+                outcome.stderr
+            );
+            assert!(captures(&directory).is_empty());
+        }
+    }
+    // With the protocol of the high speed bus the request goes there, also after a
+    // listen on the medium speed bus.
+    let fake = Fake::new().hears(Ok(heard(&[], Ended::TimeLimit))).on(
+        functional(),
+        &[0x01, 0x00],
+        &[(0x7E8, SUPPORTED)],
     );
-    assert_eq!(outcome.code, 2);
-    assert!(outcome.opened.is_none());
-    assert!(outcome
-        .stderr
-        .contains("--unproven-bit-rate does not apply"));
-    // The 250 kbit/s protocols have no raw preset on their bus.
-    let mut words = listen_words(&directory);
-    let at = words.iter().position(|word| word == "hs-can-500").unwrap();
-    words[at] = "hs-can-250".into();
-    let outcome = run_words(&words, &[], Fake::new());
-    assert_eq!(outcome.code, 2);
-    assert!(outcome
-        .stderr
-        .contains("is not on the bus of --protocol hs-can-250"));
+    let outcome = run_words(
+        &on(&directory, "raw-ms-125-29bit", "hs-can-500"),
+        &["--prove-read-path", "--unproven-bit-rate"],
+        fake,
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.sent, [(0x7DF, vec![0x01, 0x00])]);
 }
 
 #[test]
@@ -1289,4 +1382,231 @@ fn a_listen_says_and_does_the_same_with_and_without_the_session_log() {
     );
     assert_eq!(logged.stderr, plain.stderr);
     assert_eq!(logged.code, plain.code);
+}
+
+// ---- a capture that cannot be kept, and one that is never filled
+
+/// A sink that takes nothing.
+struct Full;
+
+impl Write for Full {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("no space left on device"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn plan(prove_read_path: bool) -> crate::listen::ListenPlan {
+    crate::listen::ListenPlan::new(
+        RawProtocol::HsCan500Kbps29Bit,
+        &["01200021".to_string(), "18DAF100/1FFFFF00".to_string()],
+        crate::listen::ListenChoices {
+            everything: false,
+            frames: 100,
+            duration_ms: 1000,
+            capture_dir: None,
+            prove_read_path,
+            unproven_bit_rate: false,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn frames_that_cannot_be_written_are_said_to_be_lost_and_stop_the_procedure() {
+    let privacy = Privacy::new(false);
+    let session = crate::session::Session::off();
+    let interrupt = crate::session::Interrupt::default();
+    let mut fake = Fake::new().hears(Ok(some_traffic())).on(
+        functional(),
+        &[0x01, 0x00],
+        &[(0x7E8, SUPPORTED)],
+    );
+    let file = crate::listen::CaptureFile::to_sink(Box::new(Full), "local/captures/x.raw.rec");
+    let (heard, failure) = crate::listen::run(
+        &plan(true),
+        file,
+        &mut fake,
+        Protocol::HsCan500Kbps,
+        &privacy,
+        &session,
+        &interrupt,
+    )
+    .unwrap();
+    fake.finish();
+    let failure = failure.expect("the frames are lost");
+    assert_eq!(failure.kind, Kind::CaptureLost);
+    assert!(failure.stops_the_procedure(false));
+    assert_eq!(
+        failure.message,
+        "the capture could not be written, so the 4 frames that were heard are lost: \
+         local/captures/x.raw.rec: no space left on device. On a vehicle this stops the \
+         procedure of docs/first-vehicle.md: the listen is not made again to get them."
+    );
+    // The request afterwards is made all the same: whether the read path is back
+    // does not depend on the file.
+    assert_eq!(fake.sent.len(), 1);
+    let mut text = String::new();
+    heard.write_text(&mut text, &privacy).unwrap();
+    assert!(text.contains("4 frames, ended by the time limit"), "{text}");
+    assert!(
+        text.contains(
+            "Capture: NOT written, and the frames are lost: local/captures/x.raw.rec: no \
+             space left on device\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Frame data is not shown: it can hold identifiers.\n"));
+    assert!(text.ends_with("framing proven\n"), "{text}");
+    let mut object = serde_json::Map::new();
+    heard.json(&mut object, &privacy);
+    assert_eq!(object["capture_written"], false);
+
+    // Both failures are said when the request fails as well, and the first decides
+    // the kind.
+    let mut fake = Fake::new()
+        .hears(Ok(some_traffic()))
+        .on(functional(), &[0x01, 0x00], &[]);
+    let file = crate::listen::CaptureFile::to_sink(Box::new(Full), "x.raw.rec");
+    let (_, failure) = crate::listen::run(
+        &plan(true),
+        file,
+        &mut fake,
+        Protocol::HsCan500Kbps,
+        &privacy,
+        &session,
+        &interrupt,
+    )
+    .unwrap();
+    let failure = failure.unwrap();
+    assert_eq!(failure.kind, Kind::CaptureLost);
+    assert!(failure.message.contains("are lost"));
+    assert!(failure.message.contains("no answer; framing not proven"));
+}
+
+#[test]
+fn a_capture_of_a_listen_that_was_never_made_says_so() {
+    // The protocol cannot be selected.
+    let directory = TempDir::new("listen-orphan-protocol");
+    let mut fake = Fake::new();
+    fake.protocol_failure = Some(obdkit_stn::Error::AdapterReset);
+    let outcome = run_words(&listen_words(&directory), &[], fake);
+    assert_eq!(outcome.code, 1);
+    let text = capture_text(&directory);
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.starts_with("failed the adapter restarted and lost its settings"),
+        "{text}"
+    );
+    assert!(!text.contains("\nframe ") && !text.contains("\nended "));
+
+    // The adapter cannot be opened.
+    let directory = TempDir::new("listen-orphan-port");
+    let words = listen_words(&directory);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run(
+        words.iter().map(OsString::from),
+        &Env::without_session_log(),
+        |_: Option<&str>, _: u32, _: &Privacy| -> Result<Shared, Failure> {
+            Err(Failure::new(Kind::Port, "no cu.usbserial-* device found"))
+        },
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(code, 1);
+    let text = capture_text(&directory);
+    assert_eq!(
+        text.lines().last().unwrap(),
+        "failed no cu.usbserial-* device found"
+    );
+}
+
+// ---- being told to stop
+
+fn interrupted_env() -> (Env, crate::session::Interrupt) {
+    let env = Env::without_session_log();
+    let interrupt = env.interrupt.clone();
+    (env, interrupt)
+}
+
+#[test]
+fn a_listen_that_is_told_to_stop_leaves_in_order_and_sends_nothing_more() {
+    let directory = TempDir::new("listen-interrupted");
+    let (env, interrupt) = interrupted_env();
+    let mut fake = Fake::new().hears(Ok(some_traffic()));
+    // The signal arrives while the adapter listens. The request afterwards is asked
+    // for and is not scripted: sending it would fail the test.
+    fake.interrupted_while_listening = Some(interrupt.clone());
+    let mut words = listen_words(&directory);
+    words.push("--prove-read-path".into());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let outcome = obdkit_in(&words, fake, &env);
+    assert!(interrupt.raised());
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.sent.is_empty());
+    // What was heard is kept and reported.
+    assert!(outcome.stdout.contains("4 frames, ended by the time limit"));
+    assert!(outcome.stdout.ends_with(
+        "Read path check: not made: the command was interrupted, and sends nothing more\n"
+    ));
+    assert_eq!(
+        capture_text(&directory).lines().last().unwrap(),
+        "ended time-limit"
+    );
+    assert!(
+        outcome.stderr.contains(
+            "error: interrupted: the listen had ended and the adapter is back on hs-can-500. \
+             Nothing more was sent."
+        ),
+        "{}",
+        outcome.stderr
+    );
+    assert!(!outcome.stderr.contains("stop:"));
+}
+
+#[test]
+fn a_listen_that_is_told_to_stop_before_it_starts_is_not_started() {
+    let directory = TempDir::new("listen-interrupted-before");
+    let (env, interrupt) = interrupted_env();
+    interrupt.raise();
+    let words = listen_words(&directory);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    // No listen is scripted.
+    let outcome = obdkit_in(&words, Fake::new(), &env);
+    assert_eq!(outcome.code, 1);
+    assert!(!outcome.log.iter().any(|line| line.starts_with("listen ")));
+    assert!(outcome
+        .stderr
+        .contains("error: interrupted before the listen was started"));
+    assert!(capture_text(&directory)
+        .lines()
+        .last()
+        .unwrap()
+        .starts_with("failed interrupted before the listen was started"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_signals_that_end_a_process_are_remembered_instead_once_armed() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let interrupt = crate::session::Interrupt::default();
+    assert!(!interrupt.raised());
+    interrupt.arm("told to stop".into()).unwrap();
+    for signal in [SIGTERM, SIGINT, SIGHUP] {
+        let interrupt = interrupt.clone();
+        // Each of these would end the test process if nothing took it.
+        signal_hook::low_level::raise(signal).unwrap();
+        let waited = std::time::Instant::now();
+        while !interrupt.raised() {
+            assert!(waited.elapsed() < Duration::from_secs(5), "{signal}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // A clone is the same flag, and another one is not.
+    assert_eq!(interrupt, interrupt.clone());
+    assert_ne!(interrupt, crate::session::Interrupt::default());
 }

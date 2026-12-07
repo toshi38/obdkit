@@ -51,11 +51,80 @@ pub const SUFFIX: &str = ".jsonl";
 /// The format of the log, in every event as `v`.
 pub const FORMAT: u64 = 1;
 
+/// Whether the process has been told to stop (an interrupt from the keyboard, a
+/// termination, a hang-up) while a command that must leave the adapter in order runs.
+///
+/// A signal ends a process where it stands. In the middle of a raw session that
+/// leaves the adapter a node that acknowledges every frame on the bus, with a raw
+/// preset stored, and in the middle of a listen it leaves the adapter monitoring. So
+/// `listen` and `raw-read` take the signals themselves ([`Interrupt::arm`]): the
+/// signal is remembered here, the command sends nothing more, leaves as it always
+/// does, and says that it was interrupted.
+#[derive(Debug, Clone, Default)]
+pub struct Interrupt(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Interrupt {
+    /// Whether a signal has arrived, or [`Interrupt::raise`] was called.
+    pub fn raised(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Remembers that the command is to stop.
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// From here on SIGINT, SIGTERM and SIGHUP are remembered here instead of ending
+    /// the process. When one arrives, `note` is written to standard error at once, on
+    /// a path of its own, since the command holds standard error while it runs.
+    #[cfg(unix)]
+    pub fn arm(&self, note: String) -> Result<(), String> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])
+            .map_err(|error| error.to_string())?;
+        let interrupt = self.clone();
+        std::thread::Builder::new()
+            .name("obdkit-signals".into())
+            .spawn(move || {
+                for _ in signals.forever() {
+                    interrupt.raise();
+                    if let Ok(mut stderr) =
+                        std::fs::OpenOptions::new().write(true).open("/dev/stderr")
+                    {
+                        let _ = writeln!(stderr, "obdkit: {note}");
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Where the tool has no signals to take, a command runs as it would without this.
+    #[cfg(not(unix))]
+    pub fn arm(&self, _: String) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Two are the same only if they are one and the same.
+impl PartialEq for Interrupt {
+    fn eq(&self, other: &Interrupt) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Interrupt {}
+
 /// What the tool takes from its surroundings, apart from its arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
     /// The value of [`VARIABLE`], if it is set.
     pub session_log: Option<OsString>,
+    /// Set when the process is told to stop.
+    pub interrupt: Interrupt,
+    /// Whether `listen` and `raw-read` take the signals of the process. Not in tests,
+    /// where the process is the test runner's.
+    pub signals: bool,
 }
 
 impl Env {
@@ -63,6 +132,8 @@ impl Env {
     pub fn of_process() -> Env {
         Env {
             session_log: std::env::var_os(VARIABLE),
+            interrupt: Interrupt::default(),
+            signals: true,
         }
     }
 
@@ -70,6 +141,7 @@ impl Env {
     pub fn without_session_log() -> Env {
         Env {
             session_log: Some("off".into()),
+            ..Env::default()
         }
     }
 }
@@ -522,6 +594,8 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Partial => "partial",
         Kind::Sanction => "sanction",
         Kind::NotShown => "not-shown",
+        Kind::CaptureLost => "capture-lost",
+        Kind::Interrupted => "interrupted",
         Kind::Output => "output",
     }
 }
@@ -763,6 +837,7 @@ mod tests {
     fn the_place_is_the_command_line_then_the_environment_then_the_default() {
         let env = |value: Option<&str>| Env {
             session_log: value.map(OsString::from),
+            ..Env::default()
         };
         let directory = |path: &str| Place::Directory(path.into());
         assert_eq!(
@@ -827,6 +902,8 @@ mod tests {
             (Kind::Partial, "partial", false, true),
             (Kind::Sanction, "sanction", false, false),
             (Kind::NotShown, "not-shown", true, true),
+            (Kind::CaptureLost, "capture-lost", true, true),
+            (Kind::Interrupted, "interrupted", false, false),
             (Kind::Output, "output", false, false),
         ];
         for (kind, name, alone, unproven) in all {
