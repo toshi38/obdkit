@@ -100,6 +100,7 @@ pub mod raw;
 pub mod recording;
 pub mod request;
 pub mod transmit;
+pub mod write;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use answer::{AnswerStart, FramingMessage, JoinError};

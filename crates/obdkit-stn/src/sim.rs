@@ -144,6 +144,18 @@
 //! out of sequence, a flow control frame and every other first byte are ignored. What
 //! the units took, and how many frames they ignored, is kept for the tests.
 //!
+//! A control unit can have a fault memory, written from ISO 14229-1: trouble codes of
+//! three bytes with a status byte, and snapshot and extended data records for some of
+//! them. It reports them with service 19 (sub-functions 02, 04 and 06) and clears them
+//! with service 14, which takes a group of three bytes and is answered with `54`. A
+//! clear puts the status of every code to `50` (the two "test not completed" bits) and
+//! erases the records. A test chooses what the unit does with a clear: clear and
+//! confirm, refuse with a response code, clear and stay silent, ignore it, or confirm
+//! and clear nothing, with "response pending" answers before the answer and a time
+//! for the answer itself, and it names the codes whose fault is still present, which
+//! are stored again at once. The unit counts the clears it was asked for and the ones
+//! it made.
+//!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
 //! a while: bytes that arrive in that time are lost, so a line that straddles the end of
@@ -189,6 +201,141 @@ pub struct Ecu {
     /// How long it takes to send a flow control frame, after the first frame and after
     /// the last frame of a block.
     pub flow_control_after: Duration,
+    /// Its fault memory, if it has one. A request the memory answers is not looked up
+    /// in `answers`.
+    pub memory: Option<RefCell<Memory>>,
+}
+
+/// What a control unit does when it is asked to clear its fault memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnClear {
+    /// It clears and answers `54`.
+    Clears,
+    /// It answers with this negative response code and clears nothing.
+    Refuses(u8),
+    /// It clears and does not answer.
+    ClearsInSilence,
+    /// It neither clears nor answers.
+    Ignores,
+    /// It answers `54` and clears nothing.
+    ConfirmsAndKeeps,
+}
+
+/// The fault memory of a control unit: its trouble codes and their records.
+pub struct Memory {
+    /// Each code with its status byte.
+    pub codes: Vec<([u8; 3], u8)>,
+    /// The snapshot records of a code, as the bytes that follow the code and its
+    /// status in the answer.
+    pub snapshots: Vec<([u8; 3], Vec<u8>)>,
+    /// The extended data records of a code, likewise.
+    pub extended: Vec<([u8; 3], Vec<u8>)>,
+    pub on_clear: OnClear,
+    /// Codes whose fault is still present: a clear is followed at once by the fault
+    /// being stored again, with this status.
+    pub still_present: Vec<([u8; 3], u8)>,
+    /// When, counted from a clear request, the unit answers "response pending".
+    pub clear_pending_at: Vec<Duration>,
+    /// When, counted from a clear request, the unit sends its answer.
+    pub clear_answers_after: Duration,
+    /// How many clear requests reached the unit, and how many times it cleared.
+    pub clear_requests: usize,
+    pub cleared: usize,
+}
+
+/// What a unit answers from its memory: when it says "response pending", when it
+/// answers, and the answer. An empty answer never comes.
+type FromMemory = (Vec<Duration>, Duration, Vec<u8>);
+
+impl Memory {
+    pub fn new(codes: &[([u8; 3], u8)]) -> Memory {
+        Memory {
+            codes: codes.to_vec(),
+            snapshots: Vec::new(),
+            extended: Vec::new(),
+            on_clear: OnClear::Clears,
+            still_present: Vec::new(),
+            clear_pending_at: Vec::new(),
+            clear_answers_after: Duration::ZERO,
+            clear_requests: 0,
+            cleared: 0,
+        }
+    }
+
+    /// What the unit makes of `request`, if it is one for its fault memory.
+    fn take(&mut self, request: &[u8]) -> Option<FromMemory> {
+        let at_once = |answer: Vec<u8>| Some((Vec::new(), Duration::ZERO, answer));
+        let record = |records: &[([u8; 3], Vec<u8>)], code: &[u8]| {
+            records
+                .iter()
+                .find(|(known, _)| known == code)
+                .map(|(_, data)| data.clone())
+        };
+        match request {
+            [0x19, 0x02, mask] => {
+                let mut answer = vec![0x59, 0x02, 0xFF];
+                for (code, status) in &self.codes {
+                    if status & mask != 0 {
+                        answer.extend_from_slice(code);
+                        answer.push(*status);
+                    }
+                }
+                at_once(answer)
+            }
+            [0x19, report @ (0x04 | 0x06), code @ .., _number] if code.len() == 3 => {
+                let records = if *report == 0x04 {
+                    &self.snapshots
+                } else {
+                    &self.extended
+                };
+                let status = self.codes.iter().find(|(known, _)| known == code);
+                match (status, record(records, code)) {
+                    (Some((_, status)), Some(data)) => {
+                        let mut answer = vec![0x59, *report];
+                        answer.extend_from_slice(code);
+                        answer.push(*status);
+                        answer.extend_from_slice(&data);
+                        at_once(answer)
+                    }
+                    // Request out of range.
+                    _ => at_once(vec![0x7F, 0x19, 0x31]),
+                }
+            }
+            [0x19, ..] => at_once(vec![0x7F, 0x19, 0x12]),
+            [0x14, group @ ..] => {
+                if group.len() != 3 {
+                    // Incorrect message length.
+                    return at_once(vec![0x7F, 0x14, 0x13]);
+                }
+                if group != [0xFF, 0xFF, 0xFF] {
+                    return at_once(vec![0x7F, 0x14, 0x31]);
+                }
+                self.clear_requests += 1;
+                let (clears, answer) = match self.on_clear {
+                    OnClear::Clears => (true, vec![0x54]),
+                    OnClear::Refuses(code) => (false, vec![0x7F, 0x14, code]),
+                    OnClear::ClearsInSilence => (true, Vec::new()),
+                    OnClear::Ignores => (false, Vec::new()),
+                    OnClear::ConfirmsAndKeeps => (false, vec![0x54]),
+                };
+                if clears {
+                    self.cleared += 1;
+                    self.snapshots.clear();
+                    self.extended.clear();
+                    for (code, status) in &mut self.codes {
+                        let present = self.still_present.iter().find(|(known, _)| known == code);
+                        *status = present.map_or(0x50, |(_, status)| *status);
+                    }
+                }
+                Some((
+                    self.clear_pending_at.clone(),
+                    self.clear_answers_after,
+                    answer,
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// How a control unit receives a request longer than one frame.
@@ -221,7 +368,14 @@ impl Ecu {
             block_size: 0,
             separation: 0,
             flow_control_after: Duration::ZERO,
+            memory: None,
         }
+    }
+
+    /// Gives the unit a fault memory.
+    pub fn remembering(mut self, memory: Memory) -> Ecu {
+        self.memory = Some(RefCell::new(memory));
+        self
     }
 
     /// Receives long requests in blocks of `block_size` frames, `separation` (the STmin
@@ -579,6 +733,9 @@ pub struct Sim {
     pub raw_transmit_pads: bool,
     /// What becomes of an answer on an ISO 11898 preset.
     pub raw_answers: RawAnswers,
+    /// What the adapter answers to the next questions for its voltage, one each. After
+    /// them it answers `12.6V`.
+    pub voltages: VecDeque<String>,
     /// The next write to the adapter fails, as when the cable is pulled.
     pub fail_next_write: bool,
     /// How long the adapter is deaf after it restarts of its own accord.
@@ -772,6 +929,7 @@ impl Sim {
             raw_transmit_adds_pci: false,
             raw_transmit_pads: false,
             raw_answers: RawAnswers::AsOnTheBus,
+            voltages: VecDeque::new(),
             fail_next_write: false,
             deaf_for: Duration::ZERO,
             restart_at: None,
@@ -1072,9 +1230,12 @@ impl Sim {
     /// timeout. It gives no figures. The rest is this simulator's choice: the buffers are
     /// half and a quarter, the wait is never longer than the timeout, and until something
     /// has been measured the whole timeout is used.
-    fn frame_wait(&self) -> Duration {
+    ///
+    /// `timeout` is the response timeout of the message: the adapter's own, or the one
+    /// given with the message (`t:`), which the manual has stand in its place.
+    fn frame_wait(&self, timeout: Duration) -> Duration {
         let longest = match (self.adaptive_timing, self.measured.iter().max()) {
-            (0, _) | (_, None) => return self.response_timeout,
+            (0, _) | (_, None) => return timeout,
             (_, Some(longest)) => *longest,
         };
         let buffered = if self.adaptive_timing == 1 {
@@ -1082,7 +1243,7 @@ impl Sim {
         } else {
             longest * 5 / 4
         };
-        buffered.min(self.response_timeout)
+        buffered.min(timeout)
     }
 
     /// Whether the selected protocol uses 29-bit identifiers.
@@ -1420,7 +1581,7 @@ impl Sim {
             "ATCFC1" => self.flow_control = true,
             "STCSEGT0" if self.is_stn => self.segment_transmit = false,
             "STCSEGT1" if self.is_stn => self.segment_transmit = true,
-            "ATRV" => return vec!["12.6V".into()],
+            "ATRV" => return vec![self.voltages.pop_front().unwrap_or_else(|| "12.6V".into())],
             // The standard search order: a command that does nothing.
             "ATSS" => {}
             _ if compact.starts_with("ST") && !self.is_stn => return unknown(),
@@ -2360,20 +2521,31 @@ impl Sim {
             let assembled = completed.iter().filter(|_| ecu.request_id == header);
             for payload in heard.iter().chain(assembled) {
                 taken.push((ecu.response_id, payload.clone()));
-                let answer = ecu
-                    .answers
-                    .iter()
-                    .find(|(prefix, _)| payload.starts_with(prefix));
-                let Some((_, response)) = answer else {
-                    continue;
+                let from_memory = ecu
+                    .memory
+                    .as_ref()
+                    .and_then(|memory| memory.borrow_mut().take(payload));
+                let (pending_at, answers_after, response) = match from_memory {
+                    Some(answered) => answered,
+                    None => {
+                        let answer = ecu
+                            .answers
+                            .iter()
+                            .find(|(prefix, _)| payload.starts_with(prefix));
+                        let Some((_, response)) = answer else {
+                            continue;
+                        };
+                        (ecu.pending_at.clone(), ecu.answers_after, response.clone())
+                    }
                 };
+                let response = &response;
                 let mut frames = Vec::new();
-                for at in &ecu.pending_at {
+                for at in &pending_at {
                     let mut data = vec![0x03, 0x7F, payload[0], 0x78];
                     data.resize(8, 0x55);
                     frames.push(arrival(*at, data, None));
                 }
-                let at = ecu.answers_after;
+                let at = answers_after;
                 if response.is_empty() {
                     // The answer never comes.
                 } else if response.len() <= 7 {
@@ -2452,7 +2624,7 @@ impl Sim {
         arrivals.retain(|(_, arrival)| self.accepts(arrival.extended, arrival.id, &arrival.data));
 
         // The adapter listens until a wait runs out. What arrives after that is not seen.
-        let frame_wait = self.frame_wait();
+        let frame_wait = self.frame_wait(response_timeout);
         let mut closes = response_timeout;
         let mut frames: Vec<(Duration, bool, u32, Vec<u8>)> = Vec::new();
         let mut longest_gap = Duration::ZERO;

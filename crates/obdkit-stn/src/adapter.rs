@@ -1,6 +1,6 @@
 //! Typed operations on an adapter.
 
-use crate::channel::{Channel, Patience, BATCHING_ON};
+use crate::channel::{Channel, Patience, WriteLine, BATCHING_ON};
 use crate::error::{Error, Fault, Result};
 use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
@@ -15,6 +15,7 @@ use crate::transmit::{
     frames_heard, Admitted, RawSanction, RawSession, BIT_RATE_CHECK_FRAMES, BIT_RATE_CHECK_TIME,
     LONGEST_SESSION,
 };
+use crate::write::WriteRequest;
 use std::fmt;
 use std::time::Duration;
 
@@ -378,6 +379,29 @@ pub struct Adapter {
     /// the adapter was initialised and the protocol selected.
     framing: FramingProof,
     host_timing: HostTiming,
+}
+
+/// What became of a write, as far as the adapter's reply shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteAnswer {
+    /// The line ran on the adapter that was set up, and these are the whole messages
+    /// the control unit sent in answer, in order.
+    Messages(Vec<Message>),
+    /// The line ran, and nothing answered before the adapter stopped listening.
+    NoAnswer,
+    /// A restarted adapter read the whole line and refused it. Nothing was
+    /// transmitted.
+    RefusedWhole,
+    /// Anything else. The request may have been transmitted.
+    Unknown {
+        /// Whether an adapter on its defaults echoed digits of the request: it then
+        /// ran them as a request of its own, on the functional address.
+        hex_digits_echoed: bool,
+        /// What the reply was, in words that quote nothing the adapter printed.
+        what: &'static str,
+        /// What the adapter printed, for the record of the write only.
+        reply: String,
+    },
 }
 
 /// Whether the adapter has been shown to put the ISO 15765-2 protocol control bytes in
@@ -1391,6 +1415,194 @@ impl Adapter {
             return Err(self.fault(&command, fault));
         }
         Ok((lines, at))
+    }
+
+    /// Writes the one request that changes a control unit, once, and says what became
+    /// of it.
+    ///
+    /// This is the only function that sends a request which is not a [`ReadRequest`].
+    /// It takes a [`WriteRequest`], a value that only the executor of the write module
+    /// can make, from a plan that was confirmed, so it cannot be called with bytes of
+    /// anyone's choosing, from inside the crate or outside.
+    ///
+    /// An error means that nothing was written. The request is refused, before
+    /// anything is written, unless all of this holds:
+    ///
+    /// - the adapter is initialised, has not been seen to restart and is in no raw
+    ///   session, and a protocol is selected whose identifiers are as long as the
+    ///   target's;
+    /// - the target is one control unit, and the request fits one frame;
+    /// - the adapter is set up for exactly this target, by the reads that came before,
+    ///   and has not had to be resynchronised since. It is never set up here: a setup
+    ///   between the last read and the write would be a line the unit's identity was
+    ///   not read through;
+    /// - an answer has shown that the adapter puts the ISO 15765-2 length byte in
+    ///   front of a request of one frame (the framing proof);
+    /// - adaptive timing is off, so that the timeout written with the request is the
+    ///   wait after every frame;
+    /// - the line is idle.
+    ///
+    /// Once the line has been written there is no error, only an answer, and the
+    /// request is never written again.
+    pub(crate) fn send_write(&mut self, request: &WriteRequest) -> Result<WriteAnswer> {
+        self.refuse_after_a_lost_session()?;
+        if !self.ready {
+            return Err(Error::AdapterReset);
+        }
+        let refused = |why: String| Err(Error::RequestRefused(why));
+        let target = *request.target();
+        let Some(protocol) = self.protocol else {
+            return refused("no protocol selected".into());
+        };
+        if target.id_bits() != protocol.id_bits() {
+            return refused(format!(
+                "the target {} has {} identifiers and the selected protocol has {}",
+                target.request,
+                target.id_bits(),
+                protocol.id_bits()
+            ));
+        }
+        let Responders::One(response) = target.responders else {
+            return refused(format!(
+                "a write goes to one control unit, never to the functional address {}",
+                target.request
+            ));
+        };
+        if !(1..=MAX_SINGLE_FRAME).contains(&request.bytes().len()) {
+            return refused(format!(
+                "a write of {} bytes: it has to fit one frame",
+                request.bytes().len()
+            ));
+        }
+        if self.configured != Some((target, self.channel.resynchronisations())) {
+            return refused(format!(
+                "the adapter is not set up for {} by a read that came before, or it has                  been resynchronised since",
+                target.request
+            ));
+        }
+        if !self.framing.single_frame {
+            return Err(Error::FramingUnproven(format!(
+                "a write to {}: no answer has shown yet that the adapter puts the ISO                  15765-2 length byte in front of a request",
+                target.request
+            )));
+        }
+        if self.adaptive_timing != Some(false) {
+            return refused(
+                "adaptive timing is not off, so the timeout of the write would not be                  the wait after every frame"
+                    .into(),
+            );
+        }
+        let timeout_ms = match u16::try_from(request.window().as_millis()) {
+            Ok(milliseconds) if milliseconds > 0 => milliseconds,
+            _ => {
+                return refused(format!(
+                    "{:?}: a response timeout is 1 to 65535 ms",
+                    request.window()
+                ))
+            }
+        };
+        let silence = request.window() + self.host_timing.slack;
+        let patience = Patience {
+            silence,
+            limit: request.cap().max(silence),
+        };
+        let written = self.channel.write_once(request, timeout_ms, patience);
+        let written = self.note_restart(written)?;
+        // Whatever comes back, the setup is not relied on again without a fresh one.
+        self.configured = None;
+        let unknown = |what: &'static str, reply: String| WriteAnswer::Unknown {
+            hex_digits_echoed: false,
+            what,
+            reply,
+        };
+        let lines = match written {
+            WriteLine::Ran(lines) => lines,
+            WriteLine::RefusedWhole => {
+                self.ready = false;
+                return Ok(WriteAnswer::RefusedWhole);
+            }
+            WriteLine::Unknown {
+                hex_digits_echoed,
+                what,
+                reply,
+            } => {
+                // The adapter may have restarted, and is not used again before it has
+                // been initialised.
+                self.ready = false;
+                return Ok(WriteAnswer::Unknown {
+                    hex_digits_echoed,
+                    what,
+                    reply,
+                });
+            }
+        };
+        let printed = lines.join(" | ");
+        if lines.iter().any(|line| line.starts_with("SEARCHING")) {
+            self.ready = false;
+            return Ok(unknown(
+                "the adapter searched for a protocol, so it was not set up as it was left",
+                printed,
+            ));
+        }
+        if lines
+            .iter()
+            .any(|line| fault_on(line) == Some(Fault::LowVoltageReset))
+        {
+            self.ready = false;
+            return Ok(unknown("the adapter reported a low voltage reset", printed));
+        }
+        if lines.len() == 1 && Fault::from_line(&lines[0]) == Some(Fault::NoData) {
+            return Ok(WriteAnswer::NoAnswer);
+        }
+        if lines.is_empty() || lines.iter().any(|line| fault_on(line).is_some()) {
+            return Ok(unknown(
+                "the adapter printed an error message, or nothing, in answer to the write",
+                printed,
+            ));
+        }
+        let mut frames = Vec::new();
+        for line in &lines {
+            let Ok(frame) = CanFrame::parse_line(line, target.id_bits()) else {
+                return Ok(unknown(
+                    "a line of the answer is not a whole frame",
+                    printed,
+                ));
+            };
+            if frame.id != response.raw() {
+                return Ok(unknown(
+                    "a frame from an identifier that is not the control unit's",
+                    printed,
+                ));
+            }
+            frames.push(frame);
+        }
+        match reassemble(&frames) {
+            Ok(messages) => Ok(WriteAnswer::Messages(messages)),
+            Err(_) => Ok(unknown(
+                "the frames of the answer do not make whole messages",
+                printed,
+            )),
+        }
+    }
+
+    /// How long the adapter has been told to wait for answers, in milliseconds.
+    pub(crate) fn response_timeout_ms(&self) -> u16 {
+        self.response_timeout_ms
+    }
+
+    /// The protocol that is selected, if one is.
+    pub(crate) fn selected_protocol(&self) -> Option<Protocol> {
+        self.protocol
+    }
+
+    /// Waits for `time` and requires the line to stay silent for all of it. Any byte
+    /// that arrives unprompted is an error, and the next command resynchronises first.
+    pub(crate) fn stay_idle_for(&mut self, time: Duration) -> Result<()> {
+        if !self.ready {
+            return Err(Error::AdapterReset);
+        }
+        let waited = self.channel.wait_in_silence(time);
+        self.note_restart(waited)
     }
 
     /// Refuses, and stops the driver, if the adapter is still set up for a raw session

@@ -683,6 +683,70 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/isotp.rs")),
         ["format_id", "parse_line", "reassemble"]
     );
+    // The write module. A new public function here is a new way towards a write. Of
+    // these, `execute` alone sends a state-changing request, and it takes a confirmed
+    // plan. `identify`, `plan` and `resolve` send read-only requests. The rest reach
+    // no adapter.
+    assert_eq!(
+        public_functions(include_str!("../src/write/gate.rs")),
+        [
+            "identify",
+            "vehicle",
+            "unit",
+            "plan",
+            "resolve",
+            "digest",
+            "report",
+            "save",
+            "executable"
+        ]
+    );
+    assert_eq!(
+        public_functions(include_str!("../src/write/execute.rs")),
+        ["confirm", "execute"]
+    );
+    assert_eq!(
+        public_functions(include_str!("../src/write/operation.rs")),
+        [
+            "number",
+            "name",
+            "version",
+            "stage",
+            "summary",
+            "costs",
+            "units",
+            "sources",
+            "irreversible",
+            "pending_cap",
+            "operations",
+            "operation"
+        ]
+    );
+    assert_eq!(
+        public_functions(include_str!("../src/write/mod.rs")),
+        [
+            "iso15765",
+            "raw",
+            "request_id",
+            "response_id",
+            "framing_address",
+            "is_from_a_commit",
+            "vin",
+            "vin_tail",
+            "target",
+            "part_number",
+            "software_number",
+            "software_version",
+            "hardware_number",
+            "serial_number",
+            "field",
+            "expected"
+        ]
+    );
+    assert_eq!(
+        public_functions(include_str!("../src/write/digest.rs")),
+        ["of", "parse", "bytes"]
+    );
 }
 
 /// Every `.rs` file under `directory`, with its path below it and its text.
@@ -834,6 +898,7 @@ fn the_link_and_the_channel_stay_private() {
             "pub mod recording;",
             "pub mod request;",
             "pub mod transmit;",
+            "pub mod write;",
             "mod driver_tests;",
             "mod framing_proof_tests;",
             "mod listen_tests;",
@@ -1489,7 +1554,9 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     let channel = compiled("channel.rs");
     let line = "format!(\"STPX h:{identifier}, d:{digits}, t:{window_ms}\")";
     assert_eq!(channel.matches(line).count(), 1);
-    assert_eq!(channel.matches("\"STPX").count(), 1);
+    // The channel composes two lines that transmit: this one, and the line of a write
+    // (`a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan`).
+    assert_eq!(channel.matches("\"STPX").count(), 2);
     let start = channel
         .find("pub(crate) fn raw_transmit(")
         .expect("the function");
@@ -1701,6 +1768,335 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     assert!(library.contains("\npub mod transmit;\n") && library.contains("\npub mod framing;\n"));
     assert!(library.contains("pub use transmit::{RawSanction, RawSession};"));
     assert!(library.contains("pub use framing::{Framing, FramingRead, UnitReads};"));
+}
+
+#[test]
+fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = source_files(&root);
+    let compiled = |name: &str| -> &str {
+        let found = sources.iter().find(|(file, _)| file == name);
+        without_test_module(&found.unwrap_or_else(|| panic!("{name} was not read")).1)
+    };
+    let code = |name: &str| -> String {
+        compiled(name)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // The line is composed once, in the channel, always with the identifier, the
+    // bytes and the timeout, from a write request and nothing else.
+    let channel = code("channel.rs");
+    let line = "format!(\"STPX h:{target}, d:{bytes}, t:{timeout_ms}\")";
+    assert_eq!(channel.matches(line).count(), 1);
+    let start = channel
+        .find("pub(crate) fn write_once(")
+        .expect("the function");
+    let body = &channel[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    assert!(body.contains("request: &WriteRequest,") && body.contains(line));
+    // It is written once: the function hands one line to the link, through the one
+    // function that writes lines, and has no loop.
+    assert_eq!(body.matches("self.write_line(&line)").count(), 1);
+    for word in [
+        "for ",
+        "while ",
+        "loop ",
+        "self.send(",
+        "self.exchange(",
+        "self.command",
+    ] {
+        assert!(
+            !body.contains(word),
+            "`{word}` in the function that writes a write"
+        );
+    }
+    // Where each of these names stands in code, in the whole crate, tests included.
+    let uses = |needle: &str| -> Vec<(&str, usize)> {
+        sources
+            .iter()
+            .map(|(name, text)| {
+                let count: usize = text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .map(|line| occurrences(line, needle))
+                    .sum();
+                (name.as_str(), count)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    };
+    // The channel's function: defined once, called once, from the adapter's.
+    assert_eq!(uses("write_once"), [("adapter.rs", 1), ("channel.rs", 1)]);
+    // The adapter's function: defined once, called once, from the executor. It is not
+    // public, and it takes a write request and nothing else that could carry bytes.
+    let named: Vec<&str> = uses("send_write")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(named, ["adapter.rs", "write/execute.rs"]);
+    assert_eq!(uses("send_write")[0], ("adapter.rs", 1));
+    assert_eq!(occurrences(&code("write/execute.rs"), "send_write"), 1);
+    let adapter = code("adapter.rs");
+    let signature =
+        "pub(crate) fn send_write(&mut self, request: &WriteRequest) -> Result<WriteAnswer>";
+    assert_eq!(
+        adapter
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .matches(signature)
+            .count(),
+        1
+    );
+    assert!(!adapter.contains("pub fn send_write"));
+    // A write request is written out as a value once in the crate, in the executor,
+    // and the type is not public.
+    let executor = code("write/execute.rs");
+    let literal: Vec<(&str, usize)> = sources
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.matches("WriteRequest {").count()))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    // The definition, the `impl` and the one value, and in the tests of that file a
+    // helper that builds requests no plan would make, to show that the function
+    // which sends refuses them.
+    assert_eq!(literal, [("write/execute.rs", 4)]);
+    assert_eq!(
+        executor.matches("pub(crate) struct WriteRequest {").count(),
+        1
+    );
+    assert_eq!(executor.matches("impl WriteRequest {").count(), 1);
+    assert_eq!(executor.matches("let request = WriteRequest {").count(), 1);
+    assert!(!executor.contains("pub struct WriteRequest") && !executor.contains("pub fn new"));
+    for field in ["target", "bytes", "window", "cap"] {
+        assert!(!executor.contains(&format!("    pub {field}:")), "{field}");
+        assert!(
+            !executor.contains(&format!("    pub(crate) {field}:")),
+            "{field}"
+        );
+    }
+    assert!(!executor.contains("for WriteRequest") && !executor.contains("derive(Debug, Clone"));
+    // The value is made inside `execute`, after everything before the intent has
+    // passed, and is handed to the one function that sends.
+    let start = executor.find("pub fn execute(").expect("the function");
+    let body = &executor[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    let checked = body.find("self.until_the_intent(").expect("the checks");
+    let made = body
+        .find("let request = WriteRequest {")
+        .expect("the request");
+    let sent = body.find("self.send_once(&request").expect("the send");
+    assert!(checked < made && made < sent, "{body}");
+    assert_eq!(
+        executor.matches("self.adapter.send_write(request)").count(),
+        1
+    );
+    // A confirmed plan is made in one place, by `confirm`.
+    // The definition, the value `confirm` returns, and the pattern `execute` takes
+    // it apart with.
+    assert_eq!(uses("ConfirmedPlan {"), [("write/execute.rs", 3)]);
+    assert_eq!(executor.matches("Ok(ConfirmedPlan {").count(), 1);
+    // A plan is made in one place, by `plan`.
+    let gate = code("write/gate.rs");
+    assert_eq!(gate.matches("Ok(Plan {").count(), 1);
+    // Everywhere the name stands before a brace: the definition, its `impl` and that
+    // one value in the gate, and in the executor a second `impl` and the three of a
+    // confirmed plan.
+    assert_eq!(
+        uses("Plan {"),
+        [("write/execute.rs", 4), ("write/gate.rs", 3)]
+    );
+    assert_eq!(executor.matches("impl Plan {").count(), 1);
+    // Neither can be copied or built from data: each derives `Debug` and nothing
+    // else, and no trait is written out for either.
+    assert!(gate.contains("#[derive(Debug)]\npub struct Plan {"));
+    assert!(executor.contains("#[derive(Debug)]\npub struct ConfirmedPlan {"));
+    for text in [&gate, &executor] {
+        for name in ["Plan", "ConfirmedPlan", "Connected<'_>", "WriteRequest"] {
+            for implemented in ["Clone", "Default", "From<"] {
+                assert!(!text.contains(&format!("impl {implemented} for {name}")));
+            }
+        }
+        assert!(!text.contains("Deserialize"));
+    }
+    // The read-only half of the gate does not reach the function that sends, and
+    // the operations name no function of the adapter at all.
+    assert!(!gate.contains("send_write") && !gate.contains("WriteRequest"));
+    let operations = code("write/operation.rs");
+    assert!(!operations.contains("Adapter") && !operations.contains("channel"));
+    // The gate asks for nothing that exists only in a build for the bench, and for no
+    // raw session: a write on a framing has no operation.
+    for (name, text) in &sources {
+        if name.starts_with("write/") {
+            for word in [
+                "feature = \"bench\"",
+                "unclassified",
+                "on_a_quiet_bus",
+                "raw_session",
+            ] {
+                assert!(!text.contains(word), "{name}: `{word}`");
+            }
+        }
+    }
+    // No public function of the write module takes bytes, but the two that read
+    // them: the digest of bytes, and the saved value `resolve` compares with.
+    let mut taking_bytes = Vec::new();
+    for name in [
+        "write/mod.rs",
+        "write/gate.rs",
+        "write/execute.rs",
+        "write/operation.rs",
+        "write/digest.rs",
+    ] {
+        let text = code(name);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (at, _) in flat.match_indices("pub fn ") {
+            let signature = &flat[at..];
+            let signature = &signature[..signature.find('{').unwrap_or(signature.len())];
+            // What it takes, without what it returns.
+            let taken = signature.split(" -> ").next().unwrap();
+            if taken.contains("[u8]") || taken.contains("Vec<u8>") {
+                let function = taken["pub fn ".len()..].split(['(', '<']).next().unwrap();
+                taking_bytes.push(function.to_owned());
+            }
+        }
+    }
+    assert_eq!(taking_bytes, ["resolve", "of"]);
+}
+
+#[test]
+fn the_list_of_operations_is_one_clear_with_no_unit_type_in_a_build_that_is_not_a_test() {
+    use obdkit_stn::write::{operation, operations, Stage};
+    let names: Vec<&str> = operations().iter().map(|entry| entry.name()).collect();
+    assert_eq!(names, ["clear-stored-trouble-codes"]);
+    let clear = operation("clear-stored-trouble-codes").expect("the operation");
+    assert_eq!(clear.stage(), Stage::One);
+    assert!(clear.irreversible());
+    // Nothing has run on a vehicle, so there is no evidence for any unit type, and
+    // so no control unit this library, as it is built for use, would write to.
+    assert!(clear.units().is_empty());
+    assert!(operation("write-data").is_none() && operation("").is_none());
+    // Every byte has its source.
+    assert!(clear
+        .sources()
+        .iter()
+        .all(|source| !source.source.is_empty()));
+    assert!(clear
+        .sources()
+        .iter()
+        .any(|source| source.source.contains("ISO 14229-1")));
+}
+
+#[test]
+fn a_write_target_is_one_control_unit_and_the_gate_takes_nothing_wider() {
+    use obdkit_stn::write::UnitTarget;
+    let mut random = Random(0x0BD0_2014);
+    // Every 11-bit physical target is one unit, and the functional ones are refused.
+    for _ in 0..2000 {
+        let request = 0x700 + random.below(0x100) as u32;
+        let response = 0x700 + random.below(0x100) as u32;
+        let (Some(request), Some(response)) = (CanId::new(request), CanId::new(response)) else {
+            continue;
+        };
+        if let Ok(target) = CanTarget::physical(request, response) {
+            let unit = UnitTarget::iso15765(target).expect("one control unit");
+            assert_eq!(unit.request_id(), request);
+            assert_eq!(unit.response_id(), response);
+            assert_ne!(unit.request_id().raw(), 0x7DF);
+        }
+    }
+    for functional in [
+        CanTarget::obd_functional(),
+        CanTarget::obd_functional_29bit(),
+    ] {
+        assert!(matches!(
+            UnitTarget::iso15765(functional),
+            Err(Error::RequestRefused(_))
+        ));
+    }
+    // The gate's signatures: a unit target in, and a confirmed plan for the write.
+    use obdkit_stn::write::{
+        ConfirmedPlan, Connected, Digest, Host, Operator, Outcome, Plan, Records, Refusal,
+    };
+    fn identify<'a>(
+        adapter: &'a mut Adapter,
+        unit: UnitTarget,
+        records: &mut dyn Records,
+    ) -> Result<Connected<'a>, Refusal> {
+        Connected::identify(adapter, unit, records)
+    }
+    let _ = identify;
+    fn confirm(
+        plan: Plan,
+        previewed: &Digest,
+        records: &mut dyn Records,
+        operator: &mut dyn Operator,
+    ) -> Result<ConfirmedPlan, Refusal> {
+        plan.confirm(previewed, records, operator)
+    }
+    fn execute(
+        unit: Connected<'_>,
+        plan: ConfirmedPlan,
+        records: &mut dyn Records,
+        host: &mut dyn Host,
+    ) -> Outcome {
+        unit.execute(plan, records, host)
+    }
+    let _ = (confirm, execute);
+}
+
+#[test]
+fn every_service_that_changes_state_stays_impossible_to_send_as_a_request() {
+    // With the write module in the crate, a request is still only a read-only
+    // service: the clear the gate sends is not one, and neither is anything else that
+    // changes state. Sessions, reset, security access, communication control, writes
+    // of data, input and output control, routines, download, upload, transfer, write
+    // memory by address, DTC settings, link control, and both ways to clear codes.
+    let state_changing = [
+        0x04u8, 0x10, 0x11, 0x14, 0x27, 0x28, 0x2E, 0x2F, 0x31, 0x34, 0x35, 0x36, 0x37, 0x3D, 0x85,
+        0x87,
+    ];
+    for service in state_changing {
+        for tail in [
+            &[][..],
+            &[0xFF, 0xFF, 0xFF],
+            &[0x01],
+            &[0x03],
+            &[0xF1, 0x90, 0x00],
+        ] {
+            let bytes = [&[service][..], tail].concat();
+            assert!(
+                matches!(ReadRequest::new(&bytes), Err(Error::RequestRefused(_))),
+                "{bytes:02X?}"
+            );
+        }
+    }
+    // And no operation on the list is any of them but the one clear, to one unit.
+    use obdkit_stn::write::operations;
+    assert_eq!(operations().len(), 1);
+    // The source of the list holds one service constant, 14, and no other byte that
+    // could be a service of the stages that are not built.
+    let operations = include_str!("../src/write/operation.rs");
+    let operations = without_test_module(operations);
+    assert_eq!(
+        operations
+            .matches("const CLEAR_DIAGNOSTIC_INFORMATION: u8 = 0x14;")
+            .count(),
+        1
+    );
+    let constants: Vec<&str> = operations
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("const ") && line.contains(": u8"))
+        .collect();
+    assert_eq!(
+        constants,
+        ["const CLEAR_DIAGNOSTIC_INFORMATION: u8 = 0x14;"]
+    );
+    assert_eq!(operations.matches("Kind::").count(), 2);
+    assert_eq!(operations.matches("ClearStoredCodes").count(), 3);
 }
 
 #[test]
