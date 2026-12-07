@@ -2663,3 +2663,48 @@ const LOST_CHARACTER_REQUESTS: [&str; 10] = [
     "7E0: FF FF",
     "7E0: FF FF FF",
 ];
+
+#[test]
+fn the_record_keeps_what_a_failed_read_quoted_and_the_refusal_does_not() {
+    // A reply to the read of F190 that the driver does not accept: frames made up for
+    // the test (Q is not allowed in a vehicle identification number), then `NO DATA`.
+    let frames = "7E8 8 10 14 62 F1 90 51 51 51";
+    let mut rig = rig_with(|sim| {
+        sim.overrides
+            .push(("22F190".into(), vec![frames.into(), "NO DATA".into()]))
+    });
+    let result = rig.dry_run();
+    let exchange = rig
+        .store
+        .records
+        .iter()
+        .find(|record| {
+            record.kind == "exchange"
+                && record.field("request") == Some(&Field::Bytes(vec![0x22, 0xF1, 0x90]))
+        })
+        .unwrap();
+    // The record store is under the git-ignored `local/`: it keeps the reply whole.
+    match exchange.field("error") {
+        Some(Field::Text(error)) => {
+            assert!(error.contains(&format!("`{frames} | NO DATA`")), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // What is shown to the person quotes none of it.
+    let Err(refusal) = result else {
+        panic!("a dry run whose read of F190 failed was not refused");
+    };
+    let shown = refusal.why;
+    assert!(!shown.contains("51 51"), "{shown}");
+    for record in rig
+        .store
+        .records
+        .iter()
+        .filter(|record| record.kind == "refused")
+    {
+        match record.field("why") {
+            Some(Field::Text(why)) => assert!(!why.contains("51 51"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

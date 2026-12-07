@@ -73,7 +73,7 @@
 //! This module is private to the crate. Everything sent to the adapter is composed by the
 //! `adapter` module.
 
-use crate::error::{Error, Fault, Result};
+use crate::error::{count, Detail, Error, Fault, Result};
 use crate::link::Link;
 use crate::transmit::Admitted;
 use crate::write::WriteRequest;
@@ -175,7 +175,7 @@ pub(crate) enum WriteLine {
         what: &'static str,
         /// What the adapter printed, for the record of the write and for nothing that
         /// is shown. Without a prompt, what it had printed when the host gave up.
-        reply: String,
+        reply: Detail,
     },
 }
 
@@ -336,7 +336,7 @@ impl Channel {
         if self.prepare()? {
             return Err(Error::UnexpectedReply {
                 command: command.into(),
-                reply: "the adapter was not idle, so the request was not sent".into(),
+                reply: Detail::words("the adapter was not idle, so the request was not sent"),
             });
         }
         self.send(command, patience.into())
@@ -413,13 +413,13 @@ impl Channel {
         if self.prepare()? {
             return Err(Error::UnexpectedReply {
                 command: "a write".into(),
-                reply: "the adapter was not idle, so the write was not sent".into(),
+                reply: Detail::words("the adapter was not idle, so the write was not sent"),
             });
         }
         // Until the reply has been accepted, the next command resynchronises first.
         self.in_sync = false;
         let line = self.line_for(&command);
-        let unknown = |what: &'static str, reply: String| WriteLine::Unknown {
+        let unknown = |what: &'static str, reply: Detail| WriteLine::Unknown {
             hex_digits_echoed: false,
             what,
             reply,
@@ -427,7 +427,7 @@ impl Channel {
         if let Err(error) = self.write_line(&line) {
             return Ok(unknown(
                 "the line could not be handed to the serial link whole",
-                error.to_string(),
+                Detail::quote(error.reveal()),
             ));
         }
         let mut raw = Vec::new();
@@ -438,13 +438,13 @@ impl Channel {
             Err(Error::Timeout { .. }) => {
                 return Ok(unknown(
                     "no prompt from the adapter in time",
-                    printable(&raw),
+                    Detail::quote(printable(&raw)),
                 ))
             }
             Err(error) => {
                 return Ok(unknown(
                     "the reply could not be read to its prompt",
-                    format!("{error}: {}", printable(&raw)),
+                    Detail::quote(format!("{}: {}", error.reveal(), printable(&raw))),
                 ))
             }
         }
@@ -462,16 +462,22 @@ impl Channel {
             } else {
                 unknown(
                     "the whole line came back echoed, and what followed was not `?` alone",
-                    text,
+                    Detail::quote(text),
                 )
             });
         }
         if !first.is_empty() && line.ends_with(first) {
             self.restart_seen = true;
-            return Ok(unknown("an echo of the end of the line", text));
+            return Ok(unknown(
+                "an echo of the end of the line",
+                Detail::quote(text),
+            ));
         }
         if self.restart_seen {
-            return Ok(unknown("a restart banner in the reply", text));
+            return Ok(unknown(
+                "a restart banner in the reply",
+                Detail::quote(text),
+            ));
         }
         let reply = answers(body);
         if reply.is_terminated() {
@@ -490,7 +496,7 @@ impl Channel {
         Ok(WriteLine::Unknown {
             hex_digits_echoed,
             what: "a reply without the `OK` of the terminator",
-            reply: text,
+            reply: Detail::quote(text),
         })
     }
 
@@ -530,7 +536,7 @@ impl Channel {
                 self.check_restart()?;
                 return Err(Error::UnexpectedReply {
                     command: "(between commands)".into(),
-                    reply: "the adapter sent something without being asked".into(),
+                    reply: Detail::words("the adapter sent something without being asked"),
                 });
             }
         }
@@ -565,7 +571,7 @@ impl Channel {
         if self.prepare()? {
             return Err(Error::UnexpectedReply {
                 command: command.into(),
-                reply: "the adapter was not idle, so it was not told to monitor".into(),
+                reply: Detail::words("the adapter was not idle, so it was not told to monitor"),
             });
         }
         // Until the reply has been accepted, the next command resynchronises first.
@@ -598,13 +604,7 @@ impl Channel {
             let printed: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
             return Err(Error::UnexpectedReply {
                 command: command.into(),
-                reply: format!(
-                    "{} lines ending `{}`, which does not end with the `OK` of \
-                     `{NO_OPERATION}`: the adapter did not go on with its line after \
-                     monitoring",
-                    printed.len(),
-                    printed.last().copied().unwrap_or("")
-                ),
+                reply: monitoring_did_not_end(&printed),
             });
         }
         // Anything that came after the prompt was not asked for: resynchronise next time.
@@ -668,7 +668,9 @@ impl Channel {
             if printed.received > MAX_REPLY_BYTES {
                 return Err(Error::UnexpectedReply {
                     command: command.into(),
-                    reply: format!("more than {MAX_REPLY_BYTES} bytes without a prompt"),
+                    reply: Detail::words(format!(
+                        "more than {MAX_REPLY_BYTES} bytes without a prompt"
+                    )),
                 });
             }
             more_may_follow = !chunk.is_empty() && !stopping;
@@ -735,11 +737,10 @@ impl Channel {
         if self.shaped && !reply.is_terminated() && !reply.ended_at_an_error() {
             return Err(Error::UnexpectedReply {
                 command: command.into(),
-                reply: format!(
-                    "`{}`, which does not end with the `OK` of `{NO_OPERATION}`: the line did \
-                     not run as a batch, or this is not its reply",
-                    reply.describe()
-                ),
+                reply: Detail::quote(reply.describe()).and(Detail::words(format!(
+                    ", which does not end with the `OK` of `{NO_OPERATION}`: the line did not \
+                     run as a batch, or this is not its reply"
+                ))),
             });
         }
         // Anything that came after the prompt was not asked for: resynchronise next time.
@@ -806,7 +807,7 @@ impl Channel {
         }
         Err(Error::UnexpectedReply {
             command: "ATI".into(),
-            reply: last,
+            reply: Detail::quote(last),
         })
     }
 
@@ -881,7 +882,7 @@ impl Channel {
                 self.check_restart()?;
                 return Err(Error::UnexpectedReply {
                     command: "(between commands)".into(),
-                    reply: "the adapter keeps sending without being asked".into(),
+                    reply: Detail::words("the adapter keeps sending without being asked"),
                 });
             }
             if !self.pull(READ_SLICE)?.is_empty() {
@@ -939,7 +940,9 @@ impl Channel {
             if reply.len() > MAX_REPLY_BYTES {
                 return Err(Error::UnexpectedReply {
                     command: command.into(),
-                    reply: format!("more than {MAX_REPLY_BYTES} bytes without a prompt"),
+                    reply: Detail::words(format!(
+                        "more than {MAX_REPLY_BYTES} bytes without a prompt"
+                    )),
                 });
             }
         }
@@ -1040,6 +1043,20 @@ fn check_shape(line: &str, shaped: bool) -> Result<()> {
 }
 
 /// What was received as text: NUL bytes dropped, anything else that is not ASCII marked.
+/// Why a monitoring reply of `printed` lines did not end as it must: how many lines
+/// there were and the last of them, quoted.
+fn monitoring_did_not_end(printed: &[&str]) -> Detail {
+    let what = match printed.last() {
+        None => Detail::words("nothing"),
+        Some(last) => Detail::words(format!("{} ending ", count(printed.len(), "line", "lines")))
+            .and(Detail::quote(*last)),
+    };
+    what.and(Detail::words(format!(
+        ", which does not end with the `OK` of `{NO_OPERATION}`: the adapter did not go on \
+         with its line after monitoring"
+    )))
+}
+
 fn printable(raw: &[u8]) -> String {
     raw.iter()
         .filter(|&&byte| byte != 0)
@@ -1078,6 +1095,25 @@ fn answers(body: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_a_monitoring_reply_is_counted_and_its_last_line_quoted() {
+        let after = ", which does not end with the `OK` of `ATSS`: the adapter did not go on \
+                     with its line after monitoring";
+        let nothing = monitoring_did_not_end(&[]);
+        assert!(!nothing.withholds_anything());
+        assert_eq!(nothing.to_string(), format!("nothing{after}"));
+        let one = monitoring_did_not_end(&["7E8 8 10 14 49 02 01 51 51 51"]);
+        assert!(one.withholds_anything());
+        assert_eq!(
+            one.to_string(),
+            format!("1 line ending <withheld: 1 line, 29 characters>{after}")
+        );
+        let two = monitoring_did_not_end(&["7E8 8 10 14 49 02 01 51 51 51", "CAN ERROR"]);
+        assert!(!two.withholds_anything());
+        assert_eq!(two.to_string(), format!("2 lines ending CAN ERROR{after}"));
+        assert_eq!(two.reveal(), format!("2 lines ending `CAN ERROR`{after}"));
+    }
     use crate::sim::{Sim, SimLink};
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -1378,7 +1414,9 @@ mod tests {
                 Err(Error::UnexpectedReply { command, reply }) => {
                     assert_eq!(command, "ATRV");
                     assert!(
-                        reply.contains("does not end with the `OK` of `ATSS`"),
+                        reply
+                            .reveal()
+                            .contains("does not end with the `OK` of `ATSS`"),
                         "{reply}"
                     );
                 }
@@ -2256,7 +2294,9 @@ mod tests {
                 Err(Error::UnexpectedReply { command, reply }) => {
                     assert_eq!(command, "STM 100");
                     assert!(
-                        reply.contains("does not end with the `OK` of `ATSS`"),
+                        reply
+                            .reveal()
+                            .contains("does not end with the `OK` of `ATSS`"),
                         "{reply}"
                     );
                 }

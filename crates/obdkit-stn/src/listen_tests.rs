@@ -865,7 +865,9 @@ fn something_arriving_unasked_while_the_setup_is_undone_stops_the_driver() {
     let from = mark(&link);
     let error = adapter.listen(&heard(), limits(1, 100)).unwrap_err();
     match &error {
-        Error::UnexpectedReply { reply, .. } => assert!(reply.contains("stay idle"), "{reply}"),
+        Error::UnexpectedReply { reply, .. } => {
+            assert!(reply.reveal().contains("stay idle"), "{reply}")
+        }
         other => panic!("{other:?}"),
     }
     assert_eq!(
@@ -926,7 +928,7 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
     );
     match &error {
         Error::UnexpectedReply { reply, .. } => {
-            assert!(reply.contains("01200022") && reply.contains("no filter"))
+            assert!(reply.reveal().contains("01200022") && reply.reveal().contains("no filter"))
         }
         other => panic!("{other:?}"),
     }
@@ -946,7 +948,12 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
     );
     match &error {
         Error::UnexpectedReply { reply, .. } => {
-            assert!(reply.contains("11-bit identifier 120"), "{reply}")
+            assert!(
+                reply
+                    .reveal()
+                    .contains("which reads as a frame with an identifier of the other length"),
+                "{reply}"
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -961,7 +968,13 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
     .unwrap();
     match adapter.listen(&listen, limits(5, 100)).unwrap_err() {
         Error::UnexpectedReply { reply, .. } => {
-            assert!(reply.contains("29-bit identifier 07E81234"), "{reply}")
+            assert!(
+                reply.reveal().contains(
+                    "which reads as a frame with an identifier of the \
+                     other length (29-bit)"
+                ),
+                "{reply}"
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -1008,7 +1021,9 @@ fn an_end_the_call_cannot_have_had_fails_the_capture() {
     for printed in [&["012000212AABB"][..], &[]] {
         let (link, mut adapter, error, _) = failing(printing(printed), 3, 100);
         match &error {
-            Error::UnexpectedReply { reply, .. } => assert!(reply.contains("by itself"), "{reply}"),
+            Error::UnexpectedReply { reply, .. } => {
+                assert!(reply.reveal().contains("by itself"), "{reply}")
+            }
             other => panic!("{other:?}"),
         }
         assert_reads_as_before(&link, &mut adapter, "ended early");
@@ -1109,7 +1124,9 @@ fn the_adapter_is_not_told_to_monitor_on_a_line_that_is_not_idle() {
         100,
     );
     match &error {
-        Error::UnexpectedReply { reply, .. } => assert!(reply.contains("stay idle"), "{reply}"),
+        Error::UnexpectedReply { reply, .. } => {
+            assert!(reply.reveal().contains("stay idle"), "{reply}")
+        }
         other => panic!("{other:?}"),
     }
     assert!(!written.iter().any(|line| line.starts_with("STM")));

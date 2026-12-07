@@ -1,7 +1,7 @@
 //! Typed operations on an adapter.
 
 use crate::channel::{Channel, Patience, WriteLine, BATCHING_ON};
-use crate::error::{Error, Fault, Result};
+use crate::error::{Detail, Error, Fault, Result};
 use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
@@ -404,7 +404,7 @@ pub(crate) enum WriteAnswer {
         /// What the reply was, in words that quote nothing the adapter printed.
         what: &'static str,
         /// What the adapter printed, for the record of the write only.
-        reply: String,
+        reply: Detail,
         /// Whether the control unit may still have been at work on the request when
         /// the reply ended: the adapter gave no prompt, restarted, searched or printed
         /// an error message, or the last frame of the unit is its "response pending"
@@ -564,11 +564,10 @@ impl Adapter {
         if batching != ["OK"] {
             return Err(Error::UnexpectedReply {
                 command: BATCHING_ON.into(),
-                reply: format!(
-                    "{}: the adapter did not turn batched commands on, and without them a \
-                     line cannot be given an ending that a restarted adapter refuses",
-                    batching.join(" | ")
-                ),
+                reply: Detail::quote_lines(&batching).and(Detail::words(
+                    ": the adapter did not turn batched commands on, and without them a line \
+                     cannot be given an ending that a restarted adapter refuses",
+                )),
             });
         }
         self.channel.batching_is_on();
@@ -593,9 +592,10 @@ impl Adapter {
                 if !self.channel.last_reply_was_echoed() {
                     return Err(Error::UnexpectedReply {
                         command: "ATE0".into(),
-                        reply: "not echoed after a reset: this adapter's echo default is off, \
-                                so a restart could not be detected"
-                            .into(),
+                        reply: Detail::words(
+                            "not echoed after a reset: this adapter's echo default is off, so \
+                             a restart could not be detected",
+                        ),
                     });
                 }
                 self.channel.echo_is_off();
@@ -870,7 +870,7 @@ impl Adapter {
             if attempts == SETUP_ATTEMPTS {
                 return Err(Error::UnexpectedReply {
                     command: format!("setup for {}", target.request),
-                    reply: "the adapter would not stay idle while being set up".into(),
+                    reply: Detail::words("the adapter would not stay idle while being set up"),
                 });
             }
             attempts += 1;
@@ -891,7 +891,7 @@ impl Adapter {
         if lines.is_empty() {
             return Err(Error::UnexpectedReply {
                 command,
-                reply: "nothing before the prompt".into(),
+                reply: Detail::words("nothing before the prompt"),
             });
         }
         // What the adapter itself says went wrong comes before anything read from the
@@ -920,10 +920,10 @@ impl Adapter {
                     if !sender.is_some_and(|id| target.responders.accepts(id)) {
                         return Err(Error::UnexpectedReply {
                             command,
-                            reply: format!(
+                            reply: Detail::words(format!(
                                 "frame from {}, which is not part of the target",
                                 frame.bits.format_id(frame.id)
-                            ),
+                            )),
                         });
                     }
                     frames.push(frame);
@@ -950,9 +950,9 @@ impl Adapter {
                 // frames, and a unit that is not there shows as `FC RX TIMEOUT`. So
                 // `NO DATA` here means the unit refused or held back the request without
                 // the adapter printing it, or took it and stayed silent.
-                (true, true) => Err(Error::LongRequestUnanswered(format!(
+                (true, true) => Err(Error::LongRequestUnanswered(Detail::words(format!(
                     "`{command}` was answered `NO DATA`"
-                ))),
+                )))),
                 (false, _) => Err(unexpected(&command, &lines)),
             };
         }
@@ -1069,7 +1069,7 @@ impl Adapter {
         if self.channel.resynchronisations() != before {
             return Err(Error::UnexpectedReply {
                 command: "setup for listening".into(),
-                reply: "the adapter would not stay idle while being set up".into(),
+                reply: Detail::words("the adapter would not stay idle while being set up"),
             });
         }
         let command = format!("STM {}", limits.frames());
@@ -1110,7 +1110,7 @@ impl Adapter {
         if self.channel.resynchronisations() != before {
             return Err(Error::UnexpectedReply {
                 command: "leaving the setup for listening".into(),
-                reply: "the adapter would not stay idle while the setup was undone".into(),
+                reply: Detail::words("the adapter would not stay idle while the setup was undone"),
             });
         }
         Ok(())
@@ -1239,7 +1239,7 @@ impl Adapter {
         let before = self.channel.resynchronisations();
         let not_idle = || Error::UnexpectedReply {
             command: "setup for a raw session".into(),
-            reply: "the adapter would not stay idle while being set up".into(),
+            reply: Detail::words("the adapter would not stay idle while being set up"),
         };
         let protocol = sanction.protocol();
         // An earlier request may have opened the bus, which makes the adapter a node
@@ -1314,7 +1314,7 @@ impl Adapter {
         if self.channel.resynchronisations() != before {
             return Err(Error::UnexpectedReply {
                 command: "leaving a raw session".into(),
-                reply: "the adapter would not stay idle while the setup was undone".into(),
+                reply: Detail::words("the adapter would not stay idle while the setup was undone"),
             });
         }
         Ok(())
@@ -1564,7 +1564,7 @@ impl Adapter {
         let unknown = |what: &'static str, lines: &[String], stopped: bool| WriteAnswer::Unknown {
             hex_digits_echoed: false,
             what,
-            reply: lines.join(" | "),
+            reply: Detail::quote_lines(lines),
             at_work: stopped || pending_last(lines),
         };
         let lines = match written {
@@ -1959,7 +1959,7 @@ fn transmit_allowance(length: usize) -> Duration {
 fn unexpected(command: &str, lines: &[String]) -> Error {
     Error::UnexpectedReply {
         command: command.into(),
-        reply: lines.join(" | "),
+        reply: Detail::quote_lines(lines),
     }
 }
 

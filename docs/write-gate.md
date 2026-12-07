@@ -108,7 +108,8 @@ shown, the exit status is non-zero.
 - G1.5 The preview shows request bytes in full, since that is its purpose. Bytes read
   from the vehicle go to the audit record (section 7) and are shown on the terminal in
   decoded form only. Errors of the write path do not quote adapter lines or frame bytes
-  when printed (#94): a quoted reply can hold a VIN or a serial number.
+  when printed (the driver's `Detail`): a quoted reply can hold a VIN or a serial number.
+  The audit record keeps them in full.
 - G1.6 **Redaction.** A security code, and any seed or key a control unit sends or is
   sent in an unlock, is never printed in a preview or anywhere else, and never written
   to an intent record or the audit record. Where the bytes of an unlock frame are shown

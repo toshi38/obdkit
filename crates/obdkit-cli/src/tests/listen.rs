@@ -955,15 +955,23 @@ fn every_failure_of_a_listen_stops_the_procedure_and_keeps_no_frame() {
             "outside",
             obdkit_stn::Error::UnexpectedReply {
                 command: stm.into(),
-                reply: "a frame from 01200022, which no filter of the call accepts".into(),
+                reply: obdkit_stn::Detail::words(
+                    "a frame from 01200022, which no filter of the call accepts",
+                ),
             },
-            "`STM 100`: unexpected reply (the reply is withheld",
+            // The driver's own words, which quote nothing the adapter printed.
+            "`STM 100`: unexpected reply: a frame from 01200022, which no filter of the call \
+             accepts",
             "driver",
         ),
         (
             "line",
-            obdkit_stn::Error::Reassembly("`012000212ZZZFAKEF`: not a CAN frame".into()),
-            "bad response framing (the adapter's line is withheld",
+            obdkit_stn::Error::Reassembly(
+                obdkit_stn::Detail::quote("012000212ZZZFAKEF")
+                    .and(obdkit_stn::Detail::words(": not a CAN frame")),
+            ),
+            "bad response framing: <withheld: 1 line, 17 characters>: not a CAN frame (what \
+             the adapter printed is withheld",
             "driver",
         ),
         (

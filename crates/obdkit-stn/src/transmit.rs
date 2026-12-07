@@ -22,7 +22,7 @@
 //! [`Adapter::raw_session`]: crate::Adapter::raw_session
 
 use crate::adapter::{Adapter, CanId, Protocol};
-use crate::error::{Error, Fault, Result};
+use crate::error::{Detail, Error, Fault, Result};
 use crate::framing::{Framing, UnitReads};
 use crate::isotp::IdBits;
 use crate::raw::{parse, IdFilter, RawFrame, RawProtocol};
@@ -491,9 +491,10 @@ impl<'a> RawSession<'a> {
         if self.adapter.resynchronisations() != self.resynchronisations {
             return Err(Error::UnexpectedReply {
                 command: format!("raw frame to {id}"),
-                reply: "the adapter did not stay idle during the session, so the frame was \
-                        not sent"
-                    .into(),
+                reply: Detail::words(
+                    "the adapter did not stay idle during the session, so the frame was not \
+                     sent",
+                ),
             });
         }
         let (lines, at) = self.adapter.transmit_raw(frame)?;
@@ -536,9 +537,10 @@ pub(crate) fn frames_heard(
     lines: &[(Duration, String)],
     stopped_by_host: bool,
 ) -> Result<usize> {
-    let unexpected = |reply: String| Error::UnexpectedReply {
+    // Every reason below is in the driver's own words: none quotes a line.
+    let unexpected = |why: String| Error::UnexpectedReply {
         command: command.into(),
-        reply,
+        reply: Detail::words(why),
     };
     let stopped = lines.last().is_some_and(|(_, line)| line == STOPPED);
     let frame_lines = &lines[..lines.len() - usize::from(stopped)];
@@ -587,19 +589,20 @@ fn answers(
     lines: &[String],
     at: Duration,
 ) -> Result<Vec<RawFrame>> {
-    let unexpected = |reply: String| Error::UnexpectedReply {
+    let unexpected = |reply: Detail| Error::UnexpectedReply {
         command: format!("raw frame to {sent_on}"),
         reply,
     };
+    let words = |words: String| unexpected(Detail::words(words));
     if lines.is_empty() {
-        return Err(unexpected("nothing before the prompt".into()));
+        return Err(words("nothing before the prompt".into()));
     }
     let no_data = |line: &String| Fault::from_line(line) == Some(Fault::NoData);
     if lines.iter().any(no_data) {
         return if lines.len() == 1 {
             Ok(Vec::new())
         } else {
-            Err(unexpected(lines.join(" | ")))
+            Err(unexpected(Detail::quote_lines(lines)))
         };
     }
     let bits = sanction.protocol().id_bits();
@@ -612,17 +615,19 @@ fn answers(
                     IdBits::Eleven => IdBits::TwentyNine,
                     IdBits::TwentyNine => IdBits::Eleven,
                 };
+                // The identifier it reads is not named: from a line that lost or gained
+                // digits, it can be made of data.
                 return Err(match parse(line, other) {
-                    Ok((id, _)) => unexpected(format!(
-                        "a frame from the {other} identifier {id}, and the preset has \
-                         {bits} ones"
-                    )),
+                    Ok(_) => unexpected(Detail::quote(line.as_str()).and(Detail::words(format!(
+                        ", which reads as a frame with an identifier of the other length \
+                         ({other}), and the preset has {bits} ones"
+                    )))),
                     Err(_) => error,
                 });
             }
         };
         if !sanction.expects_answers_from(id) {
-            return Err(unexpected(format!(
+            return Err(words(format!(
                 "a frame from {id}, which the sanction expects no answers from"
             )));
         }
@@ -1013,16 +1018,30 @@ mod tests {
             (&["0120002131A2B3C", "NO DATA"][..], "NO DATA"),
             (&["0120002031A2B3C"][..], "expects no answers from"),
             (&["000FFFFE31A2B3C"][..], "expects no answers from"),
-            (&["12031A2B3C"][..], "11-bit identifier 120"),
+            (
+                &["12031A2B3C"][..],
+                "`12031A2B3C`, which reads as a frame with an identifier of the other length \
+                 (11-bit)",
+            ),
         ] {
             match read(lines) {
                 Err(Error::UnexpectedReply { command, reply }) => {
                     assert_eq!(command, "raw frame to 000FFFFE");
-                    assert!(reply.contains(expected), "{reply}");
+                    assert!(reply.reveal().contains(expected), "{reply}");
                 }
                 other => panic!("{lines:?}: {other:?}"),
             }
         }
+        // A 29-bit frame that lost digits can read as an 11-bit one whose identifier is
+        // made of data: the line is quoted, and no identifier is named from it.
+        let line = "515451515151";
+        let error = read(&[line]).unwrap_err();
+        assert!(error.withholds_anything(), "{error}");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("515"), "{text}");
+            assert!(text.contains("reads as a frame"), "{text}");
+        }
+        assert!(error.reveal().contains(line), "{}", error.reveal());
         // A line that is not a whole frame of either length: a byte left off the line
         // while the length digit stays, a length digit above 8, text.
         for bad in [

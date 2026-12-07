@@ -45,7 +45,8 @@ const USAGE: &str =
             pre-commit hook (local/never-publish.txt). LIST must be ignored by git too.
 
   Errors never show what follows `usbserial-` in a device name: on macOS that is the
-  adapter's serial number.";
+  adapter's serial number. Nor do they show what the adapter printed: they say how many
+  lines and characters were withheld. --record keeps every byte.";
 
 /// What a build with the cargo feature `bench` prints on every run, ahead of anything
 /// else: that it is one, and what it can do that the tool otherwise cannot.

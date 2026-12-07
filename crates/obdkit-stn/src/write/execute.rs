@@ -279,12 +279,12 @@ impl Connected<'_> {
         let mut failed = Vec::new();
         if let Some(milliseconds) = self.timeout_before.take() {
             if let Err(error) = self.adapter.set_response_timeout(milliseconds) {
-                failed.push(format!("the response timeout: {error}"));
+                failed.push(format!("the response timeout: {}", error.reveal()));
             }
         }
         if std::mem::take(&mut self.timing_off) {
             if let Err(error) = self.adapter.set_adaptive_timing(self.adaptive_before) {
-                failed.push(format!("adaptive timing: {error}"));
+                failed.push(format!("adaptive timing: {}", error.reveal()));
             }
         }
         if !failed.is_empty() {
@@ -406,7 +406,7 @@ impl Connected<'_> {
             } => {
                 let _ = records.append(
                     &Record::new("write")
-                        .text("reply", reply)
+                        .text("reply", reply.reveal())
                         .text("what", what)
                         .flag("hex_digits_echoed", hex_digits_echoed)
                         .flag("unit_may_be_at_work", at_work),

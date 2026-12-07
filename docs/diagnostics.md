@@ -657,8 +657,11 @@ and the errors that quote a message, including the error in `Stopped`. Formattin
 happens to it then is the caller's decision. A printed `Report` therefore shows which
 units answered, on which identifiers, with which outcome and code, and no content. A
 printed `Stopped` shows the kind of failure and the request that failed. `Stopped` gives
-no error source to error reporters, since the driver's errors (`Reassembly`,
-`UnexpectedReply`) and a message from outside the target can quote what was received.
+no error source to error reporters, since an error of this crate can quote a message
+that was received (`BadAnswer`, a message from outside the target among them). The
+driver's own errors withhold what they quote of the adapter when they are printed
+(`obdkit_stn::Detail`, "What an error prints" in `docs/driver.md`); `Error::reveal` on
+the driver's error gives it whole.
 
 `discover` prints and logs nothing. A report with its values exposed, the text of the
 error in `Stopped`, or a capture of a run, belongs under the git-ignored `local/` and

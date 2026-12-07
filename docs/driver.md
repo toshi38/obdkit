@@ -356,6 +356,44 @@ built writes to no control unit.
 
 ## Design notes
 
+**What an error prints.** A frame can carry a vehicle identification number or a serial
+number, so no error of the driver prints what the adapter printed. The errors that quote
+it (`UnexpectedReply`, `Reassembly`, `FlowControlOverflow`, `LongRequestUnanswered`) hold
+a `Detail`: the driver's own words, with each quote kept apart from them. `Display` and
+`Debug` print the words and, for each run of quoted lines, how much was withheld. A quoted
+line that is one of the adapter's own messages and nothing else (a fault message the
+driver recognises, such as `NO DATA` or `CAN ERROR`, and `OK` and `?`) carries no
+identifier and is printed, so that at a vehicle the last line of a reply can be told
+without `--show-identifiers`:
+
+```text
+`STPX h:7E0, d:0100`: unexpected reply: <withheld: 1 line, 20 characters> | NO DATA
+bad response framing: <withheld: 1 line, 18 characters>: the length digit says 8 data bytes but the line carries 7: ...
+bad response framing: from 7E8: consecutive frame numbered 3 where 2 was expected
+```
+
+The command the driver wrote, the identifier a frame came from, counts and the driver's
+reasons stay visible: they hold the request and nothing that was received. A line that
+reads as a frame only with an identifier of the other length is quoted, and the
+identifier it reads is not named: from a line that lost or gained digits it can be made
+of data. Every reply line
+is withheld, whatever the command, because a reply that was not understood can hold frames
+from the bus whatever was asked: a reply to `STSN` is the adapter's serial number, and a
+reply to a setting can carry frames that arrived late. Masking only the parts that look
+like an identifier was not taken: a vehicle identification number reaches the adapter in
+frames of at most seven bytes, so no frame line holds a run long enough for the rule for
+text that the command line uses, and the header that marks a message as one (`49 02`,
+`62 F1 90`) is in its first frame only.
+
+`Error::reveal` and `Detail::reveal` print the whole text, with each quote between
+backticks. They are called where a person asked for it (`obdkit` with
+`--show-identifiers`) and where the write gate keeps the text in its record store, which
+is under the git-ignored `local/`. Text turned into a `Detail` with `into()` is taken as a
+quote, so text whose origin is not stated is withheld. An error has no source but a
+failure of the serial link, so an error reporter that walks the chain finds nothing more.
+`obdkit-adapter` prints errors in the withheld form too: with `--record` the recording
+holds every byte the adapter printed.
+
 **Who does what in ISO 15765-2.** The adapter formats the outgoing single frame and sends
 the flow control frame that lets a control unit continue a long answer; both are timing
 sensitive. The host only puts the received frames back together, which has no timing in it.

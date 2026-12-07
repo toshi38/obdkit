@@ -6,9 +6,9 @@
 use obdkit_stn::isotp::reassemble;
 use obdkit_stn::FramingRead;
 use obdkit_stn::{
-    Adapter, AnswerStart, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, Framing,
-    FramingMessage, IdBits, IdFilter, JoinError, Listen, ListenLimits, Message, Protocol, RawFrame,
-    RawProtocol, RawSanction, RawSession, ReadRequest, Responders, UnitReads,
+    Adapter, AnswerStart, CanFrame, CanId, CanTarget, Capture, Detail, Ended, Error, Fault,
+    Framing, FramingMessage, IdBits, IdFilter, JoinError, Listen, ListenLimits, Message, Protocol,
+    RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest, Responders, UnitReads,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -647,6 +647,24 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/answer.rs")),
         ["unit", "data", "answer_start", "join_answer"]
     );
+    // Errors and the text they quote. Nothing here reaches an adapter: the functions
+    // recognise a fault message, build the text of an error, and print it.
+    assert_eq!(
+        public_functions(include_str!("../src/error.rs")),
+        [
+            "from_line",
+            "from_line_suffix",
+            "words",
+            "quote",
+            "quote_lines",
+            "and",
+            "reveal",
+            "withholds_anything",
+            "reveal",
+            "withholds_anything"
+        ]
+    );
+    assert!(include_str!("../src/lib.rs").contains("pub use error::{Detail, Error, Fault};"));
     // The crate root declares modules and names, and no function of its own.
     assert_eq!(
         public_functions(include_str!("../src/lib.rs")),
@@ -2502,12 +2520,77 @@ fn every_fault_and_error_describes_itself() {
     }
     .to_string()
     .contains("0100"));
-    assert!(Error::UnexpectedReply {
+    // What the adapter printed is quoted only by `reveal`. The command is printed.
+    let garbage = Error::UnexpectedReply {
         command: "ATRV".into(),
-        reply: "garbage".into()
+        reply: "garbage".into(),
+    };
+    assert_eq!(
+        garbage.to_string(),
+        "`ATRV`: unexpected reply: <withheld: 1 line, 7 characters>"
+    );
+    assert!(!format!("{garbage:?}").contains("garbage"));
+    assert_eq!(garbage.reveal(), "`ATRV`: unexpected reply: `garbage`");
+    assert!(garbage.withholds_anything());
+}
+
+#[test]
+fn what_the_adapter_printed_is_withheld_from_every_error_that_quotes_it() {
+    use std::error::Error as _;
+    // Frames made up for the test, as an answer that carries a vehicle identification
+    // number would start. Q is not allowed in one.
+    let frames = ["7E8 10 14 49 02 01 51 51 51", "7E8 21 51 51 51 51 51 51 51"];
+    let quoting = [
+        Error::UnexpectedReply {
+            command: "STPX h:7E0, d:0902".into(),
+            reply: Detail::quote_lines(frames),
+        },
+        Error::Reassembly(Detail::quote(frames[1]).and(Detail::words(": out of order"))),
+        Error::FlowControlOverflow(
+            Detail::words("from 7E8: flow control frame ").and(Detail::quote(frames[0])),
+        ),
+        Error::LongRequestUnanswered(Detail::words("then ").and(Detail::quote_lines(frames))),
+    ];
+    for error in &quoting {
+        for text in [
+            error.to_string(),
+            format!("{error:?}"),
+            format!("{error:#?}"),
+        ] {
+            assert!(!text.contains("51 51") && !text.contains("49 02"), "{text}");
+            assert!(text.contains("withheld"), "{text}");
+        }
+        // No cause to print it either.
+        assert!(error.source().is_none());
+        assert!(error.withholds_anything());
+        assert!(error.reveal().contains("51 51 51"), "{}", error.reveal());
     }
-    .to_string()
-    .contains("garbage"));
+    assert!(quoting[0].to_string().contains("`STPX h:7E0, d:0902`"));
+    assert!(quoting[0]
+        .reveal()
+        .contains(&format!("`{} | {}`", frames[0], frames[1])));
+}
+
+#[test]
+fn errors_the_driver_returns_withhold_the_frames_they_quote() {
+    // A damaged frame line: parsing it quotes it.
+    let line = "7E8 21 51 51 51 51 51 51";
+    let parsed = CanFrame::parse_line(line, IdBits::Eleven).unwrap_err();
+    assert!(matches!(parsed, Error::Reassembly(_)));
+    // A flow control frame with the status "overflow" where an answer was expected.
+    let frames = [CanFrame {
+        bits: IdBits::Eleven,
+        id: 0x7E8,
+        data: vec![0x30, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51],
+    }];
+    let reassembled = reassemble(&frames).unwrap_err();
+    for error in [parsed, reassembled] {
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("51 51") && !text.contains("5151"), "{text}");
+            assert!(text.contains("<withheld: 1 line, "), "{text}");
+        }
+        assert!(error.reveal().contains("51 51 51"), "{}", error.reveal());
+    }
 }
 
 #[test]
