@@ -99,6 +99,7 @@ name = "obdkit-cli"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nix",
  "obdkit-defs",
  "obdkit-diag",
  "obdkit-stn",

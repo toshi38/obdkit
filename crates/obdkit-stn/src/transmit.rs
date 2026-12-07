@@ -10,8 +10,9 @@
 //! [`RawSession`], whose [`RawSession::exchange`] sends one frame at a time and only a
 //! frame the framing admits as a read.
 //!
-//! A frame that is not a read is never sent through a session. Nothing in this crate
-//! sends one.
+//! A frame that is not a read is never sent through a session, and nothing in this
+//! crate sends a raw frame that is not a read. The write gate ([`crate::write`]) sends
+//! its one request on ISO 15765 and refuses a unit of a framing.
 //!
 //! **On a vehicle it is step 5 of `docs/first-vehicle.md`**, after the steps before
 //! it. What the adapter puts on a bus for a raw transmit line has not been seen: the

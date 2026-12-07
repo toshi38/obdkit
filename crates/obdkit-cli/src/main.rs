@@ -1,4 +1,4 @@
-//! `obdkit`: read-only vehicle diagnostics from the command line. See `docs/cli.md`.
+//! `obdkit`: vehicle diagnostics from the command line. See `docs/cli.md`.
 
 use std::process::ExitCode;
 

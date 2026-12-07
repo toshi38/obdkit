@@ -1,4 +1,6 @@
-//! The `obdkit` command-line tool: read-only vehicle diagnostics with an OBDLink adapter.
+//! The `obdkit` command-line tool: vehicle diagnostics with an OBDLink adapter. It
+//! reads, and through the write gate it can clear the stored trouble codes of one
+//! control unit.
 //!
 //! The binary only hands its arguments to [`run`]. Everything else is here:
 //!
@@ -16,13 +18,24 @@
 //! - [`failure`]: what is said when a command does not succeed.
 //! - [`session`]: the session log, which every command appends to.
 //! - [`watch`]: the operator page, which shows the session log as it is written.
+//! - [`writes`]: the write commands, around the driver's write gate.
+//! - [`store`]: the record store of the write gate, on disk.
+//! - [`vehicles`]: the list of vehicles that may be written to.
 //!
 //! The tool sends two things, both through the driver. A request goes through
 //! [`obdkit_diag::Transport`], which takes an [`obdkit_stn::ReadRequest`] and nothing
 //! else. A raw frame goes out in a raw session of `raw-read`, under a sanction made from
 //! an entry of the sanctions file, and the driver sends only a frame that its framing
-//! admits as a read and that sanction names. Listening sends nothing. The tool has no
-//! command that writes.
+//! admits as a read and that sanction names. Listening sends nothing.
+//!
+//! One command can change a control unit: `write` with `--execute`, which runs the
+//! driver's write gate (`docs/write-gate.md`). The tool hands the gate a record store,
+//! a terminal and the computer's power state, and builds no request itself. An
+//! execute needs a terminal, the operating system's authentication of the person
+//! there, and a typed line. That keeps out piped input and a program that does not
+//! hold the account's password. It does not keep out a program that makes itself a
+//! terminal and has the password. Nothing of it has been sent to a vehicle or to a real
+//! adapter.
 
 pub mod args;
 pub mod commands;
@@ -36,7 +49,10 @@ pub mod rawread;
 pub mod reader;
 pub mod report;
 pub mod session;
+pub mod store;
+pub mod vehicles;
 pub mod watch;
+pub mod writes;
 
 #[cfg(test)]
 mod fake;
@@ -86,7 +102,7 @@ pub fn run<D: Device>(
             // can be done if standard error is gone too.
             let _ = writeln!(stderr, "error: {}", report::escaped_lines(&failure.message));
             if stop {
-                let _ = writeln!(stderr, "{STOP}");
+                let _ = writeln!(stderr, "{}", failure.stop_line());
             }
             failure.exit_code()
         }
@@ -107,6 +123,16 @@ pub const BENCH_NOTICE: &str = "obdkit: THIS IS A BUILD FOR THE BENCH: the drive
 pub const STOP: &str = "stop: on a vehicle this stops the procedure of \
     docs/first-vehicle.md. Nothing after it is tried, and the command is not run \
     again, with these settings or others.";
+
+/// The last line of standard error when the answer to a write did not say what
+/// happened, or the record of what was done could not be kept (exit 13 and 14). The
+/// read back may still have said what the unit holds, and the line holds for both. A
+/// write is not a step of the procedure of `docs/first-vehicle.md`: this line names
+/// the write.
+pub const WRITE_STOP: &str = "stop: the answer to this write, or its record, is not \
+    whole. Nothing more is sent to the vehicle and no write is run again until a \
+    person has read the report and the record, and, if the report says the write has \
+    no outcome, `obdkit resolve` has read the control unit back.";
 
 /// Runs the tool up to its error message. `stop` is set when the command failed in a
 /// way that stops the procedure of `docs/first-vehicle.md`.
@@ -212,11 +238,17 @@ fn execute<D: Device>(
         &invocation.command,
         invocation.protocol,
         definitions.as_ref(),
+        env,
     )?;
     // The capture of a listen is made before the adapter is opened: a listen whose
     // frames cannot be kept is not started.
     job.open_files()?;
-    let bus = invocation.protocol.map(|protocol| Bus {
+    // A `resolve` runs on the protocol of its record.
+    let protocol = match &job {
+        Job::Write(plan) => Some(plan.protocol()),
+        _ => invocation.protocol,
+    };
+    let bus = protocol.map(|protocol| Bus {
         protocol,
         timeout_ms: invocation.timeout_ms,
         interval: Duration::from_millis(invocation.interval_ms),
@@ -264,7 +296,14 @@ fn execute<D: Device>(
                     return Err(failure);
                 }
             };
-            job.run(&mut device, bus, privacy, session, &env.interrupt, stderr)?
+            match (job, bus) {
+                (Job::Write(plan), Some(bus)) => {
+                    writes::run(plan, &mut device, bus, env, session, stderr)?
+                }
+                (job, bus) => {
+                    job.run(&mut device, bus, privacy, session, &env.interrupt, stderr)?
+                }
+            }
         }
     };
 

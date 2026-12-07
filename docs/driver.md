@@ -4,7 +4,9 @@ A Rust library that drives an OBDLink / STN adapter over its serial port: initia
 identify it, select a CAN protocol, send a read-only diagnostic request and get the complete
 answers back. It can also listen on a CAN bus without transmitting anything, and send
 raw CAN frames in a session that the caller has sanctioned, limited to frames a known
-framing admits as reads.
+framing admits as reads. And it has the write gate (`src/write`, `docs/write-gate.md`):
+the one way a request that changes a control unit is sent, from a plan made of a
+listed operation and of reads at run time, after a person has confirmed it.
 
 ## Quick start
 
@@ -84,8 +86,13 @@ here has run on a vehicle. The driver enforces the first proof of that procedure
 (the framing proof, below), and each later step is permitted on a vehicle once the one
 before it has been shown there.
 
-`Adapter` is the only way this crate talks to a vehicle. A request, which is what
-`Adapter::can_request` sends, is limited on four sides:
+`Adapter` is the only way this crate talks to a vehicle. It sends three things and
+nothing else: a request, which is a read-only service ("The framing proof" and the
+four sides below); a raw frame in a sanctioned session, which is a read of a framing
+("Raw sessions"); and a write, which only comes out of the write gate ("The write
+gate", at the end of this section).
+
+A request, which is what `Adapter::can_request` sends, is limited on four sides:
 
 - **Services.** `Adapter::can_request` takes a `ReadRequest`, which can only be built from
   a service on the read-only list in `src/request.rs`: OBD services 01, 02, 03, 05, 06, 07,
@@ -267,6 +274,65 @@ Selecting a protocol does not transmit; the first request opens the bus. Choose 
 protocol that matches the bus: an adapter transmitting at the wrong bit rate disturbs the
 other units on it.
 
+### The write gate
+
+`obdkit_stn::write` is the gate of `docs/write-gate.md`, stage 1. **Nothing of it has
+been sent to a vehicle or to a real adapter**: it has run against the simulated
+adapter only, and its one operation lists no unit type, so the library as it is
+built writes to no control unit.
+
+- **What can be written is a list.** `write::operations()` has one entry,
+  `clear-stored-trouble-codes`: UDS service 14 with the group `FFFFFF`, to one control
+  unit. An `Operation` cannot be made outside its module, and no function of the
+  crate takes bytes and sends them as anything but a `ReadRequest`. OBD service 04,
+  session changes, security access, writes of data, routines, input and output
+  control and transfers are in no operation, and stay refused as requests.
+- **One control unit.** A `UnitTarget` is built from a physical `CanTarget`. A
+  functional address is refused when it is built, so the gate has no value for one.
+- **The steps are types.** `Connected::identify` (a listen for a second tester, then
+  the vehicle identification number and the unit's identification, read-only),
+  `Connected::plan` (the value read twice, the voltage, the session, the speed, the
+  host's power: a `Plan` with a digest), `Plan::confirm` (the digest found in the
+  record store, not used, mirrored, and the confirmation typed: a `ConfirmedPlan`),
+  `Connected::execute` (the intent on record, the request written once, the value
+  read back: an `Outcome` for every path). A `Plan` and a `ConfirmedPlan` cannot be
+  made or copied outside the gate. `write::dry_run`, `write::execute` and
+  `write::resolve` are those steps in their fixed order.
+- **One function sends, and a request is made from a proof.** `src/write/sealed.rs`
+  holds the request (`WriteRequest`), the checks that stand before a write
+  (`until_the_intent`) and the proof that they ran (`Prechecked`). A request has
+  one constructor, which takes the confirmed plan and the proof, and the proof is
+  made as the last thing the checks do, so no code in the crate makes a request
+  without a confirmation and those checks. Its bytes are taken there from the
+  plan's operation, on the closed list: a plan holds no request bytes.
+  `Adapter::send_write`, private to the crate, takes the request by value, as
+  `transmit_raw` takes an `Admitted`, so one request is sent once. It refuses,
+  before anything is written, unless the adapter is set up for exactly that unit
+  by the reads before it and has not been resynchronised since, the framing is
+  proven, adaptive timing is off, the adapter has answered `OK` to a response
+  timeout (`STPTO`) equal to the write's window since it was initialised, and the
+  line is idle. It never sets a target up itself.
+- **The checks are made twice.** Once for the plan, and again straight before the
+  write, after the person has typed: the listen for a second tester, the session,
+  the voltages, the speed, the host's power and the value.
+- **The line.** `STPX h:<identifier>, d:<bytes>` with the ending every line has, the
+  shape of a read line, composed in one place (`Channel::write_once`) and written
+  once. It carries no timeout (`t:`): the manual has `t:` only override the one set
+  with `STPTO`, which the gate sets and the adapter confirms before the write. A
+  timeout in the line would be digits that a run of lost characters can join to the
+  identifier or to the data (`docs/write-gate.md`, G6). The reply is read by the
+  rule of `docs/write-gate.md`, G6.4: with the `OK` of the terminator and a clean
+  answer of the unit it is an answer; the whole line echoed and then `?` is a
+  restarted adapter that refused it; everything else is an unknown outcome, after
+  which the adapter is initialised again and only read from. The request is never
+  written a second time.
+- **The waits.** The adapter waits 5.1 s for a frame and after each one, the unit
+  has 30 s for its answer, and the host waits 37.1 s in all. After an unknown
+  outcome the unit is given another 30 s in silence before the value is read back,
+  twice: a unit that is still at work is not read as unchanged.
+- **What the gate asks of its caller**: a record store (`Records`), the person
+  (`Operator`) and the computer (`Host`). It reads no file and no terminal itself.
+
 ## Layers
 
 | Module | Job |
@@ -279,6 +345,7 @@ other units on it.
 | `raw` | What to listen for on a raw CAN preset, for how long, and the frames that were heard. |
 | `transmit` | The sanction for a raw CAN session, and the session. |
 | `framing` | Which frames of a manufacturer's protocol on raw CAN are reads. |
+| `write` | The write gate: the listed operations, the plan and the executor. The one way a request that is not a read is sent. |
 | `error` | Errors, including every fault message in the adapter manual. |
 | `powersave` (private) | Reads the adapter's PowerSave summary and says whether it can fall asleep by itself. |
 | `recording` | Recordings of the bytes exchanged with an adapter: making one, scrubbing it for publication and, in tests, replaying it. |
@@ -330,8 +397,8 @@ hex digits longer than seven bytes is segmented, or `STPX h:<identifier>, d:<dat
 command that "will turn on segmentation but will revert segmentation back to its previous
 state (on or off) after sending the message", with the header given in the command ("If
 omitted, the value set by ATSH is used"). The driver uses `STPX` with both `h:` and `d:`,
-and for a request nothing else (`r:`, `l:`, `x:` and `f:` are never sent, and `t:` only
-with a raw frame: see "Raw sessions"). With `STCSEGT` what goes
+and for a request or a write nothing else (`r:`, `l:`, `x:` and `f:` are never sent,
+and `t:` only with a raw frame: see "Raw sessions"). With `STCSEGT` what goes
 on the bus would depend on a setting that a restart turns off, and the transmit identifier
 on `ATSH`, which a restart sets back to the functional address. With `STPX` neither
 depends on the adapter's state. A request of one frame is sent with the same command:
@@ -554,8 +621,8 @@ same bytes as a line of hex digits:
 - The transmit identifier is the one given with `h:` ("If omitted, the value set by ATSH
   is used"). The driver always gives it.
 - The response timeout is the one set with `STPTO`, unless `t:` is given, which for a
-  request it never is ("ATAT setting is still obeyed"). The number of responses waited for is the
-  same as for a line of hex digits: `r:` is never given.
+  request and for a write it never is ("ATAT setting is still obeyed"). The number of
+  responses waited for is the same as for a line of hex digits: `r:` is never given.
 - The command "will turn on segmentation but will revert segmentation back to its
   previous state". For up to seven bytes that is one frame. The manual does not say
   that this single frame gets its length byte, as a line of hex digits does with
@@ -1384,6 +1451,14 @@ produces a timeout.
 
 ## Status
 
+**The write gate has run against the simulated adapter only.** No line it writes for a
+write has been sent to a real adapter: the write line (which has the shape of a read
+line, measured below, with the data of a write), the reply a restarted adapter gives
+it, the listen it starts
+with, and its waits. Nothing of it has run on a bus or a vehicle
+(`docs/write-gate.md`, section 10). Reads, listens and raw sessions write what they
+wrote before: the gate adds lines and changes none.
+
 Run against a real OBDLink EX (STN2232, firmware 5.13.1) with no vehicle attached:
 
 - Recorded from that adapter and replayed in the tests (`tests/fixtures`, see "Recording
@@ -1992,6 +2067,23 @@ compare streams, so a fresh recording of the same exchanges passes the same test
 ```sh
 cargo test
 ```
+
+The write gate is tested in `src/write/gate_tests.rs` against the simulated adapter
+and a simulated control unit with a fault memory (written from ISO 14229-1 in
+`src/sim.rs`: it reports codes, snapshot and extended data records, and clears,
+refuses, answers pending, answers late, or stays silent, as a test chooses). There is
+a refusal for each requirement of `docs/write-gate.md`, section 3, with only that
+requirement violated and no state-changing frame on the simulated bus; each outcome;
+a restart at every byte of the write line; characters lost from its middle (a known
+limitation, #100); and 400 rounds of faults combined at random, in which a write
+goes out at most once, only with every requirement met, and after its intent is on
+record; that an unknown outcome is read back only after the unit's whole limit,
+with a unit that finishes its clear late; the checks repeated after the person
+typed; every loss of one or two characters from the write line; and an adapter and
+a unit that behave another way the manual and the standard allow.
+`src/write/sealed.rs` tests the function that sends and how the reply of the write
+line is read. `tests/public_api.rs` reads the sources for the seal: one
+place that makes a write request, one that composes the line, one caller each.
 
 `src/sim.rs` is a simulated adapter on a simulated bus, compiled only for tests. It uses
 nothing from the driver except the `Link` trait. `src/api_guarantees.rs` has a second,

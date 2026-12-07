@@ -23,7 +23,17 @@
 //! could be sent. A protocol has to be selected first: listening selects it again when
 //! it is done, so the preset the adapter has stored is a raw one only while it listens.
 //!
-//! The one way to send anything that is not a [`ReadRequest`] is a raw CAN session, for
+//! So the crate sends three things. A request can only be a read-only service. A raw
+//! frame of a session can only be a read of a framing under a sanction. And a write
+//! can only come out of a plan built from a listed operation and run-time reads: the
+//! gate of the [`mod@write`] module, whose [`write::Connected::execute`] is the one
+//! function that sends a request which changes a control unit, from a
+//! [`write::ConfirmedPlan`] and nothing else. The list has one operation, a UDS clear
+//! of the stored trouble codes of one control unit, and names no unit type, so the
+//! crate as it is built writes to no control unit. Nothing of the gate has been sent
+//! to a vehicle or to a real adapter: `docs/write-gate.md`.
+//!
+//! The one way to send a raw frame is a raw CAN session, for
 //! control units that do not speak ISO 15765-2. [`Adapter::raw_session`] takes a
 //! [`RawSanction`], in which the caller names, for that one session, the raw preset, the
 //! identifiers that may be transmitted on, for each the [`Framing`] its frames belong to
@@ -38,8 +48,8 @@
 //! [`Framing::join_answer`], which refuses what the framing's rules do not make whole.
 //! Whole-frame patterns for a bus with no framing, and starting on
 //! a bus where nothing is heard, exist only with the cargo feature `bench`, which a
-//! build that is used on a vehicle does not have. Nothing in the crate sends a frame
-//! that writes to a control unit. On a vehicle a raw session is step 5 of
+//! build that is used on a vehicle does not have. Nothing in the crate sends a raw
+//! frame that writes to a control unit. On a vehicle a raw session is step 5 of
 //! `docs/first-vehicle.md`, after an answered request has proven the bit rate of the
 //! bus and a listen has run on it, and its first frame is one read of one unit
 //! (#116, #119): `docs/raw-can.md`.
@@ -58,6 +68,7 @@
 //! - [`transmit`]: the sanction for a raw CAN session, and the session.
 //! - [`framing`]: what the driver knows of a manufacturer's protocol on raw CAN: which
 //!   frames of it are reads.
+//! - [`mod@write`]: the write gate: the listed operations, the plan and the executor.
 //! - [`answer`]: the frames of an answer in a framing put together into one message, or
 //!   refused. It reads frames that were received and sends nothing.
 //! - [`recording`]: recordings of the bytes exchanged with an adapter. Opening an adapter
@@ -100,6 +111,7 @@ pub mod raw;
 pub mod recording;
 pub mod request;
 pub mod transmit;
+pub mod write;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use answer::{AnswerStart, FramingMessage, JoinError};

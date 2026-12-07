@@ -593,5 +593,12 @@ It is still the only way to see what this section lists.
   Status sections of `docs/driver.md`, `docs/cli.md` and `docs/diagnostics.md`, in the
   pull request that reports it. Say which firmware and, by platform only, which kind of
   vehicle.
-- Writing to a vehicle has its own gate (`docs/write-gate.md`), which starts from a
-  vehicle on which this procedure is complete.
+- **A write is not part of the first connection.** No step of this procedure sends
+  anything that changes a control unit, and `obdkit write` is not run on a vehicle
+  before every step here has been shown on it. Writing has its own gate
+  (`docs/write-gate.md`), which starts from a vehicle on which this procedure is
+  complete, and its own order: first a dry run, which only listens and reads and
+  whose record is the evidence for the control unit's type; then a reviewed change
+  that lists that type; and only then an execute, typed by a person
+  (`docs/cli.md`, "Writing"). Nothing of the gate has run on a vehicle or on a real
+  adapter.

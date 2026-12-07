@@ -76,6 +76,7 @@
 use crate::error::{Error, Fault, Result};
 use crate::link::Link;
 use crate::transmit::Admitted;
+use crate::write::WriteRequest;
 use std::time::Duration;
 
 /// Longest reply accepted, to bound memory if something other than an adapter is talking.
@@ -154,6 +155,28 @@ impl Reply {
         let answers: Vec<String> = self.answers.iter().map(|lines| lines.join(" | ")).collect();
         answers.join(" || ")
     }
+}
+
+/// What became of the one line that carries a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteLine {
+    /// The reply ended with the `OK` of the terminator: the lines of the answer.
+    Ran(Vec<String>),
+    /// The whole line came back echoed and was answered `?`: a restarted adapter read
+    /// it and refused it, and nothing was transmitted.
+    RefusedWhole,
+    /// Anything else. The line may have been run, in whole or in part.
+    Unknown {
+        /// Whether the reply began with a line of hex digits alone: what an adapter
+        /// on its defaults echoes of a line it then runs as a request of its own, on
+        /// the functional address of an ISO 15765 preset.
+        hex_digits_echoed: bool,
+        /// What the reply was, in words that quote nothing the adapter printed.
+        what: &'static str,
+        /// What the adapter printed, for the record of the write and for nothing that
+        /// is shown. Without a prompt, what it had printed when the host gave up.
+        reply: String,
+    },
 }
 
 /// What the adapter printed while it monitored a bus, up to the prompt.
@@ -344,6 +367,133 @@ impl Channel {
         self.command_if_idle(&command, patience)
     }
 
+    /// Writes the one line that carries a write, once, and says what became of it.
+    ///
+    /// This is the one place that composes a write line: `STPX` with the identifier of
+    /// the one control unit (`h:`) and the bytes (`d:`), always both, in that order, and
+    /// nothing else, with the ending every line has. It is the shape of a read line. The
+    /// line carries no response timeout (`t:`): the adapter waits the one set with
+    /// `STPTO`, which the caller has set and the adapter has confirmed before the write.
+    /// A digit of a timeout in the line would be one that a lost run of characters can
+    /// join to the identifier or the data. The identifier and the bytes are taken from
+    /// a [`WriteRequest`], a value only the executor of the write module can make, so no
+    /// other bytes can be handed to this function.
+    ///
+    /// An error means that the line was not written: the command could not be a line,
+    /// echo is not known to be off, the adapter has restarted, or the line was not
+    /// idle. From the moment the line is handed to the link there is no error any
+    /// more, only what the reply showed:
+    ///
+    /// - [`WriteLine::Ran`]: the reply ends with the `OK` of the terminator, which only
+    ///   an adapter prints that has not restarted since it was initialised.
+    /// - [`WriteLine::RefusedWhole`]: the reply starts with an echo that equals the
+    ///   whole line, character for character, and the answer after it is `?` and
+    ///   nothing else. A restarted adapter read the whole line and refused it.
+    /// - [`WriteLine::Unknown`]: everything else. The line may have been run.
+    ///
+    /// The line is never written a second time, here or by a caller.
+    pub(crate) fn write_once(
+        &mut self,
+        request: &WriteRequest,
+        patience: Patience,
+    ) -> Result<WriteLine> {
+        let target = request.target().request_id();
+        let bytes: String = request
+            .bytes()
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        let command = format!("STPX h:{target}, d:{bytes}");
+        self.check(&command)?;
+        if !self.shaped || !self.echo_off {
+            return Err(Error::InvalidCommand(
+                "a write is not written before batched commands are on and echo is off".into(),
+            ));
+        }
+        if self.prepare()? {
+            return Err(Error::UnexpectedReply {
+                command: "a write".into(),
+                reply: "the adapter was not idle, so the write was not sent".into(),
+            });
+        }
+        // Until the reply has been accepted, the next command resynchronises first.
+        self.in_sync = false;
+        let line = self.line_for(&command);
+        let unknown = |what: &'static str, reply: String| WriteLine::Unknown {
+            hex_digits_echoed: false,
+            what,
+            reply,
+        };
+        if let Err(error) = self.write_line(&line) {
+            return Ok(unknown(
+                "the line could not be handed to the serial link whole",
+                error.to_string(),
+            ));
+        }
+        let mut raw = Vec::new();
+        match self.read_to_prompt_into(&command, patience, &mut raw) {
+            Ok(()) => {}
+            // What was printed before the host gave up is kept for the record: the
+            // control unit's "response pending" among it.
+            Err(Error::Timeout { .. }) => {
+                return Ok(unknown(
+                    "no prompt from the adapter in time",
+                    printable(&raw),
+                ))
+            }
+            Err(error) => {
+                return Ok(unknown(
+                    "the reply could not be read to its prompt",
+                    format!("{error}: {}", printable(&raw)),
+                ))
+            }
+        }
+        let text = printable(&raw);
+        let body = text.trim_start_matches(['\r', '\n', ' ']);
+        let first = body.split(['\r', '\n']).next().unwrap_or("").trim_end();
+        self.last_echoed = first == line;
+        if first == line {
+            // Echo was off: the adapter has lost its settings.
+            self.restart_seen = true;
+            let answer = reply_lines(&body[first.len()..]);
+            // `?` and nothing else, up to the prompt and with nothing behind it.
+            return Ok(if answer == ["?"] && !self.trailing_input {
+                WriteLine::RefusedWhole
+            } else {
+                unknown(
+                    "the whole line came back echoed, and what followed was not `?` alone",
+                    text,
+                )
+            });
+        }
+        if !first.is_empty() && line.ends_with(first) {
+            self.restart_seen = true;
+            return Ok(unknown("an echo of the end of the line", text));
+        }
+        if self.restart_seen {
+            return Ok(unknown("a restart banner in the reply", text));
+        }
+        let reply = answers(body);
+        if reply.is_terminated() {
+            // Anything that came after the prompt was not asked for: resynchronise
+            // next time.
+            self.in_sync = !self.trailing_input;
+            let mut answers = reply.answers;
+            return Ok(WriteLine::Ran(answers.swap_remove(0)));
+        }
+        // A first line of hex digits alone may be the echo of what an adapter on its
+        // defaults read as a request of its own. A frame of an answer looks the same,
+        // and is taken the same way: the units on the functional address are read.
+        let digits: String = first.chars().filter(|c| *c != ' ').collect();
+        let hex_digits_echoed =
+            digits.len() >= 2 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+        Ok(WriteLine::Unknown {
+            hex_digits_echoed,
+            what: "a reply without the `OK` of the terminator",
+            reply: text,
+        })
+    }
+
     /// Writes the line that closes the protocol and does not wait for its reply. For a
     /// raw session that is dropped without being closed: the adapter stops taking part
     /// in the bus, and the caller treats the adapter as lost until it is initialised
@@ -367,6 +517,24 @@ impl Channel {
     /// The time on the clock of the link.
     pub(crate) fn now(&self) -> std::time::Instant {
         self.link.now()
+    }
+    /// Lets `time` pass and requires that nothing arrives in it. A byte that does is
+    /// an error, and the next command resynchronises first.
+    pub(crate) fn wait_in_silence(&mut self, time: Duration) -> Result<()> {
+        self.check_restart()?;
+        let until = self.link.now() + time;
+        while self.link.now() < until {
+            let left = until - self.link.now();
+            if !self.pull(left.min(READ_SLICE))?.is_empty() {
+                self.in_sync = false;
+                self.check_restart()?;
+                return Err(Error::UnexpectedReply {
+                    command: "(between commands)".into(),
+                    reply: "the adapter sent something without being asked".into(),
+                });
+            }
+        }
+        self.check_restart()
     }
 
     /// Writes the command that starts the adapter monitoring a bus, reads what it prints
@@ -727,9 +895,22 @@ impl Channel {
     /// line, so a `>` anywhere else is part of a line: the PowerSave summary has one in
     /// `VL WAKE: OFF, >13.20V FOR 1 s`.
     fn read_to_prompt(&mut self, command: &str, patience: Patience) -> Result<Vec<u8>> {
+        let mut reply = Vec::new();
+        self.read_to_prompt_into(command, patience, &mut reply)?;
+        Ok(reply)
+    }
+
+    /// [`Channel::read_to_prompt`], into `reply`, which holds what was read when it
+    /// returns an error as well.
+    fn read_to_prompt_into(
+        &mut self,
+        command: &str,
+        patience: Patience,
+        reply: &mut Vec<u8>,
+    ) -> Result<()> {
         let give_up = self.link.now() + patience.limit;
         let mut silent_since = self.link.now();
-        let mut reply: Vec<u8> = Vec::new();
+        reply.clear();
         self.trailing_input = false;
         loop {
             let now = self.link.now();
@@ -747,7 +928,7 @@ impl Channel {
                 let line_start = matches!(reply.last(), None | Some(b'\r' | b'\n'));
                 if byte == b'>' && line_start {
                     self.trailing_input = index + 1 < chunk.len();
-                    return Ok(reply);
+                    return Ok(());
                 }
                 // NUL bytes carry nothing and are left out, so that one cannot hide the
                 // start of a line.

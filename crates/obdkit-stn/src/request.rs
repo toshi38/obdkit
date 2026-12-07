@@ -1,8 +1,12 @@
 //! The requests this crate sends.
 //!
-//! [`ReadRequest`] is the only request type the adapter accepts, and it can only be built
-//! from a service on the read-only list below. There is no other way to put diagnostic
-//! bytes on the bus through this crate, so code built on it cannot change a vehicle.
+//! [`ReadRequest`] is the only request type [`Adapter::can_request`] accepts, and it can
+//! only be built from a service on the read-only list below. No function of the crate
+//! takes bytes and sends them as anything else. A request that changes a control unit
+//! is made in one place, by the gate of the [`write`](crate::write) module, from a
+//! listed operation and a confirmed plan, and never from bytes a caller gives.
+//!
+//! [`Adapter::can_request`]: crate::Adapter::can_request
 
 use crate::error::{Error, Result};
 

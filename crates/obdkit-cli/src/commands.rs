@@ -46,6 +46,8 @@ pub enum Job<'d> {
     },
     /// A raw session under a sanction.
     RawRead(RawPlan),
+    /// A job of the write gate.
+    Write(crate::writes::WritePlan),
 }
 
 /// How a job talks to the vehicle.
@@ -66,6 +68,7 @@ impl<'d> Job<'d> {
         command: &Command,
         protocol: Option<Protocol>,
         definitions: Option<&'d Definitions>,
+        env: &crate::session::Env,
     ) -> Result<Job<'d>, Failure> {
         let needs_protocol = || Failure::usage("the command needs --protocol");
         Ok(match command {
@@ -122,6 +125,9 @@ impl<'d> Job<'d> {
                     Duration::from_secs(*limit_s),
                     *prove_read_path,
                 )?)
+            }
+            Command::Write { .. } | Command::Resolve { .. } => {
+                Job::Write(crate::writes::WritePlan::prepare(command, protocol, env)?)
             }
             Command::Values {
                 selection,
@@ -182,6 +188,7 @@ impl<'d> Job<'d> {
                  before the command ends"
                     .into(),
             ),
+            Job::Write(plan) => Some(plan.interrupt_note()),
             _ => None,
         }
     }
@@ -208,6 +215,7 @@ impl<'d> Job<'d> {
             Job::Adapter => return Vec::new(),
             Job::Listen { plan, .. } => return plan.announcement(protocol),
             Job::RawRead(plan) => return plan.announcement(protocol),
+            Job::Write(plan) => return plan.announcement(protocol),
             Job::ObdPids | Job::ObdData(_) | Job::ObdCodes { .. } | Job::ObdInfo => {
                 let target = obd_target(protocol);
                 lines.push(format!(
@@ -318,6 +326,11 @@ impl<'d> Job<'d> {
                     stopped,
                 });
             }
+            Job::Write(_) => {
+                return Err(Failure::input(
+                    "a write command is run by the write gate, not as a read",
+                ))
+            }
             other => other,
         };
         let mut paced = Paced::new(device, bus.interval);
@@ -326,7 +339,7 @@ impl<'d> Job<'d> {
         let mut stopped = None;
         let body = match job {
             Job::Adapter => return Err(Failure::usage("adapter does not take --protocol")),
-            Job::Listen { .. } | Job::RawRead(_) => {
+            Job::Listen { .. } | Job::RawRead(_) | Job::Write(_) => {
                 return Err(Failure::input("the command was run above"))
             }
             Job::ObdPids => {

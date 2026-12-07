@@ -7,6 +7,7 @@ use std::ffi::OsString;
 
 const SKILL: &str = include_str!("../../../../.claude/skills/obdkit/SKILL.md");
 const COMMANDS: &str = include_str!("../../../../.claude/skills/obdkit/COMMANDS.md");
+const WRITES: &str = include_str!("../../../../.claude/skills/obdkit/WRITES.md");
 
 /// How the skill starts each of the two programs it may run.
 const OBDKIT: &str = "cargo run -q --bin obdkit -- ";
@@ -39,7 +40,7 @@ fn command_lines(text: &str) -> Vec<&str> {
 #[test]
 fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
     let mut commands = Vec::new();
-    for text in [SKILL, COMMANDS] {
+    for text in [SKILL, COMMANDS, WRITES] {
         for line in command_lines(text) {
             if line.starts_with(ADAPTER) {
                 continue;
@@ -75,8 +76,15 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
                     assert!(sanctions.is_none(), "`{line}`");
                     assert!(arguments.contains("--prove-read-path"), "`{line}`");
                 }
+                // A write of the skill is a dry run, with the default files. The
+                // execute is the operator's to type and is in no line an agent runs.
+                Command::Write { execute, .. } => assert_eq!(*execute, None, "`{line}`"),
+                // And it never runs `resolve`: that is the operator's as well.
+                Command::Resolve { .. } => panic!("the skill runs resolve: `{line}`"),
                 _ => {}
             }
+            assert!(!arguments.contains("--execute"), "`{line}`");
+            assert!(!arguments.contains("--plan"), "`{line}`");
             commands.push(invocation.command.name());
         }
     }
@@ -92,6 +100,7 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
         "values",
         "listen",
         "raw-read",
+        "write",
         "watch",
     ] {
         assert!(
@@ -105,7 +114,7 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
 #[test]
 fn every_option_the_skill_names_is_an_option_of_the_tool() {
     let mut seen = 0;
-    for text in [SKILL, COMMANDS] {
+    for text in [SKILL, COMMANDS, WRITES] {
         for word in
             text.split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
         {
@@ -131,6 +140,15 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
     // The words a reader must not lose. A change to the skill that drops one fails
     // here and is made on purpose or not at all.
     for needle in [
+        "You never execute a write, and you never help one past the gate",
+        "You never pass `--execute`, and you never run\n   `resolve`",
+        "never\n   wrap a command in a pseudo-terminal",
+        "never supply input to one, typed, piped or pasted: no password, no\n   confirmation",
+        "You never create, edit or delete `local/vehicles.yaml`",
+        "a `used/` mark",
+        "You never change the unit list",
+        "never make a commit, a stash\n   or a checkout so that a build counts as clean",
+        "reported to the operator as it is, not repaired",
         "Stop means stop",
         "A stopped step is never run again",
         "never on another vehicle",
@@ -166,12 +184,43 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
     assert_eq!(args::DEFAULT_WATCH_PORT, 7837);
     // The line the skill tells its reader to look for is the one the tool writes.
     assert!(crate::STOP.starts_with("stop: "));
+    assert!(crate::WRITE_STOP.starts_with("stop: "));
     // It never has its reader run the command that prints a serial number in full.
     for text in [SKILL, COMMANDS] {
         assert!(!text.contains("obdkit-adapter -- info"));
     }
     // It is short enough to be read whole.
-    assert!(SKILL.lines().count() <= 140, "{}", SKILL.lines().count());
+    assert!(SKILL.lines().count() <= 160, "{}", SKILL.lines().count());
+    // What it says of a write beyond the hard rule is in a file of its own, which
+    // has no command an agent runs and says the same of the execute.
+    assert!(SKILL.contains("[WRITES.md](WRITES.md)"));
+    assert!(command_lines(WRITES).is_empty());
+    for needle in [
+        "Hard rule 7",
+        "It sends nothing that\n   changes the vehicle",
+        "A clear cannot be undone",
+        "never the line to\n   type as the confirmation, and never a password",
+        "That command is theirs as well",
+        "Nothing is ever sent a second time",
+        "which only\n   reads",
+    ] {
+        assert!(
+            WRITES.contains(needle),
+            "the skill no longer says `{needle}`"
+        );
+    }
+    // The execute option is named only where the skill says who types it.
+    for text in [SKILL, WRITES, COMMANDS] {
+        for line in text.lines().filter(|line| line.contains("--execute")) {
+            assert!(
+                line.contains("never pass")
+                    || line.contains("without `--execute`")
+                    || line.contains("without `--execute` is a dry run")
+                    || line.contains("a write with `--execute`, is the"),
+                "`{line}`"
+            );
+        }
+    }
     // The first thing a build for the bench says is what the skill stops on.
     assert!(crate::BENCH_NOTICE.contains("BUILD FOR THE BENCH"));
     // And the text it tells its reader about is what the tool prints.

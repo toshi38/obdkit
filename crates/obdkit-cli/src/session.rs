@@ -125,6 +125,21 @@ pub struct Env {
     /// Whether `listen` and `raw-read` take the signals of the process. Not in tests,
     /// where the process is the test runner's.
     pub signals: bool,
+    /// In the tests of this crate, what a person types when the write gate asks for
+    /// its confirmation, or why nobody can be asked. The tool as it is built for use
+    /// has no such field: there the line is read from standard input at a terminal,
+    /// after the operating system has authenticated the person.
+    #[cfg(test)]
+    pub(crate) typed: Option<Result<String, String>>,
+    /// In the tests of this crate, whether the operating system authenticated the
+    /// person, and the `local/` directory of the write gate.
+    #[cfg(test)]
+    pub(crate) authenticated: Option<Result<(), String>>,
+    #[cfg(test)]
+    pub(crate) local: Option<std::path::PathBuf>,
+    /// In the tests of this crate, the power state of the computer.
+    #[cfg(test)]
+    pub(crate) power: Option<Result<obdkit_stn::write::Power, String>>,
 }
 
 impl Env {
@@ -134,6 +149,14 @@ impl Env {
             session_log: std::env::var_os(VARIABLE),
             interrupt: Interrupt::default(),
             signals: true,
+            #[cfg(test)]
+            typed: None,
+            #[cfg(test)]
+            authenticated: None,
+            #[cfg(test)]
+            local: None,
+            #[cfg(test)]
+            power: None,
         }
     }
 
@@ -576,6 +599,14 @@ impl<D: Device> Device for Logged<'_, D> {
     ) -> RawEnd {
         self.device.raw_session(sanction, limit, during)
     }
+
+    fn gate(
+        &mut self,
+        job: crate::device::GateJob<'_>,
+        surroundings: &mut obdkit_stn::write::Surroundings<'_>,
+    ) -> crate::device::GateEnd {
+        self.device.gate(job, surroundings)
+    }
 }
 
 /// The name of a kind of failure in the log.
@@ -596,6 +627,11 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::NotShown => "not-shown",
         Kind::CaptureLost => "capture-lost",
         Kind::Interrupted => "interrupted",
+        Kind::WriteRefused => "write-refused",
+        Kind::WriteRejected => "write-rejected",
+        Kind::WriteMismatch => "write-mismatch",
+        Kind::WriteUnknown => "write-unknown",
+        Kind::WriteRecord => "write-record",
         Kind::Output => "output",
     }
 }

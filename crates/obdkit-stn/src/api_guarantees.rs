@@ -1,6 +1,7 @@
-//! Checks that the public API cannot be used to send anything but a read-only request
-//! or, in a raw session, a frame that the framing named in its sanction admits as a
-//! read.
+//! Checks that the public API cannot be used to send anything but a read-only request,
+//! in a raw session a frame that the framing named in its sanction admits as a read,
+//! or, through the gate of the write module, the one request of a listed operation
+//! from a plan that was confirmed.
 //!
 //! This module holds no code used by the driver. Its documentation tests show, by failing
 //! to compile, what code outside the crate cannot write. Each one is paired with a twin
@@ -186,6 +187,77 @@
 //! use obdkit_stn::Adapter;
 //! fn reach(adapter: &mut Adapter) {
 //!     let _ = &mut adapter.channel;
+//! }
+//! ```
+//!
+//! # A write is only sent by the gate, from a confirmed plan
+//!
+//! The write module (`src/write`) has the documentation tests for its own types: the
+//! request of a write cannot be named, a plan cannot be copied or made, and `execute`
+//! takes a confirmed plan. What follows is the same from the side of a caller that
+//! holds an adapter. A request that clears trouble codes is not a `ReadRequest`:
+//!
+//! ```
+//! use obdkit_stn::ReadRequest;
+//! assert!(ReadRequest::new(&[0x19, 0x02, 0xFF]).is_ok());
+//! assert!(ReadRequest::new(&[0x14, 0xFF, 0xFF, 0xFF]).is_err());
+//! assert!(ReadRequest::new(&[0x04]).is_err());
+//! ```
+//!
+//! An operation is taken from the list by its name, and is not made from bytes:
+//!
+//! ```
+//! use obdkit_stn::write::operation;
+//! let clear = operation("clear-stored-trouble-codes").unwrap();
+//! assert_eq!(clear.version(), 1);
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::operation;
+//! let clear = operation(&[0x14u8, 0xFF, 0xFF, 0xFF][..]).unwrap();
+//! ```
+//!
+//! A plan comes from a gate that has identified a vehicle, with an operation of the
+//! list, and from nothing else:
+//!
+//! ```
+//! use obdkit_stn::write::{Connected, Host, Operation, Plan, Records, Refusal, Tool, Value};
+//! fn plan(
+//!     unit: &mut Connected<'_>,
+//!     operation: &'static Operation,
+//!     tool: &Tool,
+//!     host: &mut dyn Host,
+//!     records: &mut dyn Records,
+//! ) -> Result<Plan, Refusal> {
+//!     unit.plan(operation, Value::None, tool, host, records)
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::{Connected, Host, Plan, Records, Refusal, Tool, Value};
+//! fn plan(
+//!     unit: &mut Connected<'_>,
+//!     tool: &Tool,
+//!     host: &mut dyn Host,
+//!     records: &mut dyn Records,
+//! ) -> Result<Plan, Refusal> {
+//!     unit.plan(&[0x2Eu8, 0xF1, 0x90, 0x00][..], Value::None, tool, host, records)
+//! }
+//! ```
+//!
+//! and what a plan would send can be shown and cannot be taken out as bytes to send:
+//!
+//! ```
+//! use obdkit_stn::write::Plan;
+//! fn shown(plan: &Plan) -> Vec<u8> {
+//!     plan.report().requests[0].bytes.clone()
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! fn taken(plan: &Plan) -> Vec<u8> {
+//!     plan.request.clone()
 //! }
 //! ```
 //!
@@ -2320,10 +2392,12 @@ mod tests {
             "3E00",
             "2EF19000",
             "1003",
-            // Services that write, in a message.
+            // Services that write, in a message. The third is the line of a write,
+            // which only the gate of the write module composes.
             "STPX h:7E0, d:2EF19000",
             "STPX h:7E0, d:1003",
             "STPX h:7E0, d:14FFFFFF",
+            "STPX h:7E0, d:14FFFFFF, t:5100",
             "STPX h:7E0, d:3101FF00",
             "STPX h:7E0, d:2701",
             "STPX h:7DF, d:0400",

@@ -42,6 +42,19 @@ pub enum Kind {
     /// The process was told to stop while it listened or was in a raw session. The
     /// command sent nothing more and left as it always does.
     Interrupted,
+    /// The write gate refused: nothing that changes the vehicle was sent. Also a dry
+    /// run whose plan cannot be executed.
+    WriteRefused,
+    /// The control unit answered a write with a negative response.
+    WriteRejected,
+    /// A write was confirmed by the control unit and the value read back is not the
+    /// expected one.
+    WriteMismatch,
+    /// A write may have been sent and its outcome is not known from its answer, or
+    /// `resolve` could not read the value back.
+    WriteUnknown,
+    /// The record of a write command could not be kept whole.
+    WriteRecord,
     /// The output could not be written.
     Output,
 }
@@ -70,11 +83,18 @@ impl Failure {
         Failure::new(Kind::Input, message)
     }
 
-    /// The process exit code: 2 for arguments that do not make a command, 1 for everything
-    /// else.
+    /// The process exit code: 2 for arguments that do not make a command, a code of
+    /// its own for each way a write command ends that is not a completed dry run or a
+    /// verified write (10 refused, 11 rejected, 12 mismatch, 13 unknown, 14 a record
+    /// that could not be kept), and 1 for everything else.
     pub fn exit_code(&self) -> u8 {
         match self.kind {
             Kind::Usage => 2,
+            Kind::WriteRefused => 10,
+            Kind::WriteRejected => 11,
+            Kind::WriteMismatch => 12,
+            Kind::WriteUnknown => 13,
+            Kind::WriteRecord => 14,
             _ => 1,
         }
     }
@@ -104,6 +124,23 @@ impl Failure {
             | Kind::CaptureLost => true,
             Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
             Kind::Usage | Kind::Input | Kind::Sanction | Kind::Interrupted | Kind::Output => false,
+            // A write is not a step of that procedure: it comes after it. A refusal,
+            // a rejection and a mismatch are answers.
+            Kind::WriteRefused | Kind::WriteRejected | Kind::WriteMismatch => false,
+            // What a control unit holds is not known, or the record of what was done
+            // is not whole: nothing more is done to the vehicle until a person has
+            // looked.
+            Kind::WriteUnknown | Kind::WriteRecord => true,
+        }
+    }
+
+    /// The `stop:` line of a failure that stops: the one that names the write for an
+    /// unknown outcome and a record that could not be kept, the one of the procedure
+    /// of `docs/first-vehicle.md` for every other.
+    pub fn stop_line(&self) -> &'static str {
+        match self.kind {
+            Kind::WriteUnknown | Kind::WriteRecord => crate::WRITE_STOP,
+            _ => crate::STOP,
         }
     }
 

@@ -213,6 +213,18 @@
            event.confirmed === false || event.in_form === false ||
            event.read_whole === false) ? "error" : "");
         break;
+      case "write-gate":
+        // The write gate, as the log has it: that a write command started, that it
+        // waits for a person at the terminal, and how it ended. The page shows it and
+        // has nothing that grants or confirms.
+        // Waiting for the person is not a refusal. An outcome that leaves a control
+        // unit in a state nobody asked for, or in one nobody knows, is marked like
+        // an error.
+        row(target, event, "write gate", visible(event.text),
+          (event.outcome === "unknown" || event.outcome === "mismatch" ||
+           event.outcome === "rejected") ? "error" :
+          (event.outcome === "refused" || event.outcome === "not executable") ? "refusal" : "");
+        break;
       case "report":
         row(target, event, "report", visible(event.text).replace(/\n+$/, ""));
         break;
