@@ -13,12 +13,15 @@
 //!
 //! - `index.json` names each vehicle's directory: `vehicle-` and sixteen random hex
 //!   digits, drawn when the vehicle is first seen. No path derives from a vehicle
-//!   identification number. It is the one file that is written again, and only while
-//!   `index.lock` is locked, so that two first runs do not drop each other's entry.
-//!   It is written whole under another name and then put in place, the first one
-//!   without writing over one that is there. A store that has a vehicle's directory
-//!   and no index is refused: without the index nothing says whose a directory is,
-//!   and a vehicle would get a second one, free of the block of the first.
+//!   identification number. It is the one file that is written again. It is read and
+//!   written only while `index.lock` is locked, and a run that sees a vehicle first
+//!   makes the vehicle's directory and the entry that names it in one hold of the
+//!   lock: two first runs do not drop each other's entry, and no run sees a
+//!   directory whose entry is still to come. It is written whole under another name
+//!   and then put in place, the first one without writing over one that is there. A
+//!   store that has a vehicle's directory and no index is refused: without the index
+//!   nothing says whose a directory is, and a vehicle would get a second one, free
+//!   of the block of the first.
 //! - `log.jsonl`: one record per line, each made durable before the step it
 //!   describes goes on. Each line carries the SHA-256 of the line before it.
 //! - A dry run also has `before.bin` (the saved value), `before.json` (what it is
@@ -416,10 +419,32 @@ impl Store {
         result
     }
 
-    /// The names of the vehicles' directories, by identification number. A store
-    /// with no index has none, unless it has a vehicle's directory: then the index
-    /// was lost, and the store is refused.
+    /// `index.lock`, locked for this run alone until what is returned is dropped. A
+    /// store that is not there yet has no lock to take, and nothing in it to read.
+    fn index_lock(&self) -> Result<Option<std::fs::File>, String> {
+        if std::fs::symlink_metadata(&self.root).is_err() {
+            return Ok(None);
+        }
+        locked(&self.root, INDEX_LOCK)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The names of the vehicles' directories, by identification number, read while
+    /// `index.lock` is locked. A run that sees a vehicle first makes its directory
+    /// and the index entry that names it in one hold of the lock, so no other run
+    /// sees the one without the other.
     fn index(&self) -> Result<Map<String, Json>, String> {
+        let Some(lock) = self.index_lock()? else {
+            return Ok(Map::new());
+        };
+        self.index_held(&lock)
+    }
+
+    /// The index, read by a run that holds `lock`. A store with no index has no
+    /// vehicles, unless it has a vehicle's directory: then the index was lost, or a
+    /// run stopped between the directory and the index, and the store is refused.
+    fn index_held(&self, _lock: &std::fs::File) -> Result<Map<String, Json>, String> {
         let path = self.root.join(INDEX);
         if std::fs::symlink_metadata(&path).is_err() {
             if let Some(directory) = self.a_vehicle_directory()? {
@@ -466,7 +491,13 @@ impl Store {
     /// One that is a link is refused: the records of a vehicle are read where the
     /// store keeps them.
     pub fn vehicle_directory(&self, vin: &str) -> Result<Option<PathBuf>, String> {
-        let name = match self.index()?.get(vin) {
+        self.entry(&self.index()?, vin)
+    }
+
+    /// The directory that the index `vehicles` names for this identification number,
+    /// if it names one. One that is a link is refused.
+    fn entry(&self, vehicles: &Map<String, Json>, vin: &str) -> Result<Option<PathBuf>, String> {
+        let name = match vehicles.get(vin) {
             None => return Ok(None),
             Some(Json::String(name)) => name.clone(),
             Some(_) => return Err(format!("{}: damaged", self.root.join(INDEX).display())),
@@ -490,18 +521,15 @@ impl Store {
     }
 
     /// The directory of the vehicle, made with a random name and put in the index
-    /// if the vehicle has none. The index is read and written while `index.lock` is
-    /// locked, so that two runs that each see a vehicle first both keep their entry.
+    /// if the vehicle has none. The index is read, and the directory and its entry
+    /// made, in one hold of `index.lock`: two runs that each see a vehicle first both
+    /// keep their entry, and no run sees a directory before the index that names it.
     fn vehicle_directory_made(&mut self, vin: &str) -> io::Result<PathBuf> {
-        if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
+        let lock = locked(&self.root, INDEX_LOCK)?;
+        let mut vehicles = self.index_held(&lock).map_err(io_error)?;
+        if let Some(directory) = self.entry(&vehicles, vin).map_err(io_error)? {
             return Ok(directory);
         }
-        let _lock = locked(&self.root, INDEX_LOCK)?;
-        // Another run may have put the vehicle in while this one waited.
-        if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
-            return Ok(directory);
-        }
-        let mut vehicles = self.index().map_err(io_error)?;
         let random = self.nonce()?;
         let name = format!("{VEHICLE_PREFIX}{}", hex(&random[..8]).to_lowercase());
         // The directory first, its name on disk in the store, and only then the entry
@@ -510,8 +538,8 @@ impl Store {
         vehicles.insert(vin.to_owned(), json!(name));
         let text = format!("{}\n", json!({ "vehicles": vehicles }));
         // A new file under another name, whole on disk, then put in place under the
-        // index's name: a run that reads the index without the lock sees it as it
-        // was or as it is, never in part.
+        // index's name: a computer that stops in between leaves the index as it was
+        // or as it is, never in part.
         let name_of_temporary = format!("{INDEX}.{}", hex(&random[8..]).to_lowercase());
         let (temporary, index) = (self.root.join(&name_of_temporary), self.root.join(INDEX));
         write_new(&self.root, &name_of_temporary, text.as_bytes())?;

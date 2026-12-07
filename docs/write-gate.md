@@ -1136,8 +1136,11 @@ Every attempt leaves a record, including dry runs and refusals.
     without one blocks every write to the vehicle. A log cut back to before its
     outcome, a deleted record and a file that says "resolved" each leave the
     vehicle blocked. So does a deleted index: a store with a vehicle's directory
-    and no index is refused, and the index is written under a lock and made as a
-    new file, so that a vehicle never gets a second directory beside its first.
+    and no index is refused, and the index is made as a new file and read and
+    written only under a lock, so that a vehicle never gets a second directory
+    beside its first. A run that sees a vehicle first makes the directory and
+    the entry that names it in one hold of the lock, so another run never sees
+    the directory without its entry.
   - **What nothing here stops.** Someone who removes the mark as well, rewrites the
     index, or writes a log with a chain of their own. The store is evidence against accidents, and
     the mirror is the copy that such a person would have to change too.

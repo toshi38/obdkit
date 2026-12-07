@@ -757,8 +757,11 @@ What the store holds against, and what it does not:
 - A deleted `index.json` does not lift it either: a store that has a vehicle's
   directory and no index is refused, whatever the command, so a vehicle cannot get
   a second directory free of the block of its first. The index is made as a new
-  file and written while `index.lock` is locked, so two first runs at once both
-  keep their entry.
+  file, and read and written only while `index.lock` is locked. A run that sees a
+  vehicle first makes its directory and the index entry that names it in one hold
+  of the lock, so two first runs at once both keep their entry, and no run sees a
+  vehicle's directory whose entry is still to come: a directory with no index is
+  one whose index was lost, or a run that stopped between the two.
 - A record is not read through a link, a vehicle's directory that is a link is
   refused in the store and in the mirror, and the mirror is compared with the store
   after every link in both paths has been followed.
