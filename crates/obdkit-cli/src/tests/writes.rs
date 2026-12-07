@@ -1604,6 +1604,133 @@ fn runs_that_each_see_a_vehicle_first_keep_every_entry_of_the_index() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The store at `root` for one dry run, with the vehicles file of the `local/`
+/// directory `local`.
+fn a_store(root: &Path, local: &Path) -> crate::store::Store {
+    let vehicles =
+        crate::vehicles::Vehicles::load(&local.join("vehicles.yaml").display().to_string())
+            .unwrap();
+    crate::store::Store::new(
+        root,
+        local,
+        Box::new(vehicles),
+        crate::store::Attempt::DryRun,
+        OPERATION,
+        crate::writes::plan_text,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_run_waits_for_a_first_run_between_its_vehicle_directory_and_its_index() {
+    use obdkit_stn::write::Records;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let scratch = Scratch::new("index-half-done");
+    // What a first run holds in the middle of its work: the lock, and the vehicle's
+    // directory, with the index that names it still to come.
+    std::fs::create_dir_all(scratch.store()).unwrap();
+    let lock = obdkit_local::locked(&scratch.store(), "index.lock").unwrap();
+    let first = "vehicle-0123456789abcdef";
+    std::fs::create_dir(scratch.store().join(first)).unwrap();
+    // A run that sees another vehicle first, and one that looks this one up.
+    let other = "ZZZFAKEFAKEFAKE99";
+    let (made, made_seen) = mpsc::channel();
+    let (found, found_seen) = mpsc::channel();
+    let runs = [
+        {
+            let (root, local) = (scratch.store(), scratch.local());
+            std::thread::spawn(move || {
+                let mut store = a_store(&root, &local);
+                made.send(store.vehicle(other).map_err(|error| error.to_string()))
+                    .unwrap();
+            })
+        },
+        {
+            let (root, local) = (scratch.store(), scratch.local());
+            std::thread::spawn(move || {
+                let store = a_store(&root, &local);
+                found.send(store.vehicle_directory(NUMBER)).unwrap();
+            })
+        },
+    ];
+    // Both wait for the lock, and neither refuses the store in the meantime.
+    let waited = Duration::from_millis(300);
+    assert!(made_seen.recv_timeout(waited).is_err());
+    assert!(found_seen.recv_timeout(waited).is_err());
+    std::fs::write(
+        scratch.store().join("index.json"),
+        format!("{{\"vehicles\":{{\"{NUMBER}\":\"{first}\"}}}}\n"),
+    )
+    .unwrap();
+    drop(lock);
+    for run in runs {
+        run.join().unwrap();
+    }
+    assert_eq!(made_seen.recv().unwrap(), Ok(()));
+    assert_eq!(
+        found_seen.recv().unwrap(),
+        Ok(Some(scratch.store().join(first)))
+    );
+    // The index keeps the first run's entry beside the other vehicle's.
+    let index = std::fs::read(scratch.store().join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    assert_eq!(index["vehicles"][NUMBER], first, "{index}");
+    let name = index["vehicles"][other].as_str().unwrap();
+    assert!(scratch.store().join(name).is_dir(), "{index}");
+}
+
+#[test]
+fn runs_at_once_on_a_store_whose_index_was_deleted_are_all_refused() {
+    if obdkit_stn::BENCH {
+        return;
+    }
+    use obdkit_stn::write::Records;
+    let scratch = Scratch::new("index-gone-at-once");
+    assert_eq!(scratch.dry_run(gate(Outcome::Verified)).code, 0);
+    let vehicle = scratch.vehicle();
+    std::fs::remove_file(scratch.store().join("index.json")).unwrap();
+    // The vehicle of the store, and vehicles it has never seen.
+    let numbers: Vec<String> = std::iter::once(NUMBER.to_owned())
+        .chain((0..11).map(|n| format!("ZZZFAKEFAKEFAKE{n:02}")))
+        .collect();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(numbers.len()));
+    let runs: Vec<_> = numbers
+        .iter()
+        .cloned()
+        .map(|number| {
+            let (root, local) = (scratch.store(), scratch.local());
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut store = a_store(&root, &local);
+                barrier.wait();
+                let made = store.vehicle(&number).map_err(|error| error.to_string());
+                let found = store.vehicle_directory(&number);
+                (made, found)
+            })
+        })
+        .collect();
+    for run in runs {
+        let (made, found) = run.join().unwrap();
+        for refused in [made.unwrap_err(), found.unwrap_err()] {
+            assert!(refused.contains("the store has no index"), "{refused}");
+        }
+    }
+    // No run made an index or another directory.
+    assert!(!scratch.store().join("index.json").exists());
+    let vehicles: Vec<PathBuf> = std::fs::read_dir(scratch.store())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("vehicle-")
+        })
+        .collect();
+    assert_eq!(vehicles, [vehicle]);
+}
+
 #[test]
 fn a_vehicle_directory_that_is_a_link_is_refused_in_the_store_and_in_the_mirror() {
     if obdkit_stn::BENCH {
