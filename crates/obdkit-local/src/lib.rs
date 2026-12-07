@@ -1,8 +1,11 @@
 //! Files that hold data of a vehicle: the session log, a capture, the record store of
-//! the write gate. Each is made only where git does not track it, under `local/` or
-//! outside any work tree, and the store's files are on disk before a step goes on.
+//! the write gate, the record of the first vehicle procedure ([`procedure`]). Each is
+//! made only where git does not track it, under `local/` or outside any work tree, and
+//! the store's and the record's files are on disk before a step goes on.
 //!
 //! Everything here works on files and directories. Nothing here knows of an adapter.
+
+pub mod procedure;
 
 use std::io::{self, Write};
 use std::path::Path;

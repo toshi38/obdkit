@@ -755,6 +755,25 @@ pub struct RawPlan {
 }
 
 impl RawPlan {
+    /// The vehicle identification number the entry names, or `None` for an entry of
+    /// a vehicle that offers none.
+    pub(crate) fn entry_vin(&self) -> Option<&str> {
+        match &self.vehicle {
+            Vehicle::Vin(vin) => Some(vin),
+            Vehicle::OffersNoVin => None,
+        }
+    }
+
+    /// How many reads the command makes.
+    pub(crate) fn read_count(&self) -> usize {
+        self.reads.len()
+    }
+
+    /// Whether `01 00` is sent after the session.
+    pub(crate) fn proves_read_path(&self) -> bool {
+        self.prove_read_path
+    }
+
     /// What the command will do, for standard error, before the first request.
     pub fn announcement(&self, protocol: Protocol) -> Vec<String> {
         let target = obd_target(protocol);

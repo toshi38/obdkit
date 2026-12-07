@@ -141,6 +141,11 @@ pub struct Env {
     /// In the tests of this crate, the power state of the computer.
     #[cfg(test)]
     pub(crate) power: Option<Result<obdkit_stn::write::Power, String>>,
+    /// In the tests of this crate, the directory of the record of the first vehicle
+    /// procedure, or `None` for a test that runs without it. The tool as it is built
+    /// for use always keeps it, in the `local/` of the checkout it was built from.
+    #[cfg(test)]
+    pub(crate) procedure: Option<std::path::PathBuf>,
 }
 
 impl Env {
@@ -158,6 +163,8 @@ impl Env {
             local: None,
             #[cfg(test)]
             power: None,
+            #[cfg(test)]
+            procedure: None,
         }
     }
 
@@ -633,6 +640,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::WriteMismatch => "write-mismatch",
         Kind::WriteUnknown => "write-unknown",
         Kind::WriteRecord => "write-record",
+        Kind::Procedure => "procedure",
         Kind::Output => "output",
     }
 }
@@ -693,6 +701,7 @@ mod tests {
             (Kind::NotShown, "not-shown", true, true),
             (Kind::CaptureLost, "capture-lost", true, true),
             (Kind::Interrupted, "interrupted", false, false),
+            (Kind::Procedure, "procedure", false, false),
             (Kind::Output, "output", false, false),
         ];
         for (kind, name, alone, unproven) in all {

@@ -929,7 +929,18 @@ of the clear is empty.
 - The procedure of `docs/first-vehicle.md` complete on the vehicle, in order. Its step
   2 is the proof that a request of one frame gets its length byte, which the driver
   enforces before any other request (#99), and no write is transmitted without the
-  terminated-line rule (G6).
+  terminated-line rule (G6). The command-line tool holds this against the record of
+  the procedure (`docs/first-vehicle.md`, "The record of the steps"): a dry run and an
+  execute are refused, before the adapter is opened, until steps 1 to 3 and 4a are on
+  record for the vehicle with the adapter and the firmware of the connection, and
+  while the record has a stop. The vehicle the gate identifies is held against the
+  identification number the connection is tied to, through the entries the gate
+  approves the vehicle by (G4.8), and the adapter the tool reads before the gate
+  against the adapter of the connection. Steps 4b and 5 are not required for a clear
+  on ISO 15765; a write on a framing would need step 5 on record as well, which is
+  for when one is built (#149). The record cannot see an adapter moved to another
+  vehicle between two commands, so for the vehicle it rests on the gate's own
+  identification (G4.1).
 - Not a precondition, and open all the same: the confirmations of the terminated-line
   rule on a bus (#99), which need a second node. G8.5 says what bounds a write
   without them.
@@ -1366,6 +1377,9 @@ unlock.
 - **Not run in any test:** the calls of `sudo`, `pmset`, `caffeinate` and
   `systemd-inhibit` themselves (their order, their arguments and the reading of
   what they return are tested).
+- **The record of the procedure** holds a dry run and an execute to steps 1 to 3 and
+  4a of `docs/first-vehicle.md` on the vehicle, in the command-line tool. It has run
+  only in tests, against a record on disk and the scripted gate.
 - **Not built:** a write on a framing on raw CAN (section 6 says why the P1 clear is
   not admitted, and #149), stages 2 and 3, `restore`, sessions and tester present,
   G3.4, and reading every unit that discovery knows after a broadcast (the gate

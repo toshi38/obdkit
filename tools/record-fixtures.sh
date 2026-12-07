@@ -40,6 +40,11 @@ tool=$root/target/debug/obdkit-adapter
 # The build for the bench, kept apart from the tool that is used otherwise.
 cargo build --quiet --bin obdkit-adapter --features bench --target-dir "$root/target/bench"
 bench_tool=$root/target/bench/debug/obdkit-adapter
+# The record of docs/first-vehicle.md (local/procedure, `obdkit procedure`) lets the
+# scenarios that are no step of it run only with the adapter on no vehicle: `obdkit
+# adapter` puts on record that nothing is on its plug. It prints nothing kept here.
+cargo build --quiet --bin obdkit
+"$root/target/debug/obdkit" adapter --no-session-log >/dev/null
 
 never_publish=$main/local/never-publish.txt
 can_error='CAN error (is the adapter connected to a powered bus?)'

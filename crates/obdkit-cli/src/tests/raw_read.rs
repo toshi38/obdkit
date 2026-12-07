@@ -23,7 +23,7 @@ const LAST: [u8; 4] = [0x4A, 0x03, 0xE8, 0x7F];
 
 /// A sanctions file with one entry that carries a vehicle identification number and
 /// one that says the vehicle offers none.
-fn sanctions() -> String {
+pub(super) fn sanctions() -> String {
     format!(
         r#"{{
   "format": "obdkit-sanctions",
@@ -54,7 +54,7 @@ fn sanctions() -> String {
 }
 
 /// A directory with a sanctions file in it.
-fn with_file(name: &str, text: &str) -> (TempDir, String) {
+pub(super) fn with_file(name: &str, text: &str) -> (TempDir, String) {
     let directory = TempDir::new(name);
     let file = directory.path().join("sanctions.json");
     std::fs::write(&file, text).unwrap();
@@ -86,12 +86,12 @@ fn identified_as(vin: &[u8]) -> Fake {
 }
 
 /// The vehicle of the entry `example`.
-fn identified() -> Fake {
+pub(super) fn identified() -> Fake {
     identified_as(FAKE_VIN)
 }
 
 /// A session in which the read of step 5b is answered in the framing's form.
-fn answered() -> RawScript {
+pub(super) fn answered() -> RawScript {
     RawScript::entered().on(
         &READ_BLOCK,
         &[(ANSWERS, &FIRST), (ANSWERS, &SECOND), (ANSWERS, &LAST)],
@@ -2000,6 +2000,7 @@ fn nothing_in_the_tool_asks_the_driver_for_whole_frames_or_a_quiet_bus() {
         ("listen.rs", include_str!("../listen.rs")),
         ("main.rs", include_str!("../main.rs")),
         ("privacy.rs", include_str!("../privacy.rs")),
+        ("procedure.rs", include_str!("../procedure.rs")),
         ("rawanswer.rs", include_str!("../rawanswer.rs")),
         ("rawread.rs", include_str!("../rawread.rs")),
         ("reader.rs", include_str!("../reader.rs")),

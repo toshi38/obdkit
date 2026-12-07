@@ -16,7 +16,7 @@ use crate::failure::{Failure, Kind};
 use crate::privacy::Privacy;
 use crate::report::{escaped, Body, Report as Printed};
 use crate::session::{Env, Session};
-use crate::store::{self, Attempt, Started, Store};
+use crate::store::{self, Attempt, Started, Store, Writes};
 use crate::vehicles::Vehicles;
 use obdkit_diag::NegativeResponseCode;
 use obdkit_stn::write::{
@@ -154,6 +154,38 @@ pub struct WritePlan {
     /// The `local/` directory, which holds the vehicles file and the record store.
     local: PathBuf,
     vehicles: Vehicles,
+    /// The vehicle and the adapter of the connection in the record of the first
+    /// vehicle procedure, when the record has the adapter on a vehicle. The gate's
+    /// vehicle and the adapter it reads are held against them.
+    held: Option<Held>,
+}
+
+/// What a write is held against from the record of the procedure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) vin: String,
+    pub(crate) adapter: obdkit_local::procedure::AdapterId,
+}
+
+/// The vehicles file, with the vehicle the record of the procedure has the adapter on:
+/// a vehicle with another identification number is refused before its entry is read.
+struct HeldVehicles {
+    vehicles: Vehicles,
+    vin: Option<String>,
+}
+
+impl store::VehicleEntries for HeldVehicles {
+    fn writes(&self, vin: &str) -> Result<Writes, String> {
+        if self.vin.as_deref().is_some_and(|held| held != vin) {
+            return Err(
+                "the vehicle's identification number is not the one of the vehicle the \
+                 record of the first vehicle procedure has the adapter on. The steps of \
+                 docs/first-vehicle.md were shown on another vehicle"
+                    .into(),
+            );
+        }
+        self.vehicles.writes(vin)
+    }
 }
 
 fn names() -> String {
@@ -245,6 +277,7 @@ impl WritePlan {
                     protocol,
                     local,
                     vehicles,
+                    held: None,
                 })
             }
             Command::Resolve { record } => {
@@ -326,9 +359,18 @@ impl WritePlan {
                     protocol: recorded,
                     local,
                     vehicles,
+                    held: None,
                 })
             }
             _ => Err(Failure::usage("not a write command")),
+        }
+    }
+
+    /// Holds the write against the vehicle and the adapter of the connection in the
+    /// record of the first vehicle procedure. A `resolve` is held against nothing.
+    pub(crate) fn hold(&mut self, held: Held) {
+        if !matches!(self.mode, Mode::Resolve { .. }) {
+            self.held = Some(held);
         }
     }
 
@@ -434,7 +476,7 @@ fn discard_typeahead(terminal: std::os::fd::RawFd) -> Result<(), String> {
 
 /// [`discard_typeahead`] on standard input.
 #[cfg(not(test))]
-fn discard_typeahead_on_standard_input() -> Result<(), String> {
+pub(crate) fn discard_typeahead_on_standard_input() -> Result<(), String> {
     use std::os::fd::AsRawFd;
     discard_typeahead(std::io::stdin().as_raw_fd())
 }
@@ -499,7 +541,7 @@ pub(crate) fn authenticate_with(call: Call<'_>) -> Result<(), String> {
 /// What it shows: that someone who can authenticate as this account was at the
 /// terminal. What it does not: a program that holds the password passes it too.
 #[cfg(not(test))]
-fn sudo_authenticates() -> Result<(), String> {
+pub(crate) fn sudo_authenticates() -> Result<(), String> {
     authenticate_with(&mut |arguments, terminal| {
         let mut command = std::process::Command::new(SUDO);
         command.args(arguments);
@@ -1361,7 +1403,10 @@ fn run_plan<D: Device>(
     let mut store = Store::new(
         &plan.local.join(STORE),
         &plan.local,
-        Box::new(plan.vehicles.clone()),
+        Box::new(HeldVehicles {
+            vehicles: plan.vehicles.clone(),
+            vin: plan.held.as_ref().map(|held| held.vin.clone()),
+        }),
         attempt,
         operation.name(),
         plan_text,
@@ -1375,6 +1420,15 @@ fn run_plan<D: Device>(
     let identity = device
         .identity()
         .map_err(|error| Failure::driver(&error, &privacy))?;
+    if let Some(held) = &plan.held {
+        if crate::procedure::adapter_id(&identity) != held.adapter {
+            return Err(Failure::new(
+                Kind::WriteRefused,
+                "refused: the adapter, or its firmware, is not the one the record of the \
+                 first vehicle procedure has on the vehicle. Nothing was sent to the vehicle",
+            ));
+        }
+    }
     store.adapter_record(
         &identity.device,
         &identity.firmware,

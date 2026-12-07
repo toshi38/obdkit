@@ -19,7 +19,12 @@ cargo run --bin obdkit-adapter -- probe    # OBD service 01 PID 00 on 500 kbps C
 how each ended; `info` and `probe` are two of them. They exist to be recorded: see
 "Recording and replay". The tool exits with status 1 if any call failed, and also
 if a call ended in a way that stops the procedure of `docs/first-vehicle.md`: a raw session
-that was refused, or a proving request that did not prove the framing. Such an outcome is
+that was refused, or a proving request that did not prove the framing. Every scenario but
+`info` and `reset` is held against the record of that procedure, which `obdkit` keeps in
+`local/procedure` (`docs/first-vehicle.md`, "The record of the steps"): with the adapter on
+no vehicle, which `obdkit adapter` puts on record, they all run; on a vehicle only `probe`,
+`run unit`, `run listen` and `run raw-session` run, with `--record` and after the steps
+before them, and each puts its step or its stop on record. Such an outcome is
 printed like any other and written to standard error as an error as well. Its error
 messages never show what follows `usbserial-` in a device name, since on macOS that is the
 adapter's serial number.

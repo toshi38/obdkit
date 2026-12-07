@@ -81,6 +81,11 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
                 Command::Write { execute, .. } => assert_eq!(*execute, None, "`{line}`"),
                 // And it never runs `resolve`: that is the operator's as well.
                 Command::Resolve { .. } => panic!("the skill runs resolve: `{line}`"),
+                // Nor the reset of the record of the procedure, which is for a person
+                // at a terminal.
+                Command::ProcedureReset => {
+                    panic!("the skill resets the record of the procedure: `{line}`")
+                }
                 _ => {}
             }
             assert!(!arguments.contains("--execute"), "`{line}`");
@@ -102,6 +107,7 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
         "raw-read",
         "write",
         "watch",
+        "procedure",
     ] {
         assert!(
             commands.contains(&name),
@@ -175,6 +181,10 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "Never interrupt `obdkit listen` or `obdkit raw-read`",
         "pull the adapter, plug it in again, and\nrun `obdkit adapter` before anything else",
         "only if the operator says so",
+        "The record of the procedure is the tool's",
+        "never what you infer",
+        "You never touch\n   `local/procedure` and never run `procedure-reset`",
+        "the record then blocks until they reset\nit",
     ] {
         assert!(
             SKILL.contains(needle),
@@ -209,6 +219,17 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
             "the skill no longer says `{needle}`"
         );
     }
+    // The reset of the record is named only where the skill says it is not run, and
+    // no command line runs it.
+    for text in [SKILL, WRITES, COMMANDS] {
+        for line in text.lines().filter(|line| line.contains("procedure-reset")) {
+            assert!(
+                line.contains("never run") || line.contains("run `procedure-reset` themselves"),
+                "`{line}`"
+            );
+        }
+    }
+    assert!(flowed(COMMANDS).contains("You never run it and never touch `local/procedure`"));
     // The execute option is named only where the skill says who types it.
     for text in [SKILL, WRITES, COMMANDS] {
         for line in text.lines().filter(|line| line.contains("--execute")) {

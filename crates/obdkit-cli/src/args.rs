@@ -67,6 +67,14 @@ docs/first-vehicle.md, step by step and in order. A write is not part of it.
   watch                 serve the operator page, which shows the session log as it is
                         written. It opens no adapter and sends nothing. It takes only
                         --listen and --session-log
+  procedure             the record of docs/first-vehicle.md: where the adapter is, the
+                        steps shown on the vehicle, what may run next, and a stop. It
+                        opens no adapter. Every other command that uses a bus is
+                        checked against this record and is refused before anything is
+                        opened when it comes before its step
+  procedure-reset       for a person at a terminal: after a stop, start the record of
+                        the adapter and of its vehicle again from step 1. The operating
+                        system authenticates the person, who then types a line
 
   --port DEVICE         serial device (default: the only /dev/cu.usbserial-* device)
   --baud RATE           baud rate the adapter is set to (default 115200)
@@ -191,6 +199,10 @@ pub enum Command {
     Watch {
         port: u16,
     },
+    /// Show the record of the first vehicle procedure.
+    Procedure,
+    /// Reset that record, for a person at a terminal.
+    ProcedureReset,
 }
 
 impl Command {
@@ -211,6 +223,8 @@ impl Command {
             Command::Write { .. } => "write",
             Command::Resolve { .. } => "resolve",
             Command::Watch { .. } => "watch",
+            Command::Procedure => "procedure",
+            Command::ProcedureReset => "procedure-reset",
         }
     }
 }
@@ -577,6 +591,24 @@ impl Given {
                     .unwrap_or(DEFAULT_WATCH_PORT);
                 Command::Watch { port }
             }
+            "procedure" | "procedure-reset" => {
+                nothing_more(&words)?;
+                self.no_listen_flags(&name)?;
+                if self.show_identifiers {
+                    return Err(Failure::usage(format!(
+                        "--show-identifiers does not apply to {name}: it shows a vehicle \
+                         identification number by its last six characters"
+                    )));
+                }
+                if name == "procedure" {
+                    Command::Procedure
+                } else {
+                    if self.json {
+                        return Err(Failure::usage("--json does not apply to procedure-reset"));
+                    }
+                    Command::ProcedureReset
+                }
+            }
             other => {
                 return Err(Failure::usage(format!(
                     "unknown command `{other}`\n{USAGE}"
@@ -617,6 +649,23 @@ impl Given {
             return Err(Failure::usage(format!(
                 "--execute does not apply to {name}"
             )));
+        }
+        if matches!(command, Command::Procedure | Command::ProcedureReset) {
+            // Neither opens the adapter.
+            if let Some((option, _)) = self.options.first() {
+                return Err(Failure::usage(format!("{option} does not apply to {name}")));
+            }
+            return Ok(Invocation {
+                command,
+                port: None,
+                baud: DEFAULT_BAUD,
+                protocol: None,
+                timeout_ms: None,
+                interval_ms: DEFAULT_INTERVAL_MS,
+                json: self.json,
+                show_identifiers: false,
+                session_log,
+            });
         }
         let writes = matches!(command, Command::Write { .. } | Command::Resolve { .. });
         if writes && self.show_identifiers {

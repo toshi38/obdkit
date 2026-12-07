@@ -7,7 +7,6 @@
 (function () {
   var MAX_RUNS = 100;
   var MAX_TEXT = 20000;
-  var STEP_3 = ["obd-pids", "obd-info", "obd-codes", "obd-data"];
   // The characters the command line writes as escapes: control characters, line and
   // paragraph separators, direction marks and overrides, characters of no width.
   var HIDDEN = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u206f]/g;
@@ -26,8 +25,7 @@
       order: [],
       lastFinished: null,
       adapter: null,
-      proven: null,
-      step3: {},
+      procedure: null,
       unreadable: 0,
       tooLong: 0,
       skipped: 0,
@@ -191,9 +189,6 @@
         break;
       case "request":
         target.proven = event.framing_proven === true;
-        if (target.proven) {
-          model.proven = event.time;
-        }
         if (typeof event.error === "string") {
           row(target, event, "FAILED", requestLine(event) + "\n" + visible(event.error), "error");
         } else {
@@ -246,12 +241,28 @@
           target.badge.textContent = (target.finished.stop ? "STOPPED" : "FAILED") + ", EXIT " + visible(code);
           row(target, event, "ended", "exit code " + visible(code) + "\nerror: " + target.finished.error, "error");
         }
-        if (STEP_3.indexOf(target.command) !== -1) {
-          model.step3[target.command] = {
-            how: code === 0 ? "ended without error"
-              : (target.finished.stop ? "STOPPED" : "ended with failed reads or an error"),
-            time: event.time
-          };
+        break;
+      case "procedure":
+        // The record of docs/first-vehicle.md as the command read it. The page shows
+        // it and has nothing that changes or resets it.
+        model.procedure = {
+          time: event.time,
+          place: visible(event.place),
+          vehicle: typeof event.vehicle_ends_in === "string" ? visible(event.vehicle_ends_in) : "",
+          shown: list(event.shown).map(function (shown) {
+            var step = shown && typeof shown === "object" ? shown : {};
+            return { step: visible(step.step), time: step.time, command: visible(step.command) };
+          }),
+          next: list(event.next).map(function (next) {
+            var step = next && typeof next === "object" ? next : {};
+            return visible(step.step) + " (" + visible(step.command) + ")";
+          }),
+          blocked: typeof event.blocked === "string" ? visible(event.blocked) : "",
+          error: typeof event.error === "string" ? visible(event.error) : ""
+        };
+        if (typeof event.text === "string" && event.text !== "") {
+          row(target, event, "procedure", visible(event.text),
+            event.stage === "refused" || event.stage === "not-written" ? "refusal" : "");
         }
         break;
       default:
@@ -373,19 +384,35 @@
 
     var steps = byId("steps");
     clear(steps);
-    steps.appendChild(element("li", "", adapter
-      ? "Step 1, the adapter alone: `obdkit adapter` answered at " + clock(adapter.time) + "."
-      : "Step 1, the adapter alone: not seen in this log."));
-    steps.appendChild(element("li", "", "Step 2, the proving request: run with `obdkit-adapter probe`, which writes no log. " +
-      (model.proven
-        ? "This log does show the framing proven in an obdkit command, last at " + clock(model.proven) + "."
-        : "This log shows no command in which the framing was proven.")));
-    steps.appendChild(element("li", "", "Step 3, ordinary reads: " + STEP_3.map(function (name) {
-      var seen = model.step3[name];
-      return name + (seen ? " " + seen.how + " at " + clock(seen.time) : " not seen");
-    }).join("; ") + "."));
-    steps.appendChild(element("li", "", "Steps 4 and 5, listening and the raw read: `obdkit-adapter run listen` and `run raw-session` write no log. " +
-      "`obdkit listen` and `obdkit raw-read` are among the commands below."));
+    var record = model.procedure;
+    if (!record) {
+      steps.appendChild(element("li", "", "No command in this log has read the record of " +
+        "the procedure yet. `obdkit procedure` shows it, and puts it in this log."));
+    } else if (record.error) {
+      steps.appendChild(element("li", "error", "The record could not be read at " +
+        clock(record.time) + ": " + record.error));
+    } else {
+      steps.appendChild(element("li", "", "As the record stood at " + clock(record.time) + ": " +
+        (record.place === "vehicle"
+          ? "the adapter on a vehicle" + (record.vehicle
+            ? ", the one whose identification number ends in " + record.vehicle
+            : ", whose identification number has not been read yet")
+          : (record.place === "no vehicle"
+            ? "the adapter on no vehicle. Commands are not recorded"
+            : "where the adapter is is not known. `obdkit adapter` reads it")) + "."));
+      if (record.blocked) {
+        steps.appendChild(element("li", "error", "STOP: " + record.blocked +
+          ". Nothing that uses a bus runs until a person resets the record with " +
+          "`obdkit procedure-reset` at a terminal."));
+      }
+      record.shown.forEach(function (shown) {
+        steps.appendChild(element("li", "passed", "Step " + shown.step + " shown at " +
+          clock(shown.time) + " by " + shown.command + "."));
+      });
+      if (record.next.length) {
+        steps.appendChild(element("li", "", "Next: " + record.next.join("; ") + "."));
+      }
+    }
 
     byId("source").textContent = (model.file === null
       ? "No session log yet in " + model.directory + "."
