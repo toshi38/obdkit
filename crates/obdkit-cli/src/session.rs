@@ -25,8 +25,8 @@ use crate::privacy::Privacy;
 use crate::report::{self, escaped, escaped_lines, Body, Report};
 use obdkit_diag::Transport;
 use obdkit_stn::{
-    CanTarget, Capture, IdBits, Identity, Listen, ListenLimits, Message, Protocol, RawSanction,
-    ReadRequest,
+    CanTarget, Ended, IdBits, Identity, Listen, ListenLimits, Message, Protocol, RawSanction,
+    ReadRequest, Receiver, Unconfirmed,
 };
 use serde_json::{json, Map, Value as Json};
 use std::cell::{Cell, RefCell};
@@ -588,8 +588,9 @@ impl<D: Device> Device for Logged<'_, D> {
         &mut self,
         listen: &Listen,
         limits: ListenLimits,
-    ) -> obdkit_stn::error::Result<Capture> {
-        self.device.listen(listen, limits)
+        receiver: &mut dyn Receiver,
+    ) -> Result<Ended, Unconfirmed> {
+        self.device.listen(listen, limits, receiver)
     }
 
     fn raw_session(

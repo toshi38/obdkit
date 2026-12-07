@@ -378,8 +378,9 @@
 mod tests {
     use crate::link::Link;
     use crate::{
-        Adapter, CanId, CanTarget, Ended, Error, Framing, IdBits, IdFilter, Listen, ListenLimits,
-        Protocol, RawProtocol, RawSanction, ReadRequest, Responders, UnitReads,
+        Adapter, CanId, CanTarget, Capture, Ended, Error, Flow, Framing, IdBits, IdFilter, Listen,
+        ListenLimits, Protocol, RawFrame, RawProtocol, RawSanction, ReadRequest, Receiver,
+        Responders, UnitReads,
     };
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -1393,6 +1394,36 @@ mod tests {
             .unwrap()
     }
 
+    /// A receiver that asks to stop after some frames, or at some pause.
+    struct Early {
+        frames: Vec<RawFrame>,
+        /// Ask to stop at this many frames; none means never at a frame.
+        stop_after: usize,
+        /// Ask to stop when this many pauses have passed.
+        pauses_left: u64,
+    }
+
+    impl Receiver for Early {
+        fn frame(&mut self, frame: RawFrame) -> Flow {
+            self.frames.push(frame);
+            if self.frames.len() == self.stop_after {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn pause(&mut self) -> Flow {
+            match self.pauses_left.checked_sub(1) {
+                Some(left) => {
+                    self.pauses_left = left;
+                    Flow::Continue
+                }
+                None => Flow::Stop,
+            }
+        }
+    }
+
     /// Checks the lines written during one call that listened, and what it returned.
     ///
     /// Written out here from `docs/driver.md`: the protocol is closed, a raw preset is
@@ -1653,7 +1684,26 @@ mod tests {
                     let time = Duration::from_millis(100 + random.below(300));
                     let limits = ListenLimits::new(frames, time).unwrap();
                     let stops = device.borrow().stopped;
-                    let result = adapter.listen(&listen, limits);
+                    // Half the listens hand their frames over and are ended by the caller
+                    // at a random moment, which writes nothing a listen to its limits
+                    // does not.
+                    let result = match random.below(2) {
+                        0 => adapter.listen(&listen, limits),
+                        _ => {
+                            let mut early = Early {
+                                frames: Vec::new(),
+                                stop_after: random.below(4) as usize,
+                                pauses_left: random.below(6),
+                            };
+                            match adapter.listen_with(&listen, limits, &mut early) {
+                                Ok(ended) => Ok(Capture {
+                                    frames: early.frames,
+                                    ended,
+                                }),
+                                Err(unconfirmed) => Err(unconfirmed.error),
+                            }
+                        }
+                    };
                     let device = device.borrow();
                     let all = commands(&lines(&device.written));
                     let first = lines(&device.written[..before]).len();

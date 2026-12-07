@@ -147,9 +147,9 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
 ```
 
 `listen` puts the adapter in its receive-only mode on a raw preset
-(`Adapter::listen`, `docs/driver.md`, "Listening on a raw preset") and keeps the frames
-whose identifiers the filters name. While it listens the adapter transmits nothing and
-acknowledges nothing.
+(`Adapter::listen_with`, `docs/driver.md`, "Listening on a raw preset") and keeps the
+frames whose identifiers the filters name, each in the capture file as it arrives.
+While it listens the adapter transmits nothing and acknowledges nothing.
 
 | `--raw-protocol` | Bus |
 | ---------------- | --- |
@@ -200,6 +200,7 @@ $ obdkit listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-hs-500-29bit --pro
 Listened on raw-hs-500-29bit: raw high speed CAN (pins 6 and 14), 500 kbps, 29-bit identifiers, preset 32
 Filters: 01200021, 18DAF100/1FFFFF00
 4 frames, ended by the time limit (1000 ms; the frame limit was 100)
+Confirmed: these are all the frames the adapter printed, and it left monitoring in order
 Identifiers heard
   01200021: 2 frames of 8 bytes
   18DAF110: 2 frames of 0 to 3 bytes
@@ -209,9 +210,11 @@ Read path check: not made. No request was sent (--prove-read-path makes it)
 ```
 
 With `--json` the report has `raw_protocol`, `preset`, `filters`, `frame_limit`,
-`time_limit_ms`, `frames`, `ended` (`frame-limit` or `time-limit`), `identifiers` (each
-with `identifier`, `frames`, `shortest_bytes` and `longest_bytes`), `capture`,
-`capture_written` and `read_path_check` (`made`, and when made `request`, `to`,
+`time_limit_ms`, `frames`, `ended` (`frame-limit`, `time-limit` or `stopped-early`, and
+`null` when the frames are not confirmed), `confirmed`, `not_confirmed_because` (`null`,
+or one of the reasons of the end line below), `identifiers` (each with `identifier`,
+`frames`, `shortest_bytes` and `longest_bytes`), `capture`, `capture_written`,
+`frames_in_capture` and `read_path_check` (`made`, and when made `request`, `to`,
 `framing_proven`, and `answered_by` or `error`; when asked for and not made,
 `not_sent` with the reason). With `--show-identifiers` it also has `frame_data`: every
 frame with `at_ms`, `identifier` and `data`.
@@ -230,28 +233,60 @@ frame with `at_ms`, `identifier` and `data`.
   is raw, which the pre-commit hook and CI refuse in a tracked file
   (`tools/find-raw-recordings.sh`). The directory and the file are made for their
   owner only.
-- It is text. The first line is `obdkit capture 1 raw`. Then the raw preset, the
-  protocol that is selected again, each filter, both limits and the time the listen
-  started, one line each. Then one line for each frame (`frame`, the milliseconds
-  since the listen started as the host read the line, the identifier, the number of
-  data bytes, the data as hex digits) and a last line `ended frame-limit` or
-  `ended time-limit`. After a listen that failed, and after a command that failed
-  before it listened (the adapter could not be opened, the protocol could not be
-  selected, the process was told to stop), the last line is `failed` and the error as
-  standard error has it, and there is no frame line: the driver returns no frame of a
-  capture that failed.
-- The frames are written when the listen has ended, not as they arrive (#144). If
-  that write fails, they are lost. The report then says `Capture: NOT written, and
-  the frames are lost`, the request of `--prove-read-path` is made all the same, and
-  the command ends with exit code 1 and the `stop:` line.
+- It is text. The first line is `obdkit capture 1 raw`, then two comment lines (`#`)
+  that say what the file is and how to read its end. Then the raw preset, the protocol
+  that is selected again, each filter, both limits and the time the listen started,
+  one line each. Then one line for each frame (`frame`, the milliseconds since the
+  listen started as the host read the line, the identifier, the number of data bytes,
+  the data as hex digits), and the end line.
+- Each frame line is written as the driver hands the frame over, before the next one
+  is read, with a write of its own to the file. A crash or a kill of the tool loses no
+  frame written so far, and a pulled cable leaves the file as it was. The file is
+  synchronised to the disk at most a second after a frame was written, and at the
+  end, so a crash of the computer or a loss of its power loses at most the frames of
+  the last second. Synchronising after every frame would hold up the reading of the
+  adapter for as long as the disk takes, up to some 440 times a second on a busy bus.
+  The head is on disk, with the file's name in its directory, before the adapter is
+  opened.
+- **The end line** says whether the frames are confirmed as the whole capture
+  (`docs/raw-can.md`, decision R1):
+  - `confirmed HOW N`: every frame the adapter printed is in the file, the adapter
+    stopped as it must and left monitoring with every line confirmed. `HOW` is
+    `frame-limit`, `time-limit` or `stopped-early` (the command was told to stop, or
+    could not write a frame), `N` the number of frames.
+  - `unconfirmed WHY N MESSAGE`: the `N` frames before are what the adapter printed,
+    but they are not confirmed as the whole capture. `WHY` is `restart`,
+    `buffer-full`, `adapter-fault`, `malformed-line`, `frame-not-asked-for`,
+    `end-not-confirmed` (the stop or the end was not as it must be, the serial link
+    failed as when the cable is pulled, or leaving was not confirmed) or
+    `not-started`, and `MESSAGE` is the error as standard error has it.
+  - `failed MESSAGE`: the command failed before it listened (the adapter could not be
+    opened, the protocol could not be selected, the process was told to stop), and
+    there is no frame line.
+  - No end line: the tool crashed or was killed while it listened, or a write to the
+    file failed (then nothing more is written to it, so it has no hole). The frames
+    in it are not confirmed.
+
+  So the frames of a capture are confirmed whole only if its last line starts with
+  `confirmed` (`listen::is_confirmed`). Anything that reads a capture holds it to
+  that.
+- If a frame cannot be written (a full disk), the listen is ended early, as when the
+  command is told to stop, and nothing more goes into the file. The report says
+  `Capture: NOT written whole` and how many frames it holds, the request of
+  `--prove-read-path` is made all the same, and the command ends with exit code 1 and
+  the `stop:` line.
 - A capture is not a recording of the adapter: `obdkit-adapter scrub` does not read
   it, and no capture can be published (#81).
 
-**When a listen fails** the command ends with exit code 1, nothing on standard output
-and the `stop:` line. Two faults have their own wording: `adapter buffer full` (the
-filters let through more than the adapter can deliver over its serial line, so the
-remedy is narrower filters, where a listen may be repeated) and `CAN receive error`
-(the sign of a bus at another bit rate). When the request of `--prove-read-path`
+**When a listen is not confirmed** the command ends with exit code 1 and the `stop:`
+line. If frames were heard, the report comes first, with `N frames kept, NOT
+confirmed:` and the reason, the frames are in the capture with an `unconfirmed` end
+line, and the request of `--prove-read-path` is not made: the adapter is not known to
+be as the driver believes. If none were heard, nothing is printed on standard output.
+Two faults have their own wording: `adapter buffer full` (the filters let through more
+than the adapter can deliver over its serial line, so frames were lost at a place
+nothing tells and the remedy is narrower filters, where a listen may be repeated) and
+`CAN receive error` (the sign of a bus at another bit rate). When the request of `--prove-read-path`
 fails or is not answered as service 01 PID 00, the report is printed, with the capture
 it names, and the command ends with exit code 1 and the `stop:` line.
 
@@ -822,11 +857,12 @@ before the adapter is opened:
   does, prints its report with `not sent: the command was interrupted` for the reads
   that were left, and ends with exit code 1 and `interrupted:`. Told to stop before
   the session, it enters none.
-- `listen` cannot end a listen early: the driver has no way to (#144). The listen
-  runs to its frame or time limit, which can be ten minutes, the adapter is then put
-  back on its protocol, the frames are kept, and nothing is sent after it, the
-  request of `--prove-read-path` included. Told to stop before the listen, it does
-  not start one.
+- `listen` ends the listen early: at the next frame or the next read of the adapter,
+  within 50 ms, the driver stops the adapter with the space it stops it with at the
+  time limit and leaves as it always does. The frames heard so far are kept and
+  confirmed (`ended early` in the report, `confirmed stopped-early N` in the capture),
+  and nothing is sent after it, the request of `--prove-read-path` included. Told to
+  stop before the listen, it does not start one.
 - An interrupted command has not shown what its step must show. It has no `stop:`
   line unless something failed as well: the adapter was left in order.
 
@@ -838,6 +874,8 @@ adapter` before anything else.** Unplugged, the adapter has no bus and loses its
 power, and the next command initialises it from a reset. A `raw-read` that was killed
 after its first frame otherwise leaves the adapter acknowledging frames on the
 vehicle's bus until it loses power, and both leave a raw preset stored (#97, #120).
+The capture of a `listen` that ended so keeps every frame written before, and has no
+end line: its frames are not confirmed.
 
 The other commands do not take signals: a request is one line to the adapter and one
 answer, and the next command initialises the adapter again.
@@ -1422,8 +1460,8 @@ these have run, each with the session log on and the operator page open:
   on `raw-hs-500-29bit` for a second, `--everything` on `raw-hs-500-11bit` with
   `--json`, and one filter each on the two medium speed presets with
   `--unproven-bit-rate`. Each ended with `0 frames, ended by the time limit`, exit
-  code 0, and a capture file under `local/captures` that holds its head and `ended
-  time-limit`. The medium speed preset without `--unproven-bit-rate` was refused with
+  code 0, and a capture file under `local/captures` that holds its head and no frame
+  line. The medium speed preset without `--unproven-bit-rate` was refused with
   nothing opened. `adapter` afterwards named `HS CAN (ISO 15765, 500K/11B)` as the
   selected protocol each time.
 - `listen` with `--prove-read-path`: the report with `0 frames`, then `Read path
@@ -1431,6 +1469,8 @@ these have run, each with the session log on and the operator page open:
   line.
 - Not run against the real adapter: taking a signal (it has run in the tests, where
   the signals are raised in the test process and the adapter is the scripted one),
+  ending a listen early, the end line of a capture (`confirmed`, `unconfirmed`),
+  frames written to it as they arrive and synchronised once a second,
   the request after a raw session, the `failed` line of a capture whose listen was
   never made, and the refusal of a medium speed preset as `refused:` with exit code
   1, which has only run with no adapter opened.
@@ -1454,7 +1494,8 @@ these have run, each with the session log on and the operator page open:
 Everything else has only run against the scripted adapter inside the crate
 (`src/fake.rs`), which plays back answers written by hand: every answer of a control
 unit, the proving read, every report, `refusal` and `framing-check` events, every
-frame of a listen and every failure of one, the whole of a raw session of `raw-read`
+frame of a listen and every failure of one, frames kept when a listen is not
+confirmed, a crash in the middle of a listen, the whole of a raw session of `raw-read`
 (the vehicle's identification number, entering, every exchange, every answer and
 leaving), and every command not named above. The scripted adapter does not check a
 raw frame against a sanction: the driver does that, and the tests hold the sanction

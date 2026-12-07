@@ -43,9 +43,10 @@ with a request to `7DF`, and the commands of steps 4 and 5b are given
   which git ignores, with a name ending in `.raw.rec`, and nowhere else.
 - Output of `obdkit` goes under `local/` too. Identifiers in it are masked unless
   `--show-identifiers` is given.
-- `obdkit listen` writes every frame it heard to a capture file of its own under
-  `local/captures/`, with a name ending in `.raw.rec`. It is raw like a recording: it
-  holds what the vehicle sent, in full, whatever standard output shows.
+- `obdkit listen` writes every frame it hears to a capture file of its own under
+  `local/captures/`, with a name ending in `.raw.rec`, as the frame arrives. It is raw
+  like a recording: it holds what the vehicle sent, in full, whatever standard output
+  shows.
 - The sanctions file of `obdkit raw-read`, `local/sanctions.json`, holds the vehicle
   identification number of the vehicle it is written for. It stays under `local/`.
 - `obdkit` appends what each of its commands did to a session log under
@@ -297,9 +298,9 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
   proven, which is not this step.
 - `--prove-read-path` belongs to this step. Without it the tool sends nothing at all,
   and nothing shows that leaving gave the read path back.
-- Do not stop the command from outside. Told to stop (Ctrl-C), it lets the listen run
-  to its limit, puts the adapter back and sends nothing more, and the step is then not
-  shown. If the tool was killed, crashed, or lost its terminal while it listened:
+- Do not stop the command from outside. Told to stop (Ctrl-C), it ends the listen
+  early, keeps the frames heard so far, puts the adapter back and sends nothing more,
+  and the step is then not shown. If the tool was killed, crashed, or lost its terminal while it listened:
   pull the adapter out of the diagnostic connector, plug it in again, and run
   `obdkit adapter` before anything else (`docs/cli.md`, "Being told to stop").
 - What is written: as in 4a, with the preset, the filters and the count that were
@@ -307,23 +308,27 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
 - What is on the bus: nothing from the adapter while it listens. Then the one frame
   of step 2.
 - What proves it worked: on standard output `N frames, ended by the frame limit` or
-  `by the time limit`, and the last line `Read path check: ... framing proven`. Exit
-  code 0.
+  `by the time limit`, then `Confirmed: these are all the frames the adapter printed`,
+  and the last line `Read path check: ... framing proven`. Exit code 0.
 - What stops the procedure: any error. The tool ends standard error with the `stop:`
-  line for every one of them: `adapter buffer full` (the filters let through more
-  than the adapter can deliver, and no frame is kept), `CAN receive error`, `bad
+  line for every one of them, and a listen that heard frames first prints its report
+  with `N frames kept, NOT confirmed` and the reason: `adapter buffer full` (the
+  filters let through more than the adapter can deliver; the frames before it are
+  kept, marked not confirmed), `CAN receive error`, `bad
   response framing`, an unexpected reply (a frame outside the filters or of the other
   identifier length, #113), a restart, a timeout, and a request afterwards that fails
   or is not answered as service 01 PID 00 (`no answer; framing not proven`, `framing
-  NOT proven`), and frames that could not be written to the capture file (they are
-  lost). A listen is not run again with wider or narrower filters to see whether it
+  NOT proven`), and frames that could not be written to the capture file (the file
+  holds those before, and no end line). A listen is not run again with wider or narrower filters to see whether it
   works then.
 - Not on a vehicle before a narrower listen has shown what the bus carries:
   `--everything`, which passes every identifier of one length. On a busy bus it is
   more than the adapter can deliver, and on a bus with identifiers of both lengths it
   cannot return a capture (#113).
 - Kept under `local/captures/`: the capture file the tool names, with every frame in
-  full. Standard output and the session log hold counts, identifiers and lengths, and
+  full, written as it arrived, and a last line that starts `confirmed` only when the
+  frames are the whole capture. A file without that line, as after a crash, is not
+  confirmed. Standard output and the session log hold counts, identifiers and lengths, and
   a frame's data only with `--show-identifiers`.
 - Reported: to #111 and #112, how the listen ended and the shape of what was heard
   (identifiers, how many frames, their lengths), never a frame's data.

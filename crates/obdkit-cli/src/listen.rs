@@ -5,11 +5,13 @@
 //! only when it is asked to with `--prove-read-path`: `01 00` to the OBD functional
 //! address of `--protocol`, after the listen, to show that the read path is back.
 //!
-//! What was heard is data from a vehicle. Every frame goes into a capture file, which is
-//! raw: it is made under `local/captures` or another place git does not track, with a
-//! name that ends in `.raw.rec` and a first line that says it is raw. Standard output
-//! has counts, identifiers and lengths, and a frame's data only with
-//! `--show-identifiers`.
+//! What was heard is data from a vehicle. Every frame goes into a capture file as the
+//! driver hands it over, and the file ends with a line that says whether the frames are
+//! confirmed as the whole capture: a file that ends any other way, or with no end line,
+//! is not. The file is raw: it is made under `local/captures` or another place git does
+//! not track, with a name that ends in `.raw.rec` and a first line that says it is raw.
+//! Standard output has counts, identifiers and lengths, and a frame's data only with
+//! `--show-identifiers`. Told to stop, the command ends the listen early.
 
 use crate::commands::{obd_target, responders};
 use crate::device::{
@@ -20,15 +22,15 @@ use crate::failure::{Failure, Kind};
 use crate::privacy::Privacy;
 use crate::session::{self, Interrupt, Opening, Session};
 use obdkit_stn::{
-    CanId, Capture, Ended, Fault, IdBits, IdFilter, Listen, ListenLimits, Protocol, RawFrame,
-    RawProtocol, ReadRequest,
+    CanId, Ended, Fault, Flow, IdBits, IdFilter, Listen, ListenLimits, Protocol, RawFrame,
+    RawProtocol, ReadRequest, Receiver, Unconfirmed, WhyUnconfirmed,
 };
 use serde_json::{json, Map, Value as Json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Where captures go when `--capture-dir` is not given, from the current directory. In
 /// a checkout of the repository that is under `local/`, which git ignores.
@@ -41,6 +43,17 @@ pub const CAPTURE_SUFFIX: &str = ".raw.rec";
 /// The first line of a capture. `tools/find-raw-recordings.sh` refuses a tracked file
 /// that starts with it.
 pub const CAPTURE_HEADER: &str = "obdkit capture 1 raw";
+
+/// Whether the capture `text` says that its frames are confirmed as the whole capture:
+/// its last line starts with `confirmed`. A capture that ends any other way, or with
+/// no end line at all, as one whose command crashed or was killed, is not.
+pub fn is_confirmed(text: &str) -> bool {
+    text.ends_with('\n')
+        && text
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("confirmed "))
+}
 
 /// What the command line says about a listen, apart from the preset and the filters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +252,7 @@ impl ListenPlan {
         let mut head = format!(
             "{CAPTURE_HEADER}\n\
              # Frames heard by `obdkit listen`. Data from a vehicle: keep it under local/captures.\n\
+             # Each frame is written as it arrives. The frames are confirmed as the whole capture only if the last line starts with `confirmed`. Any other last line, or none, means they are not.\n\
              raw-protocol {}\nrestores {}\n",
             raw_protocol_name(self.raw),
             protocol_name(protocol)
@@ -250,13 +264,15 @@ impl ListenPlan {
         let _ = writeln!(head, "time-limit-ms {}", self.duration_ms);
         let _ = writeln!(head, "started {stamp}");
         let path = Path::new(directory).join(&name).display().to_string();
-        sink.write_all(head.as_bytes()).map_err(|error| {
-            Failure::input(format!("the capture cannot be written: {path}: {error}"))
-        })?;
-        Ok(CaptureFile {
-            sink: Box::new(sink),
-            path,
-        })
+        // The head, and the file's name in its directory, are on disk before the adapter
+        // is opened.
+        sink.write_all(head.as_bytes())
+            .and_then(|()| sink.make_durable())
+            .and_then(|()| obdkit_local::sync_directory(&std::path::absolute(directory)?))
+            .map_err(|error| {
+                Failure::input(format!("the capture cannot be written: {path}: {error}"))
+            })?;
+        Ok(CaptureFile::new(Box::new(sink), path))
     }
 }
 
@@ -303,11 +319,43 @@ fn filter(word: &str, bits: IdBits) -> Result<(IdFilter, String), Failure> {
     }
 }
 
+/// How often what a capture holds is made durable while frames arrive.
+///
+/// Each frame line is handed to the operating system with a write of its own as soon as
+/// the driver hands the frame over, so a crash or a kill of the tool loses no frame that
+/// was handed over, and a pulled cable leaves the file as it was. What the operating
+/// system holds reaches the disk when the file is synchronised: at most this long after
+/// a frame was written, and at the end. So a crash of the computer, or a loss of its
+/// power, loses at most the frames of the last second. Synchronising after every frame
+/// would hold the reading of the adapter up for as long as the disk takes, up to 440
+/// times a second on a busy bus.
+pub const DURABLE_EVERY: Duration = Duration::from_secs(1);
+
+/// Where a capture is written: as it arrives, and made durable now and then.
+pub(crate) trait CaptureSink: std::io::Write {
+    /// Makes everything written so far durable.
+    fn make_durable(&mut self) -> std::io::Result<()>;
+}
+
+impl CaptureSink for std::fs::File {
+    fn make_durable(&mut self) -> std::io::Result<()> {
+        self.sync_data()
+    }
+}
+
 /// The capture file of one listen, open and with its head written.
 pub struct CaptureFile {
-    sink: Box<dyn std::io::Write>,
+    sink: Box<dyn CaptureSink>,
     /// The file as the directory was given, for the report.
     path: String,
+    /// How many frame lines are in the file.
+    frames: usize,
+    /// When the file was last made durable, and whether anything was written since.
+    durable_at: Instant,
+    written_since: bool,
+    /// Why a write failed. Nothing is written after it, not even the end line, so
+    /// that the file has no hole in it and reads as not confirmed.
+    broken: Option<String>,
 }
 
 impl std::fmt::Debug for CaptureFile {
@@ -319,34 +367,89 @@ impl std::fmt::Debug for CaptureFile {
 }
 
 impl CaptureFile {
-    /// A capture that is written to `sink` and reported as `path`.
-    #[cfg(test)]
-    pub(crate) fn to_sink(sink: Box<dyn std::io::Write>, path: &str) -> CaptureFile {
+    fn new(sink: Box<dyn CaptureSink>, path: String) -> CaptureFile {
         CaptureFile {
             sink,
-            path: path.to_owned(),
+            path,
+            frames: 0,
+            durable_at: Instant::now(),
+            written_since: false,
+            broken: None,
         }
     }
 
-    /// Writes every frame in full and how the listen ended.
-    fn keep(&mut self, capture: &Capture) -> std::io::Result<()> {
-        let mut text = String::new();
-        for frame in &capture.frames {
-            let data: String = frame
-                .data
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect();
-            let _ = writeln!(
-                text,
-                "frame {} {} {} {data}",
-                frame.at.as_millis(),
-                frame.id,
-                frame.data.len()
-            );
+    /// A capture that is written to `sink` and reported as `path`.
+    #[cfg(test)]
+    pub(crate) fn to_sink(sink: Box<dyn CaptureSink>, path: &str) -> CaptureFile {
+        CaptureFile::new(sink, path.to_owned())
+    }
+
+    /// Writes `text` unless a write failed before, and notes a failure.
+    fn write(&mut self, text: &str) -> bool {
+        if self.broken.is_some() {
+            return false;
         }
-        let _ = writeln!(text, "ended {}", ended_name(capture.ended));
-        self.sink.write_all(text.as_bytes())
+        match self.sink.write_all(text.as_bytes()) {
+            Ok(()) => {
+                self.written_since = true;
+                true
+            }
+            Err(error) => {
+                self.broken = Some(format!("{}: {error}", self.path));
+                false
+            }
+        }
+    }
+
+    /// Makes what was written durable, now if `now` says so, or if `DURABLE_EVERY`
+    /// has passed since the last time.
+    fn make_durable(&mut self, at: Instant, now: bool) {
+        if self.broken.is_some() || !self.written_since {
+            return;
+        }
+        if !now && at.saturating_duration_since(self.durable_at) < DURABLE_EVERY {
+            return;
+        }
+        match self.sink.make_durable() {
+            Ok(()) => {
+                self.durable_at = at;
+                self.written_since = false;
+            }
+            Err(error) => self.broken = Some(format!("{}: {error}", self.path)),
+        }
+    }
+
+    /// Writes one frame in full as it arrives, `at` the moment it was handed over.
+    /// Returns whether it is in the file.
+    pub(crate) fn frame(&mut self, frame: &RawFrame, at: Instant) -> bool {
+        let data: String = frame
+            .data
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        let line = format!(
+            "frame {} {} {} {data}\n",
+            frame.at.as_millis(),
+            frame.id,
+            frame.data.len()
+        );
+        let kept = self.write(&line);
+        if kept {
+            self.frames += 1;
+        }
+        self.make_durable(at, false);
+        kept && self.broken.is_none()
+    }
+
+    /// Between frames: makes what was written durable if it is time to.
+    pub(crate) fn pause(&mut self, at: Instant) {
+        self.make_durable(at, false);
+    }
+
+    /// Ends the file with `line`, the end line, and makes it durable.
+    fn end(&mut self, line: &str) {
+        self.write(&format!("{line}\n"));
+        self.make_durable(Instant::now(), true);
     }
 
     /// Writes that the listen failed, or was never made, in the words standard error
@@ -354,14 +457,47 @@ impl CaptureFile {
     pub(crate) fn keep_failure(&mut self, failure: &Failure) {
         let line = failure.message.replace('\n', " ");
         // The failure is reported whether or not this line can be written.
-        let _ = writeln!(self.sink, "failed {}", crate::report::escaped(&line));
+        self.end(&format!("failed {}", crate::report::escaped(&line)));
     }
 }
 
+/// The word of the end line, the report and the log for how a listen ended.
 fn ended_name(ended: Ended) -> &'static str {
     match ended {
         Ended::FrameLimit => "frame-limit",
         Ended::TimeLimit => "time-limit",
+        Ended::Caller => "stopped-early",
+    }
+}
+
+/// The word of the end line, the report and the log for why a listen is not confirmed.
+fn why_name(why: WhyUnconfirmed) -> &'static str {
+    match why {
+        WhyUnconfirmed::NotStarted => "not-started",
+        WhyUnconfirmed::Restart => "restart",
+        WhyUnconfirmed::BufferFull => "buffer-full",
+        WhyUnconfirmed::AdapterFault => "adapter-fault",
+        WhyUnconfirmed::MalformedLine => "malformed-line",
+        WhyUnconfirmed::NotAsked => "frame-not-asked-for",
+        WhyUnconfirmed::EndNotConfirmed => "end-not-confirmed",
+    }
+}
+
+/// Why a listen is not confirmed, in words.
+fn why_words(why: WhyUnconfirmed) -> &'static str {
+    match why {
+        WhyUnconfirmed::NotStarted => "the listen did not start",
+        WhyUnconfirmed::Restart => "the adapter restarted",
+        WhyUnconfirmed::BufferFull => {
+            "the adapter's buffer was full, so frames were lost at a place nothing tells"
+        }
+        WhyUnconfirmed::AdapterFault => "the adapter reported a fault while it listened",
+        WhyUnconfirmed::MalformedLine => "a line the adapter printed was not a whole frame",
+        WhyUnconfirmed::NotAsked => "the adapter printed a frame the listen did not ask for",
+        WhyUnconfirmed::EndNotConfirmed => {
+            "the end of the listen was not confirmed: the adapter did not stop as it must, \
+             the serial link failed, or leaving was not confirmed"
+        }
     }
 }
 
@@ -427,18 +563,57 @@ pub struct Heard {
     filters: Vec<String>,
     frame_limit: u16,
     time_limit_ms: u64,
-    capture: Capture,
+    /// Every frame the driver handed over, in order.
+    frames: Vec<RawFrame>,
+    /// How the listen ended if the frames are confirmed as the whole capture, and why
+    /// not otherwise.
+    end: Result<Ended, WhyUnconfirmed>,
     /// The capture file.
     file: String,
-    /// Why the frames are not in the capture file, if they could not be written.
+    /// How many frames are in the capture file.
+    in_file: usize,
+    /// Why the capture file does not hold every frame, if a write failed.
     lost: Option<String>,
     read_path: ReadPath,
 }
 
-/// Runs `plan` on `device`, on which `protocol` is selected. Returns what was heard,
-/// and the failure the command ends with if something after the listen did not go as
-/// it must: the frames could not be kept, the request afterwards did not show what it
-/// must, or the process was told to stop.
+/// What the driver hands frames to while a listen runs: the capture file, the report,
+/// and the signal that ends the listen early.
+struct Recorder<'a> {
+    file: &'a mut CaptureFile,
+    interrupt: &'a Interrupt,
+    frames: Vec<RawFrame>,
+}
+
+impl Receiver for Recorder<'_> {
+    fn frame(&mut self, frame: RawFrame) -> Flow {
+        let kept = self.file.frame(&frame, Instant::now());
+        self.frames.push(frame);
+        // A capture that cannot be written is not listened to any longer.
+        if !kept || self.interrupt.raised() {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn pause(&mut self) -> Flow {
+        self.file.pause(Instant::now());
+        if self.interrupt.raised() {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    }
+}
+
+/// Runs `plan` on `device`, on which `protocol` is selected. Every frame goes into the
+/// capture file as the driver hands it over, and the file ends with a line that says
+/// whether the frames are confirmed as the whole capture. Returns what was heard, and
+/// the failure the command ends with if something did not go as it must: the frames
+/// are not confirmed, not all of them could be written, the request afterwards did not
+/// show what it must, or the process was told to stop. A listen that is not confirmed
+/// and kept no frame is that failure alone.
 pub fn run<D: Device>(
     plan: &ListenPlan,
     mut file: CaptureFile,
@@ -456,60 +631,83 @@ pub fn run<D: Device>(
         file.keep_failure(&failure);
         return Err(failure);
     }
-    let capture = match device.listen(&plan.listen, plan.limits) {
-        Ok(capture) => capture,
-        Err(error) => {
+    let mut recorder = Recorder {
+        file: &mut file,
+        interrupt,
+        frames: Vec::new(),
+    };
+    let result = device.listen(&plan.listen, plan.limits, &mut recorder);
+    let frames = recorder.frames;
+    let count = frames.len();
+    let in_file = file.frames;
+    let mut failures: Vec<Failure> = Vec::new();
+    let end = match result {
+        Ok(ended) => {
+            file.end(&format!("confirmed {} {count}", ended_name(ended)));
+            Ok(ended)
+        }
+        Err(Unconfirmed { why, error }) => {
             let failure = listen_failure(&error, privacy);
-            file.keep_failure(&failure);
-            session.step("listen", |privacy| {
-                let text = crate::report::escaped_lines(&listen_failure(&error, privacy).message);
-                json!({
-                    "raw_protocol": raw_protocol_name(plan.raw),
-                    "filters": plan.filters,
-                    "error": text,
-                    "text": format!("The listen failed, and no frame is kept.\n{text}"),
-                })
-            });
-            return Err(failure);
+            let line = failure.message.replace('\n', " ");
+            file.end(&format!(
+                "unconfirmed {} {count} {}",
+                why_name(why),
+                crate::report::escaped(&line)
+            ));
+            if count == 0 {
+                session.step("listen", |privacy| {
+                    let text =
+                        crate::report::escaped_lines(&listen_failure(&error, privacy).message);
+                    json!({
+                        "raw_protocol": raw_protocol_name(plan.raw),
+                        "filters": plan.filters,
+                        "frames": 0,
+                        "confirmed": false,
+                        "not_confirmed_because": why_name(why),
+                        "error": text,
+                        "text": format!("The listen failed, and no frame was heard.\n{text}"),
+                    })
+                });
+                return Err(failure);
+            }
+            failures.push(failure);
+            Err(why)
         }
     };
-    let count = capture.frames.len();
-    // The frames exist only here until they are written.
-    let lost = file
-        .keep(&capture)
-        .err()
-        .map(|error| format!("{}: {error}", file.path));
+    let lost = file.broken.clone();
     session.step("listen", |_| {
         json!({
             "raw_protocol": raw_protocol_name(plan.raw),
             "filters": plan.filters,
             "frames": count,
-            "ended": ended_name(capture.ended),
+            "ended": end.ok().map(ended_name),
+            "confirmed": end.is_ok(),
+            "not_confirmed_because": end.err().map(why_name),
             "capture": crate::report::escaped(&file.path),
             "capture_written": lost.is_none(),
+            "frames_in_capture": in_file,
             "text": format!(
-                "{count} {}, ended by the {}. Nothing was sent{}",
-                plural(count, "frame"),
-                match capture.ended {
-                    Ended::FrameLimit => "frame limit",
-                    Ended::TimeLimit => "time limit",
-                },
+                "{}. Nothing was sent{}",
+                summary(count, end, plan.frames, plan.duration_ms),
                 if lost.is_some() {
-                    ". The capture could NOT be written: the frames are lost"
+                    format!(
+                        ". The capture could NOT be written whole: it holds {in_file} of \
+                         the frames"
+                    )
                 } else {
-                    ""
+                    String::new()
                 }
             ),
         })
     });
-    let mut failures: Vec<Failure> = Vec::new();
     if let Some(why) = &lost {
         failures.push(Failure::new(
             Kind::CaptureLost,
             format!(
-                "the capture could not be written, so the {count} {} that were heard are \
-                 lost: {why}. On a vehicle this stops the procedure of \
-                 docs/first-vehicle.md: the listen is not made again to get them.",
+                "the capture could not be written whole: it holds {in_file} of the {count} \
+                 {} that were heard, and no end line, so it reads as not confirmed: {why}. \
+                 On a vehicle this stops the procedure of docs/first-vehicle.md: the \
+                 listen is not made again to get them.",
                 plural(count, "frame")
             ),
         ));
@@ -518,6 +716,12 @@ pub fn run<D: Device>(
         ReadPath::NotChecked
     } else if interrupt.raised() {
         ReadPath::NotSent("the command was interrupted, and sends nothing more".into())
+    } else if end.is_err() {
+        ReadPath::NotSent(
+            "the listen was not confirmed, so the adapter is not known to be as the driver \
+             believes"
+                .into(),
+        )
     } else {
         // Also after a capture that was lost: whether the read path is back does not
         // depend on the file.
@@ -528,11 +732,19 @@ pub fn run<D: Device>(
     if interrupt.raised() {
         failures.push(Failure::new(
             Kind::Interrupted,
-            format!(
-                "interrupted: the listen had ended and the adapter is back on {}. Nothing \
-                 more was sent.",
-                protocol_name(protocol)
-            ),
+            match end {
+                Ok(Ended::Caller) => format!(
+                    "interrupted: the listen was ended early, its frames are kept, and the \
+                     adapter is back on {}. Nothing more was sent.",
+                    protocol_name(protocol)
+                ),
+                Ok(_) => format!(
+                    "interrupted: the listen had ended and the adapter is back on {}. \
+                     Nothing more was sent.",
+                    protocol_name(protocol)
+                ),
+                Err(_) => "interrupted. Nothing more was sent.".into(),
+            },
         ));
     }
     Ok((
@@ -541,13 +753,41 @@ pub fn run<D: Device>(
             filters: plan.filters.clone(),
             frame_limit: plan.frames,
             time_limit_ms: plan.duration_ms,
-            capture,
+            frames,
+            end,
             file: file.path,
+            in_file,
             lost,
             read_path,
         },
         together(failures),
     ))
+}
+
+/// The first line of what a listen heard: how many frames, and how it ended or why they
+/// are not confirmed.
+fn summary(
+    count: usize,
+    end: Result<Ended, WhyUnconfirmed>,
+    frame_limit: u16,
+    time_limit_ms: u64,
+) -> String {
+    let frames = format!("{count} {}", plural(count, "frame"));
+    match end {
+        Ok(Ended::FrameLimit) => format!(
+            "{frames}, ended by the frame limit ({frame_limit} frames; the time limit was \
+             {time_limit_ms} ms)"
+        ),
+        Ok(Ended::TimeLimit) => format!(
+            "{frames}, ended by the time limit ({time_limit_ms} ms; the frame limit was \
+             {frame_limit})"
+        ),
+        Ok(Ended::Caller) => format!(
+            "{frames}, ended early, before its limits ({frame_limit} frames, {time_limit_ms} \
+             ms)"
+        ),
+        Err(why) => format!("{frames} kept, NOT confirmed: {}", why_words(why)),
+    }
 }
 
 /// One failure for several: the kind of the first, which is the one that happened
@@ -636,10 +876,11 @@ pub fn listen_failure(error: &obdkit_stn::Error, privacy: &Privacy) -> Failure {
             Kind::Driver,
             format!(
                 "adapter buffer full on `{command}`: the filters let more frames \
-                 through than the adapter can deliver, and no frame is kept, because a \
-                 capture with a hole in it shows nothing. On a vehicle this stops the \
-                 procedure of docs/first-vehicle.md. Where a listen may be repeated, \
-                 the remedy is narrower filters."
+                 through than the adapter can deliver, so frames were lost at a place \
+                 nothing tells. The frames before it are kept in the capture, marked \
+                 not confirmed: a capture with a hole in it is not a record of the bus. \
+                 On a vehicle this stops the procedure of docs/first-vehicle.md. Where a \
+                 listen may be repeated, the remedy is narrower filters."
             ),
         ),
         obdkit_stn::Error::Fault {
@@ -650,7 +891,8 @@ pub fn listen_failure(error: &obdkit_stn::Error, privacy: &Privacy) -> Failure {
             format!(
                 "CAN receive error on `{command}`: the adapter saw an error in a frame \
                  it received, which is the sign of a bus at another bit rate than the \
-                 raw preset's. No frame is kept. On a vehicle this stops the procedure \
+                 raw preset's. The frames before it are kept in the capture, marked not \
+                 confirmed. On a vehicle this stops the procedure \
                  of docs/first-vehicle.md: pull the adapter out of the diagnostic \
                  connector, and do not listen at another bit rate to see whether it \
                  works."
@@ -664,7 +906,7 @@ impl Heard {
     /// How many frames each identifier sent, with the shortest and the longest.
     fn identifiers(&self) -> Vec<(CanId, usize, usize, usize)> {
         let mut seen: BTreeMap<u32, (CanId, usize, usize, usize)> = BTreeMap::new();
-        for frame in &self.capture.frames {
+        for frame in &self.frames {
             let length = frame.data.len();
             let entry = seen
                 .entry(frame.id.raw())
@@ -678,37 +920,30 @@ impl Heard {
 
     /// Whether any frame has data, which is what masking leaves out.
     fn has_data(&self) -> bool {
-        self.capture
-            .frames
-            .iter()
-            .any(|frame| !frame.data.is_empty())
+        self.frames.iter().any(|frame| !frame.data.is_empty())
     }
 
     pub(crate) fn write_text(&self, out: &mut String, privacy: &Privacy) -> std::fmt::Result {
         writeln!(out, "Listened on {}", describe_raw_protocol(self.raw))?;
         writeln!(out, "Filters: {}", self.filters.join(", "))?;
-        let count = self.capture.frames.len();
-        let (ended, limits) = match self.capture.ended {
-            Ended::FrameLimit => (
-                "frame limit",
-                format!(
-                    "{} frames; the time limit was {} ms",
-                    self.frame_limit, self.time_limit_ms
-                ),
-            ),
-            Ended::TimeLimit => (
-                "time limit",
-                format!(
-                    "{} ms; the frame limit was {}",
-                    self.time_limit_ms, self.frame_limit
-                ),
-            ),
-        };
+        let count = self.frames.len();
         writeln!(
             out,
-            "{count} {}, ended by the {ended} ({limits})",
-            plural(count, "frame")
+            "{}",
+            summary(count, self.end, self.frame_limit, self.time_limit_ms)
         )?;
+        match self.end {
+            Ok(_) => writeln!(
+                out,
+                "Confirmed: these are all the frames the adapter printed, and it left \
+                 monitoring in order"
+            )?,
+            Err(_) => writeln!(
+                out,
+                "The frames kept are what the adapter printed before that. They are not \
+                 confirmed as a whole record of the bus"
+            )?,
+        }
         if count == 0 {
             writeln!(
                 out,
@@ -731,7 +966,7 @@ impl Heard {
                     out,
                     "Frames (ms after the listen started, identifier, data)"
                 )?;
-                for frame in &self.capture.frames {
+                for frame in &self.frames {
                     writeln!(out, "  {}", frame_line(frame))?;
                 }
             } else {
@@ -754,7 +989,8 @@ impl Heard {
             )?,
             Some(why) => writeln!(
                 out,
-                "Capture: NOT written, and the frames are lost: {}",
+                "Capture: NOT written whole: it holds {} of the frames and no end line: {}",
+                self.in_file,
                 crate::report::escaped(why)
             )?,
         }
@@ -767,8 +1003,13 @@ impl Heard {
         object.insert("filters".into(), json!(self.filters));
         object.insert("frame_limit".into(), json!(self.frame_limit));
         object.insert("time_limit_ms".into(), json!(self.time_limit_ms));
-        object.insert("frames".into(), json!(self.capture.frames.len()));
-        object.insert("ended".into(), json!(ended_name(self.capture.ended)));
+        object.insert("frames".into(), json!(self.frames.len()));
+        object.insert("ended".into(), json!(self.end.ok().map(ended_name)));
+        object.insert("confirmed".into(), json!(self.end.is_ok()));
+        object.insert(
+            "not_confirmed_because".into(),
+            json!(self.end.err().map(why_name)),
+        );
         let identifiers: Vec<Json> = self
             .identifiers()
             .into_iter()
@@ -784,7 +1025,6 @@ impl Heard {
         object.insert("identifiers".into(), json!(identifiers));
         if self.has_data() && privacy.may_print_raw() {
             let frames: Vec<Json> = self
-                .capture
                 .frames
                 .iter()
                 .map(|frame| {
@@ -799,6 +1039,7 @@ impl Heard {
         }
         object.insert("capture".into(), json!(self.file));
         object.insert("capture_written".into(), json!(self.lost.is_none()));
+        object.insert("frames_in_capture".into(), json!(self.in_file));
         let read_path = self.read_path.json();
         object.insert("read_path_check".into(), read_path);
     }

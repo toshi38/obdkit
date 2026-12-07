@@ -7,8 +7,8 @@ use obdkit_stn::write::{
     Digest, DryRun, Operation, Outcome, Refusal, Resolution, Surroundings, UnitTarget,
 };
 use obdkit_stn::{
-    Adapter, CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol,
-    RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest,
+    Adapter, CanId, CanTarget, Ended, Identity, Listen, ListenLimits, Message, Protocol, RawFrame,
+    RawProtocol, RawSanction, RawSession, ReadRequest, Receiver, Unconfirmed,
 };
 use std::io::Write;
 use std::path::Path;
@@ -33,13 +33,16 @@ pub trait Device: Transport {
     /// Whether an answer has shown that the adapter frames a request like `request` as
     /// ISO 15765-2 requires (`docs/driver.md`, "The framing proof"). Sends nothing.
     fn framing_proven_for(&self, request: &ReadRequest) -> bool;
-    /// Listens on a raw preset and returns what was heard. Sends nothing. A protocol
-    /// must be selected, and is selected again afterwards.
+    /// Listens on a raw preset, hands each frame to `receiver` as it arrives, and says
+    /// whether the frames handed over are confirmed as the whole capture
+    /// (`Adapter::listen_with`). Sends nothing. A protocol must be selected, and is
+    /// selected again afterwards.
     fn listen(
         &mut self,
         listen: &Listen,
         limits: ListenLimits,
-    ) -> obdkit_stn::error::Result<Capture>;
+        receiver: &mut dyn Receiver,
+    ) -> Result<Ended, Unconfirmed>;
     /// Enters a raw session under `sanction` for at most `limit`, hands it to `during`
     /// and closes it. `during` is not called when the session is not entered. A protocol
     /// must be selected, and is selected again by closing.
@@ -138,8 +141,9 @@ impl Device for Adapter {
         &mut self,
         listen: &Listen,
         limits: ListenLimits,
-    ) -> obdkit_stn::error::Result<Capture> {
-        Adapter::listen(self, listen, limits)
+        receiver: &mut dyn Receiver,
+    ) -> Result<Ended, Unconfirmed> {
+        Adapter::listen_with(self, listen, limits, receiver)
     }
 
     fn raw_session(

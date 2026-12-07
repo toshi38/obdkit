@@ -96,8 +96,9 @@ of these steps takes `--protocol hs-can-500`: the procedure is for that bus only
 - **Step 4, listening.** Only when the operator asks. `obdkit-adapter run listen` must
   print `ended by the frame limit` or `by the time limit` and then `framing proven`.
   After it, only for identifiers the operator names, `obdkit listen` with
-  `--prove-read-path`: the same, with `framing proven` in its last line. `--everything`
-  only if the operator says so. Stop: anything else.
+  `--prove-read-path`: the same, then `Confirmed: these are all the frames`, with
+  `framing proven` in its last line. `--everything` only if the operator says so.
+  Stop: anything else, `NOT confirmed` among it.
 - **Step 5a, a raw session that sends nothing.** Only when the operator asks.
   `obdkit-adapter run raw-session` must print `the bus was heard, and nothing was sent`
   and then `framing proven`. Stop: anything else, `refused` among it.

@@ -263,6 +263,11 @@ pub enum Ended {
     FrameLimit,
     /// The time ran out first, and the host stopped the adapter.
     TimeLimit,
+    /// The caller asked to stop ([`Flow::Stop`]) before either limit, and the host
+    /// stopped the adapter. Only [`Adapter::listen_with`] ends this way.
+    ///
+    /// [`Adapter::listen_with`]: crate::Adapter::listen_with
+    Caller,
 }
 
 /// What one call heard: every frame the adapter printed, in order.
@@ -274,41 +279,168 @@ pub struct Capture {
     pub ended: Ended,
 }
 
+/// Whether a listen goes on: the caller's answer to each frame it is handed and to each
+/// pause between reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    /// Go on listening to the limits.
+    Continue,
+    /// End the listen now: the host stops the adapter with the space it stops it with
+    /// at the time limit, at the next moment it would write that space, and leaves as
+    /// it always does. Frames the adapter prints before it stops are still handed over.
+    Stop,
+}
+
+/// What [`Adapter::listen_with`] hands each frame to as it arrives.
+///
+/// Every frame is handed over as soon as its line has been read and has passed the
+/// checks of the host (a whole frame, of the call's identifier length, that a filter of
+/// the call accepts, within the frame limit). A frame handed over is provisional: the
+/// proof that the adapter did not restart while it monitored comes only at the end, and
+/// the result of the call says whether the frames handed over are the whole capture.
+///
+/// A closure `FnMut(RawFrame) -> Flow` is a receiver that never stops between frames.
+///
+/// [`Adapter::listen_with`]: crate::Adapter::listen_with
+pub trait Receiver {
+    /// A frame, in the order the adapter printed it.
+    fn frame(&mut self, frame: RawFrame) -> Flow;
+
+    /// Asked after every read of the adapter while it monitors, frames or none, so at
+    /// least every 50 ms: whether to go on. A caller that wants to end a listen on a
+    /// quiet bus answers here.
+    fn pause(&mut self) -> Flow {
+        Flow::Continue
+    }
+}
+
+impl<F: FnMut(RawFrame) -> Flow> Receiver for F {
+    fn frame(&mut self, frame: RawFrame) -> Flow {
+        self(frame)
+    }
+}
+
+/// Why the frames a listen handed over are not confirmed as the whole capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyUnconfirmed {
+    /// The call was refused, or failed before the adapter was told to monitor. No frame
+    /// was handed over.
+    NotStarted,
+    /// The adapter restarted, at any point of the call: a restart banner, `LV RESET`,
+    /// an echo, or a line of leaving answered as only a restarted adapter answers.
+    Restart,
+    /// `BUFFER FULL`: the adapter lost frames, at a place in the capture that nothing
+    /// tells.
+    BufferFull,
+    /// Another fault message of the adapter while it monitored, such as `<RX ERROR`.
+    AdapterFault,
+    /// A line that is not a whole frame.
+    MalformedLine,
+    /// A frame the call did not ask for: one that no filter of the call accepts, one
+    /// with an identifier of the other length, or one more than the frame limit.
+    NotAsked,
+    /// The end the call must have had was not confirmed: the reply to the monitoring
+    /// line did not end as it must, no prompt came, the serial link failed, or a line
+    /// of leaving was not answered as it must be.
+    EndNotConfirmed,
+}
+
+/// A listen whose frames are not confirmed: why, and the error that says it.
+#[derive(Debug)]
+pub struct Unconfirmed {
+    /// What kept the frames from being confirmed.
+    pub why: WhyUnconfirmed,
+    /// The first thing that went wrong, as [`Adapter::listen`] returns it.
+    ///
+    /// [`Adapter::listen`]: crate::Adapter::listen
+    pub error: Error,
+}
+
+impl std::fmt::Display for Unconfirmed {
+    /// The error, which withholds what the adapter printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
 /// What the adapter prints when a character has stopped it.
 const STOPPED: &str = "STOPPED";
 
-/// Reads what the adapter printed while it monitored as a capture.
-///
-/// `lines` are the lines of the answer with the time each was read, and `stopped_by_host`
-/// says whether the host wrote the character that stops monitoring. Fault messages have
-/// been dealt with by the caller, apart from `STOPPED`.
+/// The lines a monitoring adapter prints, checked one at a time as they are read.
 ///
 /// Nothing is passed over: a line that is not a frame, a frame with an identifier of the
 /// other length, a frame that no filter accepts, more frames than were asked for, and an
-/// end that is not the one the call must have had are all errors.
-pub(crate) fn capture(
-    listen: &Listen,
+/// end that is not the one the call must have had are all errors. Fault messages are
+/// the caller's, apart from `STOPPED`. Once a line has failed or a fault message has
+/// been seen, no frame is taken.
+pub(crate) struct Reception<'a> {
+    listen: &'a Listen,
     limits: ListenLimits,
-    command: &str,
-    lines: &[(Duration, String)],
-    stopped_by_host: bool,
-) -> Result<Capture> {
-    // Every reason below is in the driver's own words, but the one about a line of the
-    // other identifier length: that quotes the line.
-    let unexpected = |why: String| Error::UnexpectedReply {
-        command: command.into(),
-        reply: Detail::words(why),
-    };
-    let stopped = lines.last().is_some_and(|(_, line)| line == STOPPED);
-    let frame_lines = &lines[..lines.len() - usize::from(stopped)];
-    if frame_lines.iter().any(|(_, line)| line == STOPPED) {
-        return Err(unexpected(format!(
-            "`{STOPPED}` before the end of what the adapter printed"
-        )));
+    command: &'a str,
+    /// How many frames have been taken.
+    taken: usize,
+    /// Whether the latest line was `STOPPED`.
+    stopped: bool,
+    /// Whether a fault message has been seen.
+    fault: bool,
+    /// The first line that failed the checks, as the error and why it is one.
+    failed: Option<(WhyUnconfirmed, Error)>,
+}
+
+impl<'a> Reception<'a> {
+    pub(crate) fn new(listen: &'a Listen, limits: ListenLimits, command: &'a str) -> Self {
+        Reception {
+            listen,
+            limits,
+            command,
+            taken: 0,
+            stopped: false,
+            fault: false,
+            failed: None,
+        }
     }
-    let bits = listen.protocol().id_bits();
-    let mut frames = Vec::with_capacity(frame_lines.len());
-    for (at, line) in frame_lines {
+
+    /// Notes that a fault message was among the lines. Nothing after it is taken.
+    pub(crate) fn fault_seen(&mut self) {
+        self.fault = true;
+    }
+
+    /// Whether a line has failed the checks.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    fn unexpected(&self, why: String) -> Error {
+        Error::UnexpectedReply {
+            command: self.command.into(),
+            reply: Detail::words(why),
+        }
+    }
+
+    /// Takes one line, read `at` after the monitoring started, other than a fault
+    /// message. Returns the frame it holds if it is one and everything before it was in
+    /// order.
+    pub(crate) fn line(&mut self, at: Duration, line: &str) -> Option<RawFrame> {
+        if self.failed.is_some() {
+            return None;
+        }
+        if self.stopped {
+            // Every reason here is in the driver's own words, but the one about a line
+            // of the other identifier length: that quotes the line.
+            let error = self.unexpected(format!(
+                "`{STOPPED}` before the end of what the adapter printed"
+            ));
+            self.failed = Some((WhyUnconfirmed::EndNotConfirmed, error));
+            return None;
+        }
+        if line == STOPPED {
+            self.stopped = true;
+            return None;
+        }
+        if self.fault {
+            return None;
+        }
+        let bits = self.listen.protocol().id_bits();
         let (id, data) = match parse(line, bits) {
             Ok(frame) => frame,
             Err(error) => {
@@ -318,58 +450,103 @@ pub(crate) fn capture(
                 };
                 // The identifier it reads is not named: from a line that lost or gained
                 // digits, it can be made of data.
-                return Err(match parse(line, other) {
-                    Ok(_) => Error::UnexpectedReply {
-                        command: command.into(),
-                        reply: Detail::quote(line.as_str()).and(Detail::words(format!(
-                            ", which reads as a frame with an identifier of the other length \
-                             ({other}), and this call listens for {bits} ones"
-                        ))),
-                    },
-                    Err(_) => error,
+                self.failed = Some(match parse(line, other) {
+                    Ok(_) => (
+                        WhyUnconfirmed::NotAsked,
+                        Error::UnexpectedReply {
+                            command: self.command.into(),
+                            reply: Detail::quote(line).and(Detail::words(format!(
+                                ", which reads as a frame with an identifier of the other \
+                                 length ({other}), and this call listens for {bits} ones"
+                            ))),
+                        },
+                    ),
+                    Err(_) => (WhyUnconfirmed::MalformedLine, error),
                 });
+                return None;
             }
         };
-        if !listen.accepts(id) {
-            return Err(unexpected(format!(
+        if !self.listen.accepts(id) {
+            let error = self.unexpected(format!(
                 "a frame from {id}, which no filter of the call accepts"
-            )));
+            ));
+            self.failed = Some((WhyUnconfirmed::NotAsked, error));
+            return None;
         }
-        frames.push(RawFrame { id, data, at: *at });
+        let wanted = usize::from(self.limits.frames());
+        if self.taken == wanted {
+            let error = self.unexpected(format!(
+                "{} frames, and the adapter was to stop after {wanted}",
+                wanted + 1
+            ));
+            self.failed = Some((WhyUnconfirmed::NotAsked, error));
+            return None;
+        }
+        self.taken += 1;
+        Some(RawFrame { id, data, at })
     }
-    let wanted = usize::from(limits.frames());
-    if frames.len() > wanted {
-        return Err(unexpected(format!(
-            "{} frames, and the adapter was to stop after {wanted}",
-            frames.len()
-        )));
-    }
-    let ended = match (stopped, stopped_by_host) {
-        (true, true) => Ended::TimeLimit,
-        (true, false) => {
-            return Err(unexpected(format!(
+
+    /// How the capture ended, once the adapter is back at its prompt: `stopped_by_host`
+    /// says whether the host wrote the character that stops monitoring, and
+    /// `by_caller` whether it did so because the caller asked. The first line that
+    /// failed comes before the end. Fault messages have been dealt with by the caller.
+    pub(crate) fn end(
+        self,
+        stopped_by_host: bool,
+        by_caller: bool,
+    ) -> std::result::Result<Ended, (WhyUnconfirmed, Error)> {
+        if let Some(failed) = self.failed {
+            return Err(failed);
+        }
+        let wanted = usize::from(self.limits.frames());
+        let unconfirmed =
+            |why: String| Err((WhyUnconfirmed::EndNotConfirmed, self.unexpected(why)));
+        match (self.stopped, stopped_by_host) {
+            (true, true) if by_caller => Ok(Ended::Caller),
+            (true, true) => Ok(Ended::TimeLimit),
+            (true, false) => unconfirmed(format!(
                 "`{STOPPED}`, and the host had not stopped the adapter"
-            )))
-        }
-        // The adapter ends by itself only when it has counted the frames asked for. That
-        // can happen at the moment the host gives up: the character that was to stop it
-        // then arrives at an idle prompt, where it does nothing.
-        (false, _) if frames.len() == wanted => Ended::FrameLimit,
-        (false, true) => {
-            return Err(unexpected(format!(
+            )),
+            // The adapter ends by itself only when it has counted the frames asked for.
+            // That can happen at the moment the host gives up: the character that was to
+            // stop it then arrives at an idle prompt, where it does nothing.
+            (false, _) if self.taken == wanted => Ok(Ended::FrameLimit),
+            (false, true) => unconfirmed(format!(
                 "no `{STOPPED}` after the adapter was stopped with {} of {wanted} frames \
                  received",
-                frames.len()
-            )))
-        }
-        (false, false) => {
-            return Err(unexpected(format!(
+                self.taken
+            )),
+            (false, false) => unconfirmed(format!(
                 "the adapter stopped listening by itself after {} of {wanted} frames",
-                frames.len()
-            )))
+                self.taken
+            )),
         }
-    };
-    Ok(Capture { frames, ended })
+    }
+}
+
+/// Reads what the adapter printed while it monitored as a capture: the lines of
+/// [`Reception`], all at once.
+///
+/// `lines` are the lines of the answer with the time each was read, and `stopped_by_host`
+/// says whether the host wrote the character that stops monitoring. Fault messages have
+/// been dealt with by the caller, apart from `STOPPED`.
+#[cfg(test)]
+pub(crate) fn capture(
+    listen: &Listen,
+    limits: ListenLimits,
+    command: &str,
+    lines: &[(Duration, String)],
+    stopped_by_host: bool,
+) -> Result<Capture> {
+    let mut reception = Reception::new(listen, limits, command);
+    let frames = lines
+        .iter()
+        .filter_map(|(at, line)| reception.line(*at, line))
+        .collect();
+    match reception.end(stopped_by_host, false) {
+        Ok(ended) => Ok(Capture { frames, ended }),
+        Err((_, error)) => Err(error),
+    }
 }
 
 /// Reads one line as a frame with an identifier of length `bits`: the identifier (three

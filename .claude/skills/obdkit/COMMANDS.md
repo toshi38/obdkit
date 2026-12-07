@@ -40,7 +40,7 @@ cargo run -q --bin obdkit -- write clear-stored-trouble-codes --request 7E0 --re
 | `uds-data DID...` | UDS 22 to one control unit | `records`: per identifier `data` or `error` |
 | `uds-dtcs` | UDS 19 02 to one control unit | `codes` with `status_bits` |
 | `values FILE ...` | What each definition names | `values`: each with its source and `verification`. `stopped` when the adapter failed part way |
-| `listen FILTER...` | Nothing while listening. With `--prove-read-path`, `01 00` afterwards | `frames`, `ended`, `identifiers` (counts and lengths, no data), `capture` (the file with every frame), `read_path_check` with `framing_proven` |
+| `listen FILTER...` | Nothing while listening. With `--prove-read-path`, `01 00` afterwards | `frames`, `ended`, `confirmed` (whether the frames are the whole capture), `identifiers` (counts and lengths, no data), `capture` (the file with every frame, written as it arrives), `read_path_check` with `framing_proven` |
 | `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read. With `--prove-read-path`, `01 00` afterwards | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data), `answered_in_form`, `message` (`joined`, and `bytes` or `not_joined`) and `decoded` or `not_decoded`, then `session_closed`, and `read_path_check` with `framing_proven` |
 | `write OPERATION` (a dry run) | A listen that sends nothing, then read-only requests: UDS 22 and 19 to the one control unit, OBD 09 and 01 over the functional address. Nothing that changes the vehicle | As text: the vehicle by the end of its number, the unit, the bytes that would be sent, the trouble codes read, voltages, costs, notes, the plan digest, and the command the operator types to execute. With `--json`: `mode`, `vin_ends_in`, `requests`, `codes`, `digest`, `executable`, `execute_command` |
 
@@ -131,8 +131,8 @@ send `01 00` and say `framing check passed` or `framing check failed` on standar
 error. `framing check failed` is a stop condition, and the `stop:` line follows it.
 
 Never interrupt `listen` or `raw-read` (Ctrl-C, a kill, a timeout of your own). Told
-to stop, each leaves the adapter in order and ends with `interrupted:` and exit 1,
-and a listen first runs to its limit. If one was killed or ended without its last
+to stop, each leaves the adapter in order and ends with `interrupted:` and exit 1; a
+listen is ended early and keeps what it heard. If one was killed or ended without its last
 lines, the adapter may still be on the bus: the operator pulls it, plugs it in again,
 and `obdkit adapter` is the next command.
 

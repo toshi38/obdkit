@@ -178,9 +178,10 @@ impl<'d> Job<'d> {
     pub fn interrupt_note(&self) -> Option<String> {
         match self {
             Job::Listen { .. } => Some(
-                "told to stop. The listen runs to its frame or time limit, then the \
-                 adapter is put back on its protocol, and nothing is sent after it. Do \
-                 not pull the plug of the computer: wait for the command to end"
+                "told to stop. The listen is ended early: the adapter is stopped and put \
+                 back on its protocol, the frames heard so far are kept, and nothing is \
+                 sent after it. Do not pull the plug of the computer: wait for the \
+                 command to end"
                     .into(),
             ),
             Job::RawRead(_) => Some(

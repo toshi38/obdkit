@@ -1,13 +1,16 @@
 //! Typed operations on an adapter.
 
-use crate::channel::{Channel, Patience, WriteLine, BATCHING_ON};
+use crate::channel::{Channel, Patience, Seen, WriteLine, BATCHING_ON};
 use crate::error::{Detail, Error, Fault, Result};
 use crate::isotp::{leading_flow_control, reassemble, CanFrame, IdBits, Message};
 use crate::link::Link;
 #[cfg(feature = "serial")]
 use crate::link::SerialLink;
 use crate::powersave;
-use crate::raw::{capture, Capture, Listen, ListenLimits, RawProtocol};
+use crate::raw::{
+    Capture, Ended, Flow, Listen, ListenLimits, RawFrame, RawProtocol, Receiver, Reception,
+    Unconfirmed, WhyUnconfirmed,
+};
 #[cfg(feature = "serial")]
 use crate::recording::RecordingLink;
 use crate::request::{ReadRequest, MAX_SINGLE_FRAME};
@@ -992,6 +995,9 @@ impl Adapter {
     /// - [`Error::Timeout`]: no prompt within two seconds of the stop.
     /// - [`Error::AdapterReset`]: the adapter restarted, at any point.
     ///
+    /// It is [`Adapter::listen_with`] with a receiver that keeps every frame and never
+    /// stops: a listen that is not confirmed returns its error and no frame.
+    ///
     /// A protocol has to be selected first ([`Adapter::set_protocol`]): without one the
     /// call is refused before anything is written. The adapter stores the preset it is
     /// given, and a restarted adapter comes back on its stored preset. So the raw preset
@@ -1007,16 +1013,83 @@ impl Adapter {
     /// [`Error::AdapterReset`] without writing anything, until
     /// [`Adapter::reinitialise`] has succeeded and a protocol has been selected again.
     pub fn listen(&mut self, listen: &Listen, limits: ListenLimits) -> Result<Capture> {
-        self.refuse_after_a_lost_session()?;
+        let mut frames = Vec::new();
+        let mut keep = |frame: RawFrame| {
+            frames.push(frame);
+            Flow::Continue
+        };
+        match self.listen_with(listen, limits, &mut keep) {
+            Ok(ended) => Ok(Capture { frames, ended }),
+            Err(unconfirmed) => Err(unconfirmed.error),
+        }
+    }
+
+    /// Listens as [`Adapter::listen`] does, writes the same lines, and hands each frame
+    /// to `receiver` as soon as its line has been read and checked, in order.
+    ///
+    /// **A frame handed over is provisional.** What proves that the adapter did not
+    /// restart while it monitored comes at the end: the reply to the monitoring line
+    /// ends as it must (`STOPPED` and the `OK` of the terminator when the host stopped
+    /// it, the frame limit reached when it ended by itself), and every line that undoes
+    /// the setup is answered with the `OK` that a restarted adapter cannot print.
+    /// `Ok(ended)` says that all of that was seen and that the frames handed over are
+    /// the whole capture, every frame the adapter printed. `Err` says that they are not
+    /// confirmed, why ([`WhyUnconfirmed`]), and the error [`Adapter::listen`] would
+    /// return. The frames handed over before it are the caller's to keep, marked as
+    /// not confirmed:
+    ///
+    /// - A restart ([`WhyUnconfirmed::Restart`]): frames before it may be real or may
+    ///   be what a restarting adapter printed. Nothing more is written to the adapter.
+    /// - `BUFFER FULL` ([`WhyUnconfirmed::BufferFull`]) and other fault messages
+    ///   ([`WhyUnconfirmed::AdapterFault`]): the frames before the message are handed
+    ///   over, none after it. After `BUFFER FULL` the capture has a hole, and nothing
+    ///   says where it is.
+    /// - A line that fails the checks of the host ([`WhyUnconfirmed::MalformedLine`],
+    ///   [`WhyUnconfirmed::NotAsked`]) fails the listen as it fails
+    ///   [`Adapter::listen`]. It is not handed over, nor anything after it, and the
+    ///   adapter is stopped at once.
+    /// - The end not confirmed ([`WhyUnconfirmed::EndNotConfirmed`]): the stop or the
+    ///   end of the reply was not as it must be, the serial link failed (a pulled
+    ///   cable), or a line of leaving was not confirmed.
+    /// - [`WhyUnconfirmed::NotStarted`]: refused, or failed before the adapter was told
+    ///   to monitor. No frame was handed over.
+    ///
+    /// **Ending early.** The receiver is asked after every frame ([`Receiver::frame`])
+    /// and after every read of the adapter ([`Receiver::pause`], at least every 50 ms)
+    /// whether to go on. [`Flow::Stop`] brings the time limit forward to that moment:
+    /// the host stops the adapter with the one space it stops it with at the time
+    /// limit, under the same rule for when that space is written, and leaves as it
+    /// always does. Frames the adapter prints before it has stopped are still handed
+    /// over, and a confirmed listen that ended so is [`Ended::Caller`]. Nothing is
+    /// written that a listen to its limits does not write.
+    ///
+    /// The receiver runs while the adapter monitors. A receiver that takes long holds
+    /// up the reading of the serial line, which the adapter does not wait for: on a
+    /// busy bus that ends in `BUFFER FULL`.
+    pub fn listen_with(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+        receiver: &mut dyn Receiver,
+    ) -> std::result::Result<Ended, Unconfirmed> {
+        let not_started = |error: Error| Unconfirmed {
+            why: if matches!(error, Error::AdapterReset) {
+                WhyUnconfirmed::Restart
+            } else {
+                WhyUnconfirmed::NotStarted
+            },
+            error,
+        };
+        self.refuse_after_a_lost_session().map_err(not_started)?;
         if !self.ready {
-            return Err(Error::AdapterReset);
+            return Err(not_started(Error::AdapterReset));
         }
         let Some(selected) = self.protocol else {
-            return Err(Error::RequestRefused(
+            return Err(not_started(Error::RequestRefused(
                 "no protocol selected: select one first, so that the adapter can be given it \
                  back as its stored preset after listening"
                     .into(),
-            ));
+            )));
         };
         // No request may go out on the raw preset: until the protocol that was selected
         // has been selected again, none is. The preset is changed and changed back, so
@@ -1026,31 +1099,37 @@ impl Adapter {
         self.framing = FramingProof::default();
         // A timeout the adapter confirmed is not relied on across this.
         self.confirmed_timeout_ms = None;
-        let heard = self.monitor(listen, limits);
+        let heard = self.monitor(listen, limits, receiver);
+        let unconfirmed = |(why, error): (WhyUnconfirmed, Error)| Unconfirmed {
+            why: if matches!(error, Error::AdapterReset) {
+                WhyUnconfirmed::Restart
+            } else {
+                why
+            },
+            error,
+        };
         if !self.ready {
             // The adapter restarted. Nothing more is written to it.
-            return heard;
+            return heard.map_err(unconfirmed);
         }
         match self.leave_monitoring(selected) {
             Ok(()) => {
                 self.protocol = Some(selected);
-                heard
+                heard.map_err(unconfirmed)
             }
             Err(left) => {
                 self.ready = false;
-                Err(match (heard, left) {
-                    (_, Error::AdapterReset) => Error::AdapterReset,
+                Err(unconfirmed(match (heard, left) {
+                    (_, Error::AdapterReset) => (WhyUnconfirmed::Restart, Error::AdapterReset),
                     (Err(first), _) => first,
-                    (Ok(_), left) => left,
-                })
+                    (Ok(_), left) => (WhyUnconfirmed::EndNotConfirmed, left),
+                }))
             }
         }
     }
 
-    /// Sets the adapter up for `listen`, has it monitor, and reads what it printed.
-    fn monitor(&mut self, listen: &Listen, limits: ListenLimits) -> Result<Capture> {
-        self.prepare()?;
-        let before = self.channel.resynchronisations();
+    /// The lines that set the adapter up to monitor for `listen`, each confirmed.
+    fn enter_monitoring(&mut self, listen: &Listen) -> Result<()> {
         // An earlier request may have opened the bus, which makes the adapter a node
         // that acknowledges frames.
         self.expect_ok("STPC")?;
@@ -1066,30 +1145,76 @@ impl Adapter {
         for filter in listen.filters() {
             self.expect_ok(&filter.command())?;
         }
+        Ok(())
+    }
+
+    /// Sets the adapter up for `listen`, has it monitor, hands what it printed to
+    /// `receiver` as it is read, and says how the monitoring ended. A failure before the
+    /// monitoring line is written is [`WhyUnconfirmed::NotStarted`].
+    fn monitor(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+        receiver: &mut dyn Receiver,
+    ) -> std::result::Result<Ended, (WhyUnconfirmed, Error)> {
+        let not_started = |error: Error| (WhyUnconfirmed::NotStarted, error);
+        self.prepare().map_err(not_started)?;
+        let before = self.channel.resynchronisations();
+        self.enter_monitoring(listen).map_err(not_started)?;
         if self.channel.resynchronisations() != before {
-            return Err(Error::UnexpectedReply {
+            return Err(not_started(Error::UnexpectedReply {
                 command: "setup for listening".into(),
                 reply: Detail::words("the adapter would not stay idle while being set up"),
-            });
+            }));
         }
         let command = format!("STM {}", limits.frames());
-        let monitored = self.channel.monitor(&command, limits.time());
-        let monitored = self.note_restart(monitored)?;
+        let mut reception = Reception::new(listen, limits, &command);
+        // Whether the receiver asked to stop.
+        let mut by_caller = false;
+        let mut watch = |seen: Seen<'_>| match seen {
+            Seen::Line(at, line) => {
+                if fault_on(line).is_some_and(|fault| fault != Fault::Stopped) {
+                    // What comes after a fault message is not handed over. The channel
+                    // brings the stop forward for it.
+                    reception.fault_seen();
+                    return Flow::Continue;
+                }
+                let failed = reception.has_failed();
+                match reception.line(at, line) {
+                    Some(frame) => {
+                        let flow = receiver.frame(frame);
+                        by_caller |= flow == Flow::Stop;
+                        flow
+                    }
+                    // A line that failed the checks fails the listen: nothing after it
+                    // counts, so the adapter is stopped at once.
+                    None if !failed && reception.has_failed() => Flow::Stop,
+                    None => Flow::Continue,
+                }
+            }
+            Seen::Pause => {
+                let flow = receiver.pause();
+                by_caller |= flow == Flow::Stop;
+                flow
+            }
+        };
+        let monitored = self.channel.monitor(&command, limits.time(), &mut watch);
+        let monitored = self
+            .note_restart(monitored)
+            .map_err(|error| (WhyUnconfirmed::EndNotConfirmed, error))?;
         // What the adapter itself says went wrong comes before anything read from the
         // other lines. `STOPPED` is how a capture ends when the host stops it.
         let fault_in = |(_, line): &(Duration, String)| {
             fault_on(line).filter(|fault| *fault != Fault::Stopped)
         };
         if let Some(fault) = monitored.lines.iter().find_map(fault_in) {
-            return Err(self.fault(&command, fault));
+            let why = match fault {
+                Fault::BufferFull => WhyUnconfirmed::BufferFull,
+                _ => WhyUnconfirmed::AdapterFault,
+            };
+            return Err((why, self.fault(&command, fault)));
         }
-        capture(
-            listen,
-            limits,
-            &command,
-            &monitored.lines,
-            monitored.stopped_by_host,
-        )
+        reception.end(monitored.stopped_by_host, by_caller)
     }
 
     /// Undoes the setup for listening: clears the pass filters, gives the hardware
@@ -1257,7 +1382,10 @@ impl Adapter {
             return Err(not_idle());
         }
         let command = format!("STM {BIT_RATE_CHECK_FRAMES}");
-        let monitored = self.channel.monitor(&command, BIT_RATE_CHECK_TIME);
+        // Only whether a frame was heard counts, once the check has ended.
+        let monitored = self
+            .channel
+            .monitor(&command, BIT_RATE_CHECK_TIME, &mut |_| Flow::Continue);
         let monitored = self.note_restart(monitored)?;
         let fault_in = |(_, line): &(Duration, String)| {
             fault_on(line).filter(|fault| *fault != Fault::Stopped)
