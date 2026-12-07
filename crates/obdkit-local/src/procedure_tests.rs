@@ -156,7 +156,7 @@ fn on_no_vehicle_everything_runs_and_nothing_is_recorded() {
         Use::AfterTheRawRead,
     ] {
         let (begun, _) = record.begin(what, "x").unwrap();
-        assert_eq!(begun, Begun::NoVehicle);
+        assert!(matches!(begun, Begun::NoVehicle));
         assert_eq!(
             record
                 .end(&begun, &Outcome::Failed("x".into()), COMMIT)
@@ -336,23 +336,12 @@ fn a_vehicle_keeps_its_steps_for_this_adapter_and_firmware_and_no_other() {
     off(&record, &adapter());
     assert!(record
         .begin(Use::Step(Step::Codes), "x")
-        .is_ok_and(|(begun, _)| begun == Begun::NoVehicle));
+        .is_ok_and(|(begun, _)| matches!(begun, Begun::NoVehicle)));
     on(&record, &adapter());
     step(&record, Step::Probe).unwrap();
     step(&record, Step::Pids).unwrap();
     step(&record, Step::Info).unwrap();
-    assert!(record.begin(Use::Write, "x").is_ok());
-    record
-        .end(
-            &Begun::OnAVehicle {
-                what: Use::Write,
-                command: "x".into(),
-                vin: None,
-            },
-            &shown(None),
-            COMMIT,
-        )
-        .unwrap();
+    run(&record, Use::Write, shown(None)).unwrap();
     // Another adapter, and the same adapter with other firmware, start over on it.
     for other in [
         AdapterId {
@@ -472,10 +461,19 @@ fn a_finding_is_not_a_stop_and_shows_nothing() {
 fn a_command_with_no_end_on_record_blocks() {
     let (directory, record) = scratch("killed");
     up_to(&record, Step::ListenRecorded);
-    let (_begun, _) = record
+    let (begun, _) = record
         .begin(Use::Step(Step::ListenNamed), "obdkit listen")
         .unwrap();
-    // The command was killed: no end.
+    // While it runs it holds its lock: it is running, not a stop, and another command
+    // is refused as one while it runs.
+    let status = record.status().unwrap();
+    assert_eq!(status.running.as_deref(), Some("obdkit listen"));
+    assert!(status.blocked.is_none());
+    let refused = record.begin(Use::Step(Step::ListenNamed), "x").unwrap_err();
+    assert!(refused.contains("another command is running"), "{refused}");
+    assert!(!refused.contains("stop"), "{refused}");
+    // The command was killed: its lock is let go, and there is no end.
+    drop(begun);
     let blocked = record.status().unwrap().blocked.unwrap();
     assert!(
         blocked.contains("`obdkit listen` started") && blocked.contains("not on record"),
@@ -614,16 +612,146 @@ fn a_torn_last_line_of_the_vehicle_blocks_it() {
 }
 
 #[test]
-fn a_line_that_is_not_the_tools_is_refused() {
+fn a_line_that_is_not_the_tools_is_a_stop() {
     let (directory, record) = scratch("damaged");
     off(&record, &adapter());
     let log = record.root.join(ADAPTER).join(log_name(1));
     let mut text = std::fs::read_to_string(&log).unwrap();
     text.insert_str(0, "not json\n");
     std::fs::write(&log, text).unwrap();
-    let refused = record.status().unwrap_err();
-    assert!(refused.contains("line 1 is not a line"), "{refused}");
+    let blocked = record.status().unwrap().blocked.unwrap();
+    assert!(blocked.contains("line 1 is not a line"), "{blocked}");
     assert!(record.begin(Use::NotOnAVehicle, "x").is_err());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A record on a vehicle with a stop, on whose log `change` is then made by hand.
+fn changed_by_hand(name: &str, change: impl FnOnce(&mut Vec<String>)) -> (PathBuf, Record) {
+    let (directory, record) = scratch(name);
+    up_to(&record, Step::Codes);
+    run(
+        &record,
+        Use::Step(Step::Data),
+        Outcome::Failed("CAN error".into()),
+    )
+    .unwrap();
+    assert!(record.status().unwrap().blocked.is_some());
+    let log = record.root.join(ADAPTER).join(log_name(1));
+    let mut lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    change(&mut lines);
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    (directory, record)
+}
+
+#[test]
+fn the_chain_shows_a_line_added_one_taken_out_and_one_changed_by_hand() {
+    // A reset written in by hand, as `echo >>` would.
+    let (directory, record) = changed_by_hand("forged", |lines| {
+        lines.push(r#"{"event":"reset","time":"x"}"#.into())
+    });
+    let blocked = record.status().unwrap().blocked.unwrap();
+    assert!(blocked.contains("changed by hand"), "{blocked}");
+    assert!(record.begin(Use::Step(Step::Data), "x").is_err());
+    std::fs::remove_dir_all(&directory).unwrap();
+    // The stop taken out of the middle: the line after it does not hold its digest.
+    let (directory, record) = changed_by_hand("deleted", |lines| {
+        let stop = lines
+            .iter()
+            .position(|line| line.contains(r#""outcome":"failed""#))
+            .unwrap();
+        lines.remove(stop);
+        // A line after it, as a later reading would have added.
+        lines.push(lines[stop - 1].clone());
+    });
+    let blocked = record.status().unwrap().blocked.unwrap();
+    assert!(blocked.contains("changed by hand"), "{blocked}");
+    std::fs::remove_dir_all(&directory).unwrap();
+    // A line in the middle changed, as `sed` would.
+    let (directory, record) = changed_by_hand("edited", |lines| {
+        lines[1] = lines[1].replace("\"place\":\"vehicle\"", "\"place\":\"none\"");
+    });
+    let blocked = record.status().unwrap().blocked.unwrap();
+    assert!(blocked.contains("changed by hand"), "{blocked}");
+    // Nothing is added to it, and a reset starts a log beside it.
+    assert!(record
+        .reading(
+            &Reading::NothingOnThePlug {
+                adapter: adapter(),
+                volts: 0.0
+            },
+            COMMIT
+        )
+        .is_err());
+    record.reset("test").unwrap();
+    assert!(record.status().unwrap().blocked.is_none());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+fn long_after() -> u64 {
+    clock_ms() + NO_VEHICLE_FOR_MS + 1
+}
+
+#[test]
+fn a_reading_with_nothing_on_the_plug_stands_for_ten_minutes() {
+    let (directory, record) = scratch("expired");
+    off(&record, &adapter());
+    assert!(record.begin(Use::NotOnAVehicle, "x").is_ok());
+    let later = Record::at(&record.root).with_clock(long_after);
+    assert!(matches!(
+        later.status().unwrap().place,
+        Place::NoVehicle { expired: true, .. }
+    ));
+    let refused = later.begin(Use::NotOnAVehicle, "x").unwrap_err();
+    assert!(refused.contains("older than 10 minutes"), "{refused}");
+    // Not a stop: `obdkit adapter` reads again.
+    assert!(later.status().unwrap().blocked.is_none());
+    off(&later, &adapter());
+    assert!(later.begin(Use::NotOnAVehicle, "x").is_ok());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn a_bus_that_answers_with_the_adapter_on_no_vehicle_is_a_stop() {
+    let (directory, record) = scratch("answered");
+    // With the place not known, or on a vehicle, nothing is recorded by it.
+    assert_eq!(record.bus_answered("x").unwrap(), "");
+    off(&record, &adapter());
+    let said = record
+        .bus_answered("obdkit obd-pids --protocol hs-can-500")
+        .unwrap();
+    assert!(said.contains("a bus answered"), "{said}");
+    let blocked = record.status().unwrap().blocked.unwrap();
+    assert!(
+        blocked.contains("while the record had the adapter on no vehicle"),
+        "{blocked}"
+    );
+    assert!(record.begin(Use::NotOnAVehicle, "x").is_err());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn another_firmware_at_step_1_is_refused_and_is_no_stop() {
+    let (directory, record) = scratch("firmware");
+    off(&record, &adapter());
+    let said = record
+        .reading(
+            &Reading::OtherFirmware {
+                why: "the firmware is another".into(),
+            },
+            COMMIT,
+        )
+        .unwrap();
+    assert!(
+        said.contains("step 1 is refused") && said.contains("Nothing was sent"),
+        "{said}"
+    );
+    let status = record.status().unwrap();
+    assert!(status.blocked.is_none());
+    assert_eq!(status.place, Place::Unknown);
     std::fs::remove_dir_all(&directory).unwrap();
 }
 

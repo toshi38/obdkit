@@ -213,11 +213,13 @@
   track them (`ignored_by_git`), opened without following a link, and written durably.
   The session log, a capture and the record store all go through it. It knows nothing
   of an adapter. It has the record of the first vehicle procedure (`src/procedure.rs`,
-  under `local/procedure`): which steps were shown on which vehicle, keyed by a random
-  directory per vehicle with an index of identification numbers, never a path derived
-  from one. `obdkit` and `obdkit-adapter` both keep it and check it. A stop, a command
-  with no end and a torn last line block until a reset; a line is never changed or
-  deleted.
+  under `local/procedure` of the main checkout, found through git's common directory so
+  that every worktree shares it): which steps were shown on which vehicle, keyed by a
+  random directory per vehicle with an index of identification numbers, never a path
+  derived from one. `obdkit` and `obdkit-adapter` both keep it and check it. Its lines
+  are chained by SHA-256 (`src/sha256.rs`, held against the driver's in a test). A
+  stop, a command whose lock nothing holds and that has no end, a broken chain and a
+  torn last line block until a reset; a line is never changed or deleted.
 - `.claude/skills/obdkit/`: the skill an agent follows to run `obdkit` for an operator.
   Its hard rule for writes: an agent runs the dry run and never the execute, which
   the operator types. Keep that rule, and keep the execute out of every command line

@@ -48,8 +48,10 @@ pub const NOT_A_TERMINAL: &str = "standard input is not a terminal. The record o
     authenticated them. No option, no environment variable and no file stands in for \
     that. Run the command yourself in a terminal";
 
-/// The record, in the `local/` of the checkout this tool was built from. In the tests
-/// of this crate, the one the test names, or none.
+/// The record, in the `local/` of the main checkout of the repository this tool was
+/// built from: for a worktree, the checkout whose git directory it shares, so that a
+/// stop recorded from one worktree is seen from all. In the tests of this crate, the
+/// one the test names, or none.
 pub(crate) fn record(env: &Env) -> Option<Record> {
     #[cfg(test)]
     {
@@ -58,10 +60,8 @@ pub(crate) fn record(env: &Env) -> Option<Record> {
     #[cfg(not(test))]
     {
         let _ = env;
-        Some(Record::at(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../local")
-                .join(obdkit_local::procedure::DIRECTORY),
+        Some(Record::of_checkout(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         ))
     }
 }
@@ -87,7 +87,7 @@ pub(crate) fn reading(identity: &Identity, voltage: f32) -> Reading {
         return Reading::NothingOnThePlug { adapter, volts };
     }
     if identity.firmware != PROCEDURE_FIRMWARE {
-        return Reading::Stops {
+        return Reading::OtherFirmware {
             why: format!(
                 "the firmware is `{}`, and the procedure is for `{PROCEDURE_FIRMWARE}`, the \
                  one docs/driver.md has measured",
@@ -200,7 +200,7 @@ fn first_line(failure: &Failure) -> String {
 }
 
 /// How a command that ran on a vehicle ended, for the record.
-fn outcome_of(
+pub(crate) fn outcome_of(
     what: Use,
     outcome: &Result<(), Failure>,
     stop: bool,
@@ -208,7 +208,8 @@ fn outcome_of(
     vin: Option<Result<String, String>>,
 ) -> Outcome {
     if let Err(failure) = outcome {
-        if stop && failure.stop_line() == crate::STOP {
+        // The procedure's `stop:` line, and the write's (exit 13 and 14): both stop.
+        if stop {
             return Outcome::Failed(first_line(failure));
         }
     }
@@ -245,9 +246,18 @@ pub(crate) fn text(status: &Status) -> String {
             "Adapter: where it is is not known. `obdkit adapter` reads it, first with \
              nothing on the adapter's plug\n",
         ),
-        Place::NoVehicle { adapter, since } => out.push_str(&format!(
-            "Adapter: on no vehicle since {since}: nothing on its plug. Commands are not \
-             recorded\nFirmware: {}\n",
+        Place::NoVehicle {
+            adapter,
+            since,
+            expired,
+        } => out.push_str(&format!(
+            "Adapter: on no vehicle since {since}: nothing on its plug. {}\nFirmware: {}\n",
+            if *expired {
+                "That reading is older than 10 minutes: `obdkit adapter` reads again before \
+                 anything that uses a bus"
+            } else {
+                "Commands are not recorded, unless a bus answers one, which is a stop"
+            },
             escaped(&adapter.firmware)
         )),
         Place::Vehicle {
@@ -306,9 +316,20 @@ pub(crate) fn text(status: &Status) -> String {
 pub(crate) fn json(status: &Status) -> Json {
     let (place, since, firmware, vin) = match &status.place {
         Place::Unknown => ("unknown", None, None, None),
-        Place::NoVehicle { adapter, since } => {
-            ("no vehicle", Some(since), Some(&adapter.firmware), None)
-        }
+        Place::NoVehicle {
+            adapter,
+            since,
+            expired,
+        } => (
+            if *expired {
+                "no vehicle, expired"
+            } else {
+                "no vehicle"
+            },
+            Some(since),
+            Some(&adapter.firmware),
+            None,
+        ),
         Place::Vehicle {
             adapter,
             since,
@@ -341,6 +362,7 @@ pub(crate) fn json(status: &Status) -> Json {
             Vec::new()
         },
         "blocked": status.blocked,
+        "running": status.running,
     })
 }
 
@@ -538,13 +560,19 @@ impl Keeper {
             let (Some(begun), Some(what)) = (self.begun.take(), self.what) else {
                 return;
             };
-            if begun == Begun::NoVehicle {
-                return;
+            if matches!(begun, Begun::NoVehicle) {
+                // A bus answered while the record had the adapter on no vehicle.
+                if !session.bus_answered() {
+                    return;
+                }
+                record.bus_answered(&self.command)
+            } else {
+                let ended = outcome_of(what, outcome, stop, self.printed, self.vin.take());
+                record.end(&begun, &ended, commit())
             }
-            let ended = outcome_of(what, outcome, stop, self.printed, self.vin.take());
-            record.end(&begun, &ended, commit())
         };
         match written {
+            Ok(said) if said.is_empty() => {}
             Ok(said) => {
                 note(stderr, &said);
                 logged(session, record, "recorded", &said);

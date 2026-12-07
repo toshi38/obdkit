@@ -926,8 +926,8 @@ of the clear is empty.
 
 ### Needed before the first write on a vehicle
 
-- The procedure of `docs/first-vehicle.md` complete on the vehicle, in order. Its step
-  2 is the proof that a request of one frame gets its length byte, which the driver
+- Steps 1 to 4a of `docs/first-vehicle.md` shown on the vehicle, in order, which the
+  tool holds against the record of the procedure. Its step 2 is the proof that a request of one frame gets its length byte, which the driver
   enforces before any other request (#99), and no write is transmitted without the
   terminated-line rule (G6). The command-line tool holds this against the record of
   the procedure (`docs/first-vehicle.md`, "The record of the steps"): a dry run and an
@@ -936,9 +936,11 @@ of the clear is empty.
   while the record has a stop. The vehicle the gate identifies is held against the
   identification number the connection is tied to, through the entries the gate
   approves the vehicle by (G4.8), and the adapter the tool reads before the gate
-  against the adapter of the connection. Steps 4b and 5 are not required for a clear
-  on ISO 15765; a write on a framing would need step 5 on record as well, which is
-  for when one is built (#149). The record cannot see an adapter moved to another
+  against the adapter of the connection. Step 4a is the listen that the gate's check
+  for a second tester is (D11). Steps 4b and 5 are not required for a clear on ISO
+  15765, which no listen for named identifiers and no raw session bears on; a write on
+  a framing would need step 5 on record as well, which is for when one is built
+  (#149). A write that ends with its own `stop:` line is a stop in the record too. The record cannot see an adapter moved to another
   vehicle between two commands, so for the vehicle it rests on the gate's own
   identification (G4.1).
 - Not a precondition, and open all the same: the confirmations of the terminated-line

@@ -220,6 +220,10 @@ pub struct Session {
     /// A request `01 00` was carried and its answer did not prove the framing. Kept
     /// whether or not a log is written.
     proving_read_unproven: Cell<bool>,
+    /// Something on a bus answered: a control unit answered a request, a listen heard a
+    /// frame, a raw session heard the bus, or the write gate identified a vehicle. Kept
+    /// whether or not a log is written, for the record of the procedure.
+    bus_answered: Cell<bool>,
 }
 
 struct Writer {
@@ -240,6 +244,7 @@ impl Session {
             writer: RefCell::new(None),
             problem: RefCell::new(None),
             proving_read_unproven: Cell::new(false),
+            bus_answered: Cell::new(false),
         }
     }
 
@@ -271,6 +276,7 @@ impl Session {
             writer: RefCell::new(Some(Writer::new(sink, SystemTime::now()))),
             problem: RefCell::new(None),
             proving_read_unproven: Cell::new(false),
+            bus_answered: Cell::new(false),
         }
     }
 
@@ -282,6 +288,16 @@ impl Session {
     /// Whether a request `01 00` of this command ended without an error and without
     /// proving the framing: nothing answered it, or what answered was not a response
     /// to service 01 PID 00.
+    /// Whether something on a bus answered during the command.
+    pub fn bus_answered(&self) -> bool {
+        self.bus_answered.get()
+    }
+
+    /// Says that something on a bus answered.
+    pub(crate) fn note_bus_answered(&self) {
+        self.bus_answered.set(true);
+    }
+
     pub fn proving_read_unproven(&self) -> bool {
         self.proving_read_unproven.get()
     }
@@ -560,6 +576,9 @@ impl<D: Device> Transport for Logged<'_, D> {
         request: &ReadRequest,
     ) -> obdkit_stn::error::Result<Vec<Message>> {
         let result = self.device.request(target, request);
+        if result.as_ref().is_ok_and(|answers| !answers.is_empty()) {
+            self.session.note_bus_answered();
+        }
         let proven = self.device.framing_proven_for(request);
         self.session.request(target, request, &result, proven);
         result
@@ -596,7 +615,14 @@ impl<D: Device> Device for Logged<'_, D> {
         listen: &Listen,
         limits: ListenLimits,
     ) -> obdkit_stn::error::Result<Capture> {
-        self.device.listen(listen, limits)
+        let heard = self.device.listen(listen, limits);
+        if heard
+            .as_ref()
+            .is_ok_and(|capture| !capture.frames.is_empty())
+        {
+            self.session.note_bus_answered();
+        }
+        heard
     }
 
     fn raw_session(
@@ -605,7 +631,12 @@ impl<D: Device> Device for Logged<'_, D> {
         limit: std::time::Duration,
         during: &mut dyn FnMut(&mut dyn RawExchange),
     ) -> RawEnd {
-        self.device.raw_session(sanction, limit, during)
+        let end = self.device.raw_session(sanction, limit, during);
+        // A session is entered only after the bus was heard.
+        if matches!(end, RawEnd::Closed(_)) {
+            self.session.note_bus_answered();
+        }
+        end
     }
 
     fn gate(

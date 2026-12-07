@@ -832,15 +832,23 @@ its sanctions file have been read and before anything is made or opened (the cap
 of a listen included). A refusal is the error `refused: ...`, with which step is
 missing, `Nothing was opened and nothing was sent`, exit code 1 (10 for `write`) and
 no `stop:` line. With the adapter on a vehicle, the start of the command is put on
-record. Standard error says, in a line that starts `procedure:`, which step the
-command is, or that the adapter is on no vehicle and nothing is recorded.
+record, and the command holds a lock on a file of its own (`running/`) until it ends:
+while it does, the record shows it as running, and another command is refused as
+"another command is running" (no stop). A start whose lock nothing holds any more is
+a command that was killed, which is a stop. With the adapter on no vehicle, a reading
+older than 10 minutes refuses every command until `adapter` reads again. Standard
+error says, in a line that starts `procedure:`, which step the command is, or that
+the adapter is on no vehicle and nothing is recorded.
 
 **At its end**, the tool puts on record how it ended and says it in a `procedure:`
 line: the step shown, the step not shown and why, or a stop. A stop is a failure with
-the procedure's `stop:` line. `adapter` puts what it read on record: under 1.0 V,
-nothing on the plug; 12.0 V to 15.0 V with the firmware `STN2232 v5.13.1
-[2026.07.08]`, a vehicle; anything else on the plug, or an error with the adapter on a
-vehicle, a stop. What is put on record comes from what the command read in any case:
+a `stop:` line, the procedure's or a write's. With the adapter on no vehicle nothing
+is recorded, unless a bus answered the command (an answer to a request, a frame heard,
+a raw session entered, a vehicle identified by the write gate), which is a stop.
+`adapter` puts what it read on record: under 1.0 V, nothing on the plug; 12.0 V to
+15.0 V with the firmware `STN2232 v5.13.1 [2026.07.08]`, a vehicle; another firmware on
+the plug, a refusal that leaves the place not known; any other voltage on the plug, or
+an error with the adapter on a vehicle, a stop. What is put on record comes from what the command read in any case:
 the record asks the adapter nothing, and a command sends the same with it as without
 it. A record that cannot be written is said and does not change the command's exit
 code; its start is then on record without an end, which blocks.
@@ -848,9 +856,10 @@ code; its start is then on record without an end, which blocks.
 **`procedure`** prints where the adapter is, since when, its firmware, the vehicle by
 the last six characters of its identification number, the steps shown with this
 adapter and firmware with their times and commands, the steps that may come next, and
-a stop. With `--json`: `record`, `place` (`unknown`, `no vehicle`, `vehicle`),
-`since`, `firmware`, `vehicle_ends_in`, `shown` (each `step`, `time`, `command`),
-`next` (each `step`, `command`) and `blocked`. It takes `--json` and the options of
+a stop, or the command running. With `--json`: `record`, `place` (`unknown`, `no
+vehicle`, `no vehicle, expired`, `vehicle`), `since`, `firmware`, `vehicle_ends_in`,
+`shown` (each `step`, `time`, `command`), `next` (each `step`, `command`), `blocked`
+and `running`. It takes `--json` and the options of
 the session log and nothing else, and `--show-identifiers` does not apply.
 
 **`procedure-reset`** is for a person at a terminal, as an execute is: it refuses
@@ -862,23 +871,34 @@ resets nothing (exit 1, `refused:`). It takes no option but those of the session
 It starts a new log for the adapter and one for the vehicle, each with a `reset`
 line, and leaves the old ones as they were.
 
-**The files**, under `procedure` in the `local/` of the checkout the tool was built
-from, which has no option:
+**The files**, under `procedure` in the `local/` of the main checkout of the repository
+the tool was built from, which has no option. For a build in a worktree that is the
+checkout whose git directory it shares (git's common directory), so that one record
+holds for every worktree of a clone; if git cannot name it, every command that uses a
+bus is refused. The write store and the vehicles file stay in the `local/` of the
+checkout the tool was built from (#168).
 
 - `record.lock`, held while the record is read and written.
+- `running/<id>.lock`, held by a command on a vehicle while it runs.
 - `adapter/log-NNNN.jsonl`: the adapter's log. One JSON object per line, made durable
   before the command goes on: `reading` (where the adapter is, a SHA-256 of its serial
-  number and its firmware), `started` and `ended` of a command on a vehicle, `bound`
-  (the vehicle's directory, once `obd-info` has read its number) and `reset`.
+  number and its firmware, the time in milliseconds), `started` (with the id of its
+  lock) and `ended` of a command on a vehicle, `bound` (the vehicle's directory, once
+  `obd-info` has read its number), `stop` (a bus that answered on no vehicle) and
+  `reset`.
 - `index.json`: each vehicle identification number with its directory, `vehicle-` and
   sixteen random hex digits. No path derives from the number.
 - `vehicle-<id>/log-NNNN.jsonl`: `step` lines (the step, `shown` or `failed`, the time,
   the command, the adapter's digest, the firmware and the tool's commit) and `reset`.
 
-Only the newest log of each is read. A record that git would track, a link anywhere in
-it, a line that is not one the tool writes, and a record with a vehicle's directory and
-no index are refused, and so then is every command that uses a bus. A last line that
-was never finished blocks until a reset, which starts a new log beside it. The
+Every line carries `n`, its number from 0, and `prev`, the SHA-256 of the line before
+it (empty for the first), as the lines of the write store do. Only the newest log of
+each is read. A record that git would track, a link anywhere in it, and a record with
+a vehicle's directory and no index are refused, and so then is every command that uses
+a bus. A line that is not one the tool writes, a line out of number or without the
+digest of the line before (one added, changed or taken out by hand), and a last line
+that was never finished are a stop until a reset, which starts a new log beside it.
+Lines taken off the end, a log deleted, and a chain computed anew are not seen. The
 directories are made for their owner only (0700), the files too (0600). The tool never
 changes or deletes a line.
 

@@ -280,13 +280,28 @@ fn the_adapter_puts_where_it_is_on_record_and_sends_nothing() {
 }
 
 #[test]
-fn step_1_stops_on_another_firmware_a_low_or_high_supply_and_an_error_on_a_vehicle() {
+fn step_1_stops_on_a_low_or_high_supply_and_an_error_and_refuses_another_firmware() {
+    // Another firmware: nothing was sent, so it is a refusal and not a stop, and the
+    // place is not known until the adapter is read again.
+    let kept = Kept::new("firmware");
+    kept.run(&["adapter"], adapter_reading(0.0));
+    let mut other = Fake::new();
+    other.volts = 12.6;
+    let ran = kept.run(&["adapter"], other);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("step 1 is refused: the firmware is `STN2232 v0.0.0 [2000.01.01]`"),
+        "{}",
+        ran.stderr
+    );
+    assert!(kept.blocked().is_none());
+    assert_eq!(kept.record().status().unwrap().place, Place::Unknown);
+    assert_refused(
+        &kept.run(&with(&["obd-pids"], &HS), Fake::new()),
+        "does not know",
+    );
     for (name, fake, why) in [
-        (
-            "firmware",
-            Fake::new(),
-            "the firmware is `STN2232 v0.0.0 [2000.01.01]`",
-        ),
         ("low", adapter_reading(11.9), "11.9"),
         ("high", adapter_reading(15.2), "15.2"),
     ] {
@@ -787,7 +802,7 @@ fn every_command_logs_what_the_record_made_of_it() {
 }
 
 /// The commands of the procedure, each with an adapter scripted for it.
-fn commands(directory: &TempDir, file: &str) -> Vec<(Vec<String>, Fake)> {
+fn commands(directory: &TempDir, file: &str, definitions: &str) -> Vec<(Vec<String>, Fake)> {
     let owned = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
     vec![
         (owned(&["adapter"]), adapter_reading(12.6)),
@@ -808,6 +823,35 @@ fn commands(directory: &TempDir, file: &str) -> Vec<(Vec<String>, Fake)> {
         ),
         (listen_step(directory), heard_and_proven()),
         (raw_read_step(file), read_and_proven()),
+        (
+            owned(&with(&["uds-dtcs"], &[&ENGINE[..], &HS[..]].concat())),
+            Fake::new().on(
+                crate::fake::engine(),
+                &[0x19, 0x02, 0xFF],
+                &[(0x7E8, &[0x59, 0x02, 0xFF])],
+            ),
+        ),
+        (
+            owned(&with(&["obd-codes", "permanent"], &HS)),
+            Fake::new().on(functional(), &[0x0A], &[(0x7E8, &[0x4A, 0x00])]),
+        ),
+        (
+            owned(&with(&["values", definitions, "ENGINE_SPEED"], &HS)),
+            Fake::new().on(
+                crate::fake::engine(),
+                &[0x01, 0x0C],
+                &[(0x7E8, &[0x41, 0x0C, 0x1A, 0xF8])],
+            ),
+        ),
+        (
+            {
+                let mut everything = listen_words(directory);
+                everything.retain(|word| word != "01200021" && word != "18DAF100/1FFFFF00");
+                everything.push("--everything".into());
+                everything
+            },
+            Fake::new().hears(Ok(some_traffic())),
+        ),
     ]
 }
 
@@ -815,14 +859,17 @@ fn commands(directory: &TempDir, file: &str) -> Vec<(Vec<String>, Fake)> {
 fn the_record_changes_nothing_that_is_sent_to_the_adapter() {
     let (_sanctions, file) = with_file("procedure-same", &sanctions());
     let directory = TempDir::new("procedure-same-capture");
-    for at in 0..commands(&directory, &file).len() {
+    let definitions = TempFile::new("procedure-same-values", crate::fake::DEFINITIONS);
+    let definitions = definitions.path().to_owned();
+    for at in 0..commands(&directory, &file, &definitions).len() {
         // With the record, on a vehicle on which every step has been shown, and
         // without it.
         let kept = Kept::new(&format!("same-{at}"));
         shown_up_to(&kept.record(), &identity(), Step::RawRead);
-        let (command, fake) = commands(&directory, &file).remove(at);
+        show(&kept.record(), Step::ListenNamed);
+        let (command, fake) = commands(&directory, &file, &definitions).remove(at);
         let recorded = kept.run(&words(&command), fake);
-        let (command, fake) = commands(&directory, &file).remove(at);
+        let (command, fake) = commands(&directory, &file, &definitions).remove(at);
         let unrecorded = obdkit(&words(&command), fake);
         assert!(!recorded.stderr.contains("refused"), "{}", recorded.stderr);
         assert_eq!(
@@ -942,4 +989,94 @@ fn which_command_is_which_step() {
         Some(Use::Write)
     );
     let _ = ListenEnded::TimeLimit;
+}
+
+#[test]
+fn a_command_that_runs_is_no_stop_and_a_second_one_is_refused_while_it_runs() {
+    let kept = Kept::new("running");
+    shown_up_to(&kept.record(), &identity(), Step::Info);
+    // The started event of a command has no stop in it.
+    kept.run(&with(&["obd-codes"], &HS), codes());
+    let events = kept.procedure_events();
+    let started = events
+        .iter()
+        .find(|event| event["stage"] == "started")
+        .unwrap();
+    assert_eq!(started["blocked"], Json::Null, "{started}");
+    assert_eq!(started["running"], "obdkit obd-codes --protocol hs-can-500");
+    // A command that runs elsewhere holds its lock: another is refused, as running and
+    // not as a stop, and nothing is opened.
+    let running = kept
+        .record()
+        .begin(
+            Use::Step(Step::Data),
+            "obdkit obd-data --protocol hs-can-500",
+        )
+        .unwrap();
+    let ran = kept.run(&with(&["obd-data", "0C"], &HS), Fake::new());
+    assert_refused(&ran, "another command is running on the vehicle");
+    assert!(!ran.stderr.contains("has a stop"), "{}", ran.stderr);
+    let shown = kept.run(&["procedure", "--json"], Fake::new()).json();
+    assert_eq!(shown["blocked"], Json::Null);
+    assert_eq!(shown["running"], "obdkit obd-data --protocol hs-can-500");
+    // Its holder dies without an end: a stop.
+    drop(running);
+    assert!(kept.blocked().unwrap().contains("its end is not on record"));
+}
+
+#[test]
+fn a_write_whose_outcome_is_not_known_stops_like_a_step() {
+    let unknown = Failure::new(crate::failure::Kind::WriteUnknown, "no answer to the write");
+    assert_eq!(unknown.stop_line(), crate::WRITE_STOP);
+    assert!(matches!(
+        crate::procedure::outcome_of(Use::Write, &Err(unknown), true, true, None),
+        Ended::Failed(_)
+    ));
+    let record = Failure::new(crate::failure::Kind::WriteRecord, "record");
+    assert!(matches!(
+        crate::procedure::outcome_of(Use::Write, &Err(record), true, true, None),
+        Ended::Failed(_)
+    ));
+    let refused = Failure::new(crate::failure::Kind::WriteRefused, "refused");
+    assert!(matches!(
+        crate::procedure::outcome_of(Use::Write, &Err(refused), false, true, None),
+        Ended::NotShown(_)
+    ));
+}
+
+#[test]
+fn a_bus_that_answers_while_the_record_has_the_adapter_on_no_vehicle_is_a_stop() {
+    let kept = Kept::new("answered");
+    kept.run(&["adapter"], adapter_reading(0.0));
+    // With nothing on the plug the bus says nothing: no stop.
+    let silent = Fake::new().fails(
+        functional(),
+        &[0x01, 0x00],
+        obdkit_stn::Error::Fault {
+            command: "STPX h:7DF, d:0100".into(),
+            fault: Fault::CanError,
+        },
+    );
+    kept.run(&with(&["obd-pids"], &HS), silent);
+    assert!(kept.blocked().is_none());
+    // A control unit answers: the adapter was on a vehicle after all.
+    let ran = kept.run(&with(&["obd-pids"], &HS), pids());
+    assert!(
+        ran.stderr.contains("procedure: a bus answered"),
+        "{}",
+        ran.stderr
+    );
+    assert!(kept
+        .blocked()
+        .unwrap()
+        .contains("while the record had the adapter on no vehicle"));
+    // So does a listen that hears a frame.
+    let kept = Kept::new("answered-listen");
+    kept.run(&["adapter"], adapter_reading(0.0));
+    let directory = TempDir::new("procedure-answered-capture");
+    kept.run(
+        &words(&listen_words(&directory)),
+        Fake::new().hears(Ok(some_traffic())),
+    );
+    assert!(kept.blocked().is_some());
 }

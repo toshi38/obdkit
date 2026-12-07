@@ -1495,6 +1495,18 @@ fn run_plan<D: Device>(
     drop(host);
     store.finish();
     let record = store.directory().map(Path::to_path_buf);
+    // The gate identified a vehicle: a bus answered.
+    if record
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(|parent| {
+            parent
+                .file_name()
+                .is_some_and(|name| name != "unidentified")
+        })
+    {
+        session.note_bus_answered();
+    }
     let resolve_command = format!(
         "{RUN} resolve {}",
         record

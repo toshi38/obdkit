@@ -136,7 +136,9 @@ record made of a command. `error: refused: ...` with `Nothing was opened and not
 was sent` is the record refusing: report which step it names as missing, and run
 nothing to get past it. `blocked` that is not `null` is a stop on record: nothing that
 uses a bus runs until the operator has looked and run `procedure-reset` themselves at
-their terminal. You never run it and never touch `local/procedure`.
+their terminal. You never run it and never touch `local/procedure`. `another command is
+running` is not a stop: wait for that command. A reading with nothing on the plug
+stands for 10 minutes; after that `obdkit adapter` reads again before anything else.
 
 The proving read: `obd-data`, and `obd-codes` for stored and pending codes, first
 send `01 00` and say `framing check passed` or `framing check failed` on standard

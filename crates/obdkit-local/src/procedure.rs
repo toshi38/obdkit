@@ -48,9 +48,10 @@
 //! without following a link. Nothing here knows of an adapter: the tools hand in what
 //! they read.
 
+use crate::sha256::sha256_hex;
 use crate::{
-    append_durably, ignored_by_git, locked, new_directory, open, sync_directory, timestamp,
-    write_new, Opening, PROBE,
+    append_durably, ignored_by_git, locked, locked_elsewhere, new_directory, open, sync_directory,
+    timestamp, write_new, Opening, PROBE,
 };
 use serde_json::{json, Map, Value as Json};
 use std::io::{self, Read as _};
@@ -64,6 +65,11 @@ const INDEX: &str = "index.json";
 const LOCK: &str = "record.lock";
 const VEHICLE_PREFIX: &str = "vehicle-";
 const INDEX_FORMAT: &str = "obdkit-procedure-index";
+/// The directory of the locks that the commands running on a vehicle hold.
+const RUNNING: &str = "running";
+/// How long a reading with nothing on the adapter's plug stands, in milliseconds. After
+/// it, every command that uses a bus is refused until `obdkit adapter` reads again.
+pub const NO_VEHICLE_FOR_MS: u64 = 10 * 60 * 1000;
 /// The largest log or index that is read, in bytes.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -259,9 +265,11 @@ pub enum Reading {
     NothingOnThePlug { adapter: AdapterId, volts: f64 },
     /// Within the limits of step 1, with the firmware the procedure is for.
     OnAVehicle { adapter: AdapterId, volts: f64 },
-    /// Something on the plug, outside the limits or with another firmware: step 1
-    /// stops the procedure.
+    /// Something on the plug, outside the limits: step 1 stops the procedure.
     Stops { why: String },
+    /// Something on the plug, with another firmware than the procedure is for. Nothing
+    /// was sent: step 1 is refused, and where the adapter is is not known.
+    OtherFirmware { why: String },
     /// The reading failed.
     Failed { why: String },
 }
@@ -294,6 +302,9 @@ pub enum Place {
     NoVehicle {
         adapter: AdapterId,
         since: String,
+        /// Whether the reading is older than [`NO_VEHICLE_FOR_MS`], so that it no longer
+        /// stands.
+        expired: bool,
     },
     Vehicle {
         adapter: AdapterId,
@@ -313,6 +324,8 @@ pub struct Status {
     pub shown: Vec<Shown>,
     /// Why everything that uses a bus is refused until a reset, if it is.
     pub blocked: Option<String>,
+    /// The command that is running on the vehicle now, if one is: it holds its lock.
+    pub running: Option<String>,
 }
 
 impl Status {
@@ -347,16 +360,31 @@ impl Status {
 }
 
 /// A command that the record let run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Begun {
-    /// The adapter is on no vehicle: nothing is recorded.
+    /// The adapter is on no vehicle: nothing is recorded, unless a bus answers.
     NoVehicle,
     /// On a vehicle: the start is on record and the end has to be.
     OnAVehicle {
         what: Use,
         command: String,
         vin: Option<String>,
+        running: Running,
     },
+}
+
+/// The lock a command on a vehicle holds while it runs, through a file of its own.
+/// A start on record without an end counts as a command that was killed only when
+/// nothing holds that lock any more.
+pub struct Running {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Running({})", self.path.display())
+    }
 }
 
 impl Begun {
@@ -373,12 +401,23 @@ impl Begun {
 #[derive(Debug, Clone)]
 pub struct Record {
     root: PathBuf,
+    /// The clock a reading with nothing on the plug is held against.
+    clock: fn() -> u64,
+    /// Why the record cannot be used, if it cannot.
+    problem: Option<String>,
 }
 
-/// A log as it was read: its lines, and whether its last line was never finished.
+/// A log as it was read: its lines, whether its last line was never finished, and
+/// where its chain is broken.
 struct Log {
     lines: Vec<Map<String, Json>>,
     torn: bool,
+    /// Why the lines are not the chain the tool writes: a line that is not one of its
+    /// lines, a line out of number, or one that does not hold the SHA-256 of the line
+    /// before it. Only the lines before it are folded.
+    broken: Option<String>,
+    /// The SHA-256 of the last whole line, which the next line carries.
+    last: String,
 }
 
 /// The newest log of a directory: its number and its path.
@@ -439,27 +478,48 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| refused(error.to_string()))
 }
 
-/// Reads a log. A last line without its line feed is kept apart as torn; any other
-/// line that is not a JSON object makes the log one the tool did not write.
+/// Reads a log and checks its chain from the first line to the last: each line is a
+/// JSON object numbered in order (`n`, from 0) that holds the SHA-256 of the line
+/// before it (`prev`, empty for the first). That shows a line that was added by hand,
+/// changed, or taken out of the middle. It does not show lines taken off the end, or a
+/// log written whole with a chain of its own. A last line without its line feed is
+/// kept apart as torn.
 fn read_log(path: &Path) -> Result<Log, String> {
     let text =
         String::from_utf8(read(path)?).map_err(|_| format!("{}: not text", path.display()))?;
     let mut parts: Vec<&str> = text.split('\n').collect();
     let torn = !parts.pop().unwrap_or("").is_empty();
-    let mut lines = Vec::new();
+    let mut log = Log {
+        lines: Vec::new(),
+        torn,
+        broken: None,
+        last: String::new(),
+    };
     for (index, line) in parts.into_iter().enumerate() {
-        match serde_json::from_str::<Json>(line) {
-            Ok(Json::Object(object)) => lines.push(object),
-            _ => {
-                return Err(format!(
-                    "{}: line {} is not a line of this tool's record",
-                    path.display(),
-                    index + 1
-                ))
+        let why = match serde_json::from_str::<Json>(line) {
+            Ok(Json::Object(object)) => {
+                if object.get("n").and_then(Json::as_u64) != Some(index as u64) {
+                    Some("is not numbered in order")
+                } else if object.get("prev").and_then(Json::as_str) != Some(log.last.as_str()) {
+                    Some("does not hold the SHA-256 of the line before it")
+                } else {
+                    log.last = sha256_hex(line.as_bytes());
+                    log.lines.push(object);
+                    None
+                }
             }
+            _ => Some("is not a line of this tool's record"),
+        };
+        if let Some(why) = why {
+            log.broken = Some(format!(
+                "{}: line {} {why}: the record was changed by hand",
+                path.display(),
+                index + 1
+            ));
+            break;
         }
     }
-    Ok(Log { lines, torn })
+    Ok(log)
 }
 
 fn text<'a>(line: &'a Map<String, Json>, name: &str) -> &'a str {
@@ -480,8 +540,9 @@ struct Folded {
     /// The steps shown by the connection before it was tied to a vehicle.
     shown: Vec<Shown>,
     blocked: Option<String>,
-    /// A command that started on a vehicle and has no end on record.
-    pending: Option<(String, String)>,
+    /// A command that started on a vehicle and has no end on record: its id, its
+    /// command and its time.
+    pending: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -491,6 +552,8 @@ enum FoldedPlace {
     NoVehicle {
         adapter: AdapterId,
         since: String,
+        /// The time of the reading, in milliseconds since 1970.
+        at_ms: u64,
     },
     Vehicle {
         adapter: AdapterId,
@@ -515,6 +578,7 @@ fn fold(log: &Log) -> Folded {
                     folded.place = FoldedPlace::NoVehicle {
                         adapter: adapter_of(line),
                         since: time,
+                        at_ms: line.get("at_ms").and_then(Json::as_u64).unwrap_or(0),
                     };
                     folded.shown.clear();
                 }
@@ -544,7 +608,8 @@ fn fold(log: &Log) -> Folded {
                     folded.shown.clear();
                 }
             },
-            "started" => folded.pending = Some((command, time)),
+            "started" => folded.pending = Some((text(line, "id").to_owned(), command, time)),
+            "stop" => folded.blocked = Some(text(line, "why").to_owned()),
             "ended" => {
                 folded.pending = None;
                 match text(line, "outcome") {
@@ -571,13 +636,8 @@ fn fold(log: &Log) -> Folded {
             _ => {}
         }
     }
-    if let Some((command, time)) = &folded.pending {
-        folded.blocked.get_or_insert_with(|| {
-            format!(
-                "`{command}` started on a vehicle at {time} and its end is not on record: it \
-                 was killed or interrupted from outside, or its end could not be written"
-            )
-        });
+    if let Some(why) = &log.broken {
+        folded.blocked = Some(why.clone());
     }
     if log.torn {
         folded.blocked.get_or_insert_with(|| {
@@ -621,6 +681,9 @@ fn fold_vehicle(log: &Log) -> VehicleLog {
             _ => {}
         }
     }
+    if let Some(why) = &log.broken {
+        folded.blocked = Some(why.clone());
+    }
     if log.torn {
         folded.blocked.get_or_insert_with(|| {
             "the vehicle's log ends in a line that was never finished: it may have been a \
@@ -633,6 +696,13 @@ fn fold_vehicle(log: &Log) -> VehicleLog {
 
 fn now() -> String {
     timestamp(SystemTime::now())
+}
+
+/// Milliseconds since 1970, by the computer's clock.
+fn clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 fn random_hex() -> io::Result<String> {
@@ -656,7 +726,36 @@ impl Record {
     pub fn at(root: &Path) -> Record {
         Record {
             root: root.to_path_buf(),
+            clock: clock_ms,
+            problem: None,
         }
+    }
+
+    /// A record that cannot be used, for `why`: every command that uses a bus is then
+    /// refused with it.
+    pub fn unavailable(why: String) -> Record {
+        Record {
+            root: PathBuf::new(),
+            clock: clock_ms,
+            problem: Some(why),
+        }
+    }
+
+    /// The record in the `procedure` directory of the `local/` of the main checkout of
+    /// the repository `checkout` belongs to ([`crate::main_local`]), so that a stop
+    /// recorded from one worktree is seen from every other.
+    pub fn of_checkout(checkout: &Path) -> Record {
+        match crate::main_local(checkout) {
+            Ok(local) => Record::at(&local.join(DIRECTORY)),
+            Err(why) => Record::unavailable(format!("the record of the procedure: {why}")),
+        }
+    }
+
+    /// The same record, with a clock of a test.
+    #[cfg(test)]
+    fn with_clock(mut self, clock: fn() -> u64) -> Record {
+        self.clock = clock;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -666,6 +765,9 @@ impl Record {
     /// Holds the record's lock, after checking that the record is in a place git does
     /// not track and is no link.
     fn lock(&self) -> Result<std::fs::File, String> {
+        if let Some(why) = &self.problem {
+            return Err(why.clone());
+        }
         ignored_by_git(&self.root.join(PROBE))?;
         not_a_link(&self.root)?;
         locked(&self.root, LOCK).map_err(|error| error.to_string())
@@ -798,12 +900,22 @@ impl Record {
     /// Appends `line` to the newest log of `directory`, made if there is none, and
     /// returns once it is on disk.
     fn append(directory: &Path, line: Json) -> Result<(), String> {
-        let name = match newest(directory)? {
-            Some((number, _)) => log_name(number),
-            None => log_name(1),
+        let (name, count, last) = match newest(directory)? {
+            Some((number, path)) => {
+                let log = read_log(&path)?;
+                if log.torn || log.broken.is_some() {
+                    return Err(format!(
+                        "{}: nothing is added to a log whose last line was never finished or \
+                         whose chain is broken. A person resets the record first",
+                        path.display()
+                    ));
+                }
+                (log_name(number), log.lines.len(), log.last)
+            }
+            None => (log_name(1), 0, String::new()),
         };
         let mut file = open(directory, &name, Opening::Append)?;
-        let text = format!("{line}\n");
+        let text = format!("{}\n", chained(line, count, &last));
         append_durably(&mut file, text.as_bytes())
             .and_then(|()| sync_directory(directory))
             .map_err(|error| format!("{}: {error}", directory.join(&name).display()))
@@ -812,25 +924,50 @@ impl Record {
     /// Starts a new log in `directory` with a reset line.
     fn start_anew(directory: &Path, line: Json) -> Result<(), String> {
         let number = newest(directory)?.map_or(1, |(number, _)| number + 1);
-        let text = format!("{line}\n");
+        let text = format!("{}\n", chained(line, 0, ""));
         write_new(directory, &log_name(number), text.as_bytes())
             .map_err(|error| format!("{}: {error}", directory.display()))
     }
 
     /// What the record says, read with the lock held.
-    fn read_status(&self) -> Result<(Status, Folded, Option<bool>), String> {
+    /// The third value says whether nothing can be added to the adapter's log: its
+    /// last line was never finished or its chain is broken.
+    fn read_status(&self) -> Result<(Status, Folded, bool), String> {
         let index = self.index()?;
-        let (folded, adapter_torn) = match self.adapter_log()? {
-            Some((_, log)) => (fold(&log), Some(log.torn)),
-            None => (Folded::default(), None),
+        let (folded, closed) = match self.adapter_log()? {
+            Some((_, log)) => (fold(&log), log.torn || log.broken.is_some()),
+            None => (Folded::default(), false),
         };
         let mut blocked = folded.blocked.clone();
+        // A start without an end is a command that runs while its lock is held, and
+        // one that was killed once nothing holds it.
+        let mut running = None;
+        if let (None, Some((id, command, time))) = (&blocked, &folded.pending) {
+            let path = self.root.join(RUNNING).join(format!("{id}.lock"));
+            let held = !id.is_empty()
+                && locked_elsewhere(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            if held {
+                running = Some(command.clone());
+            } else {
+                blocked = Some(format!(
+                    "`{command}` started on a vehicle at {time} and its end is not on record: \
+                     it was killed or interrupted from outside, or its end could not be \
+                     written"
+                ));
+            }
+        }
         let (place, shown) = match &folded.place {
             FoldedPlace::Unknown => (Place::Unknown, Vec::new()),
-            FoldedPlace::NoVehicle { adapter, since } => (
+            FoldedPlace::NoVehicle {
+                adapter,
+                since,
+                at_ms,
+            } => (
                 Place::NoVehicle {
                     adapter: adapter.clone(),
                     since: since.clone(),
+                    expired: (self.clock)().saturating_sub(*at_ms) > NO_VEHICLE_FOR_MS,
                 },
                 Vec::new(),
             ),
@@ -891,9 +1028,10 @@ impl Record {
                 place,
                 shown,
                 blocked,
+                running,
             },
             folded,
-            adapter_torn,
+            closed,
         ))
     }
 
@@ -916,6 +1054,12 @@ impl Record {
                  at a terminal"
             ));
         }
+        if let Some(other) = &status.running {
+            return Err(format!(
+                "another command is running on the vehicle: `{other}`. One command uses the \
+                 adapter at a time"
+            ));
+        }
         match &status.place {
             Place::Unknown => Err(
                 "the record of the procedure does not know where the adapter is. Run \
@@ -923,6 +1067,12 @@ impl Record {
                  again plugged in (docs/first-vehicle.md, step 1)"
                     .into(),
             ),
+            Place::NoVehicle { expired: true, .. } => Err(format!(
+                "the reading that has the adapter on no vehicle is older than {} minutes, \
+                 and the adapter may have been plugged in since. Run `obdkit adapter` again \
+                 (docs/first-vehicle.md, step 1)",
+                NO_VEHICLE_FOR_MS / 60_000
+            )),
             Place::NoVehicle { .. } => Ok((Begun::NoVehicle, status)),
             Place::Vehicle { vin, .. } => {
                 if what == Use::NotOnAVehicle {
@@ -951,11 +1101,18 @@ impl Record {
                             .join(", ")
                     ));
                 }
+                // The lock first, so that the start is never on record without a
+                // holder while the command runs.
+                let id = random_hex().map_err(|error| error.to_string())?;
+                let name = format!("{id}.lock");
+                let lock =
+                    locked(&self.root.join(RUNNING), &name).map_err(|error| error.to_string())?;
                 Self::append(
                     &self.adapter_directory()?,
                     json!({
                         "event": "started",
                         "time": now(),
+                        "id": id,
                         "command": command,
                         "use": what.id(),
                     }),
@@ -964,6 +1121,10 @@ impl Record {
                     what,
                     command: command.to_owned(),
                     vin: vin.clone(),
+                    running: Running {
+                        path: self.root.join(RUNNING).join(name),
+                        _lock: lock,
+                    },
                 };
                 Ok((begun, status))
             }
@@ -974,6 +1135,17 @@ impl Record {
     /// is said about it. An error is a record that could not be written: the start is
     /// then on record without an end, which blocks.
     pub fn end(&self, begun: &Begun, outcome: &Outcome, commit: &str) -> Result<String, String> {
+        let said = self.ended(begun, outcome, commit);
+        // The end is on record, or could not be put there: either way the lock is let
+        // go with `begun`, and its file is no longer needed. One that stays is a file
+        // nothing holds, which says the same.
+        if let (Ok(_), Begun::OnAVehicle { running, .. }) = (&said, begun) {
+            let _ = std::fs::remove_file(&running.path);
+        }
+        said
+    }
+
+    fn ended(&self, begun: &Begun, outcome: &Outcome, commit: &str) -> Result<String, String> {
         let Begun::OnAVehicle { what, command, .. } = begun else {
             return Ok(String::new());
         };
@@ -1153,13 +1325,19 @@ impl Record {
     pub fn reading(&self, reading: &Reading, commit: &str) -> Result<String, String> {
         const COMMAND: &str = "obdkit adapter";
         let _lock = self.lock()?;
-        let (status, folded, torn) = self.read_status()?;
-        if torn == Some(true) {
+        let (status, folded, closed) = self.read_status()?;
+        if closed {
             return Err(
-                "the adapter's log ends in a line that was never finished, and nothing is \
-                 added to it: a person resets the record first"
+                "the adapter's log ends in a line that was never finished, or its chain is \
+                 broken, and nothing is added to it: a person resets the record first"
                     .into(),
             );
+        }
+        if let Some(other) = &status.running {
+            return Ok(format!(
+                "another command is running on the vehicle (`{other}`): this reading changes \
+                 nothing"
+            ));
         }
         let adapter_directory = self.adapter_directory()?;
         let time = now();
@@ -1189,6 +1367,7 @@ impl Record {
                         "adapter": adapter.id,
                         "firmware": adapter.firmware,
                         "volts": volts,
+                        "at_ms": (self.clock)(),
                     })),
                 )?;
                 Ok(
@@ -1274,6 +1453,17 @@ impl Record {
                 ))
             }
             Reading::Stops { why } => self.reading_stops(&folded, why, &time, commit, &line),
+            Reading::OtherFirmware { why } => {
+                Self::append(
+                    &adapter_directory,
+                    line(json!({ "place": "unknown", "why": why })),
+                )?;
+                Ok(format!(
+                    "step 1 is refused: {why}. Nothing was sent, and where the adapter is is \
+                     not known: every command that uses a bus is refused until `obdkit \
+                     adapter` reads it again with the firmware the procedure is for"
+                ))
+            }
             Reading::Failed { why } => {
                 if matches!(folded.place, FoldedPlace::Vehicle { .. }) {
                     return self.reading_stops(&folded, why, &time, commit, &line);
@@ -1327,6 +1517,30 @@ impl Record {
         ))
     }
 
+    /// Puts a stop on record for `command`, which a bus answered while the record had
+    /// the adapter on no vehicle: the adapter was on a bus after all. Nothing is done
+    /// while the record has the adapter anywhere else.
+    pub fn bus_answered(&self, command: &str) -> Result<String, String> {
+        let _lock = self.lock()?;
+        let (_, folded, closed) = self.read_status()?;
+        if closed || !matches!(folded.place, FoldedPlace::NoVehicle { .. }) {
+            return Ok(String::new());
+        }
+        let why = format!(
+            "a bus answered `{command}` at {} while the record had the adapter on no \
+             vehicle",
+            now()
+        );
+        Self::append(
+            &self.adapter_directory()?,
+            json!({ "event": "stop", "time": now(), "command": command, "why": why }),
+        )?;
+        Ok(format!(
+            "{why}. On record as a stop: everything that uses a bus is refused until a \
+             person resets the record with `{RESET_COMMAND}`"
+        ))
+    }
+
     /// What a reset would clear: the identification number of the vehicle the
     /// connection is tied to, if it is, as far as the adapter's log can be read.
     pub fn reset_target(&self) -> Result<Option<String>, String> {
@@ -1376,6 +1590,17 @@ impl Record {
             said.join(" and ")
         ))
     }
+}
+
+/// `line` with its place in the chain: its number and the SHA-256 of the line before.
+fn chained(line: Json, n: usize, prev: &str) -> Json {
+    let mut object = Map::new();
+    object.insert("n".into(), json!(n));
+    object.insert("prev".into(), json!(prev));
+    if let Json::Object(fields) = line {
+        object.extend(fields);
+    }
+    Json::Object(object)
 }
 
 /// The last six characters of an identification number, as the tools print it.

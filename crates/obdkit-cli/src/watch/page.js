@@ -258,6 +258,7 @@
             return visible(step.step) + " (" + visible(step.command) + ")";
           }),
           blocked: typeof event.blocked === "string" ? visible(event.blocked) : "",
+          running: typeof event.running === "string" ? visible(event.running) : "",
           error: typeof event.error === "string" ? visible(event.error) : ""
         };
         if (typeof event.text === "string" && event.text !== "") {
@@ -400,6 +401,9 @@
           : (record.place === "no vehicle"
             ? "the adapter on no vehicle. Commands are not recorded"
             : "where the adapter is is not known. `obdkit adapter` reads it")) + "."));
+      if (record.running) {
+        steps.appendChild(element("li", "", "Running on the vehicle: " + record.running + "."));
+      }
       if (record.blocked) {
         steps.appendChild(element("li", "error", "STOP: " + record.blocked +
           ". Nothing that uses a bus runs until a person resets the record with " +

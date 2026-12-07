@@ -1246,6 +1246,7 @@ fn the_record_of_the_procedure_is_shown_as_the_latest_command_read_it_and_as_tex
         assert!(shown.contains(line), "`{line}` in {shown}");
     }
     assert!(!shown.contains("STOP"), "{shown}");
+    assert!(!shown.contains("Running on the vehicle"), "{shown}");
     let codes = page["commands"][0]["text"].as_str().unwrap();
     assert!(
         codes.contains("step 3-codes shown and <b>recorded</b>"),
@@ -1266,6 +1267,24 @@ fn the_record_of_the_procedure_is_shown_as_the_latest_command_read_it_and_as_tex
         shown.contains("STOP: step 3-data stopped the procedure: CAN error. Nothing that uses a bus runs until a person resets the record with `obdkit procedure-reset` at a terminal."),
         "{shown}"
     );
+    // A command that runs is shown as running, not as a stop.
+    let played = [
+        started("data", "obd-data"),
+        logged(
+            "data",
+            "procedure",
+            json!({ "stage": "started", "text": "step 3-data", "place": "vehicle",
+                    "shown": [], "next": [], "blocked": null,
+                    "running": "obdkit obd-data --protocol hs-can-500" }),
+        ),
+    ];
+    let page = page_after(steps(&played)).unwrap();
+    let shown = page["steps"].as_str().unwrap();
+    assert!(
+        shown.contains("Running on the vehicle: obdkit obd-data --protocol hs-can-500."),
+        "{shown}"
+    );
+    assert!(!shown.contains("STOP"), "{shown}");
     // The page has no way to reset it.
     let script = include_str!("page.js");
     assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest"));

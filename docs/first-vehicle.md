@@ -69,8 +69,11 @@ with a request to `7DF`, and the commands of steps 4 and 5b are given
 shown on which vehicle, and hold every command that uses a bus against it before the
 adapter is opened. The tools write it themselves, when a command ends as its step must:
 nobody writes it by hand, and an agent that runs the commands for the operator reads it
-with `obdkit procedure` and never changes it. It is under `local/procedure`, which git
-ignores (`docs/cli.md`, "The record of the procedure", has its files).
+with `obdkit procedure` and never changes it. It is under `local/procedure` of the
+main checkout of the repository the tools were built from, which git ignores: a build
+in a worktree uses the `local/` of the checkout whose git directory it shares, so that
+a stop recorded from one worktree is seen from every other (`docs/cli.md`, "The record
+of the procedure", has its files).
 
 **Where the adapter is.** Only `obdkit adapter` reads that, and the record knows the
 adapter by a digest of its serial number and by its firmware:
@@ -79,12 +82,19 @@ adapter by a digest of its serial number and by its firmware:
   uses a bus is refused until `obdkit adapter` has read the adapter.
 - *On no vehicle*: the latest reading was under 1.0 V, nothing on the plug. Every
   command runs as it would without the record, nothing is recorded, and each says so
-  on standard error. That is the bench.
+  on standard error. That is the bench. Two things keep it from standing for a vehicle
+  plugged in afterwards: the reading stands for 10 minutes, after which every command
+  that uses a bus is refused until `obdkit adapter` reads again; and a command that a
+  bus answers in that place (a control unit answered a request, a listen heard a
+  frame, a raw session heard the bus, the write gate identified a vehicle) is a stop.
+  What remains: a vehicle plugged in within the 10 minutes and given only commands
+  that nothing answers (#162).
 - *On a vehicle*: a reading within the limits of step 1 (12.0 V to 15.0 V) with the
   firmware of `docs/driver.md`, "Status", directly after a reading with nothing on the
   plug of the same adapter with the same firmware. That starts a **connection**, and
   is step 1. A reading on the plug without one with nothing on it first is not step 1,
-  and leaves the place not known.
+  and leaves the place not known. So does a reading on the plug with another firmware:
+  nothing was sent, so it is a refusal of step 1 and not a stop.
 
 **Steps 1 and 2 come before the vehicle is known.** No identification number is read
 before step 3, so steps 1 and 2 and `obd-pids` are kept with the connection. When
@@ -145,12 +155,23 @@ A refusal ends the command with exit code 1 (10 for a write), a line that starts
 ends with the `stop:` line, or for `obdkit-adapter` exit 1) is recorded as a failure
 of its step on the vehicle, and from then on every command that uses a bus is refused,
 the step that failed and every step before it as well, until a person resets the
-record. So are a reading of `obdkit adapter` outside the limits of step 1 or with
-another firmware, a failure of `obdkit adapter` with the adapter on a vehicle, a
+record. A write that ends with its own `stop:` line (an outcome that is not known, a
+record that could not be kept) is recorded as a stop in the same way, and `obdkit
+resolve` still runs. So are a reading of `obdkit adapter` outside the voltage limits
+of step 1, a failure of `obdkit adapter` with the adapter on a vehicle, a bus that
+answered while the record had the adapter on no vehicle, a
 vehicle identification number from `obd-info` that is not the one the connection is
 tied to, a command that started on a vehicle and has no end on record (it was killed,
-or its end could not be written), and a last line of the record that was never
-finished. A finding, a refusal of the sanctions file and an interruption record the
+or its end could not be written), a last line of the record that was never finished,
+and a log whose chain is broken.
+
+**A command that runs** holds a lock on a file of its own under `local/procedure`
+while it runs. Its start without an end counts as a command that was killed only once
+nothing holds that lock: while it runs, `obdkit procedure`, the session log and the
+operator page show it as running, and another command is refused as "another command
+is running", which is no stop. Ctrl-C on `obdkit-adapter` during one of its steps with
+`--record` ends it where it stands, without its end on record: that blocks until a
+reset, as a command that was killed does. A finding, a refusal of the sanctions file and an interruption record the
 step as not shown, and stop nothing.
 
 **What makes a step no longer count.** Another adapter, or the same adapter with
@@ -167,7 +188,14 @@ system authenticates the person (as for the execute of a write, `docs/cli.md`,
 "Writing"), and then they type `reset` and the last six characters of the vehicle's
 identification number. No option, no environment variable and no file stands in for
 any of it, and the skill forbids an agent to run it. It starts new logs and leaves the
-old ones as they were. It is for after a person has looked at what stopped, and it
+old ones as they were.
+
+**The chain.** Each line of a log carries its number and the SHA-256 of the line
+before it, as the write store's records do. A line added by hand (`echo >>`), a line
+changed (`sed`) and a line taken out of the middle, a stop among them, break the
+chain, and a broken chain is a stop until a reset. Lines taken off the end of a log,
+a log deleted whole, and a log written anew with a chain computed for it are not
+seen. It is for after a person has looked at what stopped, and it
 does not make a stopped step one to try again with other settings.
 
 **What the record cannot see.** The adapter moved to another vehicle between two
@@ -176,8 +204,9 @@ asks the adapter nothing, so every command sends what it sends without the recor
 Unplugging the adapter therefore means running `obdkit adapter` with nothing on its plug
 and again plugged in, as step 1 says. A later `obd-info`, `raw-read` or write that reads
 another vehicle's number than the connection's is caught; a command that reads no
-number is not (#162). Nor does the record stop someone who edits or deletes its
-files by hand. `obdkit-adapter` records `unknown` as the commit it was built from
+number is not, within the limits said under "On no vehicle" (#162). Nor does the
+record stop someone who removes the last lines of a log, deletes it, or computes a
+chain of their own. `obdkit-adapter` records `unknown` as the commit it was built from
 (#164). The record has run only in tests (#165).
 
 ## Step 0. Before plugging in
@@ -242,8 +271,9 @@ cargo run --bin obdkit -- adapter
 - Stops the procedure: any error, a voltage under 12.0 V or over 15.0 V, a firmware
   other than the one in `docs/driver.md`, "Status" (the measurements there are for that
   firmware; another one starts again from the adapter with no bus). The record holds
-  the firmware as the adapter names it, `STN2232 v5.13.1 [2026.07.08]`, and records
-  each of these as a stop.
+  the firmware as the adapter names it, `STN2232 v5.13.1 [2026.07.08]`. It records an
+  error and a voltage outside the limits as a stop, and another firmware as a refusal
+  of step 1 that leaves the place not known: nothing was sent.
 - Kept under `local/`: the output. That of `obdkit-adapter info` holds the adapter's
   serial number.
 - Reported: to #76, that the adapter identified itself on a vehicle's supply, and the
@@ -732,12 +762,16 @@ It is still the only way to see what this section lists.
   pull request that reports it. Say which firmware and, by platform only, which kind of
   vehicle.
 - **A write is not part of the first connection.** No step of this procedure sends
-  anything that changes a control unit, and `obdkit write` is not run on a vehicle
-  before every step here has been shown on it. Writing has its own gate
-  (`docs/write-gate.md`), which starts from a vehicle on which this procedure is
-  complete, and the tool refuses a dry run and an execute until steps 1 to 3 and 4a
-  are on record for the vehicle. Writing has its own order: first a dry run, which only listens and reads and
-  whose record is the evidence for the control unit's type; then a reviewed change
+  anything that changes a control unit, and `obdkit write` waits for steps 1 to 4a on
+  the vehicle, which the tool holds against the record: a dry run and an execute are
+  refused until they are on record. Steps 1 to 3 prove the adapter, the framing and
+  the reads the gate makes, and 4a the listen that the gate's check for a second tester
+  is (`docs/write-gate.md`, D11). Step 4b and step 5 are not among them: the one
+  operation is a clear on ISO 15765, which no raw session and no listen for named
+  identifiers bears on, and a vehicle without a framing on raw CAN has no step 5.
+  Writing has its own gate (`docs/write-gate.md`) and its own order: first a dry run,
+  which only listens and reads and whose record is the evidence for the control unit's
+  type; then a reviewed change
   that lists that type; and only then an execute, typed by a person
   (`docs/cli.md`, "Writing"). Nothing of the gate has run on a vehicle or on a real
   adapter.
