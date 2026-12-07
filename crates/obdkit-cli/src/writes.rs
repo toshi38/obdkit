@@ -71,12 +71,39 @@ fn checkout(env: &Env) -> Option<PathBuf> {
 /// directory. A path outside the checkout, such as a mirror, is shown as the system
 /// names it.
 pub(crate) fn from_checkout(text: &str, checkout: Option<&Path>) -> String {
-    match checkout {
-        Some(checkout) => text
-            .replace(&format!("{}/", checkout.display()), "")
-            .replace(&checkout.display().to_string(), "."),
-        None => text.to_owned(),
+    let Some(checkout) = checkout else {
+        return text.to_owned();
+    };
+    let root = checkout.display().to_string();
+    if root.is_empty() {
+        return text.to_owned();
     }
+    // A character that can be part of a path, before or after the checkout's.
+    let in_a_path = |c: char| c.is_alphanumeric() || "/._-~+@".contains(c);
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&root) {
+        let (before, after) = (&rest[..at], &rest[at + root.len()..]);
+        shown.push_str(before);
+        let starts = !before.chars().next_back().is_some_and(in_a_path);
+        let mut next = after.chars();
+        match next.next() {
+            Some('/') if starts => {
+                rest = &after[1..];
+                continue;
+            }
+            // The checkout itself, at the end of a path: a full stop after it ends
+            // the sentence only where nothing of a path follows.
+            None if starts => shown.push('.'),
+            Some('.') if starts && !next.next().is_some_and(in_a_path) => shown.push('.'),
+            Some(c) if starts && !in_a_path(c) => shown.push('.'),
+            // Part of a longer name, such as `<checkout>-backup`: left as it is.
+            _ => shown.push_str(&root),
+        }
+        rest = after;
+    }
+    shown.push_str(rest);
+    shown
 }
 
 impl Failure {
@@ -1685,6 +1712,41 @@ mod tests {
         assert!(typed(true, "", &mut notes)
             .unwrap_err()
             .contains("ended before anything was typed"));
+    }
+
+    #[test]
+    fn a_path_is_shown_from_the_checkout_only_where_the_checkout_is_the_whole_of_its_start() {
+        let checkout = Path::new("/home/someone/obdkit");
+        let shown = |text: &str| from_checkout(text, Some(checkout));
+        assert_eq!(
+            shown("/home/someone/obdkit/local/writes/vehicle-0: a link"),
+            "local/writes/vehicle-0: a link"
+        );
+        assert_eq!(
+            shown("resolve /home/someone/obdkit/local/x"),
+            "resolve local/x"
+        );
+        assert_eq!(shown("in /home/someone/obdkit, not here"), "in ., not here");
+        assert_eq!(shown("in /home/someone/obdkit."), "in ..");
+        assert_eq!(shown("/home/someone/obdkit"), ".");
+        // A sibling of the checkout, or a place that only ends in its path, is not in
+        // it, and is shown as it is.
+        for other in [
+            "/home/someone/obdkit-backup/local/x",
+            "/home/someone/obdkit.old/x",
+            "/home/someone/obdkit2/x",
+            "/mnt/home/someone/obdkit/x",
+        ] {
+            assert_eq!(shown(other), other);
+        }
+        assert_eq!(
+            shown("/home/someone/obdkit-backup and /home/someone/obdkit/local"),
+            "/home/someone/obdkit-backup and local"
+        );
+        assert_eq!(
+            from_checkout("/home/someone/obdkit/x", None),
+            "/home/someone/obdkit/x"
+        );
     }
 
     #[test]
