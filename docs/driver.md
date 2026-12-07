@@ -298,19 +298,32 @@ built writes to no control unit.
   read back: an `Outcome` for every path). A `Plan` and a `ConfirmedPlan` cannot be
   made or copied outside the gate. `write::dry_run`, `write::execute` and
   `write::resolve` are those steps in their fixed order.
-- **One function sends.** `Connected::execute` is the only place a `WriteRequest` is
-  made, and `Adapter::send_write`, private to the crate, takes nothing else, as
-  `transmit_raw` takes an `Admitted`. It refuses, before anything is written,
-  unless the adapter is set up for exactly that unit by the reads before it and has
-  not been resynchronised since, the framing is proven, adaptive timing is off and
-  the line is idle. It never sets a target up itself.
-- **The line.** `STPX h:<identifier>, d:<bytes>, t:<milliseconds>` with the ending
+- **One function sends, and a request is made from a proof.** `src/write/sealed.rs`
+  holds the request (`WriteRequest`), the checks that stand before a write
+  (`until_the_intent`) and the proof that they ran (`Prechecked`). A request has
+  one constructor, which takes the proof, and the proof is made as the last thing
+  the checks do, so no code in the crate makes a request without them.
+  `Adapter::send_write`, private to the crate, takes the request by value, as
+  `transmit_raw` takes an `Admitted`, so one request is sent once. It refuses,
+  before anything is written, unless the adapter is set up for exactly that unit
+  by the reads before it and has not been resynchronised since, the framing is
+  proven, adaptive timing is off and the line is idle. It never sets a target up
+  itself.
+- **The checks are made twice.** Once for the plan, and again straight before the
+  write, after the person has typed: the listen for a second tester, the session,
+  the voltages, the speed, the host's power and the value.
+- **The line.** `STPX h:<identifier>, t:<milliseconds>, d:<bytes>` with the ending
   every line has, composed in one place (`Channel::write_once`) and written once.
+  The data stands last, so that a lost character cannot join the timeout to it.
   The reply is read by the rule of `docs/write-gate.md`, G6.4: with the `OK` of the
   terminator and a clean answer of the unit it is an answer; the whole line echoed
   and then `?` is a restarted adapter that refused it; everything else is an unknown
   outcome, after which the adapter is initialised again and only read from. The
   request is never written a second time.
+- **The waits.** The adapter waits 5.1 s for a frame and after each one, the unit
+  has 30 s for its answer, and the host waits 37.1 s in all. After an unknown
+  outcome the unit is given another 30 s in silence before the value is read back,
+  twice: a unit that is still at work is not read as unchanged.
 - **What the gate asks of its caller**: a record store (`Records`), the person
   (`Operator`) and the computer (`Host`). It reads no file and no terminal itself.
 
@@ -2057,8 +2070,12 @@ requirement violated and no state-changing frame on the simulated bus; each outc
 a restart at every byte of the write line; characters lost from its middle (a known
 limitation, #100); and 400 rounds of faults combined at random, in which a write
 goes out at most once, only with every requirement met, and after its intent is on
-record. `src/write/execute.rs` tests the function that sends and how the reply of
-the write line is read. `tests/public_api.rs` reads the sources for the seal: one
+record; that an unknown outcome is read back only after the unit's whole limit,
+with a unit that finishes its clear late; the checks repeated after the person
+typed; every loss of one or two characters from the write line; and an adapter and
+a unit that behave another way the manual and the standard allow.
+`src/write/sealed.rs` tests the function that sends and how the reply of the write
+line is read. `tests/public_api.rs` reads the sources for the seal: one
 place that makes a write request, one that composes the line, one caller each.
 
 `src/sim.rs` is a simulated adapter on a simulated bus, compiled only for tests. It uses

@@ -30,9 +30,11 @@
 //!
 //! One command can change a control unit: `write` with `--execute`, which runs the
 //! driver's write gate (`docs/write-gate.md`). The tool hands the gate a record store,
-//! a terminal and the computer's power state, and builds no request itself. The typed
-//! confirmation is read from a terminal and from nothing else, so that a program that
-//! runs the tool cannot give it. Nothing of it has been sent to a vehicle or to a real
+//! a terminal and the computer's power state, and builds no request itself. An
+//! execute needs a terminal, the operating system's authentication of the person
+//! there, and a typed line. That keeps out piped input and a program that does not
+//! hold the account's password. It does not keep out a program that makes itself a
+//! terminal and has the password. Nothing of it has been sent to a vehicle or to a real
 //! adapter.
 
 pub mod args;

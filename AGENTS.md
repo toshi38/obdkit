@@ -90,9 +90,14 @@
     (`Connected::identify`, `plan`, `Plan::confirm`, `Connected::execute`). The list
     has one operation, a UDS clear of stored trouble codes (stage 1), and it lists no
     unit type, so the crate as built writes to no control unit. Keep all of this:
-    `WriteRequest` is made in one place, inside `Connected::execute`, and
-    `Adapter::send_write` and `Channel::write_once` take nothing else and are called
-    from nowhere else; a `Plan` and a `ConfirmedPlan` cannot be made or copied outside
+    `WriteRequest` is made by its one constructor in `src/write/sealed.rs`, from a
+    `Prechecked` that only the checks in that file produce, and `Adapter::send_write`
+    takes it by value. `send_write` and `Channel::write_once` take nothing else and
+    are called from nowhere else. Add nothing to the sealed file that makes a
+    request or a proof another way (no second constructor, no trait, no `Clone`), and
+    no trait on `Connected`; the checks are made for the plan and again after the
+    person has typed; an unknown outcome is read back only after the unit's whole
+    limit; a `Plan` and a `ConfirmedPlan` cannot be made or copied outside
     the gate; a `UnitTarget` is never a functional address; no public function takes
     bytes and sends them as anything but a `ReadRequest`; a write is written once and
     never again, and `Refused` is only the whole line echoed and answered `?`. An
@@ -125,15 +130,20 @@
   `src/fake.rs`. Every command reads, but `write` with `--execute`, and output that can
   hold a VIN or a serial number goes through `src/privacy.rs`; keep both.
   - `write` and `resolve` (`src/writes.rs`) run the driver's write gate and build no
-    request. The typed confirmation of an execute is read from standard input, only
-    when that is a terminal, and from nothing else: no option, no environment
-    variable, no file, and nothing outside `#[cfg(test)]` that stands in for the
-    person. Never add one. They print a vehicle identification number by its last
+    request. An execute needs a terminal, the operating system's authentication of
+    the person (`/usr/bin/sudo -v`, nothing run as root, the authentication dropped
+    again) and a typed line. No option, no environment variable and no file
+    supplies any of them, and nothing outside `#[cfg(test)]` stands in for the
+    person. Never add one, and never write that this stops a program that makes a
+    terminal and holds the password: it does not. The vehicles file and the record
+    store are in the `local/` of the checkout the tool was built from and have no
+    option. They print a vehicle identification number by its last
     six characters and never a serial number, and `--show-identifiers` does not
     apply to them. The record store (`src/store.rs`) and the vehicles file
     (`src/vehicles.rs`) hold identifiers in full and are written and read only
-    where git does not track them; no path of the store holds an identification
-    number; a record is never deleted or changed; and the vehicles file has no way
+    where git does not track them; no path of the store derives from an
+    identification number; a record is never deleted or changed; every mark of a
+    used digest blocks the vehicle until it has an outcome on record; and the vehicles file has no way
     to say "any vehicle" or "any unit". Keep all of it, and keep `docs/cli.md`,
     "Writing", true.
   - `listen` (`src/listen.rs`) sends nothing unless `--prove-read-path` asks for the one

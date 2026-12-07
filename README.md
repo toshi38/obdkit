@@ -34,8 +34,8 @@ OBDLink ST command set at 115200 baud by default.
   `obdkit watch` shows that log live on a page served on the loopback address, for the
   person at the vehicle. `obdkit write` is the write gate on the command line: a dry
   run that reads, checks and prints a plan, and an execute by the plan's digest that
-  asks for a confirmation typed at a terminal, with its records under
-  `local/writes/`. See `docs/cli.md`.
+  has the operating system authenticate the person at the terminal and asks for a
+  typed confirmation, with its records under `local/writes/`. See `docs/cli.md`.
 - `.claude/skills/obdkit/`: a skill for an agent that runs `obdkit` for an operator: the
   commands, how to read their reports, the order and the stop conditions of
   `docs/first-vehicle.md`, and what is never done. An agent makes the dry run of a

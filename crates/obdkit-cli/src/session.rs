@@ -127,8 +127,8 @@ pub struct Env {
     pub signals: bool,
     /// In the tests of this crate, what a person types when the write gate asks for
     /// its confirmation, or why nobody can be asked. The tool as it is built for use
-    /// has no such field: there the confirmation comes from a terminal and from
-    /// nothing else.
+    /// has no such field: there the line is read from standard input at a terminal,
+    /// after the operating system has authenticated the person.
     #[cfg(test)]
     pub(crate) typed: Option<Result<String, String>>,
     /// In the tests of this crate, whether the operating system authenticated the
