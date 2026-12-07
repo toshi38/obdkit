@@ -311,10 +311,10 @@ voltage reading (G3.3), and the request.
     no authentication: with `-k`, sudo's manual says, an option that may need a
     password ignores the cached credentials and does not update them. The last
     `-k` is for a sudo that does not do as that manual says. The first `-k` ends the
-    person's own sudo session in that terminal. An account that sudo lets through without asking, an
-    account that may not use sudo, and a system without sudo are refused. Then
-    what was typed ahead is discarded, the question is written, and one line is
-    read.
+    person's own sudo session in that terminal. An account that sudo lets through
+    without asking, an account that may not use sudo, and a system without sudo
+    are refused. Then what was typed ahead is discarded, the question is written,
+    and one line is read.
   - **What the terminal check shows, and what it does not.** It stops input that is
     piped or redirected, and a tool that is run without a terminal. It does not
     stop a program that gives the tool a pseudo-terminal: such a program passes the
@@ -388,7 +388,8 @@ What it leaves open, each tracked by an issue:
     target.
   - Nothing sent: anything else lost from `STPX`, a parameter letter, a colon, a
     comma, any digit of the identifier (on the simulated adapter, which takes three
-    digits or eight), an odd number of digits of the data, or a run that joins the
+    digits or eight), an odd number of digits of the data (on the simulated
+    adapter, which answers such a `d:` with `?`: see below), or a run that joins the
     identifier to the data. No run leaves another identifier in the line: without
     its `d:` the line has no data, and with it the identifier keeps its own end.
   - Ten other requests, each to the target, by the identifier of its setup:
@@ -406,7 +407,26 @@ What it leaves open, each tracked by an issue:
       leaves seven digits, and the adapter drops the last (as it was measured to
       do with a line of hex digits, `docs/driver.md`). 4F is in the range ISO
       14229-1 gives to the answers of OBD services, not to a request.
-  - No such run leaves a service of the "Never" list.
+  - On the simulated adapter no such run leaves a service of the "Never" list.
+  - **An odd number of digits in `d:` is an assumption of the simulator.** The
+    manual does not say what `STPX` does with one. Two other readings are possible
+    on the real adapter, and they differ:
+    - It drops the last digit, as it was measured to do with a line of hex digits.
+      Then `d:1FFFFFF` is `1F FF FF`, `d:14FFFFF` is `14 FF FF` and `d:4FFFFFF` is
+      `4F FF FF`, and every other odd run gives a request already in the list above.
+    - It puts a 0 in front. Then a lost `1` gives `04 FF FF FF` to 7E0, which a unit
+      may take as OBD service 04, clear emission-related diagnostic information,
+      which also sets the readiness monitors back: a service of the "Never" list.
+      `d:1FFFFFF` gives `01 FF FF FF`, a read of OBD service 01, and the others
+      give `01 4F ...` and `0F ...`.
+    Which one the adapter does is to be shown on the real adapter with no bus,
+    with `STPX h:7E0, d:14FFFFF|ATSS`: `?` is the simulator's reading, `CAN ERROR`
+    is one of the other two (#150). No unit type is listed before that is known
+    (section 6).
+  - A lost carriage return leaves the write line waiting in the adapter until the
+    next carriage return, which the resynchronisation of the reinitialise after the
+    unknown outcome writes: the clear can go out then, and the wait for the cap
+    follows it.
   - Not gone through: losses in two or more places of one line, which make more
     than this list. Not covered by the simulator: a real adapter may take an
     identifier of other than three or eight digits (`h:7E`, `h:E0`) and send the
@@ -912,7 +932,9 @@ of the clear is empty.
   vehicle, and the reviewed change that puts the type on the operation's list (#151).
   Before that change: the real gate run against the record store on disk in one test
   (#154). The two are tested apart, and a type is not listed until they have run
-  together.
+  together. And what the real adapter does with an odd number of digits in `d:`,
+  shown with `STPX h:7E0, d:14FFFFF|ATSS` and no bus (G6, #150): one of its
+  readings turns a lost `1` into OBD service 04.
 - The gate's own lines on the real adapter with no bus: the write line, and the
   reply a restarted adapter gives it (#150).
 

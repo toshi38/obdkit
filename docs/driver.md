@@ -315,16 +315,17 @@ built writes to no control unit.
 - **The checks are made twice.** Once for the plan, and again straight before the
   write, after the person has typed: the listen for a second tester, the session,
   the voltages, the speed, the host's power and the value.
-- **The line.** `STPX h:<identifier>, d:<bytes>` with the ending every line has,
-  the shape of a read line, composed in one place (`Channel::write_once`) and
-  written once. It carries no timeout (`t:`): the manual has `t:` only override the
-  one set with `STPTO`, which the gate sets and the adapter confirms before the
-  write. A timeout in the line would be digits that a run of lost characters can
-  join to the identifier or to the data (`docs/write-gate.md`, G6). The reply is read by the rule of `docs/write-gate.md`, G6.4: with the `OK` of the
-  terminator and a clean answer of the unit it is an answer; the whole line echoed
-  and then `?` is a restarted adapter that refused it; everything else is an unknown
-  outcome, after which the adapter is initialised again and only read from. The
-  request is never written a second time.
+- **The line.** `STPX h:<identifier>, d:<bytes>` with the ending every line has, the
+  shape of a read line, composed in one place (`Channel::write_once`) and written
+  once. It carries no timeout (`t:`): the manual has `t:` only override the one set
+  with `STPTO`, which the gate sets and the adapter confirms before the write. A
+  timeout in the line would be digits that a run of lost characters can join to the
+  identifier or to the data (`docs/write-gate.md`, G6). The reply is read by the
+  rule of `docs/write-gate.md`, G6.4: with the `OK` of the terminator and a clean
+  answer of the unit it is an answer; the whole line echoed and then `?` is a
+  restarted adapter that refused it; everything else is an unknown outcome, after
+  which the adapter is initialised again and only read from. The request is never
+  written a second time.
 - **The waits.** The adapter waits 5.1 s for a frame and after each one, the unit
   has 30 s for its answer, and the host waits 37.1 s in all. After an unknown
   outcome the unit is given another 30 s in silence before the value is read back,
@@ -620,8 +621,8 @@ same bytes as a line of hex digits:
 - The transmit identifier is the one given with `h:` ("If omitted, the value set by ATSH
   is used"). The driver always gives it.
 - The response timeout is the one set with `STPTO`, unless `t:` is given, which for a
-  request and for a write it never is ("ATAT setting is still obeyed"). The number of responses waited for is the
-  same as for a line of hex digits: `r:` is never given.
+  request and for a write it never is ("ATAT setting is still obeyed"). The number of
+  responses waited for is the same as for a line of hex digits: `r:` is never given.
 - The command "will turn on segmentation but will revert segmentation back to its
   previous state". For up to seven bytes that is one frame. The manual does not say
   that this single frame gets its length byte, as a line of hex digits does with

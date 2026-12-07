@@ -93,9 +93,10 @@
     `WriteRequest` is made by its one constructor in `src/write/sealed.rs`, from a
     `ConfirmedPlan` and a `Prechecked` that only the checks in that file produce, with
     the bytes of the plan's operation, and `Adapter::send_write` takes it by value. A
-    `Plan` holds no request bytes and its fields are private to `gate.rs`. `send_write` and `Channel::write_once` take nothing else and
-    are called from nowhere else. Add nothing to the sealed file that makes a
-    request or a proof another way (no second constructor, no trait, no `Clone`), and
+    `Plan` holds no request bytes and its fields are private to `gate.rs`. `send_write`
+    and `Channel::write_once` take nothing else and are called from nowhere else.
+    Add nothing to the sealed file that makes a request or a proof another way (no
+    second constructor, no trait, no `Clone`), and
     no trait on `Connected`; the checks are made for the plan and again after the
     person has typed; an unknown outcome is read back only after the unit's whole
     limit; a `Plan` and a `ConfirmedPlan` cannot be made or copied outside
