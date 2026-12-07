@@ -587,6 +587,12 @@ pub enum Step {
 pub enum ReadBack {
     /// Byte for byte the value saved before the write.
     Unchanged,
+    /// Byte for byte the value saved before the write, read after a write that the
+    /// control unit may still have been at work on: the last it was heard to say was
+    /// "response pending", or the adapter gave no prompt. A unit may take longer than
+    /// the operation's limit, so this is not an outcome: the write stays without one,
+    /// and the value is read again later with `resolve`.
+    UnchangedTooSoon,
     /// The value the operation expects after the write.
     AsExpected,
     /// Neither: these bytes.
@@ -635,6 +641,14 @@ pub enum Outcome {
         /// to that. An error when they could not be asked.
         others: Option<std::result::Result<Vec<OtherUnit>, String>>,
     },
+}
+
+impl ReadBack {
+    /// Whether what was read back is an outcome of the write: not when the value
+    /// could not be read, and not when it was read unchanged too soon.
+    pub fn is_an_outcome(&self) -> bool {
+        !matches!(self, ReadBack::Unreadable(_) | ReadBack::UnchangedTooSoon)
+    }
 }
 
 /// What `resolve` found for a write whose outcome was not recorded.

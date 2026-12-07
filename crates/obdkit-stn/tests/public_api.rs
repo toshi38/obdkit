@@ -744,6 +744,7 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "software_version",
             "hardware_number",
             "serial_number",
+            "is_an_outcome",
             "field",
             "expected"
         ]

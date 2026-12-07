@@ -1585,12 +1585,37 @@ fn the_adapter_is_given_back_with_the_timing_the_caller_had() {
     assert_eq!(rig.sim(|sim| sim.adaptive_timing_mode()), 0);
     let log = rig.sim(|sim| sim.log.clone());
     let write = log.iter().position(|line| line.contains("d:14")).unwrap();
-    // Set for the write, and put back straight after it, before the read back.
+    // Set for the write, and put back after the read back, as the last lines of the
+    // sequence.
     assert_eq!(
         log[write - 3..write],
         ["ATAT0|ATSS", "STPTO 5100|ATSS", "ATRV|ATSS"]
     );
-    assert_eq!(log[write + 1..write + 3], ["STPTO 250|ATSS", "ATAT0|ATSS"]);
+    let read_back: Vec<&String> = log[write + 1..]
+        .iter()
+        .filter(|line| line.contains("d:1902FF"))
+        .collect();
+    assert_eq!(read_back.len(), 2, "{log:?}");
+    assert_eq!(log[log.len() - 2..], ["STPTO 250|ATSS", "ATAT0|ATSS"]);
+    // So does an unknown outcome after which the adapter was initialised again, which
+    // put its timing to its defaults: the caller's is put back on it.
+    let mut rig = self::rig();
+    rig.adapter.set_adaptive_timing(false).unwrap();
+    rig.adapter.set_response_timeout(250).unwrap();
+    let digest = rig.dry_run().unwrap();
+    rig.store.on("voltage", 15, |sim| {
+        sim.restart_in_request = Some(Duration::from_millis(100))
+    });
+    match rig.execute(&digest) {
+        Outcome::Unknown { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    let log = rig.sim(|sim| sim.log.clone());
+    let write = log.iter().position(|line| line.contains("d:14")).unwrap();
+    assert!(log[write..].iter().any(|line| line.starts_with("ATWS")));
+    assert_eq!(log[log.len() - 2..], ["STPTO 250|ATSS", "ATAT0|ATSS"]);
+    assert_eq!(rig.sim(|sim| sim.adaptive_timing_mode()), 0);
+    assert!(rig.adapter.voltage().is_ok());
     // A refusal after the timing was set puts it back as well.
     let mut rig = self::rig();
     let digest = rig.dry_run().unwrap();
@@ -1600,21 +1625,19 @@ fn the_adapter_is_given_back_with_the_timing_the_caller_had() {
     let log = rig.sim(|sim| sim.log.clone());
     assert_eq!(log[log.len() - 2..], ["STPTO 102|ATSS", "ATAT1|ATSS"]);
     // A timeout that cannot be put back is on record, and the driver is stopped: the
-    // next caller does not find a timeout it did not set. The read back does not
-    // happen, so the outcome is not known and stays unresolved.
+    // next caller does not find a timeout it did not set. The read back came before,
+    // so the clear is verified all the same.
     let mut rig = self::rig();
     let digest = rig.dry_run().unwrap();
     rig.store.on("intent", 0, |sim| {
         sim.overrides.push(("STPTO102".into(), vec!["?".into()]))
     });
-    let outcome = rig.execute(&digest);
-    match &outcome {
-        Outcome::Unknown {
-            read_back: ReadBack::Unreadable(_),
-            ..
-        } => {}
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(rig.execute(&digest), Outcome::Verified);
+    let kinds = rig.store.kinds();
+    let at = |kind: &str| kinds.iter().rposition(|known| *known == kind).unwrap();
+    assert!(at("read-back") < at("restore") && at("restore") < at("outcome"));
+    let last = rig.store.records.last().unwrap();
+    assert_eq!(last.field("resolved"), Some(&Field::Flag(true)));
     let restore = rig
         .store
         .records
@@ -1941,18 +1964,33 @@ fn an_unknown_outcome_is_read_back_only_after_the_unit_has_had_its_whole_limit()
         );
         let last = rig.store.records.last().unwrap();
         assert_eq!(last.field("resolved"), Some(&Field::Flag(true)), "{case}");
+        // The read back is on record once.
+        let read_backs = rig
+            .store
+            .kinds()
+            .iter()
+            .filter(|kind| **kind == "read-back")
+            .count();
+        assert_eq!(read_backs, 1, "{case}");
     }
-    // An answer of the unit itself is read back at once.
+    // An answer of the unit itself is read back at once: the first read of the read
+    // back is done within one window of the adapter after the write.
     let mut rig = self::rig();
     assert_eq!(rig.run(), Outcome::Verified);
-    assert!(read_back_after(&rig) < Duration::from_secs(1));
+    assert!(
+        read_back_after(&rig) < Duration::from_millis(5100) * 2,
+        "{:?}",
+        read_back_after(&rig)
+    );
 }
 
 #[test]
 fn the_host_waits_for_an_answer_up_to_the_limit_and_for_the_adapter_to_finish() {
     // The unit says "response pending" every four seconds and then answers. Up to the
     // operation's limit of 30 s the answer is taken: the adapter needs its window
-    // after it to return its prompt, and the host gives it that.
+    // after it to return its prompt, and the host gives it that. The host's limit is
+    // the cap, one window and its slack of 2 s, 37.1 s in all: an answer at 31 s,
+    // whose prompt comes at 36.1 s, is taken as well. Without the slack it would not.
     let answered_at = |seconds: u64| {
         let mut rig = rig();
         rig.memory(0, |memory| {
@@ -1963,7 +2001,7 @@ fn the_host_waits_for_an_answer_up_to_the_limit_and_for_the_adapter_to_finish() 
         });
         rig.run()
     };
-    for seconds in [3, 24, 26, 29, 30] {
+    for seconds in [3, 24, 26, 29, 30, 31] {
         assert_eq!(answered_at(seconds), Outcome::Verified, "{seconds} s");
     }
     // Past the limit the host gives up, and the outcome is not known from the answer.
@@ -1977,6 +2015,106 @@ fn the_host_waits_for_an_answer_up_to_the_limit_and_for_the_adapter_to_finish() 
             other => panic!("{seconds} s: {other:?}"),
         }
     }
+}
+
+#[test]
+fn a_unit_still_at_work_when_the_host_gives_up_is_not_recorded_as_unchanged() {
+    // A unit at work on the clear for 90 s, which says "response pending" every four
+    // seconds and answers reads as usual meanwhile. The host gives up at 37.1 s, gives
+    // the unit its limit of 30 s and reads back at about 67 s: the old value. Taken
+    // as an outcome, that would lift the block on the vehicle, and the unit clears
+    // afterwards.
+    let mut rig = rig();
+    let digest = rig.dry_run().unwrap();
+    rig.memory(0, |memory| {
+        memory.clear_pending_at = (1..=22).map(|n| Duration::from_secs(n * 4)).collect();
+        memory.clear_answers_after = Duration::from_secs(90);
+    });
+    let outcome = rig.execute(&digest);
+    assert_eq!(
+        outcome,
+        Outcome::Unknown {
+            step: Step::Write,
+            what: "no prompt from the adapter in time",
+            read_back: ReadBack::UnchangedTooSoon,
+            others: None,
+        }
+    );
+    let after = read_back_after(&rig);
+    assert!(
+        after >= clear().pending_cap() && after < Duration::from_secs(90),
+        "{after:?}"
+    );
+    assert_eq!(rig.memory(0, |memory| memory.cleared), 0);
+    // The record keeps what the adapter printed before the host gave up, the unit's
+    // "response pending" among it, and the read back and the outcome are not
+    // resolved: the vehicle stays blocked until `resolve` has read it again.
+    let write = rig
+        .store
+        .records
+        .iter()
+        .find(|record| record.kind == "write")
+        .unwrap();
+    match write.field("reply") {
+        Some(Field::Text(reply)) => assert!(reply.contains("7F1478"), "{reply}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(write.field("unit_may_be_at_work"), Some(&Field::Flag(true)));
+    let read_back = rig
+        .store
+        .records
+        .iter()
+        .rfind(|record| record.kind == "read-back")
+        .unwrap();
+    assert_eq!(read_back.field("resolved"), Some(&Field::Flag(false)));
+    let last = rig.store.records.last().unwrap();
+    assert_eq!(last.kind, "outcome");
+    assert_eq!(last.field("resolved"), Some(&Field::Flag(false)));
+    // Read again once the unit is done, the value is the cleared one.
+    rig.adapter.stay_idle_for(Duration::from_secs(30)).unwrap();
+    let saved = rig.store.dry_runs[&digest].saved.clone();
+    let vin = String::from_utf8(NUMBER.to_vec()).unwrap();
+    let found = resolve(&mut rig.adapter, rig.unit, &vin, &saved, &mut rig.store)
+        .unwrap()
+        .found;
+    assert_eq!(found, ReadBack::AsExpected);
+    assert_eq!(rig.memory(0, |memory| memory.cleared), 1);
+    assert_eq!(writes_on_the_bus(&rig.link).len(), 1);
+}
+
+#[test]
+fn a_unit_that_says_it_needs_more_time_last_is_not_recorded_as_unchanged_either() {
+    // The adapter handles "response pending" itself and waits less after it than the
+    // unit takes, so its reply ends with the `OK` and the pending answer last. The
+    // unit does not clear: read back unchanged, that is no outcome either.
+    let mut rig = rig();
+    rig.sim(|sim| sim.pending_wait = Some(Duration::from_millis(500)));
+    rig.memory(0, |memory| {
+        memory.on_clear = OnClear::Ignores;
+        memory.clear_pending_at = vec![Duration::from_millis(300)];
+    });
+    match rig.run() {
+        Outcome::Unknown {
+            what,
+            read_back: ReadBack::UnchangedTooSoon,
+            ..
+        } => assert!(what.contains("asked for more time"), "{what}"),
+        other => panic!("{other:?}"),
+    }
+    let last = rig.store.records.last().unwrap();
+    assert_eq!(last.field("resolved"), Some(&Field::Flag(false)));
+    // A unit that does not answer at all, and holds what it held, has an outcome.
+    let mut rig = self::rig();
+    rig.memory(0, |memory| memory.on_clear = OnClear::Ignores);
+    match rig.run() {
+        Outcome::Unknown {
+            read_back: ReadBack::Unchanged,
+            ..
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    let last = rig.store.records.last().unwrap();
+    assert_eq!(last.field("resolved"), Some(&Field::Flag(true)));
 }
 
 #[test]
@@ -2073,12 +2211,20 @@ fn a_restart_at_any_byte_of_the_write_line_transmits_nothing_and_is_never_retrie
             }
             // It read a part, or nothing: not known from the reply, and the read back
             // through the adapter, initialised again, says the unit holds what it held.
+            // Where no prompt came, that is too soon to be an outcome.
             Outcome::Unknown {
-                read_back: ReadBack::Unchanged,
+                read_back: read_back @ (ReadBack::Unchanged | ReadBack::UnchangedTooSoon),
                 others: None,
+                what,
                 ..
             } => {
                 assert!(lost > 0, "{case}");
+                let unprompted = *what == "no prompt from the adapter in time";
+                assert_eq!(
+                    *read_back == ReadBack::UnchangedTooSoon,
+                    unprompted,
+                    "{case}"
+                );
                 "unknown, read back unchanged"
             }
             other => panic!("{case}: {other:?}"),
@@ -2129,8 +2275,9 @@ fn the_cable_pulled_as_the_line_is_written_is_an_unknown_outcome_with_no_read_ba
                 "{what}"
             );
             // The adapter is initialised again and answers, since only that one write
-            // failed: the read back works.
-            assert_eq!(*read_back, ReadBack::Unchanged);
+            // failed: the read back works. No prompt came, so the unit may have been
+            // at work on the line, and an unchanged value is no outcome.
+            assert_eq!(*read_back, ReadBack::UnchangedTooSoon);
         }
         other => panic!("{other:?}"),
     }

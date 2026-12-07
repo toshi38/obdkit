@@ -174,8 +174,11 @@ pub(crate) enum WriteLine {
         /// What the reply was, in words that quote nothing the adapter printed.
         what: &'static str,
         /// What the adapter printed, for the record of the write and for nothing that
-        /// is shown.
+        /// is shown. Without a prompt, what it had printed when the host gave up.
         reply: String,
+        /// Whether the reply came to the adapter's prompt. Without one the adapter
+        /// may still be listening, and the control unit still at work.
+        prompted: bool,
     },
 }
 
@@ -423,25 +426,38 @@ impl Channel {
             hex_digits_echoed: false,
             what,
             reply,
+            prompted: true,
+        };
+        let unprompted = |what: &'static str, reply: String| WriteLine::Unknown {
+            hex_digits_echoed: false,
+            what,
+            reply,
+            prompted: false,
         };
         if let Err(error) = self.write_line(&line) {
-            return Ok(unknown(
+            return Ok(unprompted(
                 "the line could not be handed to the serial link whole",
                 error.to_string(),
             ));
         }
-        let raw = match self.read_to_prompt(&command, patience) {
-            Ok(raw) => raw,
+        let mut raw = Vec::new();
+        match self.read_to_prompt_into(&command, patience, &mut raw) {
+            Ok(()) => {}
+            // What was printed before the host gave up is kept for the record: the
+            // control unit's "response pending" among it.
             Err(Error::Timeout { .. }) => {
-                return Ok(unknown("no prompt from the adapter in time", String::new()))
-            }
-            Err(error) => {
-                return Ok(unknown(
-                    "the reply could not be read to its prompt",
-                    error.to_string(),
+                return Ok(unprompted(
+                    "no prompt from the adapter in time",
+                    printable(&raw),
                 ))
             }
-        };
+            Err(error) => {
+                return Ok(unprompted(
+                    "the reply could not be read to its prompt",
+                    format!("{error}: {}", printable(&raw)),
+                ))
+            }
+        }
         let text = printable(&raw);
         let body = text.trim_start_matches(['\r', '\n', ' ']);
         let first = body.split(['\r', '\n']).next().unwrap_or("").trim_end();
@@ -485,6 +501,7 @@ impl Channel {
             hex_digits_echoed,
             what: "a reply without the `OK` of the terminator",
             reply: text,
+            prompted: true,
         })
     }
 
@@ -889,9 +906,22 @@ impl Channel {
     /// line, so a `>` anywhere else is part of a line: the PowerSave summary has one in
     /// `VL WAKE: OFF, >13.20V FOR 1 s`.
     fn read_to_prompt(&mut self, command: &str, patience: Patience) -> Result<Vec<u8>> {
+        let mut reply = Vec::new();
+        self.read_to_prompt_into(command, patience, &mut reply)?;
+        Ok(reply)
+    }
+
+    /// [`Channel::read_to_prompt`], into `reply`, which holds what was read when it
+    /// returns an error as well.
+    fn read_to_prompt_into(
+        &mut self,
+        command: &str,
+        patience: Patience,
+        reply: &mut Vec<u8>,
+    ) -> Result<()> {
         let give_up = self.link.now() + patience.limit;
         let mut silent_since = self.link.now();
-        let mut reply: Vec<u8> = Vec::new();
+        reply.clear();
         self.trailing_input = false;
         loop {
             let now = self.link.now();
@@ -909,7 +939,7 @@ impl Channel {
                 let line_start = matches!(reply.last(), None | Some(b'\r' | b'\n'));
                 if byte == b'>' && line_start {
                     self.trailing_input = index + 1 < chunk.len();
-                    return Ok(reply);
+                    return Ok(());
                 }
                 // NUL bytes carry nothing and are left out, so that one cannot hide the
                 // start of a line.

@@ -680,7 +680,7 @@ How a write command ends:
 | 10 | `REFUSED` | Nothing was sent that changes the vehicle. The reason is printed and recorded. Also a dry run whose plan cannot be executed: a unit type that is not on the operation's list, or a tool that was not built from a commit with unchanged sources. |
 | 11 | `REJECTED` | The control unit answered the write with a negative response. The read back says what it holds. |
 | 12 | `MISMATCH` | The control unit confirmed the write and the value read back is not the expected one: it holds what it held, or codes are stored again. |
-| 13 | `UNKNOWN` | The request may have been sent and the answer does not say what happened. The unit is given its whole limit (30 seconds for a clear) before the value is read back, twice. The report says what it holds, if it could be read. Also a `resolve` that could not read the value. Ends with the `stop:` line. |
+| 13 | `UNKNOWN` | The request may have been sent and the answer does not say what happened. The unit is given its whole limit (30 seconds for a clear) before the value is read back, twice. The report says what it holds, if it could be read. When the unit was last heard asking for more time, or the adapter gave no prompt, an unchanged value is read too soon to be an outcome: the report says to leave the vehicle for some minutes and then run `resolve`, and the vehicle stays blocked until then. Also a `resolve` that could not read the value. Ends with the `stop:` line. |
 | 14 | any | The record of the attempt could not be kept whole. The report says what happened, and standard error says which record failed. Ends with the `stop:` line. |
 
 Nothing is sent a second time after any of them, and a digest is used up by the
@@ -688,7 +688,8 @@ first execute that records its intent. Another attempt starts with another dry r
 A tool whose driver was built with the cargo feature `bench` does not execute.
 
 **`resolve RECORD`** is for an execute whose outcome is not known and could not be
-read back, or that never recorded one (a crash, a power loss). Until it has run,
+read back, or was read back unchanged while the unit may still have been at work on
+it, or that never recorded one (a crash, a power loss). Until it has run,
 every write command for that vehicle is refused, a dry run included. `RECORD` is
 the directory of that execute, which its report names. `resolve` listens,
 identifies the vehicle and the unit, reads the value back, records what it found

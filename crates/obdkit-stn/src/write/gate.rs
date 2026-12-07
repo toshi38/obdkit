@@ -1141,6 +1141,14 @@ pub(super) fn read_back_record(kind: &'static str, read_back: &ReadBack) -> Reco
     let record = Record::new(kind);
     match read_back {
         ReadBack::Unchanged => record.text("found", "unchanged").flag("resolved", true),
+        ReadBack::UnchangedTooSoon => record
+            .text("found", "unchanged")
+            .text(
+                "why",
+                "the control unit may still have been at work on the write: its last \
+                 answer was response pending, or the adapter gave no prompt",
+            )
+            .flag("resolved", false),
         ReadBack::AsExpected => record.text("found", "as expected").flag("resolved", true),
         ReadBack::Other(bytes) => record
             .text("found", "other")

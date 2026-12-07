@@ -1056,6 +1056,12 @@ fn read_back_lines(read_back: &ReadBack, lines: &mut Vec<String>) {
              changed."
                 .into(),
         ),
+        ReadBack::UnchangedTooSoon => lines.push(
+            "The control unit reads back with the trouble codes it had, and it may still \
+             have been at work on the write when it was read: its last answer asked for \
+             more time, or the adapter gave no prompt. That is not an outcome."
+                .into(),
+        ),
         ReadBack::AsExpected => lines.push(
             "The control unit reads back with no trouble code that has a stored status \
              bit."
@@ -1083,6 +1089,14 @@ fn outcome_lines(outcome: &Outcome, resolve: &str) -> (&'static str, Vec<String>
             "This write now has no recorded outcome, and every other write to the vehicle \
              is refused until it has one. Do not cycle the ignition before reading \
              again. Run, which only reads: {resolve}"
+        ));
+    };
+    let too_soon = |lines: &mut Vec<String>| {
+        lines.push(format!(
+            "This write now has no recorded outcome, and every other write to the vehicle \
+             is refused until it has one. Leave the vehicle as it is for some minutes, so \
+             that the control unit can finish, and do not cycle the ignition. Then read \
+             again with this, which only reads: {resolve}"
         ));
     };
     match outcome {
@@ -1151,6 +1165,10 @@ fn outcome_lines(outcome: &Outcome, resolve: &str) -> (&'static str, Vec<String>
                 ),
                 ReadBack::Unchanged => {
                     lines.push("The write did not take effect. Nothing was changed.".into())
+                }
+                ReadBack::UnchangedTooSoon => {
+                    read_back_lines(read_back, &mut lines);
+                    too_soon(&mut lines);
                 }
                 ReadBack::Other(_) => read_back_lines(read_back, &mut lines),
                 ReadBack::Unreadable(_) => {
@@ -1346,6 +1364,8 @@ pub(crate) fn run<D: Device>(
             read_back_lines(&found, &mut lines);
             let (word, read) = match &found {
                 ReadBack::Unreadable(_) => ("unreadable", false),
+                // Not what `resolve` finds: it reads after the time has passed.
+                ReadBack::UnchangedTooSoon => ("unchanged", false),
                 ReadBack::Unchanged => ("unchanged", true),
                 ReadBack::AsExpected => ("as expected", true),
                 ReadBack::Other(_) => ("other", true),

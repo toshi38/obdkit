@@ -994,7 +994,7 @@ fn each_outcome_has_its_own_exit_status_and_its_words() {
         return;
     }
     let other = vec![0x59, 0x02, 0xFF, 0x01, 0x23, 0x45, 0x2B];
-    let cases: [(Outcome, u8, &str, &str); 5] = [
+    let cases: [(Outcome, u8, &str, &str); 6] = [
         (Outcome::Verified, 0, "VERIFIED", "confirmed the clear"),
         (
             Outcome::Rejected {
@@ -1026,6 +1026,12 @@ fn each_outcome_has_its_own_exit_status_and_its_words() {
             "UNKNOWN",
             "The write did not take effect. Nothing was changed.",
         ),
+        (
+            unknown(ReadBack::UnchangedTooSoon),
+            13,
+            "UNKNOWN",
+            "may still have been at work on the write",
+        ),
     ];
     for (outcome, code, name, expected) in cases {
         let scratch = Scratch::new("outcomes");
@@ -1045,6 +1051,22 @@ fn each_outcome_has_its_own_exit_status_and_its_words() {
         let shown = lines.last().unwrap();
         assert_eq!(shown["kind"], "shown");
         assert!(shown["text"].as_str().unwrap().contains(expected), "{name}");
+        // A value read unchanged too soon is no outcome: the vehicle is blocked until
+        // `resolve` has read it again, which the report says to run after a wait.
+        if expected.contains("at work") {
+            assert!(
+                ran.stdout.contains("That is not an outcome"),
+                "{}",
+                ran.stdout
+            );
+            assert!(ran.stdout.contains("for some minutes"), "{}", ran.stdout);
+            assert!(ran.stdout.contains(" resolve "), "{}", ran.stdout);
+            let blocked = scratch.dry_run(gate(Outcome::Verified));
+            assert_eq!(blocked.code, 10);
+            assert!(blocked
+                .stdout
+                .contains("An earlier write to this vehicle has no recorded outcome"));
+        }
     }
 }
 

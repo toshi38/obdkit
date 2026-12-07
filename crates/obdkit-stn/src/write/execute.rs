@@ -251,18 +251,12 @@ impl Connected<'_> {
             },
         };
         host.may_sleep();
-        let resolved = !matches!(
-            &outcome,
-            Outcome::Rejected {
-                read_back: ReadBack::Unreadable(_),
-                ..
-            } | Outcome::Mismatch {
-                read_back: ReadBack::Unreadable(_)
-            } | Outcome::Unknown {
-                read_back: ReadBack::Unreadable(_),
-                ..
-            }
-        );
+        let resolved = match &outcome {
+            Outcome::Refused(_) | Outcome::Verified => true,
+            Outcome::Rejected { read_back, .. }
+            | Outcome::Mismatch { read_back }
+            | Outcome::Unknown { read_back, .. } => read_back.is_an_outcome(),
+        };
         // A record that cannot be appended from here on is remembered by the store,
         // which says so when the command ends.
         let _ = records.append(
@@ -305,7 +299,23 @@ impl Connected<'_> {
 
     /// Steps 2 and 3. The request goes out here, once: it is moved into the function
     /// that sends it.
+    ///
+    /// The caller's timing is put back after the read back, so that a setting that
+    /// cannot be put back, which stops the driver, does not cost the read back of a
+    /// write. After the adapter has been initialised again, which sets its timing to
+    /// its defaults, the caller's is put back on it all the same.
     fn send_once(
+        &mut self,
+        request: WriteRequest,
+        plan: &Plan,
+        records: &mut dyn Records,
+    ) -> Outcome {
+        let outcome = self.sent_and_read_back(request, plan, records);
+        self.restore_timing(records);
+        outcome
+    }
+
+    fn sent_and_read_back(
         &mut self,
         request: WriteRequest,
         plan: &Plan,
@@ -316,7 +326,6 @@ impl Connected<'_> {
             Ok(answer) => answer,
             // Nothing was written.
             Err(error) => {
-                self.restore_timing(records);
                 return Outcome::Refused(refused(
                     records,
                     Refusal::new(
@@ -326,8 +335,6 @@ impl Connected<'_> {
                 ));
             }
         };
-        // The reads from here on wait as the caller's reads do.
-        self.restore_timing(records);
         let before = plan.codes_answer();
         let cap = plan.operation().pending_cap();
         match answer {
@@ -351,12 +358,16 @@ impl Connected<'_> {
                             .collect(),
                     ),
                 );
+                // The last the unit said was that it needs more time.
+                let at_work = messages.last().is_some_and(|message| {
+                    message.data == [NEGATIVE, service[0], RESPONSE_PENDING]
+                });
                 match said(&messages, &service) {
-                    Said::Positive => match self.read_back_recorded(records, before) {
+                    Said::Positive => match self.read_back_recorded(records, before, false) {
                         ReadBack::AsExpected => Outcome::Verified,
-                        read_back @ (ReadBack::Unchanged | ReadBack::Other(_)) => {
-                            Outcome::Mismatch { read_back }
-                        }
+                        read_back @ (ReadBack::Unchanged
+                        | ReadBack::UnchangedTooSoon
+                        | ReadBack::Other(_)) => Outcome::Mismatch { read_back },
                         read_back @ ReadBack::Unreadable(_) => Outcome::Unknown {
                             step: Step::Write,
                             what: "the control unit confirmed the write, and the value could \
@@ -368,12 +379,12 @@ impl Connected<'_> {
                     Said::Negative(nrc) => Outcome::Rejected {
                         step: Step::Write,
                         nrc,
-                        read_back: self.read_back_recorded(records, before),
+                        read_back: self.read_back_recorded(records, before, false),
                     },
                     Said::Unclear(what) => Outcome::Unknown {
                         step: Step::Write,
                         what,
-                        read_back: self.after_waiting(records, before, cap),
+                        read_back: self.after_waiting(records, before, cap, at_work),
                         others: None,
                     },
                 }
@@ -383,7 +394,7 @@ impl Connected<'_> {
                 Outcome::Unknown {
                     step: Step::Write,
                     what: "no answer to the write arrived",
-                    read_back: self.after_waiting(records, before, cap),
+                    read_back: self.after_waiting(records, before, cap, false),
                     others: None,
                 }
             }
@@ -391,12 +402,14 @@ impl Connected<'_> {
                 hex_digits_echoed,
                 what,
                 reply,
+                at_work,
             } => {
                 let _ = records.append(
                     &Record::new("write")
                         .text("reply", reply)
                         .text("what", what)
-                        .flag("hex_digits_echoed", hex_digits_echoed),
+                        .flag("hex_digits_echoed", hex_digits_echoed)
+                        .flag("unit_may_be_at_work", at_work),
                 );
                 // The adapter is initialised again, and then only read from. The
                 // request may be on the bus and the unit at work on it: it is given
@@ -407,21 +420,22 @@ impl Connected<'_> {
                     .reinitialise()
                     .and_then(|()| self.adapter.set_protocol(protocol));
                 let (read_back, others) = match again {
-                    Err(error) => (
-                        ReadBack::Unreadable(format!(
+                    Err(error) => {
+                        let read_back = ReadBack::Unreadable(format!(
                             "the adapter could not be initialised again: {}",
                             in_words(&error)
-                        )),
-                        hex_digits_echoed
-                            .then(|| Err("the adapter could not be initialised again".to_owned())),
-                    ),
+                        ));
+                        let _ = records.append(&read_back_record("read-back", &read_back));
+                        let others = hex_digits_echoed
+                            .then(|| Err("the adapter could not be initialised again".to_owned()));
+                        (read_back, others)
+                    }
                     Ok(()) => {
-                        let read_back = self.after_waiting(records, before, cap);
+                        let read_back = self.after_waiting(records, before, cap, at_work);
                         let others = hex_digits_echoed.then(|| self.other_units(records));
                         (read_back, others)
                     }
                 };
-                let _ = records.append(&read_back_record("read-back", &read_back));
                 Outcome::Unknown {
                     step: Step::Write,
                     what,
@@ -432,8 +446,19 @@ impl Connected<'_> {
         }
     }
 
-    fn read_back_recorded(&mut self, records: &mut dyn Records, before: &[u8]) -> ReadBack {
-        let read_back = self.read_back(records, before);
+    /// Reads the value back and records what it showed. `at_work` says that the unit
+    /// may still have been at work on the write, so that an unchanged value is read
+    /// too soon to be an outcome.
+    fn read_back_recorded(
+        &mut self,
+        records: &mut dyn Records,
+        before: &[u8],
+        at_work: bool,
+    ) -> ReadBack {
+        let read_back = match self.read_back(records, before) {
+            ReadBack::Unchanged if at_work => ReadBack::UnchangedTooSoon,
+            read_back => read_back,
+        };
         let _ = records.append(&read_back_record("read-back", &read_back));
         read_back
     }
@@ -445,9 +470,10 @@ impl Connected<'_> {
         records: &mut dyn Records,
         before: &[u8],
         cap: Duration,
+        at_work: bool,
     ) -> ReadBack {
         match self.adapter.stay_idle_for(cap) {
-            Ok(()) => self.read_back_recorded(records, before),
+            Ok(()) => self.read_back_recorded(records, before, at_work),
             Err(error) => {
                 let read_back = ReadBack::Unreadable(format!(
                     "the adapter did not stay idle while the control unit was given its \

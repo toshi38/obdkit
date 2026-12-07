@@ -611,13 +611,10 @@ impl Gate {
             let why = format!("could not write the audit record ({error})");
             return refuse(surroundings, Rule::Audit, why);
         }
-        let resolved = !matches!(
-            &self.outcome,
-            Outcome::Unknown {
-                read_back: ReadBack::Unreadable(_),
-                ..
-            }
-        );
+        let resolved = match &self.outcome {
+            Outcome::Unknown { read_back, .. } => read_back.is_an_outcome(),
+            _ => true,
+        };
         let _ = surroundings.records.append(&Record {
             kind: "outcome",
             fields: vec![

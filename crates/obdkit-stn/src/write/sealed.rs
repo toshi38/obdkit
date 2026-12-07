@@ -543,9 +543,12 @@ mod tests {
                     hex_digits_echoed,
                     what,
                     reply: kept,
+                    at_work,
                 } => {
                     assert!(what.contains(expected), "{reply:?}: {what}");
                     assert_eq!(hex_digits_echoed, digits, "{reply:?}");
+                    // Each came to a prompt, with no "response pending" last.
+                    assert!(!at_work, "{reply:?}");
                     // The words quote nothing. The reply is kept for the record.
                     assert!(!what.contains("7E8") && !what.contains("STPX"), "{what}");
                     assert!(!kept.is_empty(), "{reply:?}");
@@ -557,13 +560,31 @@ mod tests {
             assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
             assert_eq!(marks(&link), before);
         }
-        // No reply at all.
+        // No reply at all: the unit may still be at work.
         let (link, mut adapter) = ready();
         link.0.borrow_mut().hang_on = Some("STPXH:7E0,D:14FFFFFF".into());
         let answer = adapter.send_write(request(engine(), &CLEAR, 5100)).unwrap();
         match answer {
-            WriteAnswer::Unknown { what, .. } => assert!(what.contains("no prompt"), "{what}"),
+            WriteAnswer::Unknown { what, at_work, .. } => {
+                assert!(what.contains("no prompt"), "{what}");
+                assert!(at_work);
+            }
             other => panic!("{other:?}"),
+        }
+        // A reply whose last line is the unit's "response pending", with or without
+        // the `OK`: the unit may still be at work. One with the pending answer before
+        // another line is not.
+        for (reply, at) in [
+            ("7E88037F1478AAAAAAAA\r\r>", true),
+            ("7E98037F1478AAAAAAAA\r\r>", false),
+            ("7E88037F2278AAAAAAAA\r\r>", false),
+            ("7E88037F1478AAAAAAAA\rCAN ERROR\r\r|OK\r\r>", false),
+            ("CAN ERROR\r7E88037F1478AAAAAAAA\r\r|OK\r\r>", true),
+        ] {
+            match answer_to_reply(reply.as_bytes()).2 {
+                WriteAnswer::Unknown { at_work, .. } => assert_eq!(at_work, at, "{reply:?}"),
+                other => panic!("{reply:?}: {other:?}"),
+            }
         }
     }
 
