@@ -439,8 +439,9 @@ it, and by nothing else (`docs/raw-can.md`, section 5):
   a list of trouble codes with a byte left over, a message that does not start with
   the answer to the read. Nothing is decoded from a part of it.
 - No texts for trouble codes and no meaning of a configuration byte are in the tool
-  (`docs/write-gate.md`, decision D7). Decoding from a file under `local/data/` is
-  not built (#146).
+  (`docs/write-gate.md`, decision D7). They come from a meanings file the entry pins
+  ("The meanings file"), and are printed under the layout's lines, marked as from
+  that file.
 - The digest of the configuration block is the same on every read of an unchanged
   block. That makes it a fingerprint of one vehicle's configuration, so it is printed
   only with `--show-identifiers`, stays under `local/` with the rest of such output,
@@ -555,6 +556,7 @@ and the addresses the public sources of `docs/raw-can.md` give as examples:
 | `blocks` | The blocks that may be read, two hex digits each: of `F0`, `F5`, `FB` and `FC`, the ones the framing reads. May be left out. |
 | `identifiers` | The identifiers that may be read, as ranges `from` to `to`, four hex digits each. May be left out. |
 | `trouble_codes` | Whether the list of the unit's trouble codes may be read. May be left out, which is `false`. |
+| `meanings` | Optional. The meanings file that decodes this entry's answers, and its digest: `{ "file": "data/meanings.json", "sha256": "..." }` ("The meanings file"). Nothing else. |
 
 The entry of step 5b of `docs/first-vehicle.md` names one block of one unit and
 nothing else. An entry like the one above, with more of a unit named, is for after
@@ -586,6 +588,159 @@ This is what `UnitReads` of the driver holds, unit by unit, and nothing more:
   is asked for its name, and a name git ignores must not lead to a file it tracks. An
   error about the file names a field or an entry and never quotes a value.
 - The tool reads the file and never writes it.
+
+### The meanings file
+
+Texts for a unit's trouble codes and the meaning of the bytes of the identity and the
+configuration block are not tracked (`docs/write-gate.md`, decision D7): the public
+descriptions that give them took them from a factory tool. The operator keeps them in
+a meanings file under `local/data/`, which git ignores, and an entry of the sanctions
+file pins it:
+
+```json
+"meanings": {
+  "file": "data/meanings.json",
+  "sha256": "64 hex digits in lower case"
+}
+```
+
+- `file` is relative to the directory of the sanctions file, so with the default
+  sanctions file it names `local/data/meanings.json`. It may not be absolute or hold
+  `..` or `.`.
+- `sha256` is the SHA-256 of the file's bytes, written by the operator after reading
+  the file through (`shasum -a 256 local/data/meanings.json`). It is what makes the
+  tool use exactly the file that was vetted: a file whose bytes do not have that digest
+  is refused, and the error does not print the digest the file has.
+- **Before the adapter is opened**, when the entry is planned: the file is refused if
+  it is not there, if git would track it (asked for its name, and again for where it
+  lies after every link on the way to it, so a directory that is a link into the
+  tracked tree is refused), if it is a link, not a regular file or more than 4 MiB, if
+  its digest is not the pinned one (checked before anything of it is read as JSON), if
+  it is not UTF-8, and if anything in it is not as below. Each ends the command with
+  exit code 1, `Nothing was opened and nothing was sent`, and no `stop:` line.
+- The tool reads the file and never writes it, and neither the file nor its digest is
+  tracked. An agent never writes or edits the file or its pin.
+- Nothing in the file reaches what is sent. It has no field for a read, a frame, a
+  service or an identifier to send on. Which reads are made is the sanctions file's,
+  and the frames are the driver's (`docs/raw-can.md`, section 5). With and without a
+  meanings file the same frames go out.
+
+The format, with made-up values only:
+
+```json
+{
+  "format": "obdkit-raw-meanings",
+  "version": 1,
+  "title": "Made-up meanings",
+  "sources": {
+    "notes": {
+      "name": "The operator's notes",
+      "reference": "where to find them",
+      "licence": "the licence they are under",
+      "retrieved": "2026-01-02",
+      "note": "optional"
+    }
+  },
+  "framing": "volvo-p1",
+  "units": [
+    {
+      "address": "50",
+      "trouble_codes": [
+        { "code": "E003", "text": "Made-up fault",
+          "provenance": { "source": "notes", "verification": "unverified" } }
+      ],
+      "blocks": [
+        {
+          "block": "FC",
+          "length": 40,
+          "provenance": { "source": "notes", "verification": "unverified" },
+          "fields": [
+            { "name": "Made-up option", "byte": 2,
+              "values": { "00": "Made-up absent", "01": "Made-up fitted" },
+              "provenance": { "source": "notes", "verification": "unverified" } },
+            { "name": "Made-up level", "byte": 3, "mask": "F0",
+              "values": { "00": "Made-up low", "01": "Made-up high" },
+              "provenance": { "source": "notes", "verification": "unverified" } },
+            { "name": "Made-up count", "byte": 4,
+              "provenance": { "source": "notes", "verification": "unverified" } },
+            { "name": "Made-up code", "byte": 5, "identifier": true,
+              "provenance": { "source": "notes", "verification": "unverified" } }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| ----- | ------- |
+| `format`, `version` | `obdkit-raw-meanings` and the whole number `1`. |
+| `title` | What the file covers, for people. |
+| `sources` | At least one source, by a key: `name`, `reference`, `licence`, `retrieved` (`YYYY-MM-DD`), and an optional `note`. |
+| `framing` | `volvo-p1`. It has to be the framing of the entry that pins the file. |
+| `units` | Per unit address (two hex digits, once each): `trouble_codes`, `blocks`, or both. |
+| `trouble_codes` | Each `code` (four hex digits, not `0000`, once per unit) with its `text`. |
+| `blocks` | `FB` (identity) or `FC` (configuration), once per unit, with its `length` (the bytes behind the block number, 1 to 1024) and at least one field. |
+| `fields` | Each a `name` (once per block), the `byte` it is in, counted from the first byte behind the block number as the report counts, an optional `mask` (two hex digits, bits next to each other, `FF` if left out), optional `values` (two hex digits of the field's value, shifted down to its lowest bit, each with its meaning) and `identifier` (`true` or `false`, `false` if left out). No two fields of a block share a bit, and every field lies inside the block. |
+| `provenance` | On every code, every block and every field: the key of a `source`, `verification` (`unverified` or `observed-on-vehicle`), and an optional `note`. An entry without it is refused. |
+
+As a definitions file is (`docs/definitions.md`): a field the format does not have is
+refused wherever it stands, and so is a field given twice. A text, a name, a title, a
+note and a meaning may not hold a control character, a line or paragraph separator or
+a character that changes the direction of text, may not be blank, and has at most 200
+characters. The key of a source is held to the rule for identifiers, which also
+refuses format characters. An error names the place in the file and quotes no text of
+it.
+
+**What is printed.** The layout's lines come first and are the same as without the
+file; the raw bytes stay the evidence, printed as before only with
+`--show-identifiers`. The file's lines follow, each marked as from it, with the
+source and verification of each entry:
+
+```text
+  Trouble codes: E003, 0C15
+  From local/data/meanings.json, the pinned file (not from this tool):
+    E003: Made-up fault [source `notes`, unverified]
+    0C15: the file has no text for it
+```
+
+```text
+  Configuration block: 40 bytes behind the block number. ...
+  From local/data/meanings.json, the pinned file (not from this tool): block FC as 40 bytes behind the block number, the length of this one [source `notes`, unverified]
+    Byte 2: Made-up option = 01: Made-up fitted [source `notes`, unverified]
+    Byte 3, bits 4 to 7: Made-up level = 01: Made-up high [source `notes`, unverified]
+    Byte 4: Made-up count = 2A [source `notes`, unverified]
+    Byte 5: Made-up code: withheld, it can be an identifier
+```
+
+- A field is printed as its value in hex digits and its meaning. A value the file gives
+  no meaning is said to be one (`, which the file gives no meaning`), and a field
+  without `values` is its value alone.
+- **Identifiers.** A field with `"identifier": true` is withheld unless
+  `--show-identifiers`, and so is every field of the identity block whatever the file
+  says of it: the public descriptions put a vehicle identification number in that
+  block. Trouble code texts and fields that are not identifiers are printed without
+  it.
+- **The length.** A block is decoded by the file only if it has exactly the length the
+  file gives. Otherwise the report says `Not decoded by local/data/meanings.json:` with
+  both lengths, and nothing of the block is decoded by the file. Like `Not decoded:`
+  that is a finding about the answer: exit code 1 after the report, no `stop:` line,
+  and the request of `--prove-read-path` is still sent. The layout's lines stand, and
+  the layout's statement that nothing checks the block's length stays as it is: the
+  file's length is a check against the file, which is the operator's.
+- The file is asked only about an answer that its layout has read. An answer that is
+  not joined or not decoded is reported as before, and the file adds nothing to it. A
+  read the file says nothing of has the line `local/data/meanings.json gives no meaning
+  for this read`.
+- The file decides nothing about the procedure of `docs/first-vehicle.md`: what stops
+  it, and what a finding is, are the same with and without it.
+- With `--json` the report has `meanings_file` (the file, or `null`), and a decoded
+  answer has `local`: its `file`, and `kind` `trouble_code_texts` (with `codes`, each
+  `code`, `text` or `null`, `source` and `verification`), `block_fields` (with `block`,
+  `length`, `length_fits_the_file`, `source`, `verification` and `fields`, each `name`,
+  `byte`, `mask`, then `value` and `meaning` or `"withheld": true`, `source` and
+  `verification`) or `nothing`; or `not_decoded` with the reason.
 
 ## Writing
 
@@ -1226,6 +1381,8 @@ error when it has masked or withheld something, also when the command fails:
 | The configuration block in `raw-read` | Its length, whether its checksum fits, and that its length is not checked. The SHA-256 of its bytes only with `--show-identifiers`: it is the same on every read of an unchanged block, so it stands for one vehicle's configuration. It stays under `local/` and is never posted |
 | A trouble code in `raw-read` | Printed. A code names a fault and no vehicle |
 | The data of an identifier in `raw-read` | How many bytes. No byte without `--show-identifiers`: no rule for text finds an identifier that is binary, split by a zero byte or a line end, shorter than eight characters, or two bytes to a character |
+| A trouble code text from the meanings file in `raw-read` | Printed, with its source and verification. A text names a fault and no vehicle |
+| A field of a block from the meanings file in `raw-read` | Its value and meaning, with its source and verification. Withheld unless `--show-identifiers` if the file marks it an identifier, and every field of the identity block, whatever the file says |
 | A reason for `Not joined:` or `Not decoded:` in `raw-read` | Printed. It holds counts, places and the first byte of a frame, and no data of the answer |
 | The session log | What standard output and standard error hold under the same options, masked by the rows above: the adapter's serial number, a `--port` path among the arguments, every answer as a message, every error. In full only with `--show-identifiers` |
 | The operator page (`watch`) | What the session log holds, and nothing else. It is served on the loopback address only |
@@ -1284,6 +1441,11 @@ Not masked:
 - Calibration identifications and ECU names from `obd-info`, which name software and
   control units.
 - Labels and other text from a definitions file.
+- Fields of the configuration block that the meanings file does not mark as
+  identifiers, and trouble code texts. The tool cannot tell what a byte holds beyond
+  what the file says of it. Taken together, the fields of a configuration block
+  describe one vehicle's equipment as its digest does: output that holds them stays
+  under `local/` like the rest, and is not posted.
 - A `--port` path that has no `usbserial-` in it is echoed as given.
 
 The session log of a command run with `--show-identifiers` holds the identifiers in
@@ -1443,6 +1605,9 @@ these have run, each with the session log on and the operator page open:
   raw-session` (`docs/driver.md`, "Status"). A read the entry does not name and an
   entry that is not in the file were refused with nothing opened.
 - No frame has been heard by `listen`, and no raw frame has been sent by `raw-read`.
+- A meanings file has been read, held against its pin and applied only in the tests,
+  to answers and files written by hand with made-up values. No meanings file made
+  from a real source has been read by the tool.
 - So no answer of a control unit has been joined or decoded by this tool. Joining
   and every decoded layout (trouble codes, the identification and the software part
   number block, the length of the identity block, the configuration block with its
@@ -1495,9 +1660,7 @@ tests.
 Not supported: discovering control units, reading repeatedly, freeze frame
 data, the other sub-functions of UDS service 19, KWP2000 commands outside a definitions
 file, trouble code text from a definitions file, several identifiers in one request,
-decoding a raw answer with data from a file under `local/data/` (texts for a
-framing's trouble codes, the meaning of a configuration byte:
-#146), a raw session on another bus than the one of `--protocol` (#141), and anything
+a raw session on another bus than the one of `--protocol` (#141), and anything
 that writes.
 
 ## Tests

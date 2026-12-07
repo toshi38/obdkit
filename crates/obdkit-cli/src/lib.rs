@@ -43,6 +43,7 @@ pub mod device;
 mod digest;
 pub mod failure;
 pub mod listen;
+mod meanings;
 pub mod privacy;
 mod rawanswer;
 pub mod rawread;

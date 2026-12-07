@@ -800,9 +800,15 @@ Not tracked, by decision D7 of `docs/write-gate.md`:
   It is the same on every read of an unchanged block, so it stands for one vehicle's
   configuration as a serial number stands for a unit.
 - Texts for trouble codes. A code is printed as its four hex digits.
-- Decoding that needs any of this would read it from a file under `local/data/`,
-  pinned as D7 says, through the one function that turns a message into what it
-  holds. That is not built (#146).
+- Decoding that needs any of this reads it from a meanings file under `local/data/`,
+  pinned as D7 says: an entry of the sanctions file names the file and its SHA-256,
+  and a file with another digest is refused before the adapter is opened. It is
+  applied through the one function that turns a message into what it holds
+  (`rawanswer::decode`), only to an answer its layout has read, and its lines are
+  printed under the layout's, marked as from that file. A field of the identity block
+  is withheld unless identifiers are shown, whatever the file says. The file has no
+  field that names a read or a frame, so nothing in it reaches the read list or what
+  is sent (`docs/cli.md`, "The meanings file").
 
 Whole-frame patterns (`unclassified`) are for a bus where no framing is known: the
 caller lists frames, each with its exact length and bytes, and the session sends only a
@@ -1059,7 +1065,8 @@ bytes a meaning stays out of the tracked tree (D7 of `docs/write-gate.md`).
   tests, through a session of the simulated adapter, and in the tool's tests against
   its scripted adapter. No answer of a control unit has been joined or decoded. The
   markers and the layouts are all from public descriptions, and confirming them on a
-  vehicle is #145.
+  vehicle is #145. Decoding with a pinned meanings file has run only in the tool's
+  tests, on answers and files written by hand with made-up values.
 - The command-line side is built: `obdkit listen` and `obdkit raw-read`
   (`docs/cli.md`). With nothing on the adapter's plug `listen` has run on all four
   presets and heard nothing. `raw-read` ends there at its first request, which asks

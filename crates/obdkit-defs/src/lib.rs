@@ -31,7 +31,7 @@ pub mod model;
 pub mod obdb;
 pub mod service;
 mod strict_json;
-mod text;
+pub mod text;
 
 pub use decode::Decoded;
 pub use error::{DecodeError, DefinitionError};

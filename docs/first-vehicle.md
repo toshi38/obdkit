@@ -445,7 +445,8 @@ stop").
   proven`. Exit code 0.
 - What is a finding and does not stop the procedure: the answer was in the framing's
   form, and its frames were not one whole message (`Not joined:`, with the reason) or
-  the message was not laid out as described (`Not decoded:`). The first frame has
+  the message was not laid out as described (`Not decoded:`), or the meanings file
+  the entry pins does not fit it (`Not decoded by local/data/...:`). The first frame has
   shown that the request went out as written, the session is left, the request
   afterwards is sent (after a wait of 500 ms if the answer was not whole), and the
   exit code is 1 with no `stop:` line. The read is not sent again to get a better

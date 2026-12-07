@@ -26,6 +26,7 @@ use crate::device::{
 };
 use crate::failure::{Failure, Kind};
 use crate::listen::{plural, prove_read_path, together, ReadPath};
+use crate::meanings::{Meanings, Pin};
 use crate::privacy::Privacy;
 use crate::rawanswer::{self, Decoded};
 use crate::report::{escaped, escaped_lines};
@@ -164,7 +165,7 @@ impl Read {
 }
 
 /// A number written as exactly `digits` hex digits.
-fn hex(text: &str, digits: usize) -> Option<u32> {
+pub(crate) fn hex(text: &str, digits: usize) -> Option<u32> {
     (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(text, 16).ok())
         .flatten()
@@ -228,6 +229,8 @@ struct Entry {
     raw: RawProtocol,
     framing: Framing,
     units: Vec<Unit>,
+    /// The meanings file that decodes this entry's answers, with its digest.
+    meanings: Option<Pin>,
 }
 
 /// A sanctions file that has been read and checked.
@@ -239,7 +242,7 @@ pub struct Sanctions {
 /// JSON as it stands in a file: an object keeps every field in order, so that a field
 /// given twice is seen and not merged.
 #[derive(Debug, Clone, PartialEq)]
-enum Node {
+pub(crate) enum Node {
     Null,
     Bool(bool),
     /// A number written as a whole number that is not negative.
@@ -307,14 +310,21 @@ impl<'de> serde::Deserialize<'de> for Node {
 
 /// The fields of one object of the file. Every field has to be taken: one that is left
 /// is one the format does not have.
-struct Fields {
+pub(crate) struct Fields {
     /// Where the object stands in the file, in words.
-    place: String,
+    pub(crate) place: String,
     fields: Vec<(String, Node)>,
+    /// What the file is, in words, for a field it does not have.
+    file: &'static str,
 }
 
 impl Fields {
     fn of(node: Node, place: String) -> Result<Fields, String> {
+        Fields::in_file(node, place, "a sanctions file")
+    }
+
+    /// The fields of an object of the file `file`, such as "a meanings file".
+    pub(crate) fn in_file(node: Node, place: String, file: &'static str) -> Result<Fields, String> {
         let Node::Object(fields) = node else {
             return Err(format!("{place} is not an object"));
         };
@@ -323,20 +333,24 @@ impl Fields {
                 return Err(format!("{place} has the field `{}` twice", escaped(name)));
             }
         }
-        Ok(Fields { place, fields })
+        Ok(Fields {
+            place,
+            fields,
+            file,
+        })
     }
 
-    fn take(&mut self, name: &str) -> Option<Node> {
+    pub(crate) fn take(&mut self, name: &str) -> Option<Node> {
         let at = self.fields.iter().position(|(known, _)| known == name)?;
         Some(self.fields.remove(at).1)
     }
 
-    fn need(&mut self, name: &str) -> Result<Node, String> {
+    pub(crate) fn need(&mut self, name: &str) -> Result<Node, String> {
         self.take(name)
             .ok_or_else(|| format!("{} has no field `{name}`", self.place))
     }
 
-    fn text(&mut self, name: &str) -> Result<String, String> {
+    pub(crate) fn text(&mut self, name: &str) -> Result<String, String> {
         match self.need(name)? {
             Node::Text(text) => Ok(text),
             _ => Err(format!("`{name}` of {} is not text", self.place)),
@@ -344,7 +358,7 @@ impl Fields {
     }
 
     /// A field of `digits` hex digits.
-    fn hex(&mut self, name: &str, digits: usize) -> Result<u32, String> {
+    pub(crate) fn hex(&mut self, name: &str, digits: usize) -> Result<u32, String> {
         let text = self.text(name)?;
         hex(&text, digits)
             .ok_or_else(|| format!("`{name}` of {} is not {digits} hex digits", self.place))
@@ -352,13 +366,14 @@ impl Fields {
 
     /// Refuses whatever has not been taken. The format has no field that can be left
     /// out of this check, so a file cannot say more than this tool reads.
-    fn done(self) -> Result<(), String> {
+    pub(crate) fn done(self) -> Result<(), String> {
         match self.fields.first() {
             None => Ok(()),
             Some((name, _)) => Err(format!(
-                "{} has the field `{}`, which a sanctions file does not have",
+                "{} has the field `{}`, which {} does not have",
                 self.place,
-                escaped(name)
+                escaped(name),
+                self.file
             )),
         }
     }
@@ -501,6 +516,12 @@ impl Sanctions {
                 .answers_from(IdFilter::exactly(unit.answers_from))
                 .map_err(driver)?;
         }
+        let meanings = entry
+            .meanings
+            .as_ref()
+            .map(|pin| Meanings::load(pin, file, entry.framing))
+            .transpose()
+            .map_err(|why| refused(format!("entry `{name}` of {file} pins {why}")))?;
         Ok(RawPlan {
             file: file.to_owned(),
             entry: entry.name.clone(),
@@ -521,6 +542,7 @@ impl Sanctions {
             limit,
             prove_read_path,
             interval: Duration::ZERO,
+            meanings,
         })
     }
 }
@@ -529,11 +551,18 @@ impl Sanctions {
 /// most [`MAX_SANCTIONS_BYTES`]. Whether git tracks the file is asked for its name, so
 /// a name that git ignores must not lead to a file that it tracks.
 fn read_unlinked(path: &Path) -> Result<String, String> {
+    let bytes = read_unlinked_bytes(path, MAX_SANCTIONS_BYTES, "a sanctions file")?;
+    String::from_utf8(bytes).map_err(|_| "not text in UTF-8".to_owned())
+}
+
+/// The bytes of the file `what` at `path`: a regular file, not a link to one, of at
+/// most `limit` bytes.
+pub(crate) fn read_unlinked_bytes(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
     let io = |error: std::io::Error| error.to_string();
-    let link = "a link, and a sanctions file is read only as the file it is";
+    let link = format!("a link, and {what} is read only as the file it is");
     if std::fs::symlink_metadata(path).map_err(io)?.is_symlink() {
-        return Err(link.into());
+        return Err(link);
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -546,7 +575,7 @@ fn read_unlinked(path: &Path) -> Result<String, String> {
     }
     let file = options.open(path).map_err(|error| {
         if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
-            link.to_owned()
+            link.clone()
         } else {
             io(error)
         }
@@ -555,20 +584,16 @@ fn read_unlinked(path: &Path) -> Result<String, String> {
     if !metadata.is_file() {
         return Err("not a regular file".into());
     }
-    let too_long =
-        || format!("a sanctions file of more than {MAX_SANCTIONS_BYTES} bytes is not read");
-    if metadata.len() > MAX_SANCTIONS_BYTES {
+    let too_long = || format!("{what} of more than {limit} bytes is not read");
+    if metadata.len() > limit {
         return Err(too_long());
     }
-    let mut text = String::new();
-    let read = file
-        .take(MAX_SANCTIONS_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(io)?;
-    if read as u64 > MAX_SANCTIONS_BYTES {
+    let mut bytes = Vec::new();
+    let read = file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+    if read as u64 > limit {
         return Err(too_long());
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 /// Why the driver refused, without the words every refusal starts with.
@@ -606,6 +631,10 @@ fn entry(node: Node, number: usize) -> Result<Entry, String> {
     let Node::List(nodes) = fields.need("units")? else {
         return Err(format!("`units` of {place} is not a list"));
     };
+    let meanings = fields
+        .take("meanings")
+        .map(|node| Pin::read(node, &place))
+        .transpose()?;
     fields.done()?;
     let mut units: Vec<Unit> = Vec::new();
     for node in nodes {
@@ -641,6 +670,7 @@ fn entry(node: Node, number: usize) -> Result<Entry, String> {
         raw,
         framing,
         units,
+        meanings,
     })
 }
 
@@ -752,6 +782,8 @@ pub struct RawPlan {
     prove_read_path: bool,
     /// The shortest pause between two requests and between two frames.
     pub(crate) interval: Duration,
+    /// The meanings file the entry pins, read and held against its digest.
+    meanings: Option<Meanings>,
 }
 
 impl RawPlan {
@@ -872,6 +904,8 @@ struct Exchange {
 pub struct RawReport {
     file: String,
     entry: String,
+    /// The meanings file the entry pins, as reports name it.
+    meanings: Option<String>,
     identified: Identified,
     raw: RawProtocol,
     framing: Framing,
@@ -920,6 +954,7 @@ fn content(
     answers_from: CanId,
     frames: &[RawFrame],
     form: &Form,
+    meanings: Option<&Meanings>,
 ) -> Content {
     let joined = framing.join_answer(read.unit, answers_from, frames);
     if *form != Form::Shown {
@@ -933,7 +968,7 @@ fn content(
     match joined {
         Err(error) => Content::NotJoined(error),
         Ok(message) => {
-            let decoded = rawanswer::decode(read.what, message.data());
+            let decoded = rawanswer::decode(read, message.data(), meanings);
             Content::Joined { message, decoded }
         }
     }
@@ -1000,7 +1035,14 @@ pub fn run<D: Device>(
                 match raw.exchange(request_id, &read.frame(framing)) {
                     Ok(frames) => {
                         let form = form(framing, read, *answers_from, &frames);
-                        let content = content(framing, read, *answers_from, &frames, &form);
+                        let content = content(
+                            framing,
+                            read,
+                            *answers_from,
+                            &frames,
+                            &form,
+                            plan.meanings.as_ref(),
+                        );
                         Outcome::Answered {
                             frames,
                             form,
@@ -1068,6 +1110,10 @@ pub fn run<D: Device>(
     let mut report = RawReport {
         file: plan.file.clone(),
         entry: plan.entry.clone(),
+        meanings: plan
+            .meanings
+            .as_ref()
+            .map(|meanings| meanings.file().to_owned()),
         identified,
         raw: plan.raw,
         framing: plan.framing,
@@ -1323,16 +1369,17 @@ impl Exchange {
         )
     }
 
-    /// Whether the answer was read whole: in the framing's form, one whole message, and
-    /// laid out as the public description has it.
+    /// Whether the answer was read whole: in the framing's form, one whole message,
+    /// laid out as the public description has it, and decoded by the meanings file if
+    /// the entry pins one.
     fn read_whole(&self) -> bool {
         matches!(
-            self.outcome,
+            &self.outcome,
             Outcome::Answered {
                 form: Form::Shown,
-                content: Content::Joined { decoded: Ok(_), .. },
+                content: Content::Joined { decoded: Ok(decoded), .. },
                 ..
-            }
+            } if decoded.refused_by_the_file().is_none()
         )
     }
 
@@ -1704,6 +1751,21 @@ impl RawReport {
                      decoded: {why}.",
                     exchange.read.name()
                 )),
+                Outcome::Answered {
+                    form: Form::Shown,
+                    content:
+                        Content::Joined {
+                            decoded: Ok(decoded),
+                            ..
+                        },
+                    ..
+                } => decoded.refused_by_the_file().map(|why| {
+                    format!(
+                        "the answer to the raw read of {} was decoded by its layout and \
+                         not by the meanings file: {why}.",
+                        exchange.read.name()
+                    )
+                }),
                 _ => None,
             })
             .map(|message| Failure::new(Kind::Answer, message))
@@ -1743,6 +1805,14 @@ impl RawReport {
             self.entry,
             escaped(&self.file)
         )?;
+        if let Some(meanings) = &self.meanings {
+            writeln!(
+                out,
+                "Meanings: {}, whose digest is the one the entry pins. What it gives is \
+                 marked as from it, and is not from this tool",
+                escaped(meanings)
+            )?;
+        }
         writeln!(out, "{}", self.identified_text(privacy))?;
         writeln!(
             out,
@@ -1776,6 +1846,7 @@ impl RawReport {
     pub(crate) fn json(&self, object: &mut Map<String, Json>, privacy: &Privacy) {
         object.insert("sanctions_file".into(), json!(self.file));
         object.insert("entry".into(), json!(self.entry));
+        object.insert("meanings_file".into(), json!(self.meanings));
         object.insert(
             "vehicle".into(),
             match &self.identified {

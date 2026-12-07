@@ -1,4 +1,5 @@
-//! Characters that a definitions file may not hold.
+//! Characters that a definitions file may not hold, and with it every other file of the
+//! workspace that puts text from a person on a terminal.
 //!
 //! Text from a file ends up on a terminal and in reports. A line break in a name can print
 //! a line of its own, an escape character can drive the terminal, and a character that
@@ -17,7 +18,7 @@ use serde_json::Value;
 /// separator, a character that marks or changes the direction of text, or one of the
 /// deprecated format characters U+206A to U+206F that change how the text after them is
 /// shaped.
-pub(crate) fn is_refused(character: char) -> bool {
+pub fn is_refused(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
@@ -74,19 +75,19 @@ pub(crate) fn is_refused_in_identifier(character: char) -> bool {
 }
 
 /// The first character of `text` that free text may not hold.
-pub(crate) fn refused_character(text: &str) -> Option<char> {
+pub fn refused_character(text: &str) -> Option<char> {
     text.chars().find(|character| is_refused(*character))
 }
 
 /// The first character of `text` that an identifier may not hold.
-pub(crate) fn refused_in_identifier(text: &str) -> Option<char> {
+pub fn refused_in_identifier(text: &str) -> Option<char> {
     text.chars()
         .find(|character| is_refused_in_identifier(*character))
 }
 
 /// Whether `text` shows nothing: it is empty, or made only of white space and format
 /// characters.
-pub(crate) fn is_blank(text: &str) -> bool {
+pub fn is_blank(text: &str) -> bool {
     text.chars()
         .all(|character| character.is_whitespace() || is_format(character))
 }

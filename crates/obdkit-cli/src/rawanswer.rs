@@ -15,10 +15,15 @@
 //! An answer that is not laid out as described is not decoded, and nothing is taken
 //! from a part of it. Where a layout offers no way to tell a whole answer from one that
 //! lost frames (`docs/raw-can.md`, "What the rule cannot see"), the report says so.
+//!
+//! Meanings that are not tracked come from the meanings file an entry of the sanctions
+//! file pins (`meanings`), and only for an answer that the layout has read. They stand
+//! next to what the layout says and change none of it.
 
 use crate::digest::sha256_hex;
+use crate::meanings::{FromFile, Held, Meanings};
 use crate::privacy::Privacy;
-use crate::rawread::What;
+use crate::rawread::{Read, What};
 use serde_json::{json, Value as Json};
 
 /// The answer service of a read of trouble codes, then the sub-function that was asked.
@@ -102,9 +107,71 @@ impl PartNumber {
     }
 }
 
-/// What a joined answer holds.
+/// What a joined answer holds: what its layout says, and what the meanings file of the
+/// entry says of it, if the entry pins one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Decoded {
+pub(crate) struct Decoded {
+    layout: Layout,
+    /// Boxed: most answers have none, and an answer is kept in every exchange.
+    from_file: Option<Box<FromFile>>,
+}
+
+/// Reads the joined answer `data` to `read`: the service byte of the answer and what
+/// follows it. An answer the layout does not read is not decoded, and the meanings
+/// file is not asked about it.
+pub(crate) fn decode(
+    read: &Read,
+    data: &[u8],
+    meanings: Option<&Meanings>,
+) -> Result<Decoded, String> {
+    let layout = layout(read.what, data)?;
+    let from_file = meanings.map(|meanings| {
+        let held = match (&layout, read.what) {
+            (Layout::Codes { codes, .. }, _) => Held::Codes(codes),
+            // The layout has checked that the message starts with the answer service
+            // and the block.
+            (Layout::Identity { .. } | Layout::Configuration { .. }, What::Block(block)) => {
+                Held::Block {
+                    block,
+                    bytes: &data[2..],
+                }
+            }
+            _ => Held::Other,
+        };
+        Box::new(meanings.decode(read.unit, held))
+    });
+    Ok(Decoded { layout, from_file })
+}
+
+impl Decoded {
+    /// Why the meanings file did not decode the answer, if it did not. That is a
+    /// finding about the answer, as an answer the layout does not fit is.
+    pub(crate) fn refused_by_the_file(&self) -> Option<&str> {
+        self.from_file.as_deref().and_then(FromFile::refusal)
+    }
+
+    /// The lines of a report, without indentation: the layout's, then the file's.
+    pub(crate) fn lines(&self, privacy: &Privacy) -> Vec<String> {
+        let mut lines = self.layout.lines(privacy);
+        if let Some(from_file) = &self.from_file {
+            lines.extend(from_file.lines(privacy));
+        }
+        lines
+    }
+
+    /// The same for `--json`: the layout's object, with the file's under `local`.
+    pub(crate) fn json(&self, privacy: &Privacy) -> Json {
+        let mut object = self.layout.json(privacy);
+        if let Some(from_file) = &self.from_file {
+            object["local"] = from_file.json(privacy);
+        }
+        object
+    }
+}
+
+/// What a joined answer holds by its layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Layout {
     /// The list of trouble codes, whether it ended with its end marker, and how many
     /// bytes follow that marker.
     Codes {
@@ -129,9 +196,9 @@ pub(crate) enum Decoded {
     Data(Vec<u8>),
 }
 
-/// Reads the joined answer `data` to the read `what`: the service byte of the answer
-/// and what follows it.
-pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
+/// Reads the joined answer `data` to the read `what` by its layout: the service byte of
+/// the answer and what follows it.
+pub(crate) fn layout(what: What, data: &[u8]) -> Result<Layout, String> {
     match what {
         What::TroubleCodes => {
             let codes = after(data, &[TROUBLE_CODES_ANSWER, LIST])?;
@@ -142,7 +209,7 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
                 read += 2;
                 let code = u16::from_be_bytes([pair[0], pair[1]]);
                 if code == 0 {
-                    return Ok(Decoded::Codes {
+                    return Ok(Layout::Codes {
                         codes: list,
                         ended: true,
                         after_the_end: codes.len() - read,
@@ -157,7 +224,7 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
                         .into(),
                 );
             }
-            Ok(Decoded::Codes {
+            Ok(Layout::Codes {
                 codes: list,
                 ended: false,
                 after_the_end: 0,
@@ -176,7 +243,7 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
                         ));
                     }
                     let (complete, diagnostic) = rest.split_at(LONG_PART_NUMBER);
-                    Ok(Decoded::Identification {
+                    Ok(Layout::Identification {
                         complete: PartNumber::read(complete)?,
                         diagnostic: PartNumber::read(diagnostic)?,
                     })
@@ -198,9 +265,9 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
                             ))
                         })
                         .collect::<Result<Vec<_>, String>>()
-                        .map(Decoded::PartNumbers)
+                        .map(Layout::PartNumbers)
                 }
-                IDENTITY => Ok(Decoded::Identity { bytes: rest.len() }),
+                IDENTITY => Ok(Layout::Identity { bytes: rest.len() }),
                 CONFIGURATION => {
                     if rest.len() <= CONFIGURATION_SUMMED_FROM {
                         return Err(format!(
@@ -220,7 +287,7 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
                              public description of it says"
                             .into());
                     }
-                    Ok(Decoded::Configuration {
+                    Ok(Layout::Configuration {
                         bytes: rest.len(),
                         sha256: sha256_hex(rest),
                     })
@@ -233,7 +300,7 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
         What::Identifier(identifier) => {
             let [high, low] = identifier.to_be_bytes();
             let rest = after(data, &[IDENTIFIER_ANSWER, high, low])?;
-            Ok(Decoded::Data(rest.to_vec()))
+            Ok(Layout::Data(rest.to_vec()))
         }
     }
 }
@@ -258,11 +325,11 @@ pub(crate) fn negative(data: &[u8], service: u8) -> Option<u8> {
     }
 }
 
-impl Decoded {
+impl Layout {
     /// The lines of a report, without indentation.
     pub(crate) fn lines(&self, privacy: &Privacy) -> Vec<String> {
         match self {
-            Decoded::Codes {
+            Layout::Codes {
                 codes,
                 ended,
                 after_the_end,
@@ -296,14 +363,14 @@ impl Decoded {
                 }
                 lines
             }
-            Decoded::Identification {
+            Layout::Identification {
                 complete,
                 diagnostic,
             } => vec![
                 format!("Part number: {}", complete.text(privacy)),
                 format!("Diagnostic part number: {}", diagnostic.text(privacy)),
             ],
-            Decoded::PartNumbers(records) => {
+            Layout::PartNumbers(records) => {
                 let mut lines = vec![format!(
                     "Software part numbers: {} {}. How many there are {NOT_CHECKED}",
                     records.len(),
@@ -319,12 +386,12 @@ impl Decoded {
                 }
                 lines
             }
-            Decoded::Identity { bytes } => vec![format!(
+            Layout::Identity { bytes } => vec![format!(
                 "Identity block: {bytes} bytes behind the block number. None of it is \
                  decoded: the public descriptions put a vehicle identification number in \
                  it. Its length {NOT_CHECKED}"
             )],
-            Decoded::Configuration { bytes, sha256 } => {
+            Layout::Configuration { bytes, sha256 } => {
                 let mut lines = vec![format!(
                     "Configuration block: {bytes} bytes behind the block number. No \
                      meaning is given to them. Its checksum fits its bytes, which does \
@@ -339,7 +406,7 @@ impl Decoded {
                 }
                 lines
             }
-            Decoded::Data(data) => {
+            Layout::Data(data) => {
                 let mut line = format!(
                     "Data: {} {}",
                     data.len(),
@@ -356,7 +423,7 @@ impl Decoded {
     /// The same for `--json`.
     pub(crate) fn json(&self, privacy: &Privacy) -> Json {
         match self {
-            Decoded::Codes {
+            Layout::Codes {
                 codes,
                 ended,
                 after_the_end,
@@ -369,7 +436,7 @@ impl Decoded {
                     "bytes_after_the_end": after_the_end,
                 })
             }
-            Decoded::Identification {
+            Layout::Identification {
                 complete,
                 diagnostic,
             } => json!({
@@ -380,7 +447,7 @@ impl Decoded {
                 "diagnostic_revision": privacy.serial(&diagnostic.revision),
                 "length_checked": true,
             }),
-            Decoded::PartNumbers(records) => {
+            Layout::PartNumbers(records) => {
                 let records: Vec<Json> = records
                     .iter()
                     .map(|(number, more)| {
@@ -400,12 +467,12 @@ impl Decoded {
                     "length_checked": false,
                 })
             }
-            Decoded::Identity { bytes } => json!({
+            Layout::Identity { bytes } => json!({
                 "kind": "identity",
                 "bytes": bytes,
                 "length_checked": false,
             }),
-            Decoded::Configuration { bytes, sha256 } => {
+            Layout::Configuration { bytes, sha256 } => {
                 let mut block = json!({
                     "kind": "configuration",
                     "bytes": bytes,
@@ -417,7 +484,7 @@ impl Decoded {
                 }
                 block
             }
-            Decoded::Data(data) => {
+            Layout::Data(data) => {
                 let mut record = json!({
                     "kind": "data",
                     "bytes": data.len(),
@@ -463,9 +530,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_list_of_trouble_codes_says_whether_it_has_its_end_marker() {
-        let codes = |data: &[u8]| decode(What::TroubleCodes, data);
+        let codes = |data: &[u8]| layout(What::TroubleCodes, data);
         let list = |codes: &[u16], ended: bool, after_the_end: usize| {
-            Ok(Decoded::Codes {
+            Ok(Layout::Codes {
                 codes: codes.to_vec(),
                 ended,
                 after_the_end,
@@ -548,7 +615,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_identification_block_is_two_part_numbers_masked_unless_asked() {
-        let decoded = decode(What::Block(0xF0), &IDENTIFICATION_ANSWER).unwrap();
+        let decoded = layout(What::Block(0xF0), &IDENTIFICATION_ANSWER).unwrap();
         assert_eq!(
             decoded.lines(&shown()),
             [
@@ -587,7 +654,7 @@ pub(crate) mod tests {
                 data[..2].copy_from_slice(&[0xF9, 0xF0]);
             }
             assert_eq!(
-                decode(What::Block(0xF0), &data).is_ok(),
+                layout(What::Block(0xF0), &data).is_ok(),
                 length == 17,
                 "{length}"
             );
@@ -596,7 +663,7 @@ pub(crate) mod tests {
             for value in [0x0A, 0xA0, 0x1F, 0xF1, 0xFF] {
                 let mut data = IDENTIFICATION_ANSWER;
                 data[at] = value;
-                let why = decode(What::Block(0xF0), &data).unwrap_err();
+                let why = layout(What::Block(0xF0), &data).unwrap_err();
                 assert!(why.contains("binary coded decimal"), "{at}: {why}");
             }
         }
@@ -604,16 +671,16 @@ pub(crate) mod tests {
             for value in [0x00, 0x1F, 0x7F, 0x80, 0xFF] {
                 let mut data = IDENTIFICATION_ANSWER;
                 data[at] = value;
-                let why = decode(What::Block(0xF0), &data).unwrap_err();
+                let why = layout(What::Block(0xF0), &data).unwrap_err();
                 assert!(why.contains("not a printable character"), "{at}: {why}");
             }
         }
         // The answer to another block, or to another service, is not this block.
         let mut other = IDENTIFICATION_ANSWER;
         other[1] = 0xF5;
-        assert!(decode(What::Block(0xF0), &other).is_err());
+        assert!(layout(What::Block(0xF0), &other).is_err());
         other[..2].copy_from_slice(&[0xE6, 0xF0]);
-        assert!(decode(What::Block(0xF0), &other).is_err());
+        assert!(layout(What::Block(0xF0), &other).is_err());
     }
 
     #[test]
@@ -627,7 +694,7 @@ pub(crate) mod tests {
         data.extend(record(0x12, [0x00, 0x00, 0xC0, 0x00]));
         data.extend(record(0x34, [0x00, 0x00, 0x40, 0x00]));
         data.extend(record(0x56, [0x00, 0xFE, 0x80, 0x00]));
-        let decoded = decode(What::Block(0xF5), &data).unwrap();
+        let decoded = layout(What::Block(0xF5), &data).unwrap();
         let head = "Software part numbers: 3 records. How many there are is not checked \
                     against anything: a frame lost from the answer shortens it without a \
                     sign (#147)";
@@ -658,12 +725,12 @@ pub(crate) mod tests {
         );
         assert_eq!(decoded.json(&shown())["records"][2]["then"], "00 FE 80 00");
         // One record.
-        let one = decode(What::Block(0xF5), &data[..14]).unwrap();
+        let one = layout(What::Block(0xF5), &data[..14]).unwrap();
         assert!(one.lines(&masked())[0].starts_with("Software part numbers: 1 record. "));
         // Refused: no record, and every length that is not a whole number of them.
         for length in 2..data.len() {
             assert_eq!(
-                decode(What::Block(0xF5), &data[..length]).is_ok(),
+                layout(What::Block(0xF5), &data[..length]).is_ok(),
                 length > 2 && (length - 2) % 12 == 0,
                 "{length}"
             );
@@ -671,15 +738,15 @@ pub(crate) mod tests {
         // A record that is no part number refuses the whole block.
         let mut bad = data.clone();
         bad[2 + 12 + 3] = 0x4A;
-        assert!(decode(What::Block(0xF5), &bad).is_err());
+        assert!(layout(What::Block(0xF5), &bad).is_err());
     }
 
     #[test]
     fn the_identity_block_gives_a_length_and_says_that_nothing_checks_it() {
         let mut identity = vec![0xF9, 0xFB];
         identity.extend(b"ZZZFAKEFAKEFAKEZZ\r\n and more");
-        let decoded = decode(What::Block(0xFB), &identity).unwrap();
-        assert_eq!(decoded, Decoded::Identity { bytes: 28 });
+        let decoded = layout(What::Block(0xFB), &identity).unwrap();
+        assert_eq!(decoded, Layout::Identity { bytes: 28 });
         for privacy in [shown(), masked()] {
             let lines = decoded.lines(&privacy).join("\n");
             assert_eq!(
@@ -694,11 +761,11 @@ pub(crate) mod tests {
                 json!({ "kind": "identity", "bytes": 28, "length_checked": false })
             );
         }
-        assert!(decode(What::Block(0xFB), &[0x7F, 0xB9, 0x12]).is_err());
-        assert!(decode(What::Block(0xFB), &[0xF9, 0xFC, 0x00, 0x00]).is_err());
+        assert!(layout(What::Block(0xFB), &[0x7F, 0xB9, 0x12]).is_err());
+        assert!(layout(What::Block(0xFB), &[0xF9, 0xFC, 0x00, 0x00]).is_err());
         // A block whose layout this tool does not have.
         for block in (0..=u8::MAX).filter(|block| ![0xF0, 0xF5, 0xFB, 0xFC].contains(block)) {
-            let why = decode(What::Block(block), &[0xF9, block, 0x01]).unwrap_err();
+            let why = layout(What::Block(block), &[0xF9, block, 0x01]).unwrap_err();
             assert!(why.contains("no layout of block"), "{why}");
         }
     }
@@ -706,13 +773,13 @@ pub(crate) mod tests {
     #[test]
     fn the_configuration_block_is_held_against_its_own_checksum() {
         let block = configuration(b"abc");
-        let decoded = decode(What::Block(0xFC), &block).unwrap();
+        let decoded = layout(What::Block(0xFC), &block).unwrap();
         // The digest is of every byte behind the block number: the marker, the
         // checksum and the three bytes.
         let digest = sha256_hex(&block[2..]);
         assert_eq!(
             decoded,
-            Decoded::Configuration {
+            Layout::Configuration {
                 bytes: 5,
                 sha256: digest.clone()
             }
@@ -761,7 +828,7 @@ pub(crate) mod tests {
             for flip in [0x01, 0x80, 0xFF] {
                 let mut other = block.clone();
                 other[at] ^= flip;
-                let why = decode(What::Block(0xFC), &other).unwrap_err();
+                let why = layout(What::Block(0xFC), &other).unwrap_err();
                 assert!(
                     why.contains("the checksum of the configuration block does not fit"),
                     "{at}: {why}"
@@ -771,17 +838,17 @@ pub(crate) mod tests {
         // A block that lost its end: every shorter length whose missing bytes do not
         // sum to nothing.
         let long = configuration(&(1..=60u8).collect::<Vec<u8>>());
-        assert!(decode(What::Block(0xFC), &long).is_ok());
+        assert!(layout(What::Block(0xFC), &long).is_ok());
         for length in 4..long.len() {
             assert!(
-                decode(What::Block(0xFC), &long[..length]).is_err(),
+                layout(What::Block(0xFC), &long[..length]).is_err(),
                 "{length}"
             );
         }
         // Seven bytes lost from the middle, as with a frame that was not heard.
         let mut holed = long.clone();
         holed.drain(20..27);
-        assert!(decode(What::Block(0xFC), &holed).is_err());
+        assert!(layout(What::Block(0xFC), &holed).is_err());
         // What the checksum cannot see: bytes that changed places, and lost bytes that
         // sum to nothing. A block that ends in a run of zero bytes fits its checksum
         // at every length down to the last byte that is not zero, so a block that
@@ -789,15 +856,15 @@ pub(crate) mod tests {
         // that nothing checks the length.
         let mut exchanged = block.clone();
         exchanged.swap(4, 5);
-        assert!(decode(What::Block(0xFC), &exchanged).is_ok());
+        assert!(layout(What::Block(0xFC), &exchanged).is_ok());
         let mut tail = (1..=40u8).collect::<Vec<u8>>();
         tail.extend([0x00; 21]);
         let zeros = configuration(&tail);
         for lost in 0..=21 {
             let short = &zeros[..zeros.len() - lost];
-            let decoded = decode(What::Block(0xFC), short).unwrap();
+            let decoded = layout(What::Block(0xFC), short).unwrap();
             assert!(
-                matches!(decoded, Decoded::Configuration { bytes, .. } if bytes == 63 - lost),
+                matches!(decoded, Layout::Configuration { bytes, .. } if bytes == 63 - lost),
                 "{lost}"
             );
             let line = &decoded.lines(&masked())[0];
@@ -808,11 +875,11 @@ pub(crate) mod tests {
             );
             assert_eq!(decoded.json(&masked())["length_checked"], false);
         }
-        assert!(decode(What::Block(0xFC), &zeros[..zeros.len() - 22]).is_err());
+        assert!(layout(What::Block(0xFC), &zeros[..zeros.len() - 22]).is_err());
         // Two whole frames of seven bytes lost from the middle of that run.
         let mut holed = zeros.clone();
         holed.drain(46..60);
-        assert!(decode(What::Block(0xFC), &holed).is_ok());
+        assert!(layout(What::Block(0xFC), &holed).is_ok());
         // A block with no byte for the checksum to sum is not held against anything,
         // and is refused: a checksum of 00 fits nothing as well as it fits no bytes.
         for short in [
@@ -821,15 +888,15 @@ pub(crate) mod tests {
             &[0xF9, 0xFC, 0x8C, 0x00],
             &[0xF9, 0xFC, 0x77, 0x01],
         ] {
-            let why = decode(What::Block(0xFC), short).unwrap_err();
+            let why = layout(What::Block(0xFC), short).unwrap_err();
             assert!(
                 why.contains("there is nothing to hold the checksum against"),
                 "{why}"
             );
         }
-        assert!(decode(What::Block(0xFC), &[0xF9, 0xFC, 0x8C, 0x05, 0x05]).is_ok());
-        assert!(decode(What::Block(0xFC), &[0xF9, 0xFC, 0x8C, 0x00, 0x05]).is_err());
-        assert!(decode(What::Block(0xFC), &[0x7F, 0xB9, 0x12]).is_err());
+        assert!(layout(What::Block(0xFC), &[0xF9, 0xFC, 0x8C, 0x05, 0x05]).is_ok());
+        assert!(layout(What::Block(0xFC), &[0xF9, 0xFC, 0x8C, 0x00, 0x05]).is_err());
+        assert!(layout(What::Block(0xFC), &[0x7F, 0xB9, 0x12]).is_err());
     }
 
     /// Data of an identifier in which identifiers stand in ways a rule for runs of
@@ -874,8 +941,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_data_of_an_identifier_is_a_length_and_bytes_only_when_asked() {
-        let decoded = decode(What::Identifier(0x007E), &[0xE6, 0x00, 0x7E, 0x03, 0xF2]).unwrap();
-        assert_eq!(decoded, Decoded::Data(vec![0x03, 0xF2]));
+        let decoded = layout(What::Identifier(0x007E), &[0xE6, 0x00, 0x7E, 0x03, 0xF2]).unwrap();
+        assert_eq!(decoded, Layout::Data(vec![0x03, 0xF2]));
         let unchecked = "The length is not checked against anything: a frame lost from the \
                          answer shortens it without a sign (#147)";
         let privacy = masked();
@@ -894,7 +961,7 @@ pub(crate) mod tests {
         );
         assert_eq!(decoded.json(&shown())["data"], "03 F2");
         // No data is no data, and nothing is withheld of it.
-        let empty = decode(What::Identifier(0x007E), &[0xE6, 0x00, 0x7E]).unwrap();
+        let empty = layout(What::Identifier(0x007E), &[0xE6, 0x00, 0x7E]).unwrap();
         let privacy = masked();
         assert_eq!(
             empty.lines(&privacy),
@@ -905,7 +972,7 @@ pub(crate) mod tests {
         for (name, data, needles) in identifying_data() {
             let mut answer = vec![0xE6, 0x01, 0x00];
             answer.extend(&data);
-            let decoded = decode(What::Identifier(0x0100), &answer).unwrap();
+            let decoded = layout(What::Identifier(0x0100), &answer).unwrap();
             let text = decoded.lines(&masked()).join("\n");
             let json = decoded.json(&masked());
             assert!(json.get("data").is_none(), "{name}");
@@ -932,7 +999,7 @@ pub(crate) mod tests {
             &[0xF9, 0x00, 0x7E],
             &[],
         ] {
-            assert!(decode(What::Identifier(0x007E), bad).is_err(), "{bad:02X?}");
+            assert!(layout(What::Identifier(0x007E), bad).is_err(), "{bad:02X?}");
         }
     }
 
@@ -953,6 +1020,93 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_meanings_file_is_asked_only_about_an_answer_its_layout_has_read() {
+        let meanings = crate::meanings::Meanings::from_json(
+            &crate::meanings::tests::example().to_string(),
+            "local/data/meanings.json",
+            obdkit_stn::Framing::VolvoP1,
+        )
+        .unwrap();
+        let read = |what: What| Read { unit: 0x50, what };
+        // Without a file, the layout alone, as before.
+        let codes = [0xEE, 0x1B, 0xE0, 0x03, 0x00, 0x00];
+        let bare = decode(&read(What::TroubleCodes), &codes, None).unwrap();
+        assert_eq!(bare.lines(&masked()), ["Trouble codes: E003"]);
+        assert!(bare.json(&masked()).get("local").is_none());
+        assert_eq!(bare.refused_by_the_file(), None);
+        // With one, the layout's lines first and unchanged, then the file's.
+        let with = decode(&read(What::TroubleCodes), &codes, Some(&meanings)).unwrap();
+        assert_eq!(
+            with.lines(&masked()),
+            [
+                "Trouble codes: E003",
+                "From local/data/meanings.json, the pinned file (not from this tool):",
+                "  E003: Made-up fault one [source `made-up`, unverified]",
+            ]
+        );
+        let json = with.json(&masked());
+        assert_eq!(json["codes"], json!(["E003"]));
+        assert_eq!(json["local"]["kind"], "trouble_code_texts");
+        // The configuration block: its bytes behind the block number go to the file.
+        let block = configuration(&[0x01, 0x10, 0x2A, 0xDE, 0x00, 0x00]);
+        let decoded = decode(&read(What::Block(0xFC)), &block, Some(&meanings)).unwrap();
+        let lines = decoded.lines(&masked());
+        assert!(
+            lines[0].starts_with("Configuration block: 8 bytes"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[2],
+            "  Byte 2: Made-up option = 01: Fitted [source `made-up`, unverified]"
+        );
+        assert_eq!(decoded.refused_by_the_file(), None);
+        // A block that the layout refuses is not given to the file: the reason is the
+        // layout's.
+        let mut damaged = block.clone();
+        damaged[5] ^= 0x01;
+        let why = decode(&read(What::Block(0xFC)), &damaged, Some(&meanings)).unwrap_err();
+        assert!(
+            why.contains("checksum of the configuration block does not fit"),
+            "{why}"
+        );
+        // A block the layout reads and the file does not fit: the layout stands, and
+        // the file's refusal is said with it.
+        let long = configuration(&[0x01; 7]);
+        let decoded = decode(&read(What::Block(0xFC)), &long, Some(&meanings)).unwrap();
+        assert!(decoded
+            .refused_by_the_file()
+            .unwrap()
+            .starts_with("block FC of unit 50 has 9 bytes behind the block number"));
+        let lines = decoded.lines(&masked());
+        assert!(
+            lines[0].starts_with("Configuration block: 9 bytes"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("Not decoded by local/data/meanings.json: "),
+            "{lines:?}"
+        );
+        assert!(decoded.json(&masked())["local"]["not_decoded"].is_string());
+        // What the file has nothing for: other blocks, an identifier, another unit.
+        for (what, data) in [
+            (What::Block(0xF0), IDENTIFICATION_ANSWER.to_vec()),
+            (What::Identifier(0x0100), vec![0xE6, 0x01, 0x00, 0x05]),
+        ] {
+            let decoded = decode(&read(what), &data, Some(&meanings)).unwrap();
+            assert_eq!(
+                decoded.lines(&masked()).last().unwrap(),
+                "local/data/meanings.json gives no meaning for this read"
+            );
+        }
+        let other = Read {
+            unit: 0x51,
+            what: What::Block(0xFC),
+        };
+        let decoded = decode(&other, &block, Some(&meanings)).unwrap();
+        assert_eq!(decoded.json(&masked())["local"]["kind"], "nothing");
+    }
+
+    #[test]
     fn a_reason_for_not_decoding_quotes_nothing_of_the_answer() {
         // Answers full of a byte that would show if it were quoted.
         let filled = |start: &[u8], length: usize| {
@@ -961,15 +1115,15 @@ pub(crate) mod tests {
             data
         };
         let reasons = [
-            decode(What::TroubleCodes, &filled(&[0xEE, 0x1B], 5)).unwrap_err(),
-            decode(What::Block(0xF0), &filled(&[0xF9, 0xF0], 17)).unwrap_err(),
-            decode(What::Block(0xF0), &filled(&[0xF9, 0xF0], 12)).unwrap_err(),
-            decode(What::Block(0xF5), &filled(&[0xF9, 0xF5], 14)).unwrap_err(),
-            decode(What::Block(0xF5), &filled(&[0xF9, 0xF5], 9)).unwrap_err(),
-            decode(What::Block(0xFB), &filled(&[0xDD], 9)).unwrap_err(),
-            decode(What::Block(0xFC), &filled(&[0xF9, 0xFC], 9)).unwrap_err(),
-            decode(What::Block(0xFC), &filled(&[0xF9, 0xFC], 3)).unwrap_err(),
-            decode(What::Identifier(0x0100), &filled(&[0xDD], 9)).unwrap_err(),
+            layout(What::TroubleCodes, &filled(&[0xEE, 0x1B], 5)).unwrap_err(),
+            layout(What::Block(0xF0), &filled(&[0xF9, 0xF0], 17)).unwrap_err(),
+            layout(What::Block(0xF0), &filled(&[0xF9, 0xF0], 12)).unwrap_err(),
+            layout(What::Block(0xF5), &filled(&[0xF9, 0xF5], 14)).unwrap_err(),
+            layout(What::Block(0xF5), &filled(&[0xF9, 0xF5], 9)).unwrap_err(),
+            layout(What::Block(0xFB), &filled(&[0xDD], 9)).unwrap_err(),
+            layout(What::Block(0xFC), &filled(&[0xF9, 0xFC], 9)).unwrap_err(),
+            layout(What::Block(0xFC), &filled(&[0xF9, 0xFC], 3)).unwrap_err(),
+            layout(What::Identifier(0x0100), &filled(&[0xDD], 9)).unwrap_err(),
         ];
         for reason in reasons {
             assert!(!reason.contains("DD"), "{reason}");

@@ -1686,3 +1686,523 @@ fn the_session_log_says_which_answers_were_not_read_whole_and_that_nothing_stopp
     assert_eq!(exchange["in_form"], false);
     assert_eq!(exchange["read_whole"], false);
 }
+
+// ---- meanings from a file pinned by its digest
+
+/// A meanings file for the answers of these tests, made up: a text for one of the two
+/// codes, three fields of the configuration block (one an identifier) and one of the
+/// identity block.
+fn meanings() -> String {
+    let made_up = json!({ "source": "made-up", "verification": "unverified" });
+    let file = json!({
+        "format": "obdkit-raw-meanings",
+        "version": 1,
+        "title": "Made-up meanings",
+        "sources": {
+            "made-up": { "name": "Written for the tests", "reference": "nowhere",
+                         "licence": "CC0-1.0", "retrieved": "2026-01-02" }
+        },
+        "framing": "volvo-p1",
+        "units": [{
+            "address": "50",
+            "trouble_codes": [
+                { "code": "E003", "text": "Made-up fault", "provenance": made_up }
+            ],
+            "blocks": [
+                { "block": "FC", "length": 40, "provenance": made_up, "fields": [
+                    { "name": "Made-up option", "byte": 2,
+                      "values": { "80": "Made-up fitted" }, "provenance": made_up },
+                    { "name": "Made-up level", "byte": 3, "mask": "0F",
+                      "values": { "01": "Made-up high" }, "provenance": made_up },
+                    { "name": "Made-up serial byte", "byte": 4, "identifier": true,
+                      "provenance": made_up }
+                ] },
+                { "block": "FB", "length": 30, "provenance": made_up, "fields": [
+                    { "name": "Made-up character", "byte": 1,
+                      "values": { "5A": "Made-up maker" }, "provenance": made_up }
+                ] }
+            ]
+        }]
+    });
+    serde_json::to_string_pretty(&file).unwrap()
+}
+
+/// [`sanctions`] with the entry `central` pinning `file` by `sha256`.
+fn sanctions_pinning(file: &str, sha256: &str) -> String {
+    sanctions().replacen(
+        "\"framing\": \"volvo-p1\",",
+        &format!(
+            "\"framing\": \"volvo-p1\",\n      \"meanings\": {{ \"file\": \"{file}\", \"sha256\": \"{sha256}\" }},"
+        ),
+        1,
+    )
+}
+
+/// A directory with the sanctions file, and `meanings` as `data/meanings.json` pinned
+/// by the entry `central` with its own digest.
+fn with_meanings(name: &str, meanings: &str) -> (TempDir, String) {
+    let directory = TempDir::new(name);
+    std::fs::create_dir_all(directory.path().join("data")).unwrap();
+    std::fs::write(directory.path().join("data/meanings.json"), meanings).unwrap();
+    let digest = crate::digest::sha256_hex(meanings.as_bytes());
+    let file = directory.path().join("sanctions.json");
+    std::fs::write(&file, sanctions_pinning("data/meanings.json", &digest)).unwrap();
+    let file = file.display().to_string();
+    (directory, file)
+}
+
+#[test]
+fn meanings_from_the_pinned_file_stand_next_to_the_layout_and_change_nothing_sent() {
+    let (directory, file) = with_meanings("answers-meanings", &meanings());
+    let meanings_file = directory
+        .path()
+        .join("data/meanings.json")
+        .display()
+        .to_string();
+    let outcome = obdkit(
+        &words(&file, "central", &SEQUENCE, &["--prove-read-path"]),
+        identified_and_proving().raw(the_sequence_answered()),
+    );
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    // What is sent is what is sent without the file, request by request.
+    let (_bare_directory, bare) = with_file("answers-meanings-bare");
+    let without = obdkit(
+        &words(&bare, "central", &SEQUENCE, &["--prove-read-path"]),
+        identified_and_proving().raw(the_sequence_answered()),
+    );
+    assert_eq!(without.code, 0);
+    assert_eq!(outcome.raw_sent, without.raw_sent);
+    assert_eq!(outcome.sent, without.sent);
+    assert_eq!(outcome.sanctions, without.sanctions);
+    // The layout's lines are all there, unchanged, and the file's lines after them.
+    for line in without
+        .stdout
+        .lines()
+        .filter(|line| !line.starts_with("Raw read under"))
+    {
+        assert!(outcome.stdout.contains(line), "{line}");
+    }
+    let from = format!("From {meanings_file}, the pinned file (not from this tool)");
+    for line in [
+        format!(
+            "Meanings: {meanings_file}, whose digest is the one the entry pins. What it \
+             gives is marked as from it, and is not from this tool"
+        ),
+        format!("  {from}:"),
+        "    E003: Made-up fault [source `made-up`, unverified]".into(),
+        "    0C15: the file has no text for it".into(),
+        format!(
+            "  {from}: block FC as 40 bytes behind the block number, the length of this \
+             one [source `made-up`, unverified]"
+        ),
+        "    Byte 2: Made-up option = 80: Made-up fitted [source `made-up`, unverified]".into(),
+        "    Byte 3, bits 0 to 3: Made-up level = 01: Made-up high [source `made-up`, \
+         unverified]"
+            .into(),
+        "    Byte 4: Made-up serial byte: withheld, it can be an identifier".into(),
+        format!(
+            "  {from}: block FB as 30 bytes behind the block number, the length of this \
+             one [source `made-up`, unverified]"
+        ),
+        "    Byte 1: Made-up character: withheld, it can be an identifier".into(),
+        format!("  {meanings_file} gives no meaning for this read"),
+    ] {
+        assert!(outcome.stdout.contains(&line), "{line}\n{}", outcome.stdout);
+    }
+    // The file says nothing of the identification block, and the line says so under it.
+    let at = |needle: &str| outcome.stdout.find(needle).unwrap();
+    let nothing = at(&format!("{meanings_file} gives no meaning for this read"));
+    assert!(at("Unit 50, block F0") < nothing && nothing < at("Unit 50, block FB"));
+    nothing_identifying_in(&outcome.stdout);
+    nothing_identifying_in(&outcome.stderr);
+    for needle in ["Made-up maker", "= 5A", "= 82"] {
+        assert!(!outcome.stdout.contains(needle), "{needle}");
+    }
+    assert!(!outcome.stderr.contains("stop:"));
+    // With identifiers shown, the withheld fields as well.
+    let shown = obdkit(
+        &words(&file, "central", &SEQUENCE, &["--show-identifiers"]),
+        identified().raw(the_sequence_answered()),
+    );
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    for line in [
+        "    Byte 4: Made-up serial byte = 82 [source `made-up`, unverified]",
+        "    Byte 1: Made-up character = 5A: Made-up maker [source `made-up`, unverified]",
+    ] {
+        assert!(shown.stdout.contains(line), "{line}");
+    }
+}
+
+#[test]
+fn meanings_in_json_are_under_local_with_their_provenance() {
+    let (directory, file) = with_meanings("answers-meanings-json", &meanings());
+    let meanings_file = directory
+        .path()
+        .join("data/meanings.json")
+        .display()
+        .to_string();
+    let outcome = obdkit(
+        &words(&file, "central", &SEQUENCE, &["--json"]),
+        identified().raw(the_sequence_answered()),
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    nothing_identifying_in(&outcome.stdout);
+    let report = outcome.json();
+    assert_eq!(report["meanings_file"], meanings_file);
+    let reads = report["reads"].as_array().unwrap();
+    assert_eq!(
+        reads[3]["decoded"]["local"],
+        json!({
+            "file": meanings_file,
+            "kind": "trouble_code_texts",
+            "codes": [
+                { "code": "E003", "text": "Made-up fault", "source": "made-up",
+                  "verification": "unverified" },
+                { "code": "0C15", "text": null },
+            ]
+        })
+    );
+    // The layout's fields are there as without the file.
+    assert_eq!(reads[3]["decoded"]["codes"], json!(["E003", "0C15"]));
+    assert_eq!(reads[4]["decoded"]["checksum_fits"], true);
+    let fields = &reads[4]["decoded"]["local"]["fields"];
+    assert_eq!(fields[0]["meaning"], "Made-up fitted");
+    assert_eq!(fields[2]["withheld"], true);
+    assert!(fields[2].get("value").is_none());
+    assert_eq!(reads[1]["decoded"]["local"]["fields"][0]["withheld"], true);
+    assert_eq!(reads[0]["decoded"]["local"]["kind"], "nothing");
+    assert_eq!(reads[2]["decoded"]["local"]["kind"], "nothing");
+}
+
+#[test]
+fn a_block_that_does_not_fit_the_file_is_a_finding_and_not_a_stop() {
+    // The file describes the configuration block as 41 bytes, and the unit answers 40.
+    let short = meanings().replacen("\"length\": 40", "\"length\": 41", 1);
+    let (directory, file) = with_meanings("answers-meanings-length", &short);
+    let meanings_file = directory
+        .path()
+        .join("data/meanings.json")
+        .display()
+        .to_string();
+    let outcome = obdkit(
+        &words(&file, "central", &SEQUENCE, &["--prove-read-path"]),
+        identified_and_proving().raw(the_sequence_answered()),
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert!(!outcome.stderr.contains("stop:"), "{}", outcome.stderr);
+    // Every read was sent, and the request after the session as well.
+    assert_eq!(outcome.raw_sent.len(), 5);
+    assert!(
+        outcome.stdout.contains("framing proven"),
+        "{}",
+        outcome.stdout
+    );
+    // The layout's lines stand; the file's refusal is under them and on standard error.
+    let why = "block FC of unit 50 has 40 bytes behind the block number, and the file \
+               describes it as 41 bytes. Nothing of it is decoded by the file";
+    assert!(outcome
+        .stdout
+        .contains("  Configuration block: 40 bytes behind the block number"));
+    assert!(
+        outcome
+            .stdout
+            .contains(&format!("  Not decoded by {meanings_file}: {why}")),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stderr.contains(&format!(
+            "the answer to the raw read of unit 50, block FC was decoded by its layout and \
+             not by the meanings file: {why}."
+        )),
+        "{}",
+        outcome.stderr
+    );
+    // The other answers are decoded by the file as before.
+    assert!(outcome.stdout.contains("E003: Made-up fault"));
+    let json = obdkit(
+        &words(&file, "central", &["50:block:FC"], &["--json"]),
+        identified().raw(answering(
+            RawScript::entered(),
+            &request(0xB9, 0xFC),
+            &cut(UNIT, &configuration()),
+        )),
+    );
+    assert_eq!(json.code, 1);
+    assert_eq!(
+        json.json()["reads"][0]["decoded"]["local"]["not_decoded"],
+        why
+    );
+}
+
+#[test]
+fn a_meanings_file_that_is_not_the_pinned_one_is_refused_before_anything_is_opened() {
+    let refused = |name: &str, sanctions: String, setup: &dyn Fn(&std::path::Path)| {
+        let directory = TempDir::new(name);
+        std::fs::create_dir_all(directory.path().join("data")).unwrap();
+        setup(directory.path());
+        let file = directory.path().join("sanctions.json");
+        std::fs::write(&file, sanctions).unwrap();
+        let file = file.display().to_string();
+        let outcome = obdkit(
+            &words(&file, "central", &["50:trouble-codes"], &[]),
+            Fake::new(),
+        );
+        assert_eq!(outcome.code, 1, "{name}");
+        assert_eq!(outcome.opened, None, "{name}");
+        assert!(
+            outcome.raw_sent.is_empty() && outcome.sent.is_empty(),
+            "{name}"
+        );
+        assert!(!outcome.stderr.contains("stop:"), "{name}");
+        assert!(
+            outcome
+                .stderr
+                .contains("Nothing was opened and nothing was sent"),
+            "{name}: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.stderr.contains("entry `central` of"),
+            "{name}: {}",
+            outcome.stderr
+        );
+        outcome.stderr
+    };
+    let good = meanings();
+    let digest = crate::digest::sha256_hex(good.as_bytes());
+    let write = |name: &'static str, text: String| {
+        move |directory: &std::path::Path| {
+            std::fs::write(directory.join("data").join(name), &text).unwrap()
+        }
+    };
+    // The file is not there.
+    let why = refused(
+        "meanings-missing",
+        sanctions_pinning("data/meanings.json", &digest),
+        &|_| {},
+    );
+    assert!(why.contains("data/meanings.json: No such file"), "{why}");
+    // One byte changed, a byte added, and the pin of another file.
+    for (name, text) in [
+        (
+            "meanings-changed",
+            good.replacen("Made-up fault", "Made-up fauLt", 1),
+        ),
+        ("meanings-longer", format!("{good}\n")),
+    ] {
+        let has = crate::digest::sha256_hex(text.as_bytes());
+        let why = refused(
+            name,
+            sanctions_pinning("data/meanings.json", &digest),
+            &write("meanings.json", text),
+        );
+        assert!(
+            why.contains(
+                "its SHA-256 is not the one the entry pins, so it is not the file that was \
+                 vetted"
+            ),
+            "{name}: {why}"
+        );
+        // Neither digest is printed: the pin is the operator's to write.
+        assert!(
+            !why.contains(&has[..16]) && !why.contains(&digest[..16]),
+            "{why}"
+        );
+    }
+    // A file that is too long, pinned with its digest, and one that is not text.
+    let long = vec![b' '; 4 * 1024 * 1024 + 1];
+    let why = refused(
+        "meanings-long",
+        sanctions_pinning("data/meanings.json", &crate::digest::sha256_hex(&long)),
+        &|directory| std::fs::write(directory.join("data/meanings.json"), &long).unwrap(),
+    );
+    assert!(
+        why.contains("a meanings file of more than 4194304 bytes is not read"),
+        "{why}"
+    );
+    let binary = [0xFF, 0xFE, 0x7B];
+    let why = refused(
+        "meanings-binary",
+        sanctions_pinning("data/meanings.json", &crate::digest::sha256_hex(&binary)),
+        &|directory| std::fs::write(directory.join("data/meanings.json"), binary).unwrap(),
+    );
+    assert!(why.contains("not text in UTF-8"), "{why}");
+    // A directory where the file should be.
+    let why = refused(
+        "meanings-directory",
+        sanctions_pinning("data", &digest),
+        &|_| {},
+    );
+    assert!(
+        why.contains("not a regular file") || why.contains("Is a directory"),
+        "{why}"
+    );
+    // A link, to the right bytes, is refused as a link.
+    let why = refused(
+        "meanings-link",
+        sanctions_pinning("data/link.json", &digest),
+        &|directory| {
+            std::fs::write(directory.join("data/meanings.json"), meanings()).unwrap();
+            std::os::unix::fs::symlink(
+                directory.join("data/meanings.json"),
+                directory.join("data/link.json"),
+            )
+            .unwrap();
+        },
+    );
+    assert!(
+        why.contains("a link, and a meanings file is read only as the file it is"),
+        "{why}"
+    );
+    // A directory on the way that is a link into a place git tracks.
+    let tracked = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let lib = std::fs::read(tracked.join("main.rs")).unwrap();
+    let why = refused(
+        "meanings-tracked-directory",
+        sanctions_pinning("tracked/main.rs", &crate::digest::sha256_hex(&lib)),
+        &|directory| std::os::unix::fs::symlink(&tracked, directory.join("tracked")).unwrap(),
+    );
+    assert!(
+        why.contains("it is not read where git would track it"),
+        "{why}"
+    );
+    // What the format refuses, with the digest right: a field it does not have, and a
+    // character a text may not hold. An entry without provenance is the next test.
+    for (name, text, expected) in [
+        (
+            "meanings-unknown-field",
+            good.replacen("\"title\":", "\"request\": \"B9FC\",\n  \"title\":", 1),
+            "the file has the field `request`, which a meanings file does not have",
+        ),
+        (
+            "meanings-escape",
+            good.replacen("Made-up fault", "Made-up \\u001b[2J fault", 1),
+            "`text` of trouble code E003 of unit 50 holds the character U+001B",
+        ),
+    ] {
+        let digest = crate::digest::sha256_hex(text.as_bytes());
+        let why = refused(
+            name,
+            sanctions_pinning("data/meanings.json", &digest),
+            &write("meanings.json", text.clone()),
+        );
+        assert!(why.contains(expected), "{name}: {why}");
+        assert!(!why.contains('\u{1B}'), "{name}");
+    }
+}
+
+#[test]
+fn a_meanings_file_without_provenance_is_refused() {
+    let mut file: Json = serde_json::from_str(&meanings()).unwrap();
+    file["units"][0]["trouble_codes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("provenance");
+    let text = serde_json::to_string(&file).unwrap();
+    let (_directory, sanctions) = with_meanings("meanings-provenance", &text);
+    let outcome = obdkit(
+        &words(&sanctions, "central", &["50:trouble-codes"], &[]),
+        Fake::new(),
+    );
+    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.opened, None);
+    assert!(
+        outcome.stderr.contains(
+            "trouble code E003 of unit 50 has no `provenance`: every entry of the file says \
+             where it came from"
+        ),
+        "{}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn a_meanings_file_where_git_tracks_it_is_refused() {
+    // A sanctions file named in this crate's tracked sources, pinning a tracked file
+    // with the right digest: refused for where it lies, before its bytes are read.
+    let tracked = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let bytes = std::fs::read(tracked.join("main.rs")).unwrap();
+    let sanctions = tracked.join("sanctions.json").display().to_string();
+    let text = format!(
+        "{{\"file\": \"main.rs\", \"sha256\": \"{}\"}}",
+        crate::digest::sha256_hex(&bytes)
+    );
+    let pin =
+        crate::meanings::Pin::read(serde_json::from_str(&text).unwrap(), "entry `x`").unwrap();
+    let why = crate::meanings::Meanings::load(&pin, &sanctions, obdkit_stn::Framing::VolvoP1)
+        .unwrap_err();
+    assert!(
+        why.contains("it is not read where git would track it"),
+        "{why}"
+    );
+    assert!(why.contains("It belongs under local/"), "{why}");
+}
+
+#[test]
+fn the_sanctions_file_takes_a_pin_and_nothing_more_about_meanings() {
+    let digest = "ab".repeat(32);
+    assert!(Sanctions::from_json(&sanctions_pinning("data/m.json", &digest)).is_ok());
+    for (pin, expected) in [
+        (
+            format!("\"file\": \"data/m.json\", \"sha256\": \"{digest}\", \"reads\": []"),
+            "has the field `reads`, which a sanctions file does not have",
+        ),
+        (
+            "\"file\": \"data/m.json\"".to_owned(),
+            "has no field `sha256`",
+        ),
+        (
+            format!("\"file\": \"../m.json\", \"sha256\": \"{digest}\""),
+            "is not the name of a file below the directory of the sanctions file",
+        ),
+        (
+            format!(
+                "\"file\": \"data/m.json\", \"sha256\": \"{}\"",
+                digest.to_uppercase()
+            ),
+            "is not a SHA-256: 64 hex digits in lower case",
+        ),
+    ] {
+        let text = sanctions().replacen(
+            "\"framing\": \"volvo-p1\",",
+            &format!("\"framing\": \"volvo-p1\", \"meanings\": {{ {pin} }},"),
+            1,
+        );
+        let why = Sanctions::from_json(&text).unwrap_err();
+        assert!(why.contains("`meanings` of entry `central`"), "{why}");
+        assert!(why.contains(expected), "{why}");
+    }
+    let text = sanctions().replacen(
+        "\"framing\": \"volvo-p1\",",
+        "\"framing\": \"volvo-p1\", \"meanings\": \"data/m.json\",",
+        1,
+    );
+    assert!(Sanctions::from_json(&text)
+        .unwrap_err()
+        .contains("`meanings` of entry `central` is not an object"));
+}
+
+#[test]
+fn the_session_log_holds_the_meanings_masked_as_standard_output_is() {
+    let (directory, file) = with_meanings("answers-meanings-log", &meanings());
+    let outcome = obdkit_in(
+        &words(&file, "central", &SEQUENCE, &[]),
+        identified().raw(the_sequence_answered()),
+        &directory.env(),
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let log = log_text(&directory);
+    assert!(
+        log.contains("E003: Made-up fault [source `made-up`, unverified]"),
+        "{log}"
+    );
+    assert!(
+        log.contains("Made-up serial byte: withheld, it can be an identifier"),
+        "{log}"
+    );
+    for needle in ["= 82", "= 5A", "Made-up maker"] {
+        assert!(!log.contains(needle), "{needle}");
+    }
+    nothing_identifying_in(&log);
+}

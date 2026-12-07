@@ -178,7 +178,12 @@
     whether a check passed are. Where nothing in a layout tells a whole answer from
     a shortened one, the report says so. No trouble code text and no meaning of a
     configuration byte is tracked (`docs/write-gate.md`, decision D7): such data
-    belongs under `local/data/`.
+    belongs in a meanings file under `local/data/` (`src/meanings.rs`), which an
+    entry of the sanctions file pins by its SHA-256 and which is refused before the
+    adapter is opened if its digest differs. It is applied only to an answer its
+    layout has read, has no field that reaches what is sent, and every field of the
+    identity block from it is masked. Keep all of it, and never let an agent write
+    the file or its pin.
   - Both take the signals that end a process (`session::Interrupt`), so that a
     session is left and a listen is ended in order, and send nothing once told to
     stop. Keep it, and keep `docs/cli.md`, "Being told to stop", the procedure and
