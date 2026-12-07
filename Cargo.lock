@@ -92,6 +92,7 @@ dependencies = [
  "obdkit-defs",
  "obdkit-diag",
  "obdkit-stn",
+ "serde",
  "serde_json",
 ]
 

@@ -17,6 +17,11 @@ What software enforces, and what only this procedure does:
   What the rule assumes is in #126.
 - A raw session refuses to start on a bus where the adapter hears nothing, and sends
   only what its sanction names (`docs/driver.md`, "Raw sessions").
+- `obdkit raw-read` asks for a raw session only for reads that an entry of the
+  sanctions file names, on the bus of `--protocol`, and only after the vehicle has
+  been held against that entry (`docs/cli.md`, "Raw reads"). `obdkit listen` listens on
+  another bus than the one of `--protocol` only when told that its bit rate is not
+  proven.
 - The order of the steps, and stopping, are the operator's. No tool knows which steps
   have been done on a vehicle (#127).
 
@@ -27,8 +32,9 @@ before starting and never by trying: the vehicle's documentation, or another pub
 source for the model and year, that names the protocol as "ISO 15765-4 CAN (11 bit ID,
 500 kbaud)". A generic scan tool that has been on the vehicle before names it the same
 way. A vehicle with 29-bit identifiers on that bus, or with 250 kbit/s, is outside this
-document: the scenarios of steps 4 and 5 select the 11-bit 500 kbit/s preset and end
-with a request to `7DF` (#129).
+document: the scenarios of steps 4 and 5a select the 11-bit 500 kbit/s preset and end
+with a request to `7DF`, and the commands of steps 4 and 5b are given
+`--protocol hs-can-500` (#129).
 
 ## What is kept, and where
 
@@ -37,6 +43,11 @@ with a request to `7DF` (#129).
   which git ignores, with a name ending in `.raw.rec`, and nowhere else.
 - Output of `obdkit` goes under `local/` too. Identifiers in it are masked unless
   `--show-identifiers` is given.
+- `obdkit listen` writes every frame it heard to a capture file of its own under
+  `local/captures/`, with a name ending in `.raw.rec`. It is raw like a recording: it
+  holds what the vehicle sent, in full, whatever standard output shows.
+- The sanctions file of `obdkit raw-read`, `local/sanctions.json`, holds the vehicle
+  identification number of the vehicle it is written for. It stays under `local/`.
 - `obdkit` appends what each of its commands did to a session log under
   `local/sessions/`, masked like its output, and `obdkit watch` shows that log live to
   the person at the vehicle (`docs/cli.md`, "The session log" and "The operator page").
@@ -229,11 +240,17 @@ cannot decode. So:
 - Listening on another bus of the vehicle (the medium speed pins 3 and 11) rests on a
   bit rate stated for the platform by a public source, not on an answer. That is the
   riskier case. It is done last of everything in this document, after step 5, and only
-  if something needs it. No tool command does it yet (#112).
+  if something needs it: "Last: a bus whose bit rate no request has proven", below.
+
+### 4a. A narrow listen, recorded
 
 ```sh
 cargo run --bin obdkit-adapter -- run listen --record local/captures/first-vehicle-4.raw.rec
 ```
+
+The first listen on a vehicle is this scenario, because it is recorded: if a frame
+line is not what the driver reads, the recording shows what the adapter printed, and
+`obdkit` makes no recording of its own (#125).
 
 - What is written: `STP 33`, then the lines of entering (`STPC`, `STP 32`, `STCMM 0`,
   the open hardware filter, `STFAC`, two pass filters, `STM 100`), a space after one
@@ -242,7 +259,7 @@ cargo run --bin obdkit-adapter -- run listen --record local/captures/first-vehic
 - The filters are narrow and the count small: one 29-bit identifier, the range
   `18DAF100` to `18DAF1FF`, at most 100 frames in one second. On a bus that carries
   neither, the capture is empty, which is a result too: the lines were accepted on a
-  live bus and the adapter was stopped. A wider listen needs the command of #112.
+  live bus and the adapter was stopped. A wider listen is 4b.
 - What is on the bus: nothing from the adapter while it listens (the manual: "receive
   only, no CAN ACKs"). Then the one frame of step 2.
 - What proves it worked: `N frames, ended by the frame limit` or `by the time limit`,
@@ -261,6 +278,49 @@ cargo run --bin obdkit-adapter -- run listen --record local/captures/first-vehic
   believes: pull it.
 - Kept under `local/captures/`: the recording. The frames are data from the vehicle.
 - Reported: to #111, each item above as seen or not, with the shape of a frame line.
+
+### 4b. A listen for named identifiers
+
+Only after 4a has ended as described on this vehicle, and only if something needs to
+be heard that 4a does not listen for. The filters are named by the operator: the
+identifiers a public source gives for the platform, one at a time or as a pattern and
+a mask.
+
+```sh
+cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-hs-500-29bit --protocol hs-can-500 --frames 200 --duration 2000 --prove-read-path
+```
+
+- `--protocol hs-can-500` is the protocol that is selected before the listen and
+  again after it: the one step 2 proved, and the one a restarted adapter comes back
+  on. `--raw-protocol` names the raw preset with the same pins and bit rate. The tool
+  refuses a raw preset on another bus unless it is told that the bit rate is not
+  proven, which is not this step.
+- `--prove-read-path` belongs to this step. Without it the tool sends nothing at all,
+  and nothing shows that leaving gave the read path back.
+- What is written: as in 4a, with the preset, the filters and the count that were
+  named, and after leaving the request of step 2.
+- What is on the bus: nothing from the adapter while it listens. Then the one frame
+  of step 2.
+- What proves it worked: on standard output `N frames, ended by the frame limit` or
+  `by the time limit`, and the last line `Read path check: ... framing proven`. Exit
+  code 0.
+- What stops the procedure: any error. The tool ends standard error with the `stop:`
+  line for every one of them: `adapter buffer full` (the filters let through more
+  than the adapter can deliver, and no frame is kept), `CAN receive error`, `bad
+  response framing`, an unexpected reply (a frame outside the filters or of the other
+  identifier length, #113), a restart, a timeout, and a request afterwards that fails
+  or is not answered as service 01 PID 00 (`no answer; framing not proven`, `framing
+  NOT proven`). A listen is not run again with wider or narrower filters to see
+  whether it works then.
+- Not on a vehicle before a narrower listen has shown what the bus carries:
+  `--everything`, which passes every identifier of one length. On a busy bus it is
+  more than the adapter can deliver, and on a bus with identifiers of both lengths it
+  cannot return a capture (#113).
+- Kept under `local/captures/`: the capture file the tool names, with every frame in
+  full. Standard output and the session log hold counts, identifiers and lengths, and
+  a frame's data only with `--show-identifiers`.
+- Reported: to #111 and #112, how the listen ended and the shape of what was heard
+  (identifiers, how many frames, their lengths), never a frame's data.
 
 What listening does not show: that the adapter was silent. No error flag and no
 acknowledgement can be seen from the adapter's own side. Step 6.
@@ -299,8 +359,35 @@ exactly this sanction: preset 32, `000FFFFE`, the unit at address `50`, block `F
 identity block in the public description), answers from `01200021`. The frame is
 `CB 50 B9 FB 00 00 00 00`.
 
-**No tool sends this frame in a build that is used on a vehicle** (#124). Until one
-does, the procedure ends after 5a. When it does:
+The tool for it is `obdkit raw-read`, which takes its sanction from a file
+(`docs/cli.md`, "Raw reads" and "The sanctions file"). Before this step the owner of
+the vehicle writes one entry into `local/sanctions.json`: the vehicle identification
+number (step 3 read it: `obd-info` with `--show-identifiers`, kept under `local/`),
+the raw preset `raw-hs-500-29bit`, the framing, and one unit with its address, the one
+identifier it answers from and the one block. Nothing else. The addresses and the
+block come from the public description of the platform, as above.
+
+```sh
+cargo run --bin obdkit -- raw-read ENTRY 50:block:FB --protocol hs-can-500
+```
+
+`ENTRY` is the name of that entry. In this order, the command:
+
+1. Refuses, before the adapter is opened, a read the entry does not name, an entry
+   for another bus than the one of `--protocol`, and a file it cannot read as a
+   sanctions file.
+2. Reads the vehicle identification number with OBD service 09 on `7DF`, which step 3
+   has done on this vehicle, and goes on only if every control unit that offers one
+   gives the number of the entry. That request being answered is also an answered
+   request on this bus in this command.
+3. Enters the raw session, which hears the bus first (5a).
+4. Sends the one frame and takes what is heard in its response window of 200 ms.
+5. Leaves the session, which selects `hs-can-500` again.
+
+A vehicle that offers no identification number over service 09 cannot be held against
+anything. An entry can say so (`"offers_no_vin": true`): the session is then entered
+only if no control unit offers a number, the tool says `NOT identified`, and that the
+vehicle is the one the entry was written for is the operator's word alone (#139).
 
 - What proves it worked: a well formed answer in the framing from the addressed unit.
   That is: frames from the answer identifier the sanction names, the first with the
@@ -327,13 +414,63 @@ does, the procedure ends after 5a. When it does:
     public description gives a meaning to. That is an argument from one public
     description, not from a unit: what a unit does with a frame whose marker is wrong,
     or with a service the description does not list, is not known.
+- What the tool prints when it worked: `Bit rate check: the bus was heard`, the frames
+  of the answer as counts and lengths (their data only with `--show-identifiers`),
+  `Answered by the addressed unit in the framing's form: yes`, and `Session closed`.
+  Exit code 0.
 - What stops the procedure: no answer (an empty list does not show that the unit was
   asked: the frame may have been another one), an answer that is not the one described,
-  a CAN error, any other error. Do not send a second read to find out.
+  a CAN error, any other error. Do not send a second read to find out. The tool ends
+  standard error with the `stop:` line for each of them: `refused: the raw session was
+  not entered` (nothing was heard, or the driver did not take the sanction), `No frame
+  was heard in the response window`, `Answered by the addressed unit in the framing's
+  form: NO`, a failed exchange, and a leave that was not confirmed (then the adapter
+  is not as the driver believes: pull it).
+- What ends the command without the `stop:` line, with nothing sent in a raw session:
+  the vehicle does not give the number of the entry, or gives none, or the file does
+  not name the read. That is the sanction doing its work. The entry is not changed,
+  and no other entry is named, to get past it: whether the entry or the vehicle is
+  the wrong one is the owner's to find out.
 - What may be named next (#119): only what the answer and the public description
   support for that unit. One unit and one block at a time.
+- Kept under `local/`: the output. The session log holds what standard output holds.
+  `obdkit` makes no recording (#125), so the bytes of the answer are kept only if the
+  command is run with `--show-identifiers`.
 - Reported: to #116, that the read was answered in the framing, or how it failed. To
   #119, that the block exists on the unit type, without its contents.
+
+### Last: a bus whose bit rate no request has proven
+
+Listening on the medium speed bus (pins 3 and 11), if something needs it. Nothing in
+the steps above depends on it, and it is the one thing in this document that rests on
+a bit rate no answer has proven.
+
+- The bit rate comes from a public source for the platform that states it for that
+  bus: 125 kbit/s is what the two raw presets for those pins have. If no such source
+  is at hand, this is not done.
+- The risk: the adapter manual does not say whether an adapter that only listens can
+  put an error flag on a bus whose frames it cannot decode (#111). At a wrong bit rate
+  that would disturb every unit on that bus for as long as the listen lasts, and
+  control units can store communication fault codes for it. So: one listen, short and
+  with a small count, with the identifiers a public source gives, and no second one
+  with other settings.
+- No raw session is entered on this bus. `obdkit raw-read` refuses an entry for a bus
+  other than the one of `--protocol` (#141).
+
+```sh
+cargo run --bin obdkit -- listen 01200021 --raw-protocol raw-ms-125-29bit --protocol hs-can-500 --frames 50 --duration 1000 --unproven-bit-rate --prove-read-path
+```
+
+- `--unproven-bit-rate` is the operator's statement that the bit rate is from a public
+  source. Without it the tool refuses the command before the adapter is opened, and it
+  refuses the flag for a raw preset on the bus of `--protocol`. With it, the tool says
+  the risk on standard error before the adapter is told to listen.
+- `--protocol hs-can-500` is selected before and after, as in step 4, and the request
+  of `--prove-read-path` goes out on that bus, not on the one that was listened to.
+- What proves it worked, what stops the procedure, what is kept and what is reported
+  are as in 4b. `CAN receive error` is the sign of a wrong bit rate: pull the adapter.
+  An empty capture does not show that the bit rate is right: at a wrong one the
+  adapter is expected to print nothing.
 
 ## Step 6. What stays unconfirmed
 

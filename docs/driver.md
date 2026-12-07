@@ -787,7 +787,7 @@ is written unless an answer since the last reset and the last preset gave it.
 on an ISO 11898 preset, where frames are printed as they are on the bus and nothing is
 treated as ISO 15765, and returns the frames whose identifiers the caller asked for. It
 is the receive half of raw CAN (#12). The transmit half is the note after this one,
-"Raw sessions".
+"Raw sessions". The command for it is `obdkit listen` (`docs/cli.md`, "Listening").
 
 *The presets.* The manual's `STP` table has four ISO 11898 presets, and `RawProtocol`
 is those four. The real adapter accepted each and names them as follows:
@@ -1158,8 +1158,8 @@ never one of them.
 
 *What is not built.* Messages of several frames, which exist only as writes
 (`docs/raw-can.md`, "Messages of several frames", and `docs/write-gate.md`), anything
-that writes, the joining of long answers (#118), and the command-line side with its
-sanctions file (#121).
+that writes, and the joining of long answers (#118). The command-line side is
+`obdkit raw-read`, which builds its sanctions from a file (`docs/cli.md`, "Raw reads").
 
 *The tests.* `src/transmit_tests.rs` runs sessions against the simulated adapter: every
 refusal before a line is written, each row of entering and of leaving failing with the
@@ -1542,8 +1542,8 @@ Each step proves what the next relies on:
    the manual does not say that it leaves a frame on an ISO 11898 preset alone: if the
    adapter adds a length byte, the frame on the bus is not the one that was
    sanctioned, and the driver's result is an empty answer or an error, not the
-   answer. What a sanction may name beyond the first read is #119. The tool has no
-   command yet that sends that read (#124).
+   answer. What a sanction may name beyond the first read is #119. The command that
+   sends that read is `obdkit raw-read` (`docs/cli.md`, "Raw reads").
 6. What stays open after all of it, because it needs a second node on the bus: the
    exact frames (padding, data length code, nothing else sent), that listening is
    silent, when the adapter acknowledges. A bench bus (#4) would show these. It is not

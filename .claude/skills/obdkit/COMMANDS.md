@@ -19,6 +19,8 @@ cargo run -q --bin obdkit -- uds-data F187 --request 7E0 --response 7E8 --protoc
 cargo run -q --bin obdkit -- uds-dtcs --request 7E0 --response 7E8 --mask FF --protocol hs-can-500 --json
 cargo run -q --bin obdkit -- values local/data/example.obdkit.json PACK_VOLTAGE --protocol hs-can-500 --json
 cargo run -q --bin obdkit -- values local/data/example.obdkit.json --unit battery --model-year 2019 --protocol hs-can-500 --json
+cargo run -q --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-hs-500-29bit --protocol hs-can-500 --frames 200 --duration 2000 --prove-read-path --json
+cargo run -q --bin obdkit -- raw-read example 50:block:FB --protocol hs-can-500 --json
 ```
 
 | Command | Sends | In the report |
@@ -31,6 +33,8 @@ cargo run -q --bin obdkit -- values local/data/example.obdkit.json --unit batter
 | `uds-data DID...` | UDS 22 to one control unit | `records`: per identifier `data` or `error` |
 | `uds-dtcs` | UDS 19 02 to one control unit | `codes` with `status_bits` |
 | `values FILE ...` | What each definition names | `values`: each with its source and `verification`. `stopped` when the adapter failed part way |
+| `listen FILTER...` | Nothing while listening. With `--prove-read-path`, `01 00` afterwards | `frames`, `ended`, `identifiers` (counts and lengths, no data), `capture` (the file with every frame), `read_path_check` with `framing_proven` |
+| `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data) and `answered_in_form`, and `session_closed` |
 
 Every report has `command`, `strays` (messages that answer nothing asked) and
 `identifiers_masked`. A result per control unit has `control_unit` and either `result`
@@ -45,9 +49,27 @@ Options:
   operator says otherwise.
 - `--port`, `--baud`: only when the tool says it cannot find or reach the adapter and
   the operator names the device.
-- `--show-identifiers`: hard rule 5.
+- `listen`: a filter is an identifier (three hex digits, or eight) or `PATTERN/MASK`,
+  as long as the identifiers of `--raw-protocol` (`raw-hs-500-11bit`,
+  `raw-hs-500-29bit`, `raw-ms-125-11bit`, `raw-ms-125-29bit`). `--frames` and
+  `--duration` (milliseconds) are both required. `--prove-read-path` belongs to every
+  listen of the procedure: without it nothing shows that the read path is back.
+  `--capture-dir` stays at its default. `--everything` and `--unproven-bit-rate` are
+  the operator's to ask for: `docs/first-vehicle.md` says when.
+- `raw-read`: `ENTRY` is an entry of the sanctions file, which the owner of the
+  vehicle wrote. A read is `UNIT:block:BB`, `UNIT:identifier:IIII` or
+  `UNIT:trouble-codes`. The procedure sends one. `--sanctions` and `--session-limit`
+  stay at their defaults. What the entry does not name is refused before the adapter
+  is opened, and a vehicle that does not give the entry's VIN gets no session: both
+  end with exit 1 and no `stop:` line, and neither is worked around.
+- `--show-identifiers`: hard rule 5. It also prints the data of raw frames.
 - `--session-log`, `--no-session-log`: where the session log is kept. Leave them
   alone: the operator page reads the default place.
+
+A raw read that worked prints, as text, `Bit rate check: the bus was heard`,
+`Answered by the addressed unit in the framing's form: yes` and `Session closed`. In
+JSON: `bus_heard`, `answered_in_form` and `session_closed.confirmed` are all true.
+`No frame was heard in the response window` and `form: NO` are stop conditions.
 
 The proving read: `obd-data`, and `obd-codes` for stored and pending codes, first
 send `01 00` and say `framing check passed` or `framing check failed` on standard

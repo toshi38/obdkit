@@ -11,7 +11,9 @@ rust-version.workspace = true
 obdkit-defs = { path = "../obdkit-defs" }
 obdkit-diag = { path = "../obdkit-diag" }
 obdkit-stn = { path = "../obdkit-stn" }
-# For `--json` output. Already in the workspace through obdkit-defs.
+# For `--json` output, and with serde for reading the sanctions file as it stands, a
+# repeated field included. Both are already in the workspace through obdkit-defs.
+serde = "1"
 serde_json = "1"
 
 # For the two flags the session log is opened with (no link followed, no waiting on a

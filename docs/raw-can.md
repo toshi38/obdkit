@@ -606,7 +606,8 @@ caller lists frames, each with its exact length and bytes, and the session sends
 frame that equals one of them. A prefix is not a pattern. They exist only with the cargo
 feature `bench` (decision R4).
 
-`Adapter::listen` is the tool to see a framing with: a capture of the identifiers in
+`Adapter::listen` is the tool to see a framing with, and `obdkit listen` is its
+command: a capture of the identifiers in
 use and of a known tool's exchange, kept under `local/captures/`, is the observed trace
 that the provenance rules of the write gate (G7) ask for, and the source for
 record-and-replay fixtures from a vehicle once the scrubbing of frames is settled (#81).
@@ -698,8 +699,8 @@ Seen from the adapter's side, in the order of that document:
   read path back: a request on the ISO 15765 preset afterwards is answered as before.
 - Step 5b (one read of one unit): that a frame of eight bytes goes out as written, by
   the unit's answer in the framing, and how that answer is printed. The Volvo P1
-  framing as described in section 5, for that one read. No tool sends this read yet
-  (#124).
+  framing as described in section 5, for that one read. `obdkit raw-read` sends
+  it (`docs/cli.md`, "Raw reads").
 
 ### With a second interface on a bus (#116, #4)
 
@@ -763,8 +764,30 @@ checked read path (OBD service 09) before the session, and the entry is looked u
 it. Otherwise the user names the entry, the first exchange of the session reads the VIN
 through the framing, and on a mismatch the session is closed before anything else is
 sent. That file can name framings and unit addresses. It can never grant unclassified
-frames. The library half is built. The tool has no raw session command and no such file
-yet (#121).
+frames.
+
+As built (`obdkit raw-read`, `docs/cli.md`, "Raw reads" and "The sanctions file"):
+
+- The file is `local/sanctions.json`, read only where git does not track it. An entry
+  names a vehicle, a raw preset, a framing and, unit by unit, the one identifier the
+  unit answers from and what may be read from it: identifiers, blocks, the trouble
+  codes, as `UnitReads` holds them. The format has no field for a frame given by its
+  bytes or for a silent bus, a field it does not have is refused, and every entry is
+  given to `RawSanction::reads` when the file is read, so the driver's refusals are
+  the file's.
+- The operator names the entry on the command line, with the reads to make now, so
+  that what the entry does not name is refused before the adapter is opened. The
+  entry is not looked up by the VIN: the VIN is read over the checked read path and
+  has to be the one the named entry carries. The session's sanction names the reads
+  of that command and nothing else of the entry.
+- The second form is not built: no read of the framing is known to return the VIN
+  (#139). In its place an entry can say that the vehicle offers no VIN. The tool then
+  asks OBD service 09 all the same and enters the session only if no control unit
+  offers one, and nothing identifies the vehicle but the operator having named the
+  entry.
+- The tool enters a session only on the bus of the protocol it makes its requests on,
+  so the request that asks for the VIN is an answered request at that bit rate. An
+  entry for a preset on another bus is refused (#141).
 
 **R4. On a vehicle a raw payload that is not a read always goes through the write
 gate.** The raw session refuses anything a framing does not accept as a read. Exploring
@@ -803,8 +826,12 @@ cargo feature `bench` allows two more things and nothing else: whole-frame patte
 - On a bus: nothing. No raw frame of the driver's has been on a bus, no answer has
   been received, and the bit rate check has heard no frame.
 - Not built: messages of several frames and everything else that writes
-  (`docs/write-gate.md`), the joining of long answers (#118), and the command-line side
-  (#121).
+  (`docs/write-gate.md`), and the joining of long answers (#118).
+- The command-line side is built: `obdkit listen` and `obdkit raw-read`
+  (`docs/cli.md`). With nothing on the adapter's plug `listen` has run on all four
+  presets and heard nothing. `raw-read` ends there at its first request, which asks
+  the vehicle for its VIN, so its raw session has only run against the scripted
+  adapter of the tool's tests.
 - On a vehicle: nothing. The first time follows `docs/first-vehicle.md` in order.
   Listening is its step 4, at a bit rate an answered request has proven. Raw transmit
   is its step 5: a session entered and left, then one read of one unit, whose answer

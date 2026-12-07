@@ -19,11 +19,15 @@
 
 use crate::commands::responders;
 use crate::device::{describe_protocol, hex, protocol_name, Device, PROVING_REQUEST};
+use crate::device::{RawEnd, RawExchange};
 use crate::failure::{Failure, Kind};
 use crate::privacy::Privacy;
 use crate::report::{self, escaped, escaped_lines, Body, Report};
 use obdkit_diag::Transport;
-use obdkit_stn::{CanTarget, IdBits, Identity, Message, Protocol, ReadRequest};
+use obdkit_stn::{
+    CanTarget, Capture, IdBits, Identity, Listen, ListenLimits, Message, Protocol, RawSanction,
+    ReadRequest,
+};
 use serde_json::{json, Map, Value as Json};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -145,7 +149,11 @@ impl Session {
             return session;
         };
         let now = SystemTime::now();
-        match open(directory, &date(now)) {
+        match open(
+            directory,
+            &format!("{}{SUFFIX}", date(now)),
+            Opening::Append,
+        ) {
             Ok(file) => session.writer = RefCell::new(Some(Writer::new(Box::new(file), now))),
             Err(why) => session.problem = RefCell::new(Some(why)),
         }
@@ -296,6 +304,16 @@ impl Session {
                 "adapter_protocol": escaped(protocol),
             }),
         );
+    }
+
+    /// Something a command did that is not a request: a listen, entering or leaving a
+    /// raw session, one frame of a raw session. `fields` is given the log's own
+    /// [`Privacy`], so that what it holds of a vehicle is masked as the log masks it.
+    pub fn step(&self, event: &str, fields: impl FnOnce(&Privacy) -> Json) {
+        if self.writer.borrow().is_none() {
+            return;
+        }
+        self.emit(event, fields(&self.privacy));
     }
 
     /// The command ended with `code`, and with `failure` if it did not succeed. `stop`
@@ -469,6 +487,23 @@ impl<D: Device> Device for Logged<'_, D> {
     fn framing_proven_for(&self, request: &ReadRequest) -> bool {
         self.device.framing_proven_for(request)
     }
+
+    fn listen(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+    ) -> obdkit_stn::error::Result<Capture> {
+        self.device.listen(listen, limits)
+    }
+
+    fn raw_session(
+        &mut self,
+        sanction: RawSanction,
+        limit: std::time::Duration,
+        during: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd {
+        self.device.raw_session(sanction, limit, during)
+    }
 }
 
 /// The name of a kind of failure in the log.
@@ -485,18 +520,40 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Answer => "answer",
         Kind::NoAnswer => "no-answer",
         Kind::Partial => "partial",
+        Kind::Sanction => "sanction",
+        Kind::NotShown => "not-shown",
         Kind::Output => "output",
     }
 }
 
-/// Opens the log file of `date` in `directory` for appending, making the directory if
-/// it is not there. Refuses a place inside a git work tree that git does not ignore,
-/// and a file that is not a regular file of this user.
-fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
+/// How a file that holds data of a vehicle is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// For appending, made if it is not there: the session log.
+    Append,
+    /// Made, and refused if a file of that name is there: a capture.
+    New,
+}
+
+/// Opens the file `name` in `directory` for writing, making the directory if it is not
+/// there. Refuses a directory inside a git work tree unless git ignores what is put
+/// there, and a file that is not a regular file of this user.
+///
+/// Whether git ignores the place is asked for `name`, and for an [`Opening::New`] file
+/// for [`PROBE`] as well: a capture's own name is one git ignores wherever it lies, so
+/// it says nothing about the directory.
+pub(crate) fn open(
+    directory: &Path,
+    name: &str,
+    opening: Opening,
+) -> Result<std::fs::File, String> {
     let directory = std::path::absolute(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
-    let path = directory.join(format!("{date}{SUFFIX}"));
+    let path = directory.join(name);
     ignored_by_git(&path)?;
+    if opening == Opening::New {
+        ignored_by_git(&directory.join(PROBE))?;
+    }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -510,7 +567,10 @@ fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let refused = |why: String| format!("{}: {why}", path.display());
     let mut options = std::fs::OpenOptions::new();
-    options.append(true).create(true);
+    match opening {
+        Opening::Append => options.append(true).create(true),
+        Opening::New => options.write(true).create_new(true),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -546,6 +606,10 @@ fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
+/// A file name that no ignore rule is written for. Asking git about it in a directory
+/// says whether the directory itself is ignored.
+const PROBE: &str = "obdkit-file";
+
 /// What git said when asked whether a directory is inside a work tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkTree {
@@ -577,7 +641,7 @@ fn work_tree(succeeded: bool, stdout: &str, stderr: &str) -> WorkTree {
 /// Refuses `file`, which need not exist, if it is inside a git work tree and git does
 /// not ignore it there. A place outside any work tree is accepted. Fails if git cannot
 /// say.
-fn ignored_by_git(file: &Path) -> Result<(), String> {
+pub(crate) fn ignored_by_git(file: &Path) -> Result<(), String> {
     // git is run from the nearest directory that exists.
     let mut existing = file.parent();
     while let Some(directory) = existing {
@@ -641,8 +705,8 @@ fn ignored_by_git(file: &Path) -> Result<(), String> {
     match ignored.status.code() {
         Some(0) => Ok(()),
         Some(1) => Err(format!(
-            "{} is inside a git work tree and git does not ignore it. The log belongs \
-             under local/",
+            "{} is inside a git work tree and git does not ignore it. It belongs under \
+             local/",
             file.display()
         )),
         _ => Err(cannot_say(&ignored.stderr)),
@@ -761,6 +825,8 @@ mod tests {
             (Kind::Answer, "answer", false, true),
             (Kind::NoAnswer, "no-answer", false, true),
             (Kind::Partial, "partial", false, true),
+            (Kind::Sanction, "sanction", false, false),
+            (Kind::NotShown, "not-shown", true, true),
             (Kind::Output, "output", false, false),
         ];
         for (kind, name, alone, unproven) in all {

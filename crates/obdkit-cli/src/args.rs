@@ -4,8 +4,10 @@
 //! refused: an option given twice, an option that does not apply to the command and a
 //! value that is not what the option takes are all errors.
 
-use crate::device::PROTOCOLS;
+use crate::device::{raw_protocol_named, PROTOCOLS, RAW_PROTOCOLS};
 use crate::failure::Failure;
+use crate::listen::{ListenChoices, ListenPlan};
+use crate::rawread::Read;
 use crate::reader::Selection;
 use crate::session::Choice;
 use obdkit_diag::obd::CodeKind;
@@ -16,8 +18,8 @@ use std::hash::Hash;
 
 pub const USAGE: &str = "usage: obdkit COMMAND [ARGUMENTS] [OPTIONS]
 
-Every command only reads. Commands other than `adapter` send requests on a CAN bus and
-need --protocol.
+Every command only reads. Commands other than `adapter` use a CAN bus and need
+--protocol.
 Nothing here has run on a vehicle. The first connection to one follows
 docs/first-vehicle.md, step by step and in order.
 
@@ -34,6 +36,15 @@ docs/first-vehicle.md, step by step and in order.
                         19, sub-function 02); needs --request and --response
   values FILE [ID...]   read values described by a definitions file: the named ones, or
                         all values of one control unit with --unit
+  listen [FILTER...]    listen on a raw CAN preset without transmitting, and keep the
+                        frames in a capture file. A FILTER is an identifier (three hex
+                        digits, or eight) or PATTERN/MASK; needs --raw-protocol, --frames
+                        and --duration. --protocol is selected before and after
+  raw-read ENTRY READ...
+                        read from control units that speak a manufacturer framing on raw
+                        CAN, in one raw session, as far as ENTRY of the sanctions file
+                        allows. A READ is UNIT:block:BB, UNIT:identifier:IIII or
+                        UNIT:trouble-codes, in hex digits
   watch                 serve the operator page, which shows the session log as it is
                         written. It opens no adapter and sends nothing. It takes only
                         --listen and --session-log
@@ -52,6 +63,24 @@ docs/first-vehicle.md, step by step and in order.
                         read (values)
   --timeout MS          how long the adapter waits for answers (default: the adapter's own)
   --interval MS         shortest pause between two requests (default 100)
+  --raw-protocol NAME   the raw preset to listen on (listen). One of: raw-hs-500-11bit,
+                        raw-hs-500-29bit, raw-ms-125-11bit, raw-ms-125-29bit
+  --everything          listen for every identifier of the preset's length instead of
+                        naming filters (listen). On a busy bus the adapter overflows
+  --frames COUNT        stop listening after this many frames, 1 to 32767 (listen)
+  --duration MS         stop listening after this time, 100 to 600000 (listen)
+  --capture-dir DIR     where the capture is written, as a new file whose name ends in
+                        .raw.rec (listen; default local/captures). Not inside a git work
+                        tree unless git ignores the directory
+  --prove-read-path     after listening, send `01 00` to the OBD functional address of
+                        --protocol and require an answer that proves the framing
+                        (listen). Without it nothing is sent
+  --unproven-bit-rate   listen on a bus other than the one of --protocol: its bit rate is
+                        known from a public source and no request has proven it (listen)
+  --sanctions FILE      the sanctions file (raw-read; default local/sanctions.json). Not
+                        inside a git work tree unless git ignores it
+  --session-limit S     how long the raw session may last, 1 to 600 seconds (raw-read;
+                        default 5)
   --session-log DIR     where the session log is kept: what every command did, one file
                         per day (default: local/sessions, or OBDKIT_SESSION_LOG). Not
                         written inside a git work tree unless git ignores the place
@@ -59,8 +88,9 @@ docs/first-vehicle.md, step by step and in order.
   --listen ADDRESS      where watch serves the page: 127.0.0.1 and a port (default
                         127.0.0.1:7837). No other address is accepted
   --json                print JSON instead of text
-  --show-identifiers    print VINs and serial numbers in full. They are masked otherwise.
-                        Keep saved output that contains them under local/
+  --show-identifiers    print VINs, serial numbers and the data of raw frames in full. They
+                        are masked or left out otherwise. Keep saved output that contains
+                        them under local/
   --help                print this";
 
 /// The pause between requests when `--interval` is not given, in milliseconds.
@@ -69,6 +99,13 @@ const MAX_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_BAUD: u32 = 115_200;
 /// The port `watch` serves the operator page on when `--listen` is not given.
 pub const DEFAULT_WATCH_PORT: u16 = 7837;
+
+/// How long a raw session may last when `--session-limit` is not given, in seconds.
+pub const DEFAULT_SESSION_LIMIT_S: u64 = 5;
+/// The longest a raw session may last, in seconds: the driver's limit.
+const MAX_SESSION_LIMIT_S: u64 = 600;
+/// The most reads one `raw-read` can name.
+const MAX_RAW_READS: usize = 16;
 
 /// What to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +135,18 @@ pub enum Command {
         selection: Selection,
         model_year: Option<u16>,
     },
+    /// Listen on a raw preset and keep what was heard.
+    Listen(ListenPlan),
+    /// Read through one raw session what an entry of the sanctions file allows.
+    RawRead {
+        /// The name of the entry.
+        entry: String,
+        reads: Vec<Read>,
+        /// The sanctions file, when not the default.
+        sanctions: Option<String>,
+        /// How long the session may last, in seconds.
+        limit_s: u64,
+    },
     /// Serve the operator page on this port of 127.0.0.1.
     Watch {
         port: u16,
@@ -117,6 +166,8 @@ impl Command {
             Command::UdsData { .. } => "uds-data",
             Command::UdsDtcs { .. } => "uds-dtcs",
             Command::Values { .. } => "values",
+            Command::Listen(_) => "listen",
+            Command::RawRead { .. } => "raw-read",
             Command::Watch { .. } => "watch",
         }
     }
@@ -155,6 +206,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
             "--json" => set_flag(&mut given.json, word)?,
             "--show-identifiers" => set_flag(&mut given.show_identifiers, word)?,
             "--no-session-log" => set_flag(&mut given.no_session_log, word)?,
+            "--everything" => set_flag(&mut given.everything, word)?,
+            "--prove-read-path" => set_flag(&mut given.prove_read_path, word)?,
+            "--unproven-bit-rate" => set_flag(&mut given.unproven_bit_rate, word)?,
             option if option.starts_with('-') && option.len() > 1 => {
                 let Some(known) = OPTIONS.iter().find(|known| **known == option) else {
                     return Err(Failure::usage(format!(
@@ -177,7 +231,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
 }
 
 /// The options that take a value.
-const OPTIONS: [&str; 12] = [
+const OPTIONS: [&str; 18] = [
     "--port",
     "--baud",
     "--protocol",
@@ -190,7 +244,16 @@ const OPTIONS: [&str; 12] = [
     "--interval",
     "--session-log",
     "--listen",
+    "--raw-protocol",
+    "--frames",
+    "--duration",
+    "--capture-dir",
+    "--sanctions",
+    "--session-limit",
 ];
+
+/// The flags that belong to `listen` and to no other command.
+const LISTEN_FLAGS: [&str; 3] = ["--everything", "--prove-read-path", "--unproven-bit-rate"];
 
 fn set_flag(flag: &mut bool, name: &str) -> Result<(), Failure> {
     if *flag {
@@ -207,6 +270,9 @@ struct Given {
     json: bool,
     show_identifiers: bool,
     no_session_log: bool,
+    everything: bool,
+    prove_read_path: bool,
+    unproven_bit_rate: bool,
     options: Vec<(&'static str, String)>,
     words: Vec<String>,
 }
@@ -348,6 +414,52 @@ impl Given {
                     model_year,
                 }
             }
+            "listen" => Command::Listen(self.listen(&words)?),
+            "raw-read" => {
+                let (entry, reads) = words.split_first().ok_or_else(|| {
+                    Failure::usage("raw-read needs the name of an entry of the sanctions file")
+                })?;
+                if !crate::rawread::is_entry_name(entry) {
+                    return Err(Failure::usage(format!(
+                        "`{entry}` is not the name of an entry: 1 to 64 letters, digits, \
+                         `-`, `_` and `.`"
+                    )));
+                }
+                let reads = list(
+                    reads,
+                    "a read",
+                    "UNIT:block:BB, UNIT:identifier:IIII or UNIT:trouble-codes, in hex digits",
+                    Read::parse,
+                )?;
+                if reads.len() > MAX_RAW_READS {
+                    return Err(Failure::usage(format!(
+                        "{} reads, and one raw session of this tool makes at most \
+                         {MAX_RAW_READS}",
+                        reads.len()
+                    )));
+                }
+                let sanctions = self.take("--sanctions");
+                if sanctions.as_deref() == Some("") {
+                    return Err(Failure::usage("--sanctions takes a file, not ``"));
+                }
+                let limit_s = self
+                    .take_as(
+                        "--session-limit",
+                        &format!("seconds from 1 to {MAX_SESSION_LIMIT_S}"),
+                        |text| {
+                            text.parse::<u64>()
+                                .ok()
+                                .filter(|limit| (1..=MAX_SESSION_LIMIT_S).contains(limit))
+                        },
+                    )?
+                    .unwrap_or(DEFAULT_SESSION_LIMIT_S);
+                Command::RawRead {
+                    entry: entry.clone(),
+                    reads,
+                    sanctions,
+                    limit_s,
+                }
+            }
             "watch" => {
                 nothing_more(&words)?;
                 for (flag, given) in [
@@ -359,6 +471,7 @@ impl Given {
                         return Err(Failure::usage(format!("{flag} does not apply to watch")));
                     }
                 }
+                self.no_listen_flags(&name)?;
                 let port = self
                     .take_as(
                         "--listen",
@@ -405,6 +518,9 @@ impl Given {
                 session_log,
             });
         }
+        if !matches!(command, Command::Listen(_)) {
+            self.no_listen_flags(&name)?;
+        }
         let port = self.take("--port");
         let baud = self
             .take_as("--baud", "a baud rate above zero", |text| {
@@ -428,11 +544,30 @@ impl Given {
                 )?
                 .ok_or_else(|| {
                     Failure::usage(format!(
-                        "{name} sends requests to a vehicle and needs --protocol: one of {}. \
+                        "{name} uses a CAN bus and needs --protocol: one of {}. \
                          The protocol is never detected by trying.",
                         names.join(", ")
                     ))
                 })?;
+            if matches!(command, Command::Listen(_)) {
+                // A listen makes at most one request, and its window is the adapter's.
+                return match self.options.first() {
+                    Some((option, _)) => {
+                        Err(Failure::usage(format!("{option} does not apply to {name}")))
+                    }
+                    None => Ok(Invocation {
+                        command,
+                        port,
+                        baud,
+                        protocol: Some(protocol),
+                        timeout_ms: None,
+                        interval_ms: DEFAULT_INTERVAL_MS,
+                        json: self.json,
+                        show_identifiers: self.show_identifiers,
+                        session_log,
+                    }),
+                };
+            }
             let timeout = self.take_as("--timeout", "milliseconds from 1 to 65535", |text| {
                 text.parse::<u16>().ok().filter(|timeout| *timeout > 0)
             })?;
@@ -463,6 +598,69 @@ impl Given {
             show_identifiers: self.show_identifiers,
             session_log,
         })
+    }
+
+    /// Refuses the flags of `listen` for `command`, which is another one.
+    fn no_listen_flags(&self, command: &str) -> Result<(), Failure> {
+        let given = [
+            self.everything,
+            self.prove_read_path,
+            self.unproven_bit_rate,
+        ];
+        match LISTEN_FLAGS.iter().zip(given).find(|(_, given)| *given) {
+            Some((flag, _)) => Err(Failure::usage(format!(
+                "{flag} does not apply to {command}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// What `listen` is to do, from its filters and its options.
+    fn listen(&mut self, filters: &[String]) -> Result<ListenPlan, Failure> {
+        let names: Vec<&str> = RAW_PROTOCOLS.iter().map(|(name, _)| *name).collect();
+        let raw = self
+            .take_as(
+                "--raw-protocol",
+                &format!("one of {}", names.join(", ")),
+                raw_protocol_named,
+            )?
+            .ok_or_else(|| {
+                Failure::usage(format!(
+                    "listen needs --raw-protocol, the raw preset to listen on: one of {}. \
+                     The bit rate of a bus is never found by trying.",
+                    names.join(", ")
+                ))
+            })?;
+        let frames = self
+            .take_as("--frames", "a count of frames from 1 to 32767", |text| {
+                text.parse::<u16>().ok()
+            })?
+            .ok_or_else(|| {
+                Failure::usage("listen needs --frames, the number of frames to stop after")
+            })?;
+        let duration_ms = self
+            .take_as("--duration", "milliseconds from 100 to 600000", |text| {
+                text.parse::<u64>().ok()
+            })?
+            .ok_or_else(|| {
+                Failure::usage("listen needs --duration, the milliseconds to stop after")
+            })?;
+        let capture_dir = self.take("--capture-dir");
+        if capture_dir.as_deref() == Some("") {
+            return Err(Failure::usage("--capture-dir takes a directory, not ``"));
+        }
+        ListenPlan::new(
+            raw,
+            filters,
+            ListenChoices {
+                everything: self.everything,
+                frames,
+                duration_ms,
+                capture_dir,
+                prove_read_path: self.prove_read_path,
+                unproven_bit_rate: self.unproven_bit_rate,
+            },
+        )
     }
 
     /// The identifiers of one control unit from `--request` and `--response`.
@@ -1067,6 +1265,9 @@ mod tests {
         for flag in ["--json", "--show-identifiers", "--no-session-log", "--help"] {
             assert!(USAGE.contains(&format!("\n  {flag} ")), "{flag}");
         }
+        for flag in LISTEN_FLAGS {
+            assert!(USAGE.contains(&format!("\n  {flag} ")), "{flag}");
+        }
         for name in [
             "adapter",
             "obd-pids",
@@ -1076,9 +1277,15 @@ mod tests {
             "uds-data",
             "uds-dtcs",
             "values",
+            "listen",
+            "raw-read",
             "watch",
         ] {
             assert!(USAGE.contains(&format!("\n  {name} ")), "{name}");
+        }
+        // No line of the usage text is longer than a terminal is wide.
+        for line in USAGE.lines() {
+            assert!(line.len() <= 92, "{line}");
         }
     }
 }

@@ -5,6 +5,8 @@
 //! - [`args`]: the command line.
 //! - [`commands`]: each command, from its arguments to a [`report::Report`].
 //! - [`reader`]: reading the values a definitions file describes.
+//! - [`listen`]: listening on a raw CAN preset, and the capture file.
+//! - [`rawread`]: the sanctions file, and reads of a framing in a raw session.
 //! - [`report`]: printing, as text or JSON.
 //! - [`privacy`]: masking vehicle identification numbers and serial numbers.
 //! - [`device`]: what the tool needs from an adapter.
@@ -12,14 +14,20 @@
 //! - [`session`]: the session log, which every command appends to.
 //! - [`watch`]: the operator page, which shows the session log as it is written.
 //!
-//! The tool reaches a vehicle only through [`obdkit_diag::Transport`], which takes an
-//! [`obdkit_stn::ReadRequest`] and nothing else. It has no command that writes.
+//! The tool sends two things, both through the driver. A request goes through
+//! [`obdkit_diag::Transport`], which takes an [`obdkit_stn::ReadRequest`] and nothing
+//! else. A raw frame goes out in a raw session of `raw-read`, under a sanction made from
+//! an entry of the sanctions file, and the driver sends only a frame that its framing
+//! admits as a read and that sanction names. Listening sends nothing. The tool has no
+//! command that writes.
 
 pub mod args;
 pub mod commands;
 pub mod device;
 pub mod failure;
+pub mod listen;
 pub mod privacy;
+pub mod rawread;
 pub mod reader;
 pub mod report;
 pub mod session;
@@ -181,11 +189,14 @@ fn execute<D: Device>(
         Command::Values { file, .. } => Some(load(file)?),
         _ => None,
     };
-    let job = Job::prepare(
+    let mut job = Job::prepare(
         &invocation.command,
         invocation.protocol,
         definitions.as_ref(),
     )?;
+    // The capture of a listen is made before the adapter is opened: a listen whose
+    // frames cannot be kept is not started.
+    job.open_files()?;
     let bus = invocation.protocol.map(|protocol| Bus {
         protocol,
         timeout_ms: invocation.timeout_ms,
@@ -268,7 +279,7 @@ fn load(file: &str) -> Result<Definitions, Failure> {
 /// Anything else is refused before it is opened: opening a serial device talks to what is
 /// plugged into it, opening a named pipe waits for a writer, and a device such as
 /// `/dev/zero` never ends.
-fn read_file(path: &Path, limit: u64) -> Result<String, String> {
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<String, String> {
     use std::io::Read;
     let regular = |metadata: std::fs::Metadata| {
         if !metadata.is_file() {
@@ -276,7 +287,7 @@ fn read_file(path: &Path, limit: u64) -> Result<String, String> {
         }
         if metadata.len() > limit {
             return Err(format!(
-                "{} bytes long, and a definitions file of more than {limit} bytes is not read",
+                "{} bytes long, and a file of more than {limit} bytes is not read",
                 metadata.len()
             ));
         }
@@ -291,9 +302,7 @@ fn read_file(path: &Path, limit: u64) -> Result<String, String> {
     // One byte more than the limit shows a file that grew after it was measured.
     let read = file.take(limit + 1).read_to_string(&mut text).map_err(io)?;
     if read as u64 > limit {
-        return Err(format!(
-            "a definitions file of more than {limit} bytes is not read"
-        ));
+        return Err(format!("a file of more than {limit} bytes is not read"));
     }
     Ok(text)
 }

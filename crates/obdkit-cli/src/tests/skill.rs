@@ -55,6 +55,27 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
                 .unwrap_or_else(|failure| panic!("`{line}`: {}", failure.message));
             assert_ne!(invocation.command, Command::Help, "`{line}`");
             assert!(!invocation.show_identifiers, "`{line}`");
+            match &invocation.command {
+                // A listen of the skill is one of the procedure: it asks for the
+                // request afterwards, names its filters, and stays on the bus of its
+                // protocol.
+                Command::Listen(plan) => {
+                    assert!(arguments.contains("--prove-read-path"), "`{line}`");
+                    assert!(!arguments.contains("--everything"), "`{line}`");
+                    assert!(!arguments.contains("--unproven-bit-rate"), "`{line}`");
+                    assert!(!arguments.contains("--capture-dir"), "`{line}`");
+                    let protocol = invocation.protocol.expect("a listen has a protocol");
+                    assert!(plan.check_bus(protocol).is_ok(), "`{line}`");
+                }
+                // And a raw read is one read, under the default sanctions file.
+                Command::RawRead {
+                    reads, sanctions, ..
+                } => {
+                    assert_eq!(reads.len(), 1, "`{line}`");
+                    assert!(sanctions.is_none(), "`{line}`");
+                }
+                _ => {}
+            }
             commands.push(invocation.command.name());
         }
     }
@@ -68,6 +89,8 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
         "uds-data",
         "uds-dtcs",
         "values",
+        "listen",
+        "raw-read",
         "watch",
     ] {
         assert!(
@@ -120,6 +143,10 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "http://127.0.0.1:7837/",
         "post it only when they say so",
         "starts `stop:`",
+        "`local/sanctions.json` is the owner's: you never change it",
+        "Step 5b, one raw read.** Only when the operator asks",
+        "no request has proven.** Only when the operator names",
+        "only if the operator says so",
     ] {
         assert!(
             SKILL.contains(needle),
@@ -168,6 +195,14 @@ fn the_skill_and_the_procedure_name_the_same_outcomes_and_limits() {
         "run unit",
         "run listen",
         "run raw-session",
+        "obdkit listen",
+        "obdkit raw-read",
+        "--prove-read-path",
+        "--unproven-bit-rate",
+        "Answered by the addressed unit in the framing's form: yes",
+        "Session closed",
+        "Do not send a second read to find out",
+        "a bus whose bit rate no request has proven",
     ] {
         assert!(
             procedure.contains(phrase),
@@ -195,5 +230,18 @@ fn the_skill_and_the_procedure_name_the_same_outcomes_and_limits() {
     for stops in ["an adapter restart", "a CAN error", "a timeout"] {
         assert!(procedure.contains(stops), "{stops}");
         assert!(skill.contains(stops), "{stops}");
+    }
+    // The words the skill waits for in a raw read and a listen are the ones the tool
+    // prints.
+    let printed = [include_str!("../rawread.rs"), include_str!("../listen.rs")]
+        .map(flowed)
+        .join(" ");
+    for words in [
+        "Answered by the addressed unit in the framing's form: yes",
+        "Session closed",
+        "framing proven",
+        "ended by the {ended}",
+    ] {
+        assert!(printed.contains(words), "{words}");
     }
 }

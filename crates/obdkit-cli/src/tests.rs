@@ -1,7 +1,7 @@
 //! The whole tool against a scripted adapter: what each command sends, what it prints in
 //! both formats, what it masks, and what it says when something fails.
 
-use crate::device::Device;
+use crate::device::{Device, RawEnd, RawExchange};
 use crate::failure::Failure;
 use crate::fake::{driver_command, engine, Fake, Log, DEFINITIONS};
 use crate::privacy::Privacy;
@@ -11,7 +11,10 @@ use crate::run;
 use crate::session::Env;
 use obdkit_defs::{Definitions, Interpretation};
 use obdkit_diag::Transport;
-use obdkit_stn::{CanId, CanTarget, Fault, Identity, Message, Protocol, ReadRequest};
+use obdkit_stn::{
+    CanId, CanTarget, Capture, Fault, Identity, Listen, ListenLimits, Message, Protocol,
+    RawSanction, ReadRequest,
+};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -65,6 +68,23 @@ impl Device for Shared {
     fn framing_proven_for(&self, request: &ReadRequest) -> bool {
         self.0.borrow().framing_proven_for(request)
     }
+
+    fn listen(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+    ) -> obdkit_stn::error::Result<Capture> {
+        self.0.borrow_mut().listen(listen, limits)
+    }
+
+    fn raw_session(
+        &mut self,
+        sanction: RawSanction,
+        limit: std::time::Duration,
+        during: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd {
+        self.0.borrow_mut().raw_session(sanction, limit, during)
+    }
 }
 
 /// Standard error: kept as text, and each finished line is put in the log the adapter
@@ -104,6 +124,10 @@ struct Outcome {
     opened: Option<(Option<String>, u32)>,
     /// Every request sent, with the identifier it went to.
     sent: Vec<(u32, Vec<u8>)>,
+    /// Every frame sent in a raw session, with the identifier it went to.
+    raw_sent: Vec<(u32, Vec<u8>)>,
+    /// Every sanction a raw session was asked for, as the driver's `Debug` prints it.
+    sanctions: Vec<String>,
 }
 
 impl Outcome {
@@ -161,6 +185,12 @@ fn obdkit_in(words: &[&str], fake: Fake, env: &Env) -> Outcome {
             .iter()
             .map(|(target, bytes)| (target.request_id().raw(), bytes.clone()))
             .collect(),
+        raw_sent: fake
+            .raw_sent
+            .iter()
+            .map(|(id, bytes)| (id.raw(), bytes.clone()))
+            .collect(),
+        sanctions: fake.sanctions.clone(),
     }
 }
 
@@ -1595,6 +1625,23 @@ impl Device for Recorder {
     fn framing_proven_for(&self, _: &ReadRequest) -> bool {
         true
     }
+
+    fn listen(&mut self, _: &Listen, _: ListenLimits) -> obdkit_stn::error::Result<Capture> {
+        Err(obdkit_stn::Error::RequestRefused(
+            "the recorder does not listen".into(),
+        ))
+    }
+
+    fn raw_session(
+        &mut self,
+        _: RawSanction,
+        _: std::time::Duration,
+        _: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd {
+        RawEnd::NotEntered(obdkit_stn::Error::RequestRefused(
+            "the recorder enters no raw session".into(),
+        ))
+    }
 }
 
 /// Runs the tool against a [`Recorder`] and returns every request it made.
@@ -2700,5 +2747,7 @@ fn nothing_is_said_or_sent_about_the_framing_when_the_driver_does_not_ask() {
     assert!(!outcome.stderr.contains("framing"), "{}", outcome.stderr);
 }
 
+mod listen;
+mod raw_read;
 mod session_log;
 mod skill;

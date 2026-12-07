@@ -1054,6 +1054,65 @@ fn steps(parts: &[Json]) -> Json {
 }
 
 #[test]
+fn a_listen_and_a_raw_session_are_shown_with_what_the_log_says_of_them() {
+    let played = vec![
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("heard", "listen"),
+        logged(
+            "heard",
+            "listen",
+            json!({ "frames": 3, "text": "3 frames, ended by the time limit. Nothing was sent" }),
+        ),
+        finished("heard", 0, false),
+        started("read", "raw-read"),
+        logged(
+            "read",
+            "raw-session",
+            json!({ "stage": "entered", "text": "Bit rate check: the bus was heard" }),
+        ),
+        logged(
+            "read",
+            "raw-exchange",
+            json!({ "in_form": false, "text": "Unit 50, block FB: `CB 50 B9 FB 00 00 00 00` to 000FFFFE\n  No frame was heard" }),
+        ),
+        logged(
+            "read",
+            "raw-session",
+            json!({ "stage": "closed", "confirmed": true, "text": "Session closed: <b>the adapter</b> is back" }),
+        ),
+        finished("read", 1, true),
+    ];
+    let Some(page) = page_after(steps(&played)) else {
+        return;
+    };
+    let read = page["commands"][0]["text"].as_str().unwrap();
+    for shown in [
+        "raw-session",
+        "Bit rate check: the bus was heard",
+        "raw-exchange",
+        "Unit 50, block FB: `CB 50 B9 FB 00 00 00 00` to 000FFFFE\n  No frame was heard",
+        // Text of the log is text on the page.
+        "Session closed: <b>the adapter</b> is back",
+    ] {
+        assert!(read.contains(shown), "{shown}: {read}");
+    }
+    let heard = page["commands"][1]["text"].as_str().unwrap();
+    assert!(
+        heard.contains("3 frames, ended by the time limit. Nothing was sent"),
+        "{heard}"
+    );
+    assert_eq!(page["commands"][0]["badge"], "STOPPED, EXIT 1");
+    assert!(
+        page["steps"]
+            .as_str()
+            .unwrap()
+            .contains("`obdkit listen` and `obdkit raw-read` are among the commands below"),
+        "{page}"
+    );
+}
+
+#[test]
 fn a_command_with_no_end_in_the_log_does_not_hide_a_later_stop() {
     let open = json!({ "do": "open" });
     let mut played = vec![

@@ -3,15 +3,19 @@
 
 use crate::session::Session;
 use obdkit_diag::Transport;
-use obdkit_stn::{Adapter, CanTarget, Identity, Message, Protocol, ReadRequest};
+use obdkit_stn::{
+    Adapter, CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol,
+    RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest,
+};
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// An adapter: a [`Transport`] for requests, plus the few settings and facts the tool uses.
 ///
-/// Implemented for [`obdkit_stn::Adapter`]. Like the transport, it has no way to send
-/// anything but a [`ReadRequest`].
+/// Implemented for [`obdkit_stn::Adapter`]. It sends what the driver sends and nothing
+/// else: a [`ReadRequest`], and in a raw session a frame that the session's
+/// [`RawSanction`] admits. Listening sends nothing.
 pub trait Device: Transport {
     /// The adapter's hardware, firmware and serial number.
     fn identity(&mut self) -> obdkit_stn::error::Result<Identity>;
@@ -26,6 +30,44 @@ pub trait Device: Transport {
     /// Whether an answer has shown that the adapter frames a request like `request` as
     /// ISO 15765-2 requires (`docs/driver.md`, "The framing proof"). Sends nothing.
     fn framing_proven_for(&self, request: &ReadRequest) -> bool;
+    /// Listens on a raw preset and returns what was heard. Sends nothing. A protocol
+    /// must be selected, and is selected again afterwards.
+    fn listen(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+    ) -> obdkit_stn::error::Result<Capture>;
+    /// Enters a raw session under `sanction` for at most `limit`, hands it to `during`
+    /// and closes it. `during` is not called when the session is not entered. A protocol
+    /// must be selected, and is selected again by closing.
+    fn raw_session(
+        &mut self,
+        sanction: RawSanction,
+        limit: Duration,
+        during: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd;
+}
+
+/// An open raw session, as far as the tool uses one: it sends one frame and returns the
+/// frames heard in its response window. What is sent is the driver's to admit or refuse.
+pub trait RawExchange {
+    fn exchange(&mut self, id: CanId, data: &[u8]) -> obdkit_stn::error::Result<Vec<RawFrame>>;
+}
+
+impl RawExchange for RawSession<'_> {
+    fn exchange(&mut self, id: CanId, data: &[u8]) -> obdkit_stn::error::Result<Vec<RawFrame>> {
+        RawSession::exchange(self, id, data)
+    }
+}
+
+/// How a raw session ended.
+#[derive(Debug)]
+pub enum RawEnd {
+    /// The driver did not enter it: it refused the sanction, heard nothing on the bus,
+    /// or failed while setting up. Nothing was sent.
+    NotEntered(obdkit_stn::Error),
+    /// It was entered and has been closed, with what closing said.
+    Closed(obdkit_stn::error::Result<()>),
 }
 
 impl Device for Adapter {
@@ -51,6 +93,29 @@ impl Device for Adapter {
 
     fn framing_proven_for(&self, request: &ReadRequest) -> bool {
         Adapter::framing_proven_for(self, request)
+    }
+
+    fn listen(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+    ) -> obdkit_stn::error::Result<Capture> {
+        Adapter::listen(self, listen, limits)
+    }
+
+    fn raw_session(
+        &mut self,
+        sanction: RawSanction,
+        limit: Duration,
+        during: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd {
+        match Adapter::raw_session(self, sanction, limit) {
+            Err(error) => RawEnd::NotEntered(error),
+            Ok(mut session) => {
+                during(&mut session);
+                RawEnd::Closed(session.close())
+            }
+        }
     }
 }
 
@@ -281,6 +346,74 @@ pub fn describe_protocol(protocol: Protocol) -> String {
         protocol_name(protocol),
         bit_rate(protocol) / 1000,
         protocol.id_bits()
+    )
+}
+
+/// The raw presets `--raw-protocol` can name, each with the name it is chosen by. The
+/// names differ from those of `--protocol`, so that neither is taken for the other.
+pub const RAW_PROTOCOLS: [(&str, RawProtocol); 4] = [
+    ("raw-hs-500-11bit", RawProtocol::HsCan500Kbps11Bit),
+    ("raw-hs-500-29bit", RawProtocol::HsCan500Kbps29Bit),
+    ("raw-ms-125-11bit", RawProtocol::MsCan125Kbps11Bit),
+    ("raw-ms-125-29bit", RawProtocol::MsCan125Kbps29Bit),
+];
+
+/// The raw preset `name` stands for.
+pub fn raw_protocol_named(name: &str) -> Option<RawProtocol> {
+    RAW_PROTOCOLS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, protocol)| *protocol)
+}
+
+/// The name `--raw-protocol` takes for `protocol`.
+pub fn raw_protocol_name(protocol: RawProtocol) -> &'static str {
+    RAW_PROTOCOLS
+        .iter()
+        .find(|(_, known)| *known == protocol)
+        .map_or("unnamed", |(name, _)| name)
+}
+
+/// A CAN bus of the diagnostic connector at the bit rate it is used with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// Pins 6 and 14 at 500 kbit/s.
+    HighSpeed500,
+    /// Pins 6 and 14 at 250 kbit/s.
+    HighSpeed250,
+    /// Pins 3 and 11 at 125 kbit/s.
+    MediumSpeed125,
+}
+
+/// The bus and bit rate requests on `protocol` are sent with.
+pub fn bus_of(protocol: Protocol) -> Wire {
+    match protocol {
+        Protocol::HsCan500Kbps | Protocol::HsCan500Kbps29Bit => Wire::HighSpeed500,
+        Protocol::HsCan250Kbps | Protocol::HsCan250Kbps29Bit => Wire::HighSpeed250,
+        Protocol::MsCan125Kbps => Wire::MediumSpeed125,
+    }
+}
+
+/// The bus and bit rate the raw preset `protocol` listens and transmits with.
+pub fn raw_bus_of(protocol: RawProtocol) -> Wire {
+    match protocol {
+        RawProtocol::HsCan500Kbps11Bit | RawProtocol::HsCan500Kbps29Bit => Wire::HighSpeed500,
+        RawProtocol::MsCan125Kbps11Bit | RawProtocol::MsCan125Kbps29Bit => Wire::MediumSpeed125,
+    }
+}
+
+/// The raw preset `protocol` in words: the bus, the bit rate, the identifier length and
+/// the preset number.
+pub fn describe_raw_protocol(protocol: RawProtocol) -> String {
+    let bus = match raw_bus_of(protocol) {
+        Wire::MediumSpeed125 => "raw medium speed CAN (pins 3 and 11), 125 kbps",
+        Wire::HighSpeed500 | Wire::HighSpeed250 => "raw high speed CAN (pins 6 and 14), 500 kbps",
+    };
+    format!(
+        "{}: {bus}, {} identifiers, preset {}",
+        raw_protocol_name(protocol),
+        protocol.id_bits(),
+        protocol.preset()
     )
 }
 
