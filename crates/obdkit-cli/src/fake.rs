@@ -1,9 +1,13 @@
 //! A scripted adapter for tests. It shares no code with the driver's simulated adapter or
 //! with the scripted transports of the diagnostic services layer.
 
-use crate::device::{Device, RawEnd, RawExchange};
+use crate::device::{Device, GateEnd, GateJob, RawEnd, RawExchange};
 use crate::session::Interrupt;
 use obdkit_diag::Transport;
+use obdkit_stn::write::{
+    Confirmation, Digest, DryRun, Field, Outcome, Power, ReadBack, Record, Refusal, Report,
+    Resolution, Rule, Surroundings,
+};
 use obdkit_stn::{
     CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol, RawFrame,
     RawSanction, ReadRequest,
@@ -155,6 +159,8 @@ pub(crate) struct Fake {
     pub(crate) raw_sent: Vec<(CanId, Vec<u8>)>,
     /// Every sanction a raw session was asked for, as the driver's `Debug` prints it.
     pub(crate) sanctions: Vec<String>,
+    /// The jobs of the write gate, each played by what a test wrote for it.
+    gates: VecDeque<Gate>,
     /// Raised while the adapter listens, as a signal that arrives during a listen is.
     pub(crate) interrupted_while_listening: Option<Interrupt>,
     /// Raised when this many raw frames have been sent in a session.
@@ -180,6 +186,7 @@ impl Fake {
             steps: VecDeque::new(),
             listens: VecDeque::new(),
             raw_sessions: VecDeque::new(),
+            gates: VecDeque::new(),
             raw_sent: Vec::new(),
             sanctions: Vec::new(),
             interrupted_while_listening: None,
@@ -247,6 +254,12 @@ impl Fake {
         self
     }
 
+    /// The next job of the write gate is played by `gate`.
+    pub(crate) fn plays(mut self, gate: Gate) -> Fake {
+        self.gates.push_back(gate);
+        self
+    }
+
     /// Fails the test if an expected request, listen or raw session was never made, or
     /// a frame expected in a raw session was never sent.
     pub(crate) fn finish(&self) {
@@ -256,6 +269,10 @@ impl Fake {
         assert!(
             self.raw_sessions.is_empty(),
             "a raw session was never asked for"
+        );
+        assert!(
+            self.gates.is_empty(),
+            "a job of the write gate was never run"
         );
     }
 
@@ -380,6 +397,258 @@ impl Device for Fake {
         );
         self.note("raw session closed".into());
         RawEnd::Closed(script.closed)
+    }
+
+    fn gate(&mut self, job: GateJob<'_>, surroundings: &mut Surroundings<'_>) -> GateEnd {
+        self.note(format!("write gate: {}", job_words(&job)));
+        self.framing_proven = false;
+        let gate = self
+            .gates
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected job of the write gate"));
+        let end = gate.play(job, surroundings);
+        self.note(format!("write gate ended: {}", end_words(&end)));
+        end
+    }
+}
+
+fn job_words(job: &GateJob<'_>) -> String {
+    match job {
+        GateJob::DryRun { unit, operation } => {
+            format!("dry run of {} on {}", operation.name(), unit.request_id())
+        }
+        GateJob::Execute {
+            unit, operation, ..
+        } => format!("execute of {} on {}", operation.name(), unit.request_id()),
+        GateJob::Resolve { unit, .. } => format!("resolve on {}", unit.request_id()),
+    }
+}
+
+fn end_words(end: &GateEnd) -> &'static str {
+    match end {
+        GateEnd::DryRun(DryRun::Planned { .. }) => "planned",
+        GateEnd::DryRun(DryRun::Refused(_)) | GateEnd::Outcome(Outcome::Refused(_)) => "refused",
+        GateEnd::Outcome(Outcome::Verified) => "verified",
+        GateEnd::Outcome(Outcome::Rejected { .. }) => "rejected",
+        GateEnd::Outcome(Outcome::Mismatch { .. }) => "mismatch",
+        GateEnd::Outcome(Outcome::Unknown { .. }) => "unknown",
+        GateEnd::Resolved(_) => "resolved",
+    }
+}
+
+/// A vehicle and a control unit as the write gate finds them, and how a write to it
+/// ends. It plays the driver's part of the gate towards the record store, the person
+/// and the computer, in the order `docs/write-gate.md` gives, and is written from that
+/// document: it shares no code with the driver's gate.
+pub(crate) struct Gate {
+    /// What a dry run reports. Its identification number, unit and digest are what
+    /// the store and the person are asked about.
+    pub(crate) report: Report,
+    /// Whether the unit's type is on the operation's list.
+    pub(crate) listed: bool,
+    /// How the write ends once its intent is on record.
+    pub(crate) outcome: Outcome,
+    /// What `resolve` finds.
+    pub(crate) found: ReadBack,
+}
+
+impl Gate {
+    fn refused(surroundings: &mut Surroundings<'_>, rule: Rule, why: String) -> Refusal {
+        let _ = surroundings.records.append(&Record {
+            kind: "refused",
+            fields: vec![("why", Field::Text(why.clone()))],
+        });
+        Refusal { rule, why }
+    }
+
+    /// Identify and plan: the steps a dry run and an execute share.
+    fn plan(&self, surroundings: &mut Surroundings<'_>) -> Result<(), Refusal> {
+        let report = &self.report;
+        let record = |kind, fields| Record { kind, fields };
+        let text = |text: &str| Field::Text(text.to_owned());
+        let audit = |error: std::io::Error| Refusal {
+            rule: Rule::Audit,
+            why: format!("could not write the audit record ({error})"),
+        };
+        surroundings
+            .records
+            .append(&record("listen", vec![("frames", Field::List(Vec::new()))]))
+            .map_err(audit)?;
+        surroundings.records.vehicle(&report.vin).map_err(audit)?;
+        surroundings
+            .records
+            .append(&record(
+                "identity",
+                vec![
+                    ("vin", text(&report.vin)),
+                    ("request_id", text(&report.request_id.to_string())),
+                    ("response_id", text(&report.response_id.to_string())),
+                ],
+            ))
+            .map_err(audit)?;
+        if let Err(why) = surroundings.records.approve(
+            &report.vin,
+            report.request_id,
+            report.serial_number.as_deref(),
+        ) {
+            return Err(Gate::refused(surroundings, Rule::NotApproved, why));
+        }
+        match surroundings.records.unresolved(&report.vin) {
+            Ok(None) => {}
+            Ok(Some(record)) => {
+                let why =
+                    format!("An earlier write to this vehicle has no recorded outcome: {record}");
+                return Err(Gate::refused(surroundings, Rule::Unresolved, why));
+            }
+            Err(why) => return Err(Gate::refused(surroundings, Rule::Unresolved, why)),
+        }
+        match surroundings.host.power() {
+            Ok(Power::Mains) => {}
+            Ok(Power::Battery { percent }) if percent >= 50 => {}
+            Ok(Power::Battery { percent }) => {
+                let why = format!("this computer runs on its battery at {percent} %");
+                return Err(Gate::refused(surroundings, Rule::HostPower, why));
+            }
+            Err(why) => return Err(Gate::refused(surroundings, Rule::HostPower, why)),
+        }
+        let parts = report
+            .parts
+            .iter()
+            .map(|(name, digest)| Field::List(vec![text(name), text(&digest.to_string())]))
+            .collect();
+        surroundings
+            .records
+            .append(&record(
+                "plan",
+                vec![
+                    ("operation", text(report.operation)),
+                    ("digest", text(&report.digest.to_string())),
+                    ("parts", Field::List(parts)),
+                ],
+            ))
+            .map_err(audit)
+    }
+
+    fn executable(&self) -> Result<(), Refusal> {
+        if self.listed {
+            Ok(())
+        } else {
+            Err(Refusal {
+                rule: Rule::UnitNotListed,
+                why: "this unit type is not on the operation's list".into(),
+            })
+        }
+    }
+
+    fn execute(&self, previewed: Digest, surroundings: &mut Surroundings<'_>) -> Outcome {
+        let report = &self.report;
+        let refuse = |surroundings: &mut Surroundings<'_>, rule, why: String| {
+            Outcome::Refused(Gate::refused(surroundings, rule, why))
+        };
+        if let Err(refusal) = self.plan(surroundings).and_then(|()| self.executable()) {
+            return Outcome::Refused(refusal);
+        }
+        let dry_run = match surroundings.records.previewed(&report.vin, &previewed) {
+            Ok(dry_run) => dry_run,
+            Err(why) => return refuse(surroundings, Rule::NoDryRun, why),
+        };
+        match surroundings.records.used(&report.vin, &previewed) {
+            Ok(false) => {}
+            Ok(true) => {
+                let why = "an execute was started with this digest before".to_owned();
+                return refuse(surroundings, Rule::DigestUsed, why);
+            }
+            Err(why) => return refuse(surroundings, Rule::DigestUsed, why),
+        }
+        if report.digest != previewed || dry_run.saved != report.saved {
+            let why = "what was read now is not what the dry run previewed".to_owned();
+            return refuse(surroundings, Rule::DigestDiffers, why);
+        }
+        if let Err(why) = surroundings.records.mirror(&report.vin, &previewed) {
+            return refuse(surroundings, Rule::Mirror, why);
+        }
+        let confirmation = Confirmation {
+            operation: report.operation,
+            vin_tail: report.vin[report.vin.len() - 6..].to_owned(),
+            irreversible: report.irreversible,
+            digest: previewed,
+        };
+        match surroundings.operator.typed(&confirmation) {
+            Ok(typed) if typed == confirmation.expected() => {}
+            Ok(_) => {
+                let why = "the confirmation was not typed as asked".to_owned();
+                return refuse(surroundings, Rule::Confirmation, why);
+            }
+            Err(why) => return refuse(surroundings, Rule::Confirmation, why),
+        }
+        let intent = Record {
+            kind: "intent",
+            fields: vec![
+                ("digest", Field::Text(previewed.to_string())),
+                ("request", Field::Bytes(report.requests[0].bytes.clone())),
+            ],
+        };
+        if let Err(error) = surroundings
+            .records
+            .intent(&report.vin, &previewed, &intent)
+        {
+            let why = format!("could not write the audit record ({error})");
+            return refuse(surroundings, Rule::Audit, why);
+        }
+        let resolved = !matches!(
+            &self.outcome,
+            Outcome::Unknown {
+                read_back: ReadBack::Unreadable(_),
+                ..
+            }
+        );
+        let _ = surroundings.records.append(&Record {
+            kind: "outcome",
+            fields: vec![("resolved", Field::Flag(resolved))],
+        });
+        self.outcome.clone()
+    }
+
+    fn play(self, job: GateJob<'_>, surroundings: &mut Surroundings<'_>) -> GateEnd {
+        match job {
+            GateJob::DryRun { .. } => GateEnd::DryRun(match self.plan(surroundings) {
+                Err(refusal) => DryRun::Refused(refusal),
+                Ok(()) => {
+                    let saved = surroundings.records.save(&self.report).and_then(|()| {
+                        surroundings.records.append(&Record {
+                            kind: "saved",
+                            fields: vec![
+                                ("sha256", Field::Text(self.report.saved_sha256.to_string())),
+                                ("digest", Field::Text(self.report.digest.to_string())),
+                            ],
+                        })
+                    });
+                    match saved {
+                        Err(error) => DryRun::Refused(Refusal {
+                            rule: Rule::Audit,
+                            why: format!("could not write the audit record ({error})"),
+                        }),
+                        Ok(()) => DryRun::Planned {
+                            executable: self.executable(),
+                            report: Box::new(self.report),
+                        },
+                    }
+                }
+            }),
+            GateJob::Execute { previewed, .. } => {
+                GateEnd::Outcome(self.execute(previewed, surroundings))
+            }
+            GateJob::Resolve { vin, saved, .. } => {
+                assert_eq!(vin, self.report.vin, "the vehicle of the record");
+                assert_eq!(saved, self.report.saved, "the saved value of the record");
+                let _ = surroundings.records.vehicle(vin);
+                let _ = surroundings.records.append(&Record {
+                    kind: "resolved",
+                    fields: Vec::new(),
+                });
+                GateEnd::Resolved(Ok(Resolution { found: self.found }))
+            }
+        }
     }
 }
 

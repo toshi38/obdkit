@@ -42,6 +42,17 @@ pub enum Kind {
     /// The process was told to stop while it listened or was in a raw session. The
     /// command sent nothing more and left as it always does.
     Interrupted,
+    /// The write gate refused: nothing that changes the vehicle was sent. Also a dry
+    /// run whose plan cannot be executed.
+    WriteRefused,
+    /// The control unit answered a write with a negative response.
+    WriteRejected,
+    /// A write was confirmed by the control unit and the value read back is not the
+    /// expected one.
+    WriteMismatch,
+    /// A write may have been sent and its outcome is not known from its answer, or
+    /// `resolve` could not read the value back.
+    WriteUnknown,
     /// The output could not be written.
     Output,
 }
@@ -70,11 +81,17 @@ impl Failure {
         Failure::new(Kind::Input, message)
     }
 
-    /// The process exit code: 2 for arguments that do not make a command, 1 for everything
-    /// else.
+    /// The process exit code: 2 for arguments that do not make a command, a code of
+    /// its own for each way a write command ends that is not a completed dry run or a
+    /// verified write (10 refused, 11 rejected, 12 mismatch, 13 unknown), and 1 for
+    /// everything else.
     pub fn exit_code(&self) -> u8 {
         match self.kind {
             Kind::Usage => 2,
+            Kind::WriteRefused => 10,
+            Kind::WriteRejected => 11,
+            Kind::WriteMismatch => 12,
+            Kind::WriteUnknown => 13,
             _ => 1,
         }
     }
@@ -104,6 +121,10 @@ impl Failure {
             | Kind::CaptureLost => true,
             Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
             Kind::Usage | Kind::Input | Kind::Sanction | Kind::Interrupted | Kind::Output => false,
+            // A write is not a step of that procedure: it comes after it.
+            Kind::WriteRefused | Kind::WriteRejected | Kind::WriteMismatch | Kind::WriteUnknown => {
+                false
+            }
         }
     }
 

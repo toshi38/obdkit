@@ -1,4 +1,6 @@
-//! The `obdkit` command-line tool: read-only vehicle diagnostics with an OBDLink adapter.
+//! The `obdkit` command-line tool: vehicle diagnostics with an OBDLink adapter. It
+//! reads, and through the write gate it can clear the stored trouble codes of one
+//! control unit.
 //!
 //! The binary only hands its arguments to [`run`]. Everything else is here:
 //!
@@ -16,13 +18,22 @@
 //! - [`failure`]: what is said when a command does not succeed.
 //! - [`session`]: the session log, which every command appends to.
 //! - [`watch`]: the operator page, which shows the session log as it is written.
+//! - [`writes`]: the write commands, around the driver's write gate.
+//! - [`store`]: the record store of the write gate, on disk.
+//! - [`vehicles`]: the list of vehicles that may be written to.
 //!
 //! The tool sends two things, both through the driver. A request goes through
 //! [`obdkit_diag::Transport`], which takes an [`obdkit_stn::ReadRequest`] and nothing
 //! else. A raw frame goes out in a raw session of `raw-read`, under a sanction made from
 //! an entry of the sanctions file, and the driver sends only a frame that its framing
-//! admits as a read and that sanction names. Listening sends nothing. The tool has no
-//! command that writes.
+//! admits as a read and that sanction names. Listening sends nothing.
+//!
+//! One command can change a control unit: `write` with `--execute`, which runs the
+//! driver's write gate (`docs/write-gate.md`). The tool hands the gate a record store,
+//! a terminal and the computer's power state, and builds no request itself. The typed
+//! confirmation is read from a terminal and from nothing else, so that a program that
+//! runs the tool cannot give it. Nothing of it has been sent to a vehicle or to a real
+//! adapter.
 
 pub mod args;
 pub mod commands;
@@ -36,7 +47,10 @@ pub mod rawread;
 pub mod reader;
 pub mod report;
 pub mod session;
+pub mod store;
+pub mod vehicles;
 pub mod watch;
+pub mod writes;
 
 #[cfg(test)]
 mod fake;
@@ -264,7 +278,14 @@ fn execute<D: Device>(
                     return Err(failure);
                 }
             };
-            job.run(&mut device, bus, privacy, session, &env.interrupt, stderr)?
+            match (job, bus) {
+                (Job::Write(plan), Some(bus)) => {
+                    writes::run(plan, &mut device, bus, env, session, stderr)?
+                }
+                (job, bus) => {
+                    job.run(&mut device, bus, privacy, session, &env.interrupt, stderr)?
+                }
+            }
         }
     };
 

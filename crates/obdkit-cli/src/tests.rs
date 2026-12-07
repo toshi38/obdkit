@@ -85,6 +85,14 @@ impl Device for Shared {
     ) -> RawEnd {
         self.0.borrow_mut().raw_session(sanction, limit, during)
     }
+
+    fn gate(
+        &mut self,
+        job: crate::device::GateJob<'_>,
+        surroundings: &mut obdkit_stn::write::Surroundings<'_>,
+    ) -> crate::device::GateEnd {
+        self.0.borrow_mut().gate(job, surroundings)
+    }
 }
 
 /// Standard error: kept as text, and each finished line is put in the log the adapter
@@ -1658,6 +1666,14 @@ impl Device for Recorder {
             "the recorder enters no raw session".into(),
         ))
     }
+
+    fn gate(
+        &mut self,
+        _: crate::device::GateJob<'_>,
+        _: &mut obdkit_stn::write::Surroundings<'_>,
+    ) -> crate::device::GateEnd {
+        unreachable!("the commands of these tests run no job of the write gate")
+    }
 }
 
 /// Runs the tool against a [`Recorder`] and returns every request it made.
@@ -2768,3 +2784,4 @@ mod raw_answers;
 mod raw_read;
 mod session_log;
 mod skill;
+mod writes;

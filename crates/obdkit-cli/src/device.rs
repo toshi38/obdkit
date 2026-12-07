@@ -3,6 +3,9 @@
 
 use crate::session::Session;
 use obdkit_diag::Transport;
+use obdkit_stn::write::{
+    Digest, DryRun, Operation, Outcome, Refusal, Resolution, Surroundings, UnitTarget,
+};
 use obdkit_stn::{
     Adapter, CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol,
     RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest,
@@ -46,6 +49,42 @@ pub trait Device: Transport {
         limit: Duration,
         during: &mut dyn FnMut(&mut dyn RawExchange),
     ) -> RawEnd;
+    /// Runs one job of the write gate (`obdkit_stn::write`): a dry run, an execute by
+    /// digest, or resolving a write without an outcome. A protocol must be selected.
+    /// Only an execute can send a request that changes a control unit, once, and only
+    /// after the gate's own checks and the typed confirmation.
+    fn gate(&mut self, job: GateJob<'_>, surroundings: &mut Surroundings<'_>) -> GateEnd;
+}
+
+/// One job of the write gate.
+#[derive(Debug, Clone, Copy)]
+pub enum GateJob<'a> {
+    /// Identify, plan, keep the record. Reads only.
+    DryRun {
+        unit: UnitTarget,
+        operation: &'static Operation,
+    },
+    /// Identify, plan, confirm against the digest of a dry run, execute.
+    Execute {
+        unit: UnitTarget,
+        operation: &'static Operation,
+        previewed: Digest,
+    },
+    /// Read back what the unit holds, against the value saved before a write to the
+    /// vehicle with this identification number. Reads only.
+    Resolve {
+        unit: UnitTarget,
+        vin: &'a str,
+        saved: &'a [u8],
+    },
+}
+
+/// How a job of the write gate ended.
+#[derive(Debug)]
+pub enum GateEnd {
+    DryRun(DryRun),
+    Outcome(Outcome),
+    Resolved(Result<Resolution, Refusal>),
 }
 
 /// An open raw session, as far as the tool uses one: it sends one frame and returns the
@@ -115,6 +154,35 @@ impl Device for Adapter {
                 during(&mut session);
                 RawEnd::Closed(session.close())
             }
+        }
+    }
+
+    fn gate(&mut self, job: GateJob<'_>, surroundings: &mut Surroundings<'_>) -> GateEnd {
+        match job {
+            GateJob::DryRun { unit, operation } => GateEnd::DryRun(obdkit_stn::write::dry_run(
+                self,
+                unit,
+                operation,
+                surroundings,
+            )),
+            GateJob::Execute {
+                unit,
+                operation,
+                previewed,
+            } => GateEnd::Outcome(obdkit_stn::write::execute(
+                self,
+                unit,
+                operation,
+                &previewed,
+                surroundings,
+            )),
+            GateJob::Resolve { unit, vin, saved } => GateEnd::Resolved(obdkit_stn::write::resolve(
+                self,
+                unit,
+                vin,
+                saved,
+                surroundings.records,
+            )),
         }
     }
 }

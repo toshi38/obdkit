@@ -11,6 +11,7 @@ use crate::rawread::Read;
 use crate::reader::Selection;
 use crate::session::Choice;
 use obdkit_diag::obd::CodeKind;
+use obdkit_stn::write::Digest;
 use obdkit_stn::{CanId, Protocol};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -18,10 +19,12 @@ use std::hash::Hash;
 
 pub const USAGE: &str = "usage: obdkit COMMAND [ARGUMENTS] [OPTIONS]
 
-Every command only reads. Commands other than `adapter` use a CAN bus and need
+Every command only reads, but `write` with --execute, which sends the one request
+of a listed operation after the checks of docs/write-gate.md and a confirmation that
+a person types at a terminal. Commands other than `adapter` use a CAN bus and need
 --protocol.
 Nothing here has run on a vehicle. The first connection to one follows
-docs/first-vehicle.md, step by step and in order.
+docs/first-vehicle.md, step by step and in order. A write is not part of it.
 
   adapter               the adapter's identity, supply voltage and selected protocol
   obd-pids              the parameters (PIDs) each control unit supports (OBD service 01)
@@ -45,6 +48,18 @@ docs/first-vehicle.md, step by step and in order.
                         CAN, in one raw session, as far as ENTRY of the sanctions file
                         allows. A READ is UNIT:block:BB, UNIT:identifier:IIII or
                         UNIT:trouble-codes, in hex digits
+  write OPERATION       the write gate. Without --execute a dry run: it listens for a
+                        second tester, identifies the vehicle and one control unit,
+                        reads and saves what the operation would change, checks
+                        voltage, session, speed and this computer's power, and prints
+                        the plan with its digest. It sends nothing that changes the
+                        vehicle. With --execute and --plan it does all of that again,
+                        asks for a typed confirmation and sends the request once. The
+                        only operation: clear-stored-trouble-codes (UDS service 14 to
+                        one control unit). Needs --request and --response
+  resolve RECORD        for an execute whose outcome was not recorded: read back what
+                        the control unit holds and record it. RECORD is the directory
+                        of that execute in the record store. It only reads
   watch                 serve the operator page, which shows the session log as it is
                         written. It opens no adapter and sends nothing. It takes only
                         --listen and --session-log
@@ -55,8 +70,17 @@ docs/first-vehicle.md, step by step and in order.
                         hs-can-500, hs-can-250, ms-can-125 (11-bit identifiers),
                         hs-can-500-29bit, hs-can-250-29bit (29-bit identifiers)
   --request ID          identifier a control unit takes requests on: three hex digits, or
-                        eight for a 29-bit identifier (uds-data, uds-dtcs)
-  --response ID         identifier it answers from (uds-data, uds-dtcs)
+                        eight for a 29-bit identifier (uds-data, uds-dtcs, write)
+  --response ID         identifier it answers from (uds-data, uds-dtcs, write)
+  --execute             send the request of the plan (write). Needs --plan, and a
+                        person at a terminal: the confirmation has no other way in
+  --plan DIGEST         the digest a dry run printed, 64 hex digits (write --execute)
+  --vehicles FILE       the list of vehicles, which says which may be written to and
+                        where their records are kept (write, resolve; default
+                        local/vehicles.yaml). Not inside a git work tree unless git
+                        ignores it
+  --write-store DIR     the record store (write, resolve; default local/writes). It has
+                        to be the one the vehicle's entry names
   --mask BYTE           status mask, two hex digits (uds-dtcs; default FF)
   --unit ID             read every value of this control unit (values)
   --model-year YEAR     the vehicle's model year: values defined for other years are not
@@ -151,6 +175,26 @@ pub enum Command {
         /// Send `01 00` after the session and require the framing proven.
         prove_read_path: bool,
     },
+    /// The write gate for one operation on one control unit: a dry run, or with
+    /// `execute` the write.
+    Write {
+        operation: String,
+        request: CanId,
+        response: CanId,
+        /// The digest of the dry run to execute. `None` is a dry run.
+        execute: Option<Digest>,
+        /// The vehicles file, when not the default.
+        vehicles: Option<String>,
+        /// The record store, when not the default.
+        store: Option<String>,
+    },
+    /// Read back what a control unit holds for an execute without an outcome.
+    Resolve {
+        /// The directory of that execute's record.
+        record: String,
+        vehicles: Option<String>,
+        store: Option<String>,
+    },
     /// Serve the operator page on this port of 127.0.0.1.
     Watch {
         port: u16,
@@ -172,6 +216,8 @@ impl Command {
             Command::Values { .. } => "values",
             Command::Listen(_) => "listen",
             Command::RawRead { .. } => "raw-read",
+            Command::Write { .. } => "write",
+            Command::Resolve { .. } => "resolve",
             Command::Watch { .. } => "watch",
         }
     }
@@ -213,6 +259,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
             "--everything" => set_flag(&mut given.everything, word)?,
             "--prove-read-path" => set_flag(&mut given.prove_read_path, word)?,
             "--unproven-bit-rate" => set_flag(&mut given.unproven_bit_rate, word)?,
+            "--execute" => set_flag(&mut given.execute, word)?,
             option if option.starts_with('-') && option.len() > 1 => {
                 let Some(known) = OPTIONS.iter().find(|known| **known == option) else {
                     return Err(Failure::usage(format!(
@@ -235,7 +282,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
 }
 
 /// The options that take a value.
-const OPTIONS: [&str; 18] = [
+const OPTIONS: [&str; 21] = [
     "--port",
     "--baud",
     "--protocol",
@@ -254,6 +301,9 @@ const OPTIONS: [&str; 18] = [
     "--capture-dir",
     "--sanctions",
     "--session-limit",
+    "--plan",
+    "--vehicles",
+    "--write-store",
 ];
 
 /// The flags that belong to `listen` and to no other command.
@@ -277,6 +327,7 @@ struct Given {
     everything: bool,
     prove_read_path: bool,
     unproven_bit_rate: bool,
+    execute: bool,
     options: Vec<(&'static str, String)>,
     words: Vec<String>,
 }
@@ -466,6 +517,60 @@ impl Given {
                     prove_read_path: self.prove_read_path,
                 }
             }
+            "write" => {
+                let (operation, more) = words.split_first().ok_or_else(|| {
+                    Failure::usage(
+                        "write needs the name of an operation: clear-stored-trouble-codes",
+                    )
+                })?;
+                nothing_more(more)?;
+                let (request, response) = self.control_unit(&name)?;
+                let plan = self.take_as(
+                    "--plan",
+                    "the digest a dry run printed: 64 hex digits, in lower case",
+                    Digest::parse,
+                )?;
+                let execute = match (std::mem::take(&mut self.execute), plan) {
+                    (true, Some(digest)) => Some(digest),
+                    (false, None) => None,
+                    (true, None) => {
+                        return Err(Failure::usage(
+                            "--execute needs --plan with the digest a dry run printed. \
+                             Without --execute, write is a dry run",
+                        ))
+                    }
+                    (false, Some(_)) => {
+                        return Err(Failure::usage(
+                            "--plan is given without --execute. Without both, write is a \
+                             dry run and takes no digest",
+                        ))
+                    }
+                };
+                let (vehicles, store) = self.write_files()?;
+                Command::Write {
+                    operation: operation.clone(),
+                    request,
+                    response,
+                    execute,
+                    vehicles,
+                    store,
+                }
+            }
+            "resolve" => {
+                let (record, more) = words.split_first().ok_or_else(|| {
+                    Failure::usage(
+                        "resolve needs the directory of the record of an execute, in the \
+                         record store",
+                    )
+                })?;
+                nothing_more(more)?;
+                let (vehicles, store) = self.write_files()?;
+                Command::Resolve {
+                    record: record.clone(),
+                    vehicles,
+                    store,
+                }
+            }
             "watch" => {
                 nothing_more(&words)?;
                 for (flag, given) in [
@@ -524,6 +629,21 @@ impl Given {
                 session_log,
             });
         }
+        if self.execute {
+            return Err(Failure::usage(format!(
+                "--execute does not apply to {name}"
+            )));
+        }
+        let writes = matches!(command, Command::Write { .. } | Command::Resolve { .. });
+        if writes && self.show_identifiers {
+            // `docs/write-gate.md`, G4.7: the record under local/ holds them in full,
+            // and nothing else does.
+            return Err(Failure::usage(format!(
+                "--show-identifiers does not apply to {name}: what it prints shows the \
+                 vehicle identification number by its last six characters, and the \
+                 record in the store holds it in full"
+            )));
+        }
         match command {
             Command::Listen(_) => {}
             // The request afterwards is the one flag a raw read shares with a listen.
@@ -561,8 +681,9 @@ impl Given {
                         names.join(", ")
                     ))
                 })?;
-            if matches!(command, Command::Listen(_)) {
+            if matches!(command, Command::Listen(_)) || writes {
                 // A listen makes at most one request, and its window is the adapter's.
+                // The gate sets the timeout of a write itself.
                 return match self.options.first() {
                     Some((option, _)) => {
                         Err(Failure::usage(format!("{option} does not apply to {name}")))
@@ -610,6 +731,19 @@ impl Given {
             show_identifiers: self.show_identifiers,
             session_log,
         })
+    }
+
+    /// The vehicles file and the record store of a write command, when they are not
+    /// the defaults.
+    fn write_files(&mut self) -> Result<(Option<String>, Option<String>), Failure> {
+        let vehicles = self.take("--vehicles");
+        let store = self.take("--write-store");
+        for (option, value) in [("--vehicles", &vehicles), ("--write-store", &store)] {
+            if value.as_deref() == Some("") {
+                return Err(Failure::usage(format!("{option} takes a path, not ``")));
+            }
+        }
+        Ok((vehicles, store))
     }
 
     /// Refuses the flags of `listen` for `command`, which is another one.

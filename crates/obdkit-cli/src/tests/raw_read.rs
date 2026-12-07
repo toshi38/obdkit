@@ -1996,7 +1996,10 @@ fn nothing_in_the_tool_asks_the_driver_for_whole_frames_or_a_quiet_bus() {
         ("reader.rs", include_str!("../reader.rs")),
         ("report.rs", include_str!("../report.rs")),
         ("session.rs", include_str!("../session.rs")),
+        ("store.rs", include_str!("../store.rs")),
+        ("vehicles.rs", include_str!("../vehicles.rs")),
         ("watch.rs", include_str!("../watch.rs")),
+        ("writes.rs", include_str!("../writes.rs")),
     ];
     for (name, source) in sources {
         for forbidden in ["unclassified", "on_a_quiet_bus", "quiet_bus", "feature ="] {

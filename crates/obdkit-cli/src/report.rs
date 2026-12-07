@@ -83,6 +83,8 @@ pub enum Body<'d> {
     Listen(crate::listen::Heard),
     /// What a raw session read.
     RawRead(crate::rawread::RawReport),
+    /// What a job of the write gate found.
+    Write(crate::writes::WriteReport),
 }
 
 /// The eight status bits of a UDS trouble code, lowest bit first.
@@ -117,7 +119,9 @@ impl Report<'_> {
                 .fold((0, 0), |(failed, total), (f, t)| (failed + f, total + t))
         };
         match &self.body {
-            Body::Adapter { .. } | Body::UdsDtcs { .. } | Body::Listen(_) => (0, 1),
+            Body::Adapter { .. } | Body::UdsDtcs { .. } | Body::Listen(_) | Body::Write(_) => {
+                (0, 1)
+            }
             Body::RawRead(read) => read.failures(),
             Body::Pids(units) => failures(units),
             Body::Data(data) => sum(data.iter().map(|(_, units)| failures(units)).collect()),
@@ -346,6 +350,7 @@ impl Report<'_> {
             }
             Body::Listen(heard) => heard.write_text(out, privacy)?,
             Body::RawRead(read) => read.write_text(out, privacy)?,
+            Body::Write(write) => write.write_text(out)?,
         }
         if !self.strays.is_empty() {
             writeln!(
@@ -521,6 +526,10 @@ impl Report<'_> {
             Body::RawRead(read) => {
                 read.json(&mut object, privacy);
                 "raw-read"
+            }
+            Body::Write(write) => {
+                write.json(&mut object);
+                "write"
             }
         };
         object.insert("command".into(), json!(command));
