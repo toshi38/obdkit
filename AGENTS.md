@@ -24,6 +24,22 @@
 - Enable the hook once per clone: `git config core.hooksPath .githooks` (needs `gitleaks`
   installed).
 
+## How to work
+
+- Work autonomously wherever possible. If something can be done, do it: do not stop to ask
+  whether to continue, and do not offer a choice of next steps. When one piece of work is
+  finished, start the next one from the open issues.
+- Research first. At the start of a piece of work, read the code, the docs, the issues and
+  any outside source it depends on, before anything is built.
+- Ask questions once, straight after the research and before the work starts, and only
+  those the research could not answer and that change what gets built. Where a reasoned
+  recommendation exists, take it and say so. Then work through to the end without further
+  questions.
+- A pull request is reviewed by an agent that did not write it, its findings are fixed, and
+  it is merged once CI is green, without waiting for the owner.
+- Only what needs a person stays with the owner: anything done physically at a vehicle or
+  an adapter, and whatever the tools themselves require a person to confirm.
+
 ## Changes
 
 - Every change lands through a pull request, so CI (tests and gitleaks) runs before it
