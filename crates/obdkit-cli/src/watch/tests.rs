@@ -1054,6 +1054,87 @@ fn steps(parts: &[Json]) -> Json {
 }
 
 #[test]
+fn the_write_gate_is_shown_as_the_log_has_it_and_the_page_has_nothing_that_confirms() {
+    let played = vec![
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("plan", "write"),
+        logged(
+            "plan",
+            "write-gate",
+            json!({ "stage": "started", "text": "dry run of clear-stored-trouble-codes on the control unit at 7E0" }),
+        ),
+        logged(
+            "plan",
+            "report",
+            json!({ "text": "Dry run of clear-stored-trouble-codes\nWould send, in this order\n  to 7E0: 14 FF FF FF\nPlan digest\n  abc\n" }),
+        ),
+        logged(
+            "plan",
+            "write-gate",
+            json!({ "stage": "ended", "text": "dry run complete: a plan is pending. It is executed only by a person, at a terminal" }),
+        ),
+        finished("plan", 0, false),
+        started("go", "write"),
+        logged(
+            "go",
+            "write-gate",
+            json!({ "stage": "confirmation", "text": "waiting for a person to type the confirmation at the terminal: <i>clear</i>" }),
+        ),
+        logged(
+            "go",
+            "write-gate",
+            json!({ "stage": "ended", "text": "outcome: verified" }),
+        ),
+        finished("go", 0, false),
+    ];
+    let Some(page) = page_after(steps(&played)) else {
+        return;
+    };
+    let execute = page["commands"][0]["text"].as_str().unwrap();
+    for shown in [
+        "write gate",
+        // Text of the log is text on the page.
+        "waiting for a person to type the confirmation at the terminal: <i>clear</i>",
+        "outcome: verified",
+    ] {
+        assert!(execute.contains(shown), "{shown}: {execute}");
+    }
+    let plan = page["commands"][1]["text"].as_str().unwrap();
+    for shown in [
+        "dry run of clear-stored-trouble-codes on the control unit at 7E0",
+        "to 7E0: 14 FF FF FF",
+        "a plan is pending. It is executed only by a person, at a terminal",
+    ] {
+        assert!(plan.contains(shown), "{shown}: {plan}");
+    }
+    // The page has no control at all: no button, no form, no input, and its script
+    // sends nothing but the request for the event stream.
+    let html = include_str!("page.html");
+    let script = include_str!("page.js");
+    for control in [
+        "<button",
+        "<form",
+        "<input",
+        "<select",
+        "<textarea",
+        "onclick",
+    ] {
+        assert!(!html.contains(control), "{control}");
+    }
+    for sending in [
+        "fetch(",
+        "XMLHttpRequest",
+        "sendBeacon",
+        "WebSocket",
+        ".submit(",
+        "POST",
+    ] {
+        assert!(!script.contains(sending), "{sending}");
+    }
+}
+
+#[test]
 fn a_listen_and_a_raw_session_are_shown_with_what_the_log_says_of_them() {
     let played = vec![
         json!({ "do": "open" }),

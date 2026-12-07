@@ -1048,3 +1048,94 @@ fn a_host_on_a_low_battery_is_refused_and_an_attempt_without_a_vehicle_is_kept_t
     let lines = read_log(&directory.join("log.jsonl")).unwrap();
     assert_eq!(lines[0]["kind"], "refused");
 }
+
+#[test]
+fn the_session_log_has_the_gates_events_and_no_identifier_in_full() {
+    let scratch = Scratch::new("session-log");
+    let sessions = scratch.root.join("sessions");
+    let logged = |typed: Option<&str>| Env {
+        session_log: Some(sessions.clone().into()),
+        ..env(typed)
+    };
+    let words = [&["write", OPERATION][..], &ENGINE].concat();
+    let ran = scratch.run(
+        &words,
+        Fake::new().plays(gate(Outcome::Verified)),
+        &logged(None),
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let typed = confirmation();
+    let ran = scratch.execute(&digest(), gate(Outcome::Verified), &logged(Some(&typed)));
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let unreadable = unknown(ReadBack::Unreadable("it did not answer".into()));
+    let second = Scratch::new("session-log-2");
+    assert_eq!(second.dry_run(gate(Outcome::Verified)).code, 0);
+    let ran = second.execute(&digest(), gate(unreadable), &logged(Some(&typed)));
+    assert_eq!(ran.code, 13);
+
+    let file = std::fs::read_dir(&sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = std::fs::read_to_string(file).unwrap();
+    // The log holds what the terminal held, masked the same way.
+    assert!(!text.contains(NUMBER) && !text.contains(SERIAL), "{text}");
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let gate_events: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|event| event["event"] == "write-gate")
+        .map(|event| {
+            (
+                event["stage"].as_str().unwrap(),
+                event["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let stages: Vec<&str> = gate_events.iter().map(|(stage, _)| *stage).collect();
+    assert_eq!(
+        stages,
+        [
+            "started",
+            "ended",
+            "started",
+            "confirmation",
+            "ended",
+            "started",
+            "confirmation",
+            "ended"
+        ]
+    );
+    assert!(gate_events[0]
+        .1
+        .starts_with("dry run of clear-stored-trouble-codes"));
+    assert!(gate_events[1]
+        .1
+        .contains("a plan is pending. It is executed only by a person"));
+    assert!(gate_events[3].1.contains(&format!("ends in {TAIL}")));
+    assert_eq!(gate_events[4].1, "outcome: verified");
+    assert_eq!(gate_events[7].1, "outcome: unknown");
+    // The preview is in the log as the report, with the bytes of the request.
+    let reports: Vec<&str> = events
+        .iter()
+        .filter(|event| event["event"] == "report")
+        .map(|event| event["text"].as_str().unwrap())
+        .collect();
+    assert!(reports[0].contains("to 7E0: 14 FF FF FF") && reports[0].contains("Plan digest"));
+    assert!(reports[1].starts_with("clear-stored-trouble-codes: VERIFIED"));
+    // How each command ended, with the kind of a write that is not known.
+    let finished: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["event"] == "command-finished")
+        .collect();
+    assert_eq!(finished[0]["exit_code"], 0);
+    assert_eq!(finished[2]["exit_code"], 13);
+    assert_eq!(finished[2]["kind"], "write-unknown");
+    assert_eq!(finished[2]["stop"], false);
+    // The typed line itself is not in the log.
+    assert!(!text.contains(&typed), "{text}");
+}

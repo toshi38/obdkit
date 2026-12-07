@@ -213,6 +213,13 @@
            event.confirmed === false || event.in_form === false ||
            event.read_whole === false) ? "error" : "");
         break;
+      case "write-gate":
+        // The write gate, as the log has it: that a write command started, that it
+        // waits for a person at the terminal, and how it ended. The page shows it and
+        // has nothing that grants or confirms.
+        row(target, event, "write gate", visible(event.text),
+          event.stage === "confirmation" ? "refusal" : "");
+        break;
       case "report":
         row(target, event, "report", visible(event.text).replace(/\n+$/, ""));
         break;
