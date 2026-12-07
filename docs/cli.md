@@ -360,10 +360,10 @@ proof that the frame went out as written. The driver decides it
 - the first frame starts a message: by its first byte it is a message of one frame or
   the first frame of several, and a first frame of several has all eight bytes;
 - behind its first byte it carries the unit address, the service plus `40`, and the
-  block or the identifier that was asked for (for the trouble code list, which names
-  neither, the unit address and the service plus `40`);
-- in a message of one frame every one of those bytes is among the bytes the first byte
-  counts. A byte that stands in the padding is not looked at.
+  block or the identifier that was asked for (for the trouble code list the
+  sub-function, `1B`: every answer the sources show carries it);
+- a message of one frame has every byte its first byte counts, and every one of the
+  bytes above is among them. A byte that stands in the padding is not looked at.
 
 A frame that continues or ends a message, a single frame that counts too few bytes
 and a first frame that is cut short are not in form, whatever stands in them, and
@@ -389,9 +389,17 @@ counter that changed places leave frames that fit the rules (#147). So the repor
 says, for each answer, whether anything in its layout tells a whole answer from a
 shortened one:
 
-- The identification block has a fixed length, and the configuration block carries a
-  checksum of itself. Both are held against it, and a block that fails is `Not
-  decoded:`.
+- The identification block has a fixed length and is held against it.
+- The configuration block is held against the checksum it is described to carry, and
+  a block that fails it, or has no byte for it to sum, is `Not decoded:`. That
+  catches a lost frame only if the bytes in it do not sum to nothing: a block that
+  ends in a run of zero bytes fits its checksum at every length down to its last
+  byte that is not zero. So the report says of a block whose checksum fits that this
+  does not show it is whole, that lost bytes that sum to nothing are not seen, and
+  that its length is not checked (`"length_checked": false`). The one source of the
+  checksum also contradicts itself on it (`docs/raw-can.md`, section 5): on a unit
+  where it does not hold, every read of the block is `Not decoded:`, a finding and
+  not a stop.
 - The identity block, the number of records of the software part number block and the
   data of an identifier have nothing of the kind. The report line says that the
   length `is not checked against anything: a frame lost from the answer shortens it
@@ -412,7 +420,7 @@ it, and by nothing else (`docs/raw-can.md`, section 5):
 | `UNIT:block:F0` | The part number and the diagnostic part number, each as its digits and three revision characters. Masked unless `--show-identifiers` |
 | `UNIT:block:F5` | How many records, and of each the part number with its revision characters. Masked unless `--show-identifiers`, which also prints the four bytes behind each |
 | `UNIT:block:FB` | The length. None of it is decoded, with or without `--show-identifiers`: the public descriptions put a vehicle identification number in it |
-| `UNIT:block:FC` | The length, and that its checksum fits its bytes: the second byte behind the block number is the sum of the bytes behind it, modulo 256 (one public source). No meaning is given to any byte. With `--show-identifiers` the SHA-256 of the bytes behind the block number |
+| `UNIT:block:FC` | The length, that its checksum fits its bytes (the second byte behind the block number is the sum of the bytes behind it, modulo 256, by one public source), and that this does not show the block to be whole. No meaning is given to any byte. With `--show-identifiers` the SHA-256 of the bytes behind the block number |
 | `UNIT:identifier:IIII` | How many bytes of data. The bytes only with `--show-identifiers` |
 
 - With `--show-identifiers` the bytes of every joined message are printed as well,
@@ -429,7 +437,7 @@ it, and by nothing else (`docs/raw-can.md`, section 5):
   block. That makes it a fingerprint of one vehicle's configuration, so it is printed
   only with `--show-identifiers`, stays under `local/` with the rest of such output,
   and is never posted. The checksum is a sum: it does not see bytes that changed
-  places or lost bytes that sum to nothing.
+  places, lost bytes that sum to nothing, or a lost run of zero bytes.
 - A **negative answer** (`7F`, the service that was asked, one byte) is named as one,
   with its code and no meaning for the code. It is not an answer in the framing's
   form, and ends the command as one that is not.
@@ -977,7 +985,7 @@ error when it has masked or withheld something, also when the command fails:
 | The message joined from an answer in `raw-read` | Its length. With `--show-identifiers` its bytes |
 | A part number in `raw-read` (identification block, software part number block) | `*` for each digit and each revision character. The four bytes behind a software part number are not printed. In full with `--show-identifiers` |
 | The identity block in `raw-read` | Its length, and nothing of it: the public descriptions put a vehicle identification number in it |
-| The configuration block in `raw-read` | Its length, and whether its checksum fits. The SHA-256 of its bytes only with `--show-identifiers`: it is the same on every read of an unchanged block, so it stands for one vehicle's configuration. It stays under `local/` and is never posted |
+| The configuration block in `raw-read` | Its length, whether its checksum fits, and that its length is not checked. The SHA-256 of its bytes only with `--show-identifiers`: it is the same on every read of an unchanged block, so it stands for one vehicle's configuration. It stays under `local/` and is never posted |
 | A trouble code in `raw-read` | Printed. A code names a fault and no vehicle |
 | The data of an identifier in `raw-read` | How many bytes. No byte without `--show-identifiers`: no rule for text finds an identifier that is binary, split by a zero byte or a line end, shorter than eight characters, or two bytes to a character |
 | A reason for `Not joined:` or `Not decoded:` in `raw-read` | Printed. It holds counts, places and the first byte of a frame, and no data of the answer |

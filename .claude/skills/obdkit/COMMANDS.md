@@ -94,8 +94,8 @@ What a raw read prints of an answer in the framing's form:
 
 - `Joined: one message of N bytes from M frames`, then what the message holds:
   trouble codes as four hex digits, part numbers (masked), the length of the identity
-  block, the length of the configuration block and that its checksum fits, the length
-  of an identifier's data. In JSON: `message.joined` is true and `decoded` has a
+  block, the length of the configuration block and that its checksum fits (which
+  does not show that it is whole), the length of an identifier's data. In JSON: `message.joined` is true and `decoded` has a
   `kind`.
 - The tool has no text for a trouble code and no meaning for a configuration byte.
   Neither do you: say what was printed.

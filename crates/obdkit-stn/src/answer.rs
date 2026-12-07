@@ -187,8 +187,10 @@ impl Framing {
     /// - its first byte makes it a message of one frame or the first frame of several,
     ///   by the rule [`Framing::join_answer`] joins by;
     /// - a first frame of several has all eight bytes;
+    /// - a message of one frame has every byte its first byte counts;
     /// - the bytes [`Framing::positive_answer_start`] gives (the unit address, the
-    ///   service plus `40`, and the block or identifier that was asked for) stand
+    ///   service plus `40`, and the block, identifier or sub-function that was asked
+    ///   for) stand
     ///   behind the first byte, and in a message of one frame every one of them is
     ///   among the bytes the first byte counts. A byte in the padding is not looked
     ///   at.
@@ -255,7 +257,13 @@ fn p1_answer_start(expected: &[u8], frame: &[u8]) -> AnswerStart {
     };
     // How many bytes behind byte 0 belong to the message.
     let counted = match marker & P1_KIND_BITS {
-        P1_KIND_SINGLE => usize::from(marker & P1_COUNT_BITS).min(frame.len() - 1),
+        P1_KIND_SINGLE => {
+            let counted = usize::from(marker & P1_COUNT_BITS);
+            if frame.len() < 1 + counted {
+                return AnswerStart::TooShort;
+            }
+            counted
+        }
         P1_KIND_FIRST if frame.len() < P1_FULL_FRAME => return AnswerStart::TooShort,
         P1_KIND_FIRST => P1_FULL_FRAME - 1,
         _ => return AnswerStart::NotAStart,
@@ -501,8 +509,44 @@ mod tests {
             start(block, &[0x8F, 0x50, 0xF9, 0xFC]),
             AnswerStart::TooShort
         );
-        // A single frame cut off before the bytes it counts.
+        // A single frame cut off before the bytes it counts, and one that holds the
+        // form's bytes and fewer bytes than it counts.
         assert_eq!(start(block, &[0xCB, 0x50, 0xF9]), AnswerStart::TooShort);
+        assert_eq!(
+            start(block, &[0xCF, 0x50, 0xF9, 0xFC]),
+            AnswerStart::TooShort
+        );
+        assert_eq!(
+            start(block, &[0xCF, 0x50, 0xF9, 0xFC, 1, 2, 3]),
+            AnswerStart::TooShort
+        );
+        assert_eq!(
+            start(block, &[0xCF, 0x50, 0xF9, 0xFC, 1, 2, 3, 4]),
+            AnswerStart::Starts
+        );
+        // A read of trouble codes whose answer does not carry the sub-function that
+        // was asked among its counted bytes.
+        for frame in [
+            [0xCA, 0x50, 0xEE, 0x1B, 0, 0, 0, 0],
+            [0xCA, 0x50, 0xEE, 0x00, 0, 0, 0, 0],
+        ] {
+            assert_eq!(start(codes, &frame), AnswerStart::TooShort, "{frame:02X?}");
+        }
+        for frame in [
+            [0xCB, 0x50, 0xEE, 0x31, 0, 0, 0, 0],
+            [0x8F, 0x50, 0xEE, 0x31, 1, 2, 3, 4],
+            [0xCB, 0x50, 0xEE, 0x11, 0, 0, 0, 0],
+        ] {
+            assert_eq!(
+                start(codes, &frame),
+                AnswerStart::OtherBytes,
+                "{frame:02X?}"
+            );
+        }
+        assert_eq!(
+            start(codes, &[0x8F, 0x50, 0xEE, 0x1B, 1, 2, 3, 4]),
+            AnswerStart::Starts
+        );
         assert_eq!(start(block, &[]), AnswerStart::NotAStart);
         // Other bytes: another unit, a negative answer, another block.
         for frame in [
@@ -526,7 +570,7 @@ mod tests {
                 let counted = usize::from(marker & 0x07);
                 let expected = match marker & 0xC0 {
                     _ if length == 0 => AnswerStart::NotAStart,
-                    0xC0 if counted >= 3 && length >= 4 => AnswerStart::Starts,
+                    0xC0 if counted >= 3 && length > counted => AnswerStart::Starts,
                     0xC0 => AnswerStart::TooShort,
                     0x80 if length == 8 => AnswerStart::Starts,
                     0x80 => AnswerStart::TooShort,
@@ -540,9 +584,15 @@ mod tests {
                 // What starts an answer is never refused by joining for having no
                 // start, and what does not start one is never joined.
                 let joined = join(&[frame.clone()]);
+                // A message of one frame that starts an answer is a whole message.
                 if expected == AnswerStart::Starts {
                     assert!(
                         !matches!(joined, Err(JoinError::NoStart { .. })),
+                        "{marker:02X}, {length} bytes"
+                    );
+                    assert_eq!(
+                        joined.is_ok(),
+                        marker & 0xC0 == 0xC0,
                         "{marker:02X}, {length} bytes"
                     );
                 }

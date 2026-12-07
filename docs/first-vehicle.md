@@ -413,7 +413,8 @@ stop").
   frame that starts a message (a message of one frame, or the first frame of several
   with all eight bytes), with the unit's address and the service plus 0x40 (`F9`)
   followed by the block that was asked for (`FB`), each among the bytes the frame's
-  first byte counts. A unit gives that answer only to a frame it read as this request, which
+  first byte counts. For the trouble code list the sub-function (`1B`) stands where
+  the block does. A unit gives that answer only to a frame it read as this request, which
   is the proof for #116 that the frame the adapter put on the bus is the one that was
   written.
 - What the frame would be if the adapter changed it, read under the public description
@@ -490,7 +491,7 @@ the first, and each is a command of its own, run when the operator asks for it:
 | `50:block:FB` | The identity block, the read of step 5b | Its length, which nothing checks |
 | `50:block:F5` | The software part number block | How many records, each part number masked |
 | `50:trouble-codes` | The list of the unit's trouble codes | The codes as four hex digits, or `none`, and whether the list has its end marker |
-| `50:block:FC` | The configuration block | Its length, and that its checksum fits its bytes |
+| `50:block:FC` | The configuration block | Its length, that its checksum fits its bytes, and that this does not show it to be whole |
 
 ```sh
 cargo run --bin obdkit -- raw-read ENTRY 50:trouble-codes --protocol hs-can-500 --prove-read-path

@@ -139,8 +139,7 @@ impl Read {
 
     /// What the first frame of an answer must carry after its first byte for the answer
     /// to be the addressed unit's, in the framing's form: the unit address, the service
-    /// plus `40`, and the block or identifier that was asked for. A read of trouble
-    /// codes names neither, so only the first two are looked for.
+    /// plus `40`, and the block, the identifier or the sub-function that was asked for.
     fn expected(&self, framing: Framing) -> Vec<u8> {
         framing.positive_answer_start(self.unit, self.of_framing())
     }
@@ -156,7 +155,10 @@ impl Read {
         match self.what {
             What::Block(block) => format!("{head} and the block {block:02X}"),
             What::Identifier(identifier) => format!("{head} and the identifier {identifier:04X}"),
-            What::TroubleCodes => head,
+            What::TroubleCodes => format!(
+                "{head} and the sub-function {:02X}",
+                self.expected(framing)[2]
+            ),
         }
     }
 }

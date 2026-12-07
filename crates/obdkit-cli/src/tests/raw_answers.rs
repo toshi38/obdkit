@@ -401,7 +401,7 @@ fn the_read_only_sequence_of_a_central_module_is_joined_and_decoded() {
          \x20 2 frames from 01200021, of 8, 8 bytes\n\
          \x20 The data of the answer is not shown: it can hold identifiers\n\
          \x20 Answered by the addressed unit in the framing's form: yes. The first frame \
-         carries the unit address 50, EE (service AE plus 40)\n\
+         carries the unit address 50, EE (service AE plus 40) and the sub-function 1B\n\
          \x20 Joined: one message of 10 bytes from 2 frames\n\
          \x20 Trouble codes: E003, 0C15\n\
          \x20 2 bytes follow the end of the list. No public description says what they are\n\
@@ -411,8 +411,9 @@ fn the_read_only_sequence_of_a_central_module_is_joined_and_decoded() {
          \x20 Answered by the addressed unit in the framing's form: yes. The first frame \
          carries the unit address 50, F9 (service B9 plus 40) and the block FC\n\
          \x20 Joined: one message of 42 bytes from 7 frames\n\
-         \x20 Configuration block: 40 bytes behind the block number. Its checksum fits its \
-         bytes. No meaning is given to them\n\
+         \x20 Configuration block: 40 bytes behind the block number. No meaning is given \
+         to them. Its checksum fits its bytes, which does not show that it is whole: lost \
+         bytes that sum to nothing are not seen, and its length {UNCHECKED}\n\
          Session closed: the adapter is back on hs-can-500\n\
          Read path check: `01 00` to 7DF was answered by 7E8; framing proven\n"
     );
@@ -466,7 +467,12 @@ fn the_sequence_in_json_has_each_message_and_what_it_holds() {
                 "end_marker": true,
                 "bytes_after_the_end": 2,
             }),
-            &json!({ "kind": "configuration", "bytes": 40, "checksum_fits": true }),
+            &json!({
+                "kind": "configuration",
+                "bytes": 40,
+                "checksum_fits": true,
+                "length_checked": false,
+            }),
         ]
     );
     let messages: Vec<&Json> = reads.iter().map(|read| &read["message"]).collect();
@@ -615,6 +621,7 @@ fn part_numbers_block_contents_and_the_digest_are_withheld_on_every_output_unles
             "kind": "configuration",
             "bytes": 40,
             "checksum_fits": true,
+            "length_checked": false,
             "sha256": digest,
         })
     );
@@ -993,6 +1000,40 @@ fn a_first_frame_that_does_not_start_the_answer_is_not_in_form_and_stops_the_pro
             vec![0x00, 0x50, 0xEE, 0x1B, 0, 0, 0, 0],
             not_a_start,
         ),
+        // A single frame that holds the form's bytes and fewer bytes than it counts.
+        (
+            "shorter-than-its-count",
+            "50:block:FC",
+            vec![0xCF, 0x50, 0xF9, 0xFC],
+            too_short,
+        ),
+        // A read of trouble codes answered without the sub-function that was asked
+        // among the counted bytes, and with another sub-function, in one frame and
+        // as the first of several.
+        (
+            "codes-no-echo",
+            "50:trouble-codes",
+            vec![0xCA, 0x50, 0xEE, 0x1B, 0, 0, 0, 0],
+            "Answered by the addressed unit in the framing's form: NO. The first frame is \
+             too short, or counts too few bytes, to carry the unit address 50, EE (service \
+             AE plus 40) and the sub-function 1B",
+        ),
+        (
+            "codes-other-echo",
+            "50:trouble-codes",
+            vec![0xCB, 0x50, 0xEE, 0x31, 0, 0, 0, 0],
+            "Answered by the addressed unit in the framing's form: NO. The first frame \
+             does not carry the unit address 50, EE (service AE plus 40) and the \
+             sub-function 1B",
+        ),
+        (
+            "codes-other-echo-first",
+            "50:trouble-codes",
+            vec![0x8F, 0x50, 0xEE, 0x31, 1, 2, 3, 4],
+            "Answered by the addressed unit in the framing's form: NO. The first frame \
+             does not carry the unit address 50, EE (service AE plus 40) and the \
+             sub-function 1B",
+        ),
     ];
     for (name, read, frame, said) in cases {
         for json in [false, true] {
@@ -1133,12 +1174,6 @@ fn an_answer_that_is_not_laid_out_as_described_is_not_decoded_and_the_reads_go_o
             "the list of trouble codes does not end with 00 00 and has a byte left over",
         ),
         (
-            "no-echo",
-            "50:trouble-codes",
-            vec![0xEE],
-            "the message does not start with EE 1B, as the answer to this read does",
-        ),
-        (
             "long-identification",
             "50:block:F0",
             long_identification,
@@ -1268,6 +1303,87 @@ fn a_configuration_block_that_lost_a_frame_the_joining_cannot_see_fails_its_chec
         }
         assert_eq!(outcome.code, 1);
     }
+}
+
+#[test]
+fn a_configuration_block_that_lost_zero_bytes_fits_its_checksum_and_is_said_to_be_unchecked() {
+    // A block that ends in a run of zero bytes, and the same block with the frame
+    // directly before its last one lost: seven of those zero bytes. The frames fit the
+    // framing's rules and the checksum fits the bytes, so the block is reported, with
+    // another length and with the statement that nothing checks the length.
+    let mut options: Vec<u8> = (1..=17u8).collect();
+    options.extend([0x00; 21]);
+    let sum = options
+        .iter()
+        .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+    let mut block = vec![0xF9, 0xFC, 0x8C, sum];
+    block.extend(&options);
+    let whole = cut(UNIT, &block);
+    let mut lost = whole.clone();
+    lost.remove(whole.len() - 2);
+    let statement = "Its checksum fits its bytes, which does not show that it is whole: lost \
+                     bytes that sum to nothing are not seen, and its length is not checked \
+                     against anything: a frame lost from the answer shortens it without a \
+                     sign (#147)";
+    for (frames, bytes) in [(&whole, 40), (&lost, 33)] {
+        let (_directory, file) = with_file("answers-zero-tail");
+        let outcome = obdkit(
+            &words(&file, "central", &["50:block:FC"], &[]),
+            identified().raw(answering(
+                RawScript::entered(),
+                &request(0xB9, 0xFC),
+                frames,
+            )),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        assert!(
+            outcome.stdout.contains(&format!(
+                "  Configuration block: {bytes} bytes behind the block number. No meaning \
+                 is given to them. {statement}\n"
+            )),
+            "{}",
+            outcome.stdout
+        );
+        let outcome = obdkit(
+            &words(&file, "central", &["50:block:FC"], &["--json"]),
+            identified().raw(answering(
+                RawScript::entered(),
+                &request(0xB9, 0xFC),
+                frames,
+            )),
+        );
+        assert_eq!(
+            outcome.json()["reads"][0]["decoded"],
+            json!({
+                "kind": "configuration",
+                "bytes": bytes,
+                "checksum_fits": true,
+                "length_checked": false,
+            })
+        );
+    }
+    // A block with no byte for its checksum to sum is not decoded.
+    let (_directory, file) = with_file("answers-nothing-summed");
+    let outcome = obdkit(
+        &words(&file, "central", &["50:block:FC"], &[]),
+        identified().raw(answering(
+            RawScript::entered(),
+            &request(0xB9, 0xFC),
+            &[vec![0xCD, 0x50, 0xF9, 0xFC, 0x8C, 0x00, 0, 0]],
+        )),
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome.stdout.contains(
+            "  Not decoded: the configuration block is described as a marker, a checksum and \
+             the bytes it sums, and this one has 2 bytes: there is nothing to hold the \
+             checksum against"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(!outcome.stdout.contains("Configuration block:"));
+    assert!(!outcome.stderr.contains("stop:"));
 }
 
 #[test]
@@ -1427,7 +1543,7 @@ fn whatever_frames_come_back_no_byte_of_them_is_printed_and_nothing_is_guessed()
         let whole = p1.join_answer(UNIT, from, &heard);
         let fits = whole.as_ref().is_ok_and(|message| {
             let data = message.data();
-            data.len() >= 4
+            data.len() >= 5
                 && data[..2] == [0xF9, 0xFC]
                 && data[4..]
                     .iter()

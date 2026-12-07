@@ -545,7 +545,8 @@ fn several_reads_go_out_one_after_the_other_each_named_in_the_sanction() {
          identifier 01A0\n",
         "Unit 50, the trouble codes: `CB 50 AE 1B 00 00 00 00` to 000FFFFE\n  1 frame from \
          01200021, of 4 bytes\n",
-        "The first frame carries the unit address 50, EE (service AE plus 40)\n",
+        "The first frame carries the unit address 50, EE (service AE plus 40) and the \
+         sub-function 1B\n",
         "Unit 40, block FB: `CB 40 B9 FB 00 00 00 00` to 000FFFFE\n  1 frame from 01200005, \
          of 5 bytes\n",
     ] {

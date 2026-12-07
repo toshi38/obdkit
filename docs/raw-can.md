@@ -725,8 +725,10 @@ and MarvinParanoid/VolvoDiagToolkit `tests/test_dtc.py`, which show it (`8F`, `0
   that was asked and one byte.
 - **Whether a frame starts the answer to a read** (`Framing::answer_start`): only a
   message of one frame or a first frame of several with all eight bytes, with the
-  unit address, the service plus `40` and what the request named behind byte 0, each
-  of them among the bytes byte 0 counts. A frame that continues or ends a message,
+  unit address, the service plus `40` and what the request named behind byte 0 (the
+  block, the identifier, or for the trouble code list the sub-function `1B`, which
+  every answer the sources show carries), each of them among the bytes byte 0 counts,
+  and a message of one frame with every byte it counts. A frame that continues or ends a message,
   and a single frame that counts fewer bytes than those, start no answer, whatever
   stands in them. This is the check the first raw read on a vehicle rests on (section
   4), so it is made by the same rule the joining uses.
@@ -745,9 +747,11 @@ and MarvinParanoid/VolvoDiagToolkit `tests/test_dtc.py`, which show it (`8F`, `0
   heard. One source reports a short block of exactly this kind. A caller that knows
   the layout of an answer holds the message against it, and the tool does so where a
   layout offers a check: the fixed length of the identification block, and the
-  checksum of the configuration block. Where it offers none (the identity block, the
-  number of software part number records, the data of an identifier, a list of
-  trouble codes without its end marker), the tool says so with the result (#147).
+  checksum of the configuration block, which sees a lost frame only if its bytes do
+  not sum to nothing. Where a layout offers none, or one that does not show an
+  answer to be whole (the identity block, the configuration block, the number of
+  software part number records, the data of an identifier, a list of trouble codes
+  without its end marker), the tool says so with the result (#147).
   If a unit's counter is four bits wide on the wire, looking at three of them hides
   a loss of eight frames that four would show. No source says how wide it is.
 - Bytes of a frame behind the ones that count are not looked at: the captures show
@@ -764,6 +768,24 @@ What an answer holds, as far as a layout is cited. `obdkit raw-read` reads it
 | `B9 FC` | `F9 FC`, then a marker, then a checksum, then the bytes it sums: the checksum is their sum modulo 256. Only this is used of the block | MarvinParanoid `docs/config.md`, one source: "Byte 0 of the block is a marker and byte 1 is an 8-bit additive checksum - the sum of the option bytes (from offset 2 on) modulo 256" |
 | `B9 FB` | `F9 FB`, then the block. The same source calls its first byte a data length and does not say what it counts, so nothing is checked against it | MarvinParanoid `docs/config.md` |
 | `A6` | `E6`, the identifier, then the data | every source that describes `A6` |
+
+The checksum of the configuration block rests on one source that contradicts itself:
+
+- Its `docs/config.md` states it: "Byte 0 of the block is a marker and **byte 1 is an
+  8-bit additive checksum** - the sum of the option bytes (from offset 2 on) modulo
+  256. Verified on the captured block".
+- Its `definitions/volvo/p1/config-cem.yaml` says of the same block: "byte0/byte1 are
+  a header ... the earlier "additive checksum" claim did not validate, so do not
+  rely on it."
+- The one block it publishes (in `python/tests/test_config.py`, 137 bytes) fits the
+  rule. That block ends in 21 zero bytes, so it also fits at every length from 116
+  bytes on: the rule does not tell that block from one that lost its end.
+- What the tool does with that: it holds the block against the rule and refuses one
+  that fails it or has no byte to sum, and it says of a block that fits that this
+  does not show the block to be whole and that its length is not checked. On a unit
+  where the rule does not hold, every read of the block is `Not decoded:`. That is a
+  finding and not a stop: the first frame has shown that the request went out as
+  written (#145).
 
 Not tracked, by decision D7 of `docs/write-gate.md`:
 

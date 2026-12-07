@@ -185,18 +185,19 @@ impl Framing {
 
     /// What the first frame of an answer to `read` from the unit at `unit` carries
     /// after its first byte, by the public description of the framing: the unit
-    /// address, the service plus `40`, and the block or identifier that was asked for.
-    /// The trouble code list names neither, so for it these are the first two only.
-    /// The first byte is a marker and a count, which this does not describe.
+    /// address, the service plus `40`, and the block, the identifier or the
+    /// sub-function that was asked for. The first byte is a marker and a count, which
+    /// this does not describe.
     pub fn positive_answer_start(self, unit: u8, read: FramingRead) -> Vec<u8> {
         match self {
             Framing::VolvoP1 => {
                 let (service, parameters) = p1_service(read);
                 let mut start = vec![unit, service.wrapping_add(P1_POSITIVE_ANSWER)];
                 match read {
-                    FramingRead::Block(_) => start.extend_from_slice(&parameters),
+                    FramingRead::Block(_) | FramingRead::TroubleCodes => {
+                        start.extend_from_slice(&parameters)
+                    }
                     FramingRead::Identifier(_) => start.extend_from_slice(&parameters[..2]),
-                    FramingRead::TroubleCodes => {}
                 }
                 start
             }
@@ -543,7 +544,7 @@ mod tests {
         );
         assert_eq!(
             p1.positive_answer_start(0x40, FramingRead::TroubleCodes),
-            [0x40, 0xEE]
+            [0x40, 0xEE, 0x1B]
         );
         assert_eq!(p1.read_service(FramingRead::Block(0)), 0xB9);
         assert_eq!(p1.read_service(FramingRead::Identifier(0)), 0xA6);

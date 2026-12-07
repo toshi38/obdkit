@@ -202,10 +202,11 @@ pub(crate) fn decode(what: What, data: &[u8]) -> Result<Decoded, String> {
                 }
                 IDENTITY => Ok(Decoded::Identity { bytes: rest.len() }),
                 CONFIGURATION => {
-                    if rest.len() < CONFIGURATION_SUMMED_FROM {
+                    if rest.len() <= CONFIGURATION_SUMMED_FROM {
                         return Err(format!(
-                            "the configuration block is described with a marker and a \
-                             checksum in front, and this one has {} bytes",
+                            "the configuration block is described as a marker, a checksum \
+                             and the bytes it sums, and this one has {} bytes: there is \
+                             nothing to hold the checksum against",
                             rest.len()
                         ));
                     }
@@ -325,8 +326,10 @@ impl Decoded {
             )],
             Decoded::Configuration { bytes, sha256 } => {
                 let mut lines = vec![format!(
-                    "Configuration block: {bytes} bytes behind the block number. Its \
-                     checksum fits its bytes. No meaning is given to them"
+                    "Configuration block: {bytes} bytes behind the block number. No \
+                     meaning is given to them. Its checksum fits its bytes, which does \
+                     not show that it is whole: lost bytes that sum to nothing are not \
+                     seen, and its length {NOT_CHECKED}"
                 )];
                 if privacy.may_print_raw() {
                     lines.push(format!(
@@ -407,6 +410,7 @@ impl Decoded {
                     "kind": "configuration",
                     "bytes": bytes,
                     "checksum_fits": true,
+                    "length_checked": false,
                 });
                 if privacy.may_print_raw() {
                     block["sha256"] = json!(sha256);
@@ -719,14 +723,22 @@ pub(crate) mod tests {
         assert_eq!(
             decoded.lines(&privacy),
             [
-                "Configuration block: 5 bytes behind the block number. Its checksum fits its \
-              bytes. No meaning is given to them"
+                "Configuration block: 5 bytes behind the block number. No meaning is given \
+                 to them. Its checksum fits its bytes, which does not show that it is \
+                 whole: lost bytes that sum to nothing are not seen, and its length is not \
+                 checked against anything: a frame lost from the answer shortens it \
+                 without a sign (#147)"
             ]
         );
         assert!(privacy.masked_anything());
         assert_eq!(
             decoded.json(&masked()),
-            json!({ "kind": "configuration", "bytes": 5, "checksum_fits": true })
+            json!({
+                "kind": "configuration",
+                "bytes": 5,
+                "checksum_fits": true,
+                "length_checked": false,
+            })
         );
         // With them: the digest as well, with where it belongs.
         let lines = decoded.lines(&shown());
@@ -770,21 +782,53 @@ pub(crate) mod tests {
         let mut holed = long.clone();
         holed.drain(20..27);
         assert!(decode(What::Block(0xFC), &holed).is_err());
-        // What the checksum cannot see: bytes that sum to nothing, and bytes that
-        // changed places. It is a sum.
-        let mut zeros = configuration(&[1, 2, 3, 0, 0, 0, 0, 0, 0, 0]);
-        zeros.truncate(zeros.len() - 7);
-        assert!(decode(What::Block(0xFC), &zeros).is_ok());
+        // What the checksum cannot see: bytes that changed places, and lost bytes that
+        // sum to nothing. A block that ends in a run of zero bytes fits its checksum
+        // at every length down to the last byte that is not zero, so a block that
+        // lost frames from that run is decoded, with another length and the statement
+        // that nothing checks the length.
         let mut exchanged = block.clone();
         exchanged.swap(4, 5);
         assert!(decode(What::Block(0xFC), &exchanged).is_ok());
-        // Too short to hold a marker and a checksum, and the shortest that does.
-        for short in [&[0xF9, 0xFC][..], &[0xF9, 0xFC, 0x00]] {
-            let why = decode(What::Block(0xFC), short).unwrap_err();
-            assert!(why.contains("a marker and a checksum in front"), "{why}");
+        let mut tail = (1..=40u8).collect::<Vec<u8>>();
+        tail.extend([0x00; 21]);
+        let zeros = configuration(&tail);
+        for lost in 0..=21 {
+            let short = &zeros[..zeros.len() - lost];
+            let decoded = decode(What::Block(0xFC), short).unwrap();
+            assert!(
+                matches!(decoded, Decoded::Configuration { bytes, .. } if bytes == 63 - lost),
+                "{lost}"
+            );
+            let line = &decoded.lines(&masked())[0];
+            assert!(
+                line.contains("lost bytes that sum to nothing are not seen")
+                    && line.contains("its length is not checked against anything"),
+                "{line}"
+            );
+            assert_eq!(decoded.json(&masked())["length_checked"], false);
         }
-        assert!(decode(What::Block(0xFC), &[0xF9, 0xFC, 0x77, 0x00]).is_ok());
-        assert!(decode(What::Block(0xFC), &[0xF9, 0xFC, 0x77, 0x01]).is_err());
+        assert!(decode(What::Block(0xFC), &zeros[..zeros.len() - 22]).is_err());
+        // Two whole frames of seven bytes lost from the middle of that run.
+        let mut holed = zeros.clone();
+        holed.drain(46..60);
+        assert!(decode(What::Block(0xFC), &holed).is_ok());
+        // A block with no byte for the checksum to sum is not held against anything,
+        // and is refused: a checksum of 00 fits nothing as well as it fits no bytes.
+        for short in [
+            &[0xF9, 0xFC][..],
+            &[0xF9, 0xFC, 0x00],
+            &[0xF9, 0xFC, 0x8C, 0x00],
+            &[0xF9, 0xFC, 0x77, 0x01],
+        ] {
+            let why = decode(What::Block(0xFC), short).unwrap_err();
+            assert!(
+                why.contains("there is nothing to hold the checksum against"),
+                "{why}"
+            );
+        }
+        assert!(decode(What::Block(0xFC), &[0xF9, 0xFC, 0x8C, 0x05, 0x05]).is_ok());
+        assert!(decode(What::Block(0xFC), &[0xF9, 0xFC, 0x8C, 0x00, 0x05]).is_err());
         assert!(decode(What::Block(0xFC), &[0x7F, 0xB9, 0x12]).is_err());
     }
 
