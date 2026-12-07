@@ -115,6 +115,11 @@
     the one before it has been shown on that vehicle. Nothing has run on one yet.
   - It can also listen (`Adapter::listen`, `src/raw.rs`), which sends nothing: it takes
     no identifier to send to and no data.
+  - The record store of the write gate on disk (`src/write/store.rs`) is here, next to
+    the gate, so that the gate's tests run with the store the tool uses
+    (`src/write/store_tests.rs`). It reads and writes files and nothing else: it
+    names no adapter, link, channel or request, and writes every file through
+    `obdkit-local` (`tests/public_api.rs` reads the source for both). Keep it that way.
 - Every line the driver writes once batched commands are on ends with `|ATSS`, and a
   request is always `STPX` with its identifier, never a line of hex digits, so that an
   adapter which restarts and reads the end of a line transmits nothing. The channel is
@@ -141,8 +146,8 @@
     store are in the `local/` of the checkout the tool was built from and have no
     option. They print a vehicle identification number by its last
     six characters and never a serial number, and `--show-identifiers` does not
-    apply to them. The record store (`src/store.rs`) and the vehicles file
-    (`src/vehicles.rs`) hold identifiers in full and are written and read only
+    apply to them. The record store (the driver's `src/write/store.rs`) and the
+    vehicles file (`src/vehicles.rs`) hold identifiers in full and are written and read only
     where git does not track them; no path of the store derives from an
     identification number; a record is never deleted or changed; every mark of a
     used digest blocks the vehicle until it has an outcome on record; and the vehicles file has no way
@@ -189,6 +194,10 @@
     the session log and nothing else, and never opens the adapter. Its responder
     answers `GET` on four fixed paths under a loopback `Host`, and the page's script
     puts log text on the page only as text. Keep it that strict.
+- `crates/obdkit-local`: files that hold data of a vehicle, made only where git does not
+  track them (`ignored_by_git`), opened without following a link, and written durably.
+  The session log, a capture and the record store all go through it. It knows nothing
+  of an adapter.
 - `.claude/skills/obdkit/`: the skill an agent follows to run `obdkit` for an operator.
   Its hard rule for writes: an agent runs the dry run and never the execute, which
   the operator types. Keep that rule, and keep the execute out of every command line

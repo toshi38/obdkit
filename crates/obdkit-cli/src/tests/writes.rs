@@ -882,14 +882,20 @@ fn the_sources_of_the_tool_take_the_confirmation_from_standard_input_only() {
     // Nothing in the tool reads the environment for anything but the session log.
     for (name, source) in [
         ("writes.rs", writes),
-        ("store.rs", include_str!("../store.rs")),
+        (
+            "the driver's store.rs",
+            include_str!("../../../obdkit-stn/src/write/store.rs"),
+        ),
         ("vehicles.rs", include_str!("../vehicles.rs")),
         ("args.rs", include_str!("../args.rs")),
     ] {
         assert!(!source.contains("env::var"), "{name}");
     }
     // The tool asks the driver for nothing that only a build for the bench has.
-    for source in [writes, include_str!("../store.rs")] {
+    for source in [
+        writes,
+        include_str!("../../../obdkit-stn/src/write/store.rs"),
+    ] {
         assert!(!source.contains("unclassified") && !source.contains("on_a_quiet_bus"));
     }
 }
@@ -1255,7 +1261,7 @@ fn a_host_on_a_low_battery_is_refused_and_an_attempt_without_a_vehicle_is_kept_t
     let mut records = crate::store::Store::new(
         &store,
         &scratch.local(),
-        crate::vehicles::Vehicles::from_text("v", "vehicles:\n").unwrap(),
+        Box::new(crate::vehicles::Vehicles::from_text("v", "vehicles:\n").unwrap()),
         crate::store::Attempt::DryRun,
         OPERATION,
         crate::writes::plan_text,
@@ -1563,7 +1569,7 @@ fn runs_that_each_see_a_vehicle_first_keep_every_entry_of_the_index() {
                 let mut store = Store::new(
                     &root,
                     &local,
-                    vehicles,
+                    Box::new(vehicles),
                     Attempt::DryRun,
                     OPERATION,
                     crate::writes::plan_text,
@@ -1750,7 +1756,7 @@ fn a_record_that_cannot_be_kept_is_said_with_a_status_of_its_own_that_stops() {
     let mut store = crate::store::Store::new(
         &scratch.store(),
         &scratch.local(),
-        crate::vehicles::Vehicles::from_text("v", "vehicles:\n").unwrap(),
+        Box::new(crate::vehicles::Vehicles::from_text("v", "vehicles:\n").unwrap()),
         crate::store::Attempt::DryRun,
         OPERATION,
         crate::writes::plan_text,

@@ -102,6 +102,7 @@ dependencies = [
  "nix",
  "obdkit-defs",
  "obdkit-diag",
+ "obdkit-local",
  "obdkit-stn",
  "serde",
  "serde_json",
@@ -125,9 +126,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "obdkit-local"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nix",
+]
+
+[[package]]
 name = "obdkit-stn"
 version = "0.1.0"
 dependencies = [
+ "obdkit-local",
+ "serde_json",
  "serialport",
 ]
 

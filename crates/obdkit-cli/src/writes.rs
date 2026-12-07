@@ -20,9 +20,8 @@ use crate::store::{self, Attempt, Started, Store};
 use crate::vehicles::Vehicles;
 use obdkit_diag::NegativeResponseCode;
 use obdkit_stn::write::{
-    Confirmation, Digest, DryRun, Field, Host, Operation, Operator, OtherUnit, Outcome, Power,
-    ReadBack, Record, Records, Refusal, Report, Resolution, StoredCode, Surroundings, Tool,
-    UnitTarget,
+    Confirmation, Digest, DryRun, Host, Operation, Operator, OtherUnit, Outcome, Power, ReadBack,
+    Records, Refusal, Report, Resolution, StoredCode, Surroundings, Tool, UnitTarget,
 };
 use obdkit_stn::{CanId, CanTarget, Protocol};
 use serde_json::{json, Map, Value as Json};
@@ -263,7 +262,7 @@ impl WritePlan {
                 let probe = Store::new(
                     &local.join(STORE),
                     &local,
-                    vehicles.clone(),
+                    Box::new(vehicles.clone()),
                     Attempt::Resolve,
                     operation.name(),
                     plan_text,
@@ -1362,7 +1361,7 @@ fn run_plan<D: Device>(
     let mut store = Store::new(
         &plan.local.join(STORE),
         &plan.local,
-        plan.vehicles.clone(),
+        Box::new(plan.vehicles.clone()),
         attempt,
         operation.name(),
         plan_text,
@@ -1376,18 +1375,13 @@ fn run_plan<D: Device>(
     let identity = device
         .identity()
         .map_err(|error| Failure::driver(&error, &privacy))?;
-    let text = |text: &str| Field::Text(text.to_owned());
-    let _ = store.append(&Record {
-        kind: "adapter",
-        fields: vec![
-            ("device", text(&identity.device)),
-            ("firmware", text(&identity.firmware)),
-            ("serial", text(&privacy.serial(&identity.serial))),
-            ("protocol", text(protocol)),
-            ("tool_version", text(&tool.version)),
-            ("tool_commit", text(&tool.commit)),
-        ],
-    });
+    store.adapter_record(
+        &identity.device,
+        &identity.firmware,
+        &privacy.serial(&identity.serial),
+        protocol,
+        &tool,
+    );
     let mut operator = Terminal {
         notes,
         session,
@@ -1496,31 +1490,15 @@ fn run_plan<D: Device>(
         GateEnd::Resolved(Ok(Resolution { found })) => {
             let mut lines = Vec::new();
             read_back_lines(&found, &mut lines);
-            let (word, read) = match &found {
-                ReadBack::Unreadable(_) => ("unreadable", false),
-                // Not what `resolve` finds: it reads after the time has passed.
-                ReadBack::UnchangedTooSoon => ("unchanged", false),
-                ReadBack::Unchanged => ("unchanged", true),
-                ReadBack::AsExpected => ("as expected", true),
-                ReadBack::Other(_) => ("other", true),
-            };
             // What was found is a line of this attempt's own record, under the chain
             // of hashes of its log.
-            if let Mode::Resolve {
-                started,
-                record: of,
-            } = &plan.mode
-            {
-                let _ = store.append(&Record {
-                    kind: "resolution",
-                    fields: vec![
-                        ("digest", text(&started.digest.to_string())),
-                        ("of", text(&of.display().to_string())),
-                        ("found", text(word)),
-                        ("resolved", Field::Flag(read)),
-                    ],
-                });
-            }
+            let read = match &plan.mode {
+                Mode::Resolve {
+                    started,
+                    record: of,
+                } => store.resolution(of, started, &found),
+                _ => false,
+            };
             let failure = if read {
                 lines.push(
                     "This is recorded as the outcome of that write. Nothing was sent that \

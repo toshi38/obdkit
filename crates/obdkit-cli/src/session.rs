@@ -32,10 +32,11 @@ use serde_json::{json, Map, Value as Json};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+
+pub(crate) use obdkit_local::{date, ignored_by_git, open, timestamp, Opening};
 
 /// The environment variable that names the directory of the session log, or turns the
 /// log off with the value `off`.
@@ -636,238 +637,9 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// How a file that holds data of a vehicle is opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Opening {
-    /// For appending, made if it is not there: the session log.
-    Append,
-    /// Made, and refused if a file of that name is there: a capture.
-    New,
-}
-
-/// Opens the file `name` in `directory` for writing, making the directory if it is not
-/// there. Refuses a directory inside a git work tree unless git ignores what is put
-/// there, and a file that is not a regular file of this user.
-///
-/// Whether git ignores the place is asked for `name`, and for an [`Opening::New`] file
-/// for [`PROBE`] as well: a capture's own name is one git ignores wherever it lies, so
-/// it says nothing about the directory.
-pub(crate) fn open(
-    directory: &Path,
-    name: &str,
-    opening: Opening,
-) -> Result<std::fs::File, String> {
-    let directory = std::path::absolute(directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    let path = directory.join(name);
-    ignored_by_git(&path)?;
-    if opening == Opening::New {
-        ignored_by_git(&directory.join(PROBE))?;
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        // The log can hold identifiers in full, with --show-identifiers.
-        builder.mode(0o700);
-    }
-    builder
-        .create(&directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    let refused = |why: String| format!("{}: {why}", path.display());
-    let mut options = std::fs::OpenOptions::new();
-    match opening {
-        Opening::Append => options.append(true).create(true),
-        Opening::New => options.write(true).create_new(true),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A link is not followed to wherever it leads, and a pipe with no reader is
-        // an error here, where it would otherwise hold the command up for ever.
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(&path)
-        .map_err(|error| refused(error.to_string()))?;
-    // Asked of what was opened, not of the name, which may be something else by now.
-    let metadata = file
-        .metadata()
-        .map_err(|error| refused(error.to_string()))?;
-    if !metadata.is_file() {
-        return Err(refused("not a regular file".into()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Only the owner of a file may change its mode, so this also refuses a file
-        // that belongs to somebody else, and it closes a file that was left readable
-        // by others.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| {
-                refused(format!(
-                    "its mode cannot be set, so it is not a file of this user: {error}"
-                ))
-            })?;
-    }
-    Ok(file)
-}
-
-/// A file name that no ignore rule is written for. Asking git about it in a directory
-/// says whether the directory itself is ignored.
-const PROBE: &str = "obdkit-file";
-
-/// What git said when asked whether a directory is inside a work tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkTree {
-    Inside,
-    Outside,
-    /// git failed in a way that does not say: a repository it does not trust or cannot
-    /// read, for example.
-    Unknown,
-}
-
-/// Reads the answer of `git rev-parse --is-inside-work-tree`. Only git saying that
-/// there is no repository counts as outside one. Every other failure says nothing.
-fn work_tree(succeeded: bool, stdout: &str, stderr: &str) -> WorkTree {
-    match (succeeded, stdout.trim()) {
-        (true, "true") => WorkTree::Inside,
-        // Inside the `.git` directory of a repository: nothing there is tracked.
-        (true, "false") => WorkTree::Outside,
-        (false, _)
-            if stderr
-                .trim_start()
-                .starts_with("fatal: not a git repository") =>
-        {
-            WorkTree::Outside
-        }
-        _ => WorkTree::Unknown,
-    }
-}
-
-/// Refuses `file`, which need not exist, if it is inside a git work tree and git does
-/// not ignore it there. A place outside any work tree is accepted. Fails if git cannot
-/// say.
-pub(crate) fn ignored_by_git(file: &Path) -> Result<(), String> {
-    // git is run from the nearest directory that exists.
-    let mut existing = file.parent();
-    while let Some(directory) = existing {
-        if directory.is_dir() {
-            break;
-        }
-        existing = directory.parent();
-    }
-    let directory = existing.unwrap_or(Path::new("/"));
-    let git = |args: &[&std::ffi::OsStr]| {
-        let mut command = Command::new("git");
-        // The repository is found from the directory, not from what the environment
-        // names, and git's words are read in the language they are compared in.
-        for variable in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_NAMESPACE",
-            "GIT_CEILING_DIRECTORIES",
-            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-        ] {
-            command.env_remove(variable);
-        }
-        command
-            .env("LC_ALL", "C")
-            .arg("-C")
-            .arg(directory)
-            .args(args)
-            .output()
-            .map_err(|error| {
-                format!(
-                    "cannot run git to check that {} is ignored: {error}",
-                    file.display()
-                )
-            })
-    };
-    let cannot_say = |stderr: &[u8]| {
-        format!(
-            "git could not say whether {} is ignored: {}",
-            file.display(),
-            String::from_utf8_lossy(stderr).trim()
-        )
-    };
-    let inside = git(&["rev-parse".as_ref(), "--is-inside-work-tree".as_ref()])?;
-    match work_tree(
-        inside.status.success(),
-        &String::from_utf8_lossy(&inside.stdout),
-        &String::from_utf8_lossy(&inside.stderr),
-    ) {
-        WorkTree::Outside => return Ok(()),
-        WorkTree::Unknown => return Err(cannot_say(&inside.stderr)),
-        WorkTree::Inside => {}
-    }
-    let ignored = git(&[
-        "check-ignore".as_ref(),
-        "-q".as_ref(),
-        "--".as_ref(),
-        file.as_os_str(),
-    ])?;
-    match ignored.status.code() {
-        Some(0) => Ok(()),
-        Some(1) => Err(format!(
-            "{} is inside a git work tree and git does not ignore it. It belongs under \
-             local/",
-            file.display()
-        )),
-        _ => Err(cannot_say(&ignored.stderr)),
-    }
-}
-
-/// The date of `time` in UTC, as `YYYY-MM-DD`.
-pub(crate) fn date(time: SystemTime) -> String {
-    timestamp(time)[..10].to_owned()
-}
-
-/// `time` in UTC, as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-pub(crate) fn timestamp(time: SystemTime) -> String {
-    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let seconds = since.as_secs();
-    let (year, month, day) = civil(seconds / 86_400);
-    let of_day = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        of_day / 3600,
-        of_day / 60 % 60,
-        of_day % 60,
-        since.subsec_millis()
-    )
-}
-
-/// The year, month and day of the proleptic Gregorian calendar, `days` after 1 January
-/// 1970. The year is counted from March inside, so that a leap day is the last day of
-/// its year.
-fn civil(days: u64) -> (u64, u64, u64) {
-    let shifted = days + 719_468;
-    let era = shifted / 146_097;
-    let day_of_era = shifted % 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    (year, month, day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn the_place_is_the_command_line_then_the_environment_then_the_default() {
@@ -902,25 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn a_time_is_written_in_utc_with_milliseconds() {
-        let at = |seconds: u64, millis: u64| {
-            timestamp(UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(millis))
-        };
-        assert_eq!(at(0, 0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(at(951_782_399, 999), "2000-02-28T23:59:59.999Z");
-        assert_eq!(at(951_782_400, 0), "2000-02-29T00:00:00.000Z");
-        assert_eq!(at(951_868_800, 7), "2000-03-01T00:00:00.007Z");
-        assert_eq!(at(1_709_164_800, 0), "2024-02-29T00:00:00.000Z");
-        assert_eq!(at(1_796_598_896, 120), "2026-12-06T23:14:56.120Z");
-        assert_eq!(at(4_102_444_799, 0), "2099-12-31T23:59:59.000Z");
-        assert_eq!(at(4_107_542_400, 0), "2100-03-01T00:00:00.000Z");
-        assert_eq!(
-            date(UNIX_EPOCH + Duration::from_secs(1_796_598_896)),
-            "2026-12-06"
-        );
-    }
-
-    #[test]
     fn every_kind_of_failure_has_a_name_and_only_some_stop() {
         // The name, whether it stops by itself, and whether it stops when the
         // command's `01 00` did not prove the framing.
@@ -948,29 +701,5 @@ mod tests {
             assert_eq!(failure.stops_the_procedure(false), alone, "{name}");
             assert_eq!(failure.stops_the_procedure(true), unproven, "{name}");
         }
-    }
-
-    #[test]
-    fn only_git_saying_there_is_no_repository_counts_as_outside_one() {
-        assert_eq!(work_tree(true, "true\n", ""), WorkTree::Inside);
-        assert_eq!(work_tree(true, "false\n", ""), WorkTree::Outside);
-        assert_eq!(
-            work_tree(
-                false,
-                "",
-                "fatal: not a git repository (or any of the parent directories): .git\n"
-            ),
-            WorkTree::Outside
-        );
-        for stderr in [
-            "fatal: detected dubious ownership in repository at '/x'\n",
-            "fatal: invalid gitfile format: /x/.git\n",
-            "fatal: unable to access '/x/.git/config': Permission denied\n",
-            "error: something\nfatal: not a git repository\n",
-            "",
-        ] {
-            assert_eq!(work_tree(false, "", stderr), WorkTree::Unknown, "{stderr}");
-        }
-        assert_eq!(work_tree(true, "", ""), WorkTree::Unknown);
     }
 }

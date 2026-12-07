@@ -757,6 +757,41 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/write/run.rs")),
         ["dry_run", "execute", "resolve"]
     );
+    // The record store on disk. It reads and writes files and reaches no adapter: it
+    // names no adapter, no gate, no link and no channel, and has no request of its own.
+    let store = include_str!("../src/write/store.rs");
+    assert_eq!(
+        public_functions(store),
+        [
+            "real",
+            "read_log",
+            "started",
+            "new",
+            "directory",
+            "failure",
+            "vehicle_directory",
+            "adapter_record",
+            "resolution",
+            "shown",
+            "finish",
+            "has_outcome"
+        ]
+    );
+    for name in [
+        "Adapter",
+        "Connected",
+        "Link",
+        "Channel",
+        "link::",
+        "channel::",
+        "ReadRequest",
+        "WriteRequest",
+        "send_write",
+        "can_request",
+        "raw_session",
+    ] {
+        assert!(!store.contains(name), "the record store names {name}");
+    }
 }
 
 /// Every `.rs` file under `directory`, with its path below it and its text.

@@ -19,7 +19,7 @@
 //! - [`session`]: the session log, which every command appends to.
 //! - [`watch`]: the operator page, which shows the session log as it is written.
 //! - [`writes`]: the write commands, around the driver's write gate.
-//! - [`store`]: the record store of the write gate, on disk.
+//! - [`store`]: the record store of the write gate, on disk, which is the driver's.
 //! - [`vehicles`]: the list of vehicles that may be written to.
 //!
 //! The tool sends two things, both through the driver. A request goes through
@@ -49,7 +49,8 @@ pub mod rawread;
 pub mod reader;
 pub mod report;
 pub mod session;
-pub mod store;
+/// The record store of the write gate, which the driver has.
+pub use obdkit_stn::write::store;
 pub mod vehicles;
 pub mod watch;
 pub mod writes;

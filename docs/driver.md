@@ -333,6 +333,9 @@ built writes to no control unit.
   twice: a unit that is still at work is not read as unchanged.
 - **What the gate asks of its caller**: a record store (`Records`), the person
   (`Operator`) and the computer (`Host`). It reads no file and no terminal itself.
+  The record store on disk is `write::store::Store`, which reads and writes files
+  and names no adapter: the command-line tool uses it, and the gate's tests run with
+  it against the simulated adapter.
 
 ## Layers
 

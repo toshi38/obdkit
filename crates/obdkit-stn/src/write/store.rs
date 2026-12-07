@@ -1,8 +1,12 @@
 //! The record store of the write gate, on disk (`docs/write-gate.md`, G5.2 and
-//! section 7).
+//! section 7): the one implementation of [`Records`] that keeps records, used by the
+//! command-line tool and by the tests that run the gate with it.
 //!
-//! One location, `writes` under the `local/` of the checkout the tool was built from,
-//! with a directory per vehicle and under it one directory per attempt:
+//! It writes and reads files and nothing else: it holds no adapter, and every file is
+//! written through `obdkit-local`, by the rules the tool's session log uses.
+//!
+//! One location, which the command-line tool keeps as `writes` under the `local/` of
+//! the checkout it was built from, with a directory per vehicle and under it one directory per attempt:
 //! `<UTC time>-<operation>-<kind>`, where the kind is `dry-run`, `execute` or
 //! `resolve`. An attempt that ends before the vehicle is known is kept under
 //! `unidentified`.
@@ -39,13 +43,13 @@
 //! written only where git does not track it, by the rule the session log uses. No
 //! record is ever deleted or changed by the tool.
 
-use crate::digest::sha256_hex;
-use crate::session::{ignored_by_git, open, timestamp, Opening};
-use crate::vehicles::{Vehicles, Writes};
-use obdkit_stn::write::{Digest, Field, Previewed, Record, Records, Report};
-use obdkit_stn::CanId;
+use super::{Digest, Field, Previewed, ReadBack, Record, Records, Report, Tool};
+use crate::adapter::CanId;
+use obdkit_local::{
+    append_durably, ignored_by_git, locked, open, sync_directory, timestamp, write_new, Opening,
+};
 use serde_json::{json, Map, Value as Json};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -60,6 +64,33 @@ const USED: &str = "used";
 const UNIDENTIFIED: &str = "unidentified";
 /// The largest file of a record that is read back, in bytes.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What the vehicles file says about writing to a vehicle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Writes {
+    /// Where the vehicle's records are kept.
+    pub store: PathBuf,
+    /// Where the copy of a dry run record goes before an execute.
+    pub mirror: Option<PathBuf>,
+    /// The control units named, each by its request identifier and its serial number
+    /// as bytes.
+    pub units: Vec<(String, Vec<u8>)>,
+}
+
+/// The list of the vehicles that may be written to, as the store asks it: the
+/// command-line tool's vehicles file (`docs/write-gate.md`, G4.8).
+pub trait VehicleEntries {
+    /// What the entry of the vehicle with this identification number says about
+    /// writing to it. An error when the vehicle is not listed as one that may be
+    /// written to. No message holds an identification number.
+    fn writes(&self, vin: &str) -> Result<Writes, String>;
+}
+
+/// The SHA-256 of `bytes`, as 64 lower case hex digits: the chain of a log and the
+/// saved value.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Digest::of(bytes).to_string()
+}
 
 /// What a command does with the gate, as the name of its record says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +116,7 @@ pub struct Store {
     /// The directory a path of the vehicles file that does not start at the root of
     /// the file system is taken from: the `local/` directory.
     base: PathBuf,
-    vehicles: Vehicles,
+    vehicles: Box<dyn VehicleEntries>,
     attempt: Attempt,
     operation: String,
     started: SystemTime,
@@ -126,7 +157,7 @@ fn field_json(field: &Field) -> Json {
 /// `path` with every link in it followed, as far as it exists: the part that exists
 /// as the system names it, and the rest behind it. Two paths that lead to one place
 /// are equal after this.
-pub(crate) fn real(path: &Path) -> Result<PathBuf, String> {
+pub fn real(path: &Path) -> Result<PathBuf, String> {
     let path = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut existing = path.as_path();
     let mut rest = Vec::new();
@@ -155,22 +186,6 @@ pub(crate) fn real(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Makes the names in `directory` durable: a file that was made there is on disk
-/// under its name only after this.
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    std::fs::File::open(directory)?.sync_all()
-}
-
-/// Writes `bytes` to the new file `name` in `directory` and returns after the file
-/// and its name are on disk. Refused if the file exists, and where git would track
-/// it.
-fn write_new(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open(directory, name, Opening::New).map_err(io_error)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    sync_directory(directory)
-}
-
 /// The bytes of the regular file at `path`. A link is not followed, and neither is
 /// one in the place of the directory it is in.
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -194,7 +209,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 /// How the end of a log is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum End {
+pub enum End {
     /// Every line ends with its line feed. A dry run and a mirror copy are whole or
     /// not used.
     Whole,
@@ -209,7 +224,7 @@ pub(crate) enum End {
 /// to the last: each line is a JSON object numbered in order, and holds the SHA-256
 /// of the line before it. This shows a line that was changed, removed from the
 /// middle or put in. It does not show lines removed from the end.
-pub(crate) fn read_log(path: &Path, end: End) -> Result<Vec<Map<String, Json>>, String> {
+pub fn read_log(path: &Path, end: End) -> Result<Vec<Map<String, Json>>, String> {
     let text =
         String::from_utf8(read(path)?).map_err(|_| format!("{}: not text", path.display()))?;
     let broken = |number: usize, why: &str| {
@@ -356,7 +371,7 @@ impl Store {
     pub fn new(
         root: &Path,
         base: &Path,
-        vehicles: Vehicles,
+        vehicles: Box<dyn VehicleEntries>,
         attempt: Attempt,
         operation: &str,
         report_text: fn(&Report) -> String,
@@ -480,7 +495,7 @@ impl Store {
         if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
             return Ok(directory);
         }
-        let _lock = self.index_locked()?;
+        let _lock = locked(&self.root, INDEX_LOCK)?;
         // Another run may have put the vehicle in while this one waited.
         if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
             return Ok(directory);
@@ -493,33 +508,25 @@ impl Store {
         // A new file under another name, whole on disk, then put in place under the
         // index's name: a run that reads the index without the lock sees it as it
         // was or as it is, never in part.
-        let temporary = format!("{INDEX}.{}", std::process::id());
-        let _ = std::fs::remove_file(self.root.join(&temporary));
-        write_new(&self.root, &temporary, text.as_bytes())?;
-        let placed = if std::fs::symlink_metadata(self.root.join(INDEX)).is_err() {
+        let name_of_temporary = format!("{INDEX}.{}", std::process::id());
+        let (temporary, index) = (self.root.join(&name_of_temporary), self.root.join(INDEX));
+        let _ = std::fs::remove_file(&temporary);
+        write_new(&self.root, &name_of_temporary, text.as_bytes())?;
+        if std::fs::symlink_metadata(&index).is_err() {
             // The first index: a link under the name fails if one is there by now,
             // so that one is not written over.
-            std::fs::hard_link(self.root.join(&temporary), self.root.join(INDEX))
-                .and_then(|()| std::fs::remove_file(self.root.join(&temporary)))
-        } else {
-            std::fs::rename(self.root.join(&temporary), self.root.join(INDEX))
-        };
-        if let Err(error) = placed {
-            let _ = std::fs::remove_file(self.root.join(&temporary));
+            let linked = std::fs::hard_link(&temporary, &index);
+            // Once the link is made the temporary name is a second name of the index,
+            // and without it a file nothing reads. A failure to remove it leaves the
+            // index in place, so the run goes on.
+            let _ = std::fs::remove_file(&temporary);
+            linked?;
+        } else if let Err(error) = std::fs::rename(&temporary, &index) {
+            let _ = std::fs::remove_file(&temporary);
             return Err(error);
         }
         sync_directory(&self.root)?;
         Ok(self.root.join(name))
-    }
-
-    /// `index.lock` in the store, locked for as long as what is returned is held.
-    fn index_locked(&self) -> io::Result<std::fs::File> {
-        use std::os::fd::AsRawFd;
-        let lock = open(&self.root, INDEX_LOCK, Opening::Append).map_err(io_error)?;
-        nix::fcntl::flock(lock.as_raw_fd(), nix::fcntl::FlockArg::LockExclusive).map_err(
-            |error| io_error(format!("{}: {error}", self.root.join(INDEX_LOCK).display())),
-        )?;
-        Ok(lock)
     }
 
     /// Makes the directory of this attempt under `parent` and opens its log.
@@ -567,11 +574,62 @@ impl Store {
         object.insert("kind".into(), json!(record.kind));
         object.insert("prev".into(), json!(self.previous));
         let line = Json::Object(object).to_string();
-        log.write_all(format!("{line}\n").as_bytes())?;
-        log.sync_all()?;
+        append_durably(log, format!("{line}\n").as_bytes())?;
         self.previous = sha256_hex(line.as_bytes());
         self.lines += 1;
         Ok(())
+    }
+
+    /// The first line of an attempt's record: the adapter, its firmware, its serial
+    /// number as it is shown (masked), the protocol by its name on the command line,
+    /// and the tool. [`started`] reads the protocol from it, for `resolve`.
+    pub fn adapter_record(
+        &mut self,
+        device: &str,
+        firmware: &str,
+        serial: &str,
+        protocol: &str,
+        tool: &Tool,
+    ) {
+        let text = |text: &str| Field::Text(text.to_owned());
+        let _ = self.append(&Record {
+            kind: "adapter",
+            fields: vec![
+                ("device", text(device)),
+                ("firmware", text(firmware)),
+                ("serial", text(serial)),
+                ("protocol", text(protocol)),
+                ("tool_version", text(&tool.version)),
+                ("tool_commit", text(&tool.commit)),
+            ],
+        });
+    }
+
+    /// What a `resolve` found for the write of the execute record `of`, which
+    /// [`started`] read, as a line of this attempt's own record under the chain of its
+    /// log. Returns whether it is an outcome of that write, which lifts the block on
+    /// the vehicle (`has_outcome`): a value that was read, and not one that could not
+    /// be.
+    pub fn resolution(&mut self, of: &Path, started: &Started, found: &ReadBack) -> bool {
+        let (word, read) = match found {
+            ReadBack::Unreadable(_) => ("unreadable", false),
+            // Not what `resolve` finds: it reads after the time has passed.
+            ReadBack::UnchangedTooSoon => ("unchanged", false),
+            ReadBack::Unchanged => ("unchanged", true),
+            ReadBack::AsExpected => ("as expected", true),
+            ReadBack::Other(_) => ("other", true),
+        };
+        let text = |text: &str| Field::Text(text.to_owned());
+        let _ = self.append(&Record {
+            kind: "resolution",
+            fields: vec![
+                ("digest", text(&started.digest.to_string())),
+                ("of", text(&of.display().to_string())),
+                ("found", text(word)),
+                ("resolved", Field::Flag(read)),
+            ],
+        });
+        read
     }
 
     /// Adds what was shown to the person to the record.
