@@ -545,8 +545,8 @@ mod tests {
         }
         assert_eq!(
             Privacy::new(false).driver_error(&errors()[1]),
-            "`STPX h:7E0, d:22F190`: unexpected reply: <withheld: 2 lines, 34 characters> \
-             (what the adapter printed is withheld: it can hold identifiers, \
+            "`STPX h:7E0, d:22F190`: unexpected reply: <withheld: 1 line, 27 characters> | NO \
+             DATA (what the adapter printed is withheld: it can hold identifiers, \
              --show-identifiers prints it)"
         );
         assert_eq!(

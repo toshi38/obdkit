@@ -108,10 +108,13 @@ impl fmt::Display for Fault {
 ///
 /// What the adapter printed can be the frames of an answer, and a frame can carry a
 /// vehicle identification number or a serial number as hex. So `Display` and `Debug`
-/// print the driver's words and, in place of each quote, how many lines and characters
-/// were withheld: `` `7E8 21 51 52`: not a CAN frame `` prints as
-/// `<withheld: 1 line, 14 characters>: not a CAN frame`. [`Detail::reveal`] gives the
-/// whole text. Call it only where a person has asked to see identifiers, or to keep the
+/// print the driver's words and, in place of each quoted line, how many lines and
+/// characters were withheld: `` `7E8 21 51 52`: not a CAN frame `` prints as
+/// `<withheld: 1 line, 14 characters>: not a CAN frame`. A quoted line that is one of
+/// the adapter's own messages and nothing else (a fault message that
+/// [`Fault::from_line`] recognises, `OK`, `?`) carries no identifier and is printed:
+/// `<withheld: 1 line, 20 characters> | NO DATA`. [`Detail::reveal`] gives the whole
+/// text. Call it only where a person has asked to see identifiers, or to keep the
 /// text in a record under the git-ignored `local/`.
 ///
 /// A `Detail` made from a string with `into()` is a quote: text whose origin is not
@@ -165,9 +168,10 @@ impl Detail {
 
     /// Whether printing this leaves out anything the adapter printed.
     pub fn withholds_anything(&self) -> bool {
-        self.0
-            .iter()
-            .any(|part| matches!(part, Part::Quote(lines) if !lines.is_empty()))
+        self.0.iter().any(|part| match part {
+            Part::Quote(lines) => lines.iter().any(|line| !shown(line)),
+            Part::Words(_) => false,
+        })
     }
 
     fn render(&self, reveal: bool) -> String {
@@ -182,20 +186,50 @@ impl Detail {
                     out.push('`');
                 }
                 Part::Quote(lines) => {
-                    let characters: usize = lines.iter().map(|line| line.chars().count()).sum();
-                    let count = |n: usize, one: &str, many: &str| {
-                        format!("{n} {}", if n == 1 { one } else { many })
-                    };
-                    out.push_str(&format!(
-                        "<withheld: {}, {}>",
-                        count(lines.len(), "line", "lines"),
-                        count(characters, "character", "characters")
-                    ));
+                    // The lines that are shown, and in between them each run of
+                    // withheld lines as one count.
+                    let mut segments = Vec::new();
+                    let mut run: Vec<&str> = Vec::new();
+                    for line in lines {
+                        if shown(line) {
+                            segments.extend(withheld(&run));
+                            run.clear();
+                            segments.push(line.clone());
+                        } else {
+                            run.push(line);
+                        }
+                    }
+                    segments.extend(withheld(&run));
+                    out.push_str(&segments.join(" | "));
                 }
             }
         }
         out
     }
+}
+
+/// Whether a line the adapter printed is one of its own messages and nothing else,
+/// which carries no identifier: a fault message, `OK` or `?`.
+fn shown(line: &str) -> bool {
+    line.trim() == "OK" || Fault::from_line(line).is_some()
+}
+
+/// How many lines, and characters in them, were withheld. Nothing for no lines.
+fn withheld(lines: &[&str]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let characters: usize = lines.iter().map(|line| line.chars().count()).sum();
+    Some(format!(
+        "<withheld: {}, {}>",
+        count(lines.len(), "line", "lines"),
+        count(characters, "character", "characters")
+    ))
+}
+
+/// `n` and the word for one or for many.
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// The driver's words, with each quote replaced by how much of it was withheld.
@@ -283,6 +317,9 @@ impl Error {
         self.detail().is_some_and(Detail::withholds_anything)
     }
 
+    /// The part of the error that can quote the adapter. A variant that quotes anything
+    /// the adapter printed must hold it in a [`Detail`] and be listed here, never in a
+    /// `String`: `Display` and `Debug` print a `String` whole.
     fn detail(&self) -> Option<&Detail> {
         match self {
             Error::UnexpectedReply { reply, .. } => Some(reply),
@@ -448,9 +485,11 @@ mod tests {
     }
 
     /// One error of every kind, each with [`FRAMES`] quoted where the kind can quote.
+    /// The match below has an arm for every variant, so a new variant does not compile
+    /// until it is named there, and the count fails until it has a witness here.
     fn every_error() -> Vec<Error> {
         let quote = || Detail::quote_lines(FRAMES);
-        vec![
+        let errors = vec![
             Error::Io(io::Error::other("unplugged")),
             Error::InvalidCommand("no letter or digit".into()),
             Error::Timeout {
@@ -472,7 +511,23 @@ mod tests {
             ),
             Error::LongRequestUnanswered(Detail::words("`STPX` then ").and(quote())),
             Error::AdapterReset,
-        ]
+        ];
+        let kind = |error: &Error| match error {
+            Error::Io(_) => 0,
+            Error::InvalidCommand(_) => 1,
+            Error::Timeout { .. } => 2,
+            Error::Fault { .. } => 3,
+            Error::UnexpectedReply { .. } => 4,
+            Error::RequestRefused(_) => 5,
+            Error::FramingUnproven(_) => 6,
+            Error::Reassembly(_) => 7,
+            Error::FlowControlOverflow(_) => 8,
+            Error::LongRequestUnanswered(_) => 9,
+            Error::AdapterReset => 10,
+        };
+        let kinds: std::collections::BTreeSet<usize> = errors.iter().map(kind).collect();
+        assert_eq!(kinds, (0..=10).collect(), "a variant has no witness");
+        errors
     }
 
     #[test]
@@ -571,9 +626,9 @@ mod tests {
         );
         assert_eq!(one.reveal(), "`A`");
         // Characters, not bytes, and the separators are not counted.
-        let two = Detail::quote_lines(["ÅÄ", "OK"]);
+        let two = Detail::quote_lines(["ÅÄ", "ab"]);
         assert_eq!(two.to_string(), "<withheld: 2 lines, 4 characters>");
-        assert_eq!(two.reveal(), "`ÅÄ | OK`");
+        assert_eq!(two.reveal(), "`ÅÄ | ab`");
         // An empty quote withholds nothing.
         let none = Detail::quote_lines(Vec::<String>::new());
         assert!(!none.withholds_anything());
@@ -587,6 +642,52 @@ mod tests {
         assert!(!words.withholds_anything());
         assert_eq!(words.to_string(), "nothing before the prompt");
         assert_eq!(words.reveal(), "nothing before the prompt");
+    }
+
+    #[test]
+    fn the_adapters_own_messages_are_shown_and_frames_are_not() {
+        // Lines that carry no identifier: a fault message the driver recognises, `OK`
+        // and `?`. They are printed, so that the last line of a reply can be told.
+        for line in [
+            "NO DATA",
+            "CAN ERROR",
+            "BUS BUSY",
+            "STOPPED",
+            "<RX ERROR",
+            "OK",
+            "?",
+        ] {
+            let detail = Detail::quote(line);
+            assert_eq!(detail.to_string(), line);
+            assert!(!detail.withholds_anything(), "{line}");
+            assert_eq!(detail.reveal(), format!("`{line}`"));
+        }
+        // Frames and lines the driver does not recognise stay withheld, and the
+        // withheld lines next to each other are counted together.
+        let reply = Detail::quote_lines([FRAMES[0], FRAMES[1], "NO DATA"]);
+        assert_eq!(
+            reply.to_string(),
+            "<withheld: 2 lines, 54 characters> | NO DATA"
+        );
+        assert!(reply.withholds_anything());
+        let mixed = Detail::quote_lines(["CAN ERROR", FRAMES[0], "OK", "ELM327 v1.4b"]);
+        assert_eq!(
+            mixed.to_string(),
+            "CAN ERROR | <withheld: 1 line, 27 characters> | OK | <withheld: 1 line, 12 \
+             characters>"
+        );
+        assert_eq!(
+            mixed.reveal(),
+            format!("`CAN ERROR | {} | OK | ELM327 v1.4b`", FRAMES[0])
+        );
+        // A fault appended to a frame is part of a frame line.
+        let appended = Detail::quote(format!("{} <RX ERROR", FRAMES[0]));
+        assert!(appended.withholds_anything());
+        assert!(leaks(&appended.to_string()).is_empty());
+        // Only the whole line counts: no prefix or suffix of a known message.
+        for line in ["NO DATA 51 51 51", "OK 51 51", "?51"] {
+            assert!(Detail::quote(line).withholds_anything(), "{line}");
+        }
     }
 
     #[test]

@@ -2691,10 +2691,10 @@ fn the_record_keeps_what_a_failed_read_quoted_and_the_refusal_does_not() {
         other => panic!("{other:?}"),
     }
     // What is shown to the person quotes none of it.
-    let shown = match result {
-        Err(refusal) => refusal.why,
-        Ok(_) => String::new(),
+    let Err(refusal) = result else {
+        panic!("a dry run whose read of F190 failed was not refused");
     };
+    let shown = refusal.why;
     assert!(!shown.contains("51 51"), "{shown}");
     for record in rig
         .store

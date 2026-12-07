@@ -948,7 +948,12 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
     );
     match &error {
         Error::UnexpectedReply { reply, .. } => {
-            assert!(reply.reveal().contains("11-bit identifier 120"), "{reply}")
+            assert!(
+                reply
+                    .reveal()
+                    .contains("which reads as a frame with an identifier of the other length"),
+                "{reply}"
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -964,7 +969,10 @@ fn a_frame_the_call_did_not_ask_for_fails_the_capture() {
     match adapter.listen(&listen, limits(5, 100)).unwrap_err() {
         Error::UnexpectedReply { reply, .. } => {
             assert!(
-                reply.reveal().contains("29-bit identifier 07E81234"),
+                reply.reveal().contains(
+                    "which reads as a frame with an identifier of the \
+                     other length (29-bit)"
+                ),
                 "{reply}"
             )
         }

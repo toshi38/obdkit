@@ -615,11 +615,13 @@ fn answers(
                     IdBits::Eleven => IdBits::TwentyNine,
                     IdBits::TwentyNine => IdBits::Eleven,
                 };
+                // The identifier it reads is not named: from a line that lost or gained
+                // digits, it can be made of data.
                 return Err(match parse(line, other) {
-                    Ok((id, _)) => words(format!(
-                        "a frame from the {other} identifier {id}, and the preset has \
-                         {bits} ones"
-                    )),
+                    Ok(_) => unexpected(Detail::quote(line.as_str()).and(Detail::words(format!(
+                        ", which reads as a frame with an identifier of the other length \
+                         ({other}), and the preset has {bits} ones"
+                    )))),
                     Err(_) => error,
                 });
             }
@@ -1016,7 +1018,11 @@ mod tests {
             (&["0120002131A2B3C", "NO DATA"][..], "NO DATA"),
             (&["0120002031A2B3C"][..], "expects no answers from"),
             (&["000FFFFE31A2B3C"][..], "expects no answers from"),
-            (&["12031A2B3C"][..], "11-bit identifier 120"),
+            (
+                &["12031A2B3C"][..],
+                "`12031A2B3C`, which reads as a frame with an identifier of the other length \
+                 (11-bit)",
+            ),
         ] {
             match read(lines) {
                 Err(Error::UnexpectedReply { command, reply }) => {
@@ -1026,6 +1032,16 @@ mod tests {
                 other => panic!("{lines:?}: {other:?}"),
             }
         }
+        // A 29-bit frame that lost digits can read as an 11-bit one whose identifier is
+        // made of data: the line is quoted, and no identifier is named from it.
+        let line = "515451515151";
+        let error = read(&[line]).unwrap_err();
+        assert!(error.withholds_anything(), "{error}");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("515"), "{text}");
+            assert!(text.contains("reads as a frame"), "{text}");
+        }
+        assert!(error.reveal().contains(line), "{}", error.reveal());
         // A line that is not a whole frame of either length: a byte left off the line
         // while the length digit stays, a length digit above 8, text.
         for bad in [

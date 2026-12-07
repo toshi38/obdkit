@@ -293,7 +293,8 @@ pub(crate) fn capture(
     lines: &[(Duration, String)],
     stopped_by_host: bool,
 ) -> Result<Capture> {
-    // Every reason below is in the driver's own words: none quotes a line.
+    // Every reason below is in the driver's own words, but the one about a line of the
+    // other identifier length: that quotes the line.
     let unexpected = |why: String| Error::UnexpectedReply {
         command: command.into(),
         reply: Detail::words(why),
@@ -315,11 +316,16 @@ pub(crate) fn capture(
                     IdBits::Eleven => IdBits::TwentyNine,
                     IdBits::TwentyNine => IdBits::Eleven,
                 };
+                // The identifier it reads is not named: from a line that lost or gained
+                // digits, it can be made of data.
                 return Err(match parse(line, other) {
-                    Ok((id, _)) => unexpected(format!(
-                        "a frame from the {other} identifier {id}, and this call listens for \
-                         {bits} ones"
-                    )),
+                    Ok(_) => Error::UnexpectedReply {
+                        command: command.into(),
+                        reply: Detail::quote(line.as_str()).and(Detail::words(format!(
+                            ", which reads as a frame with an identifier of the other length \
+                             ({other}), and this call listens for {bits} ones"
+                        ))),
+                    },
                     Err(_) => error,
                 });
             }
@@ -717,6 +723,29 @@ mod tests {
     }
 
     #[test]
+    fn a_line_read_as_a_frame_of_the_other_length_is_quoted_and_its_digits_not_named() {
+        // An 11-bit frame from 123 that lost a digit, with data 51 51 50 00: read with a
+        // 29-bit identifier, two bytes of data would be named as part of 12385151.
+        let line = "1238515150000000000";
+        let short = Listen::new(
+            RawProtocol::HsCan500Kbps11Bit,
+            &[IdFilter::exactly(standard(0x123))],
+        )
+        .unwrap();
+        let limits = ListenLimits::new(9, Duration::from_secs(1)).unwrap();
+        let error = capture(&short, limits, "STM", &printed(&[line, "STOPPED"]), true).unwrap_err();
+        assert!(error.withholds_anything(), "{error}");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(
+                !text.contains("5151") && !text.contains("12385151"),
+                "{text}"
+            );
+            assert!(text.contains("reads as a frame"), "{text}");
+        }
+        assert!(error.reveal().contains(line), "{}", error.reveal());
+    }
+
+    #[test]
     fn a_frame_that_the_call_did_not_ask_for_fails_the_whole_capture() {
         // An identifier no filter accepts.
         let reply = unexpected(captured(
@@ -733,7 +762,13 @@ mod tests {
             9,
             true,
         ));
-        assert!(reply.contains("11-bit identifier 120"), "{reply}");
+        assert!(
+            reply.contains(
+                "`12030021FF`, which reads as a frame with an identifier of the other \
+                 length (11-bit)"
+            ),
+            "{reply}"
+        );
         // The same the other way round.
         let short = Listen::new(
             RawProtocol::HsCan500Kbps11Bit,
@@ -748,7 +783,7 @@ mod tests {
             &printed(&["7E81AA", "07E812341AA", "STOPPED"]),
             true,
         );
-        assert!(unexpected(result).contains("29-bit identifier 07E81234"));
+        assert!(unexpected(result).contains("`07E812341AA`, which reads as a frame"));
         // A line that is not a frame of either length.
         for line in ["0120002", "012000212AAB", "01200021 2 AA BB", "OK", "?"] {
             assert!(

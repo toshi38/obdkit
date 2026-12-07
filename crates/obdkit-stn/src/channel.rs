@@ -73,7 +73,7 @@
 //! This module is private to the crate. Everything sent to the adapter is composed by the
 //! `adapter` module.
 
-use crate::error::{Detail, Error, Fault, Result};
+use crate::error::{count, Detail, Error, Fault, Result};
 use crate::link::Link;
 use crate::transmit::Admitted;
 use crate::write::WriteRequest;
@@ -604,12 +604,7 @@ impl Channel {
             let printed: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
             return Err(Error::UnexpectedReply {
                 command: command.into(),
-                reply: Detail::words(format!("{} lines ending ", printed.len()))
-                    .and(Detail::quote(printed.last().copied().unwrap_or("")))
-                    .and(Detail::words(format!(
-                        ", which does not end with the `OK` of `{NO_OPERATION}`: the adapter \
-                         did not go on with its line after monitoring"
-                    ))),
+                reply: monitoring_did_not_end(&printed),
             });
         }
         // Anything that came after the prompt was not asked for: resynchronise next time.
@@ -1048,6 +1043,20 @@ fn check_shape(line: &str, shaped: bool) -> Result<()> {
 }
 
 /// What was received as text: NUL bytes dropped, anything else that is not ASCII marked.
+/// Why a monitoring reply of `printed` lines did not end as it must: how many lines
+/// there were and the last of them, quoted.
+fn monitoring_did_not_end(printed: &[&str]) -> Detail {
+    let what = match printed.last() {
+        None => Detail::words("nothing"),
+        Some(last) => Detail::words(format!("{} ending ", count(printed.len(), "line", "lines")))
+            .and(Detail::quote(*last)),
+    };
+    what.and(Detail::words(format!(
+        ", which does not end with the `OK` of `{NO_OPERATION}`: the adapter did not go on \
+         with its line after monitoring"
+    )))
+}
+
 fn printable(raw: &[u8]) -> String {
     raw.iter()
         .filter(|&&byte| byte != 0)
@@ -1086,6 +1095,25 @@ fn answers(body: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_a_monitoring_reply_is_counted_and_its_last_line_quoted() {
+        let after = ", which does not end with the `OK` of `ATSS`: the adapter did not go on \
+                     with its line after monitoring";
+        let nothing = monitoring_did_not_end(&[]);
+        assert!(!nothing.withholds_anything());
+        assert_eq!(nothing.to_string(), format!("nothing{after}"));
+        let one = monitoring_did_not_end(&["7E8 8 10 14 49 02 01 51 51 51"]);
+        assert!(one.withholds_anything());
+        assert_eq!(
+            one.to_string(),
+            format!("1 line ending <withheld: 1 line, 29 characters>{after}")
+        );
+        let two = monitoring_did_not_end(&["7E8 8 10 14 49 02 01 51 51 51", "CAN ERROR"]);
+        assert!(!two.withholds_anything());
+        assert_eq!(two.to_string(), format!("2 lines ending CAN ERROR{after}"));
+        assert_eq!(two.reveal(), format!("2 lines ending `CAN ERROR`{after}"));
+    }
     use crate::sim::{Sim, SimLink};
 
     const SECOND: Duration = Duration::from_secs(1);

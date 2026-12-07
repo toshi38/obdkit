@@ -1484,9 +1484,15 @@ fn a_failure_to_select_the_protocol_sends_nothing() {
     });
     let outcome = obdkit(&with(&["obd-pids"], &HS), fake);
     assert_eq!(outcome.code, 1);
-    assert!(outcome
-        .stderr
-        .contains("error: `STP 33`: unexpected reply: <withheld: "));
+    // `?` is the adapter's own message and carries no identifier: it is printed.
+    assert!(
+        outcome
+            .stderr
+            .contains("error: `STP 33`: unexpected reply: ?\n"),
+        "{}",
+        outcome.stderr
+    );
+    assert!(!outcome.stderr.contains("withheld"), "{}", outcome.stderr);
     assert!(outcome.sent.is_empty());
 }
 

@@ -28,9 +28,9 @@
 //! mode other settings (programmable parameters 0E and 0F) decide when the adapter
 //! sleeps, so only the native mode is accepted.
 
-/// The command that prints the configuration.
 use crate::error::Detail;
 
+/// The command that prints the configuration.
 pub(crate) const SUMMARY: &str = "STSLCS";
 
 /// What a line of the summary holds.

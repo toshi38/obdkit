@@ -83,7 +83,8 @@
 //! line that is not a frame, a flow control frame) holds the quote in a [`Detail`]. A
 //! frame can carry a vehicle identification number or a serial number, so `{}` and `{:?}`
 //! print the command the driver wrote and the driver's own words, and in place of each
-//! quote how many lines and characters were withheld. [`Error::reveal`] prints the whole
+//! run of quoted lines how many lines and characters were withheld. A line that is only
+//! one of the adapter's own messages (`NO DATA`, `OK`, `?`) is printed. [`Error::reveal`] prints the whole
 //! text, for a person who asked to see identifiers or for a record under the git-ignored
 //! `local/`. A logger, a panic message or an error reporter that prints an error gets the
 //! withheld form.

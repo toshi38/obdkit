@@ -360,16 +360,23 @@ built writes to no control unit.
 number, so no error of the driver prints what the adapter printed. The errors that quote
 it (`UnexpectedReply`, `Reassembly`, `FlowControlOverflow`, `LongRequestUnanswered`) hold
 a `Detail`: the driver's own words, with each quote kept apart from them. `Display` and
-`Debug` print the words and, for each quote, how much was withheld:
+`Debug` print the words and, for each run of quoted lines, how much was withheld. A quoted
+line that is one of the adapter's own messages and nothing else (a fault message the
+driver recognises, such as `NO DATA` or `CAN ERROR`, and `OK` and `?`) carries no
+identifier and is printed, so that at a vehicle the last line of a reply can be told
+without `--show-identifiers`:
 
 ```text
-`STPX h:7E0, d:0100`: unexpected reply: <withheld: 2 lines, 27 characters>
+`STPX h:7E0, d:0100`: unexpected reply: <withheld: 1 line, 20 characters> | NO DATA
 bad response framing: <withheld: 1 line, 18 characters>: the length digit says 8 data bytes but the line carries 7: ...
 bad response framing: from 7E8: consecutive frame numbered 3 where 2 was expected
 ```
 
 The command the driver wrote, the identifier a frame came from, counts and the driver's
-reasons stay visible: they hold the request and nothing that was received. Every reply line
+reasons stay visible: they hold the request and nothing that was received. A line that
+reads as a frame only with an identifier of the other length is quoted, and the
+identifier it reads is not named: from a line that lost or gained digits it can be made
+of data. Every reply line
 is withheld, whatever the command, because a reply that was not understood can hold frames
 from the bus whatever was asked: a reply to `STSN` is the adapter's serial number, and a
 reply to a setting can carry frames that arrived late. Masking only the parts that look
