@@ -282,9 +282,11 @@ What the command does, in this order:
 
 1. **Before the adapter is opened.** The sanctions file is read and checked whole
    ("The sanctions file"). The entry `ENTRY` has to be in it, every read has to be one
-   the entry names for its unit, and the entry's raw preset has to be on the bus of
-   `--protocol`. Anything else ends the command with exit code 1, `Nothing was opened
-   and nothing was sent`, and no `stop:` line.
+   the entry names for its unit. The entry's raw preset and `--protocol` both have to
+   be on the high speed bus at 500 kbit/s: a medium speed entry is refused with any
+   protocol, `ms-can-125` among them, and so is any entry with a protocol on another
+   bus or at another bit rate (`refused:`). Anything else ends the command with exit
+   code 1, `Nothing was opened and nothing was sent`, and no `stop:` line.
 2. **The vehicle.** With OBD service 09 on the functional address of `--protocol`,
    the tool asks which information types the control units support (`09 00`), and if
    one lists the vehicle identification number, asks for it (`09 02`). These are
@@ -298,7 +300,9 @@ What the command does, in this order:
      the number. If none answers `09 00`, the tool sends `01 00` and requires an
      answer that proves the framing: silence is what a vehicle gives whose control
      units answer on other identifiers than the protocol's, whatever they offer, so
-     silence on both gets no session. Then **nothing identifies the vehicle**. The
+     silence on both gets no session, and since that `01 00` is a proving request
+     that was not answered, the command ends with the `stop:` line. Then **nothing
+     identifies the vehicle**. The
      tool says `NOT identified`, which means that the vehicle was not held against
      the entry at all: that it is the one the entry was written for is the word of
      whoever named the entry. If a control unit does list the number, the entry is
@@ -331,9 +335,10 @@ What is checked about the vehicle, and what is not:
   has such a vehicle give its number through the framing in the first exchange of the
   session. The framing's read list has no read that is known to return it (#119), so
   that is not built (#139), and `offers_no_vin` is the weaker form that is.
-- A raw session on a bus other than the one of `--protocol` is refused: no request of
-  the tool could prove its bit rate. So no entry for a medium speed preset can be
-  used with the protocols the tool has for vehicles today (#141).
+- A raw session is entered only on the high speed bus at 500 kbit/s, with a protocol
+  on that bus: it is the one bus whose bit rate an answered request of the tool
+  proves. No request and no session goes to the medium speed bus, so no entry for a
+  medium speed preset can be used (#141).
 
 **The answer.** For each read the report has the identifiers the frames came from,
 how many frames, and the length of each. The frames are not joined into one answer
@@ -383,6 +388,7 @@ How a raw read ends:
 | ------------- | --------- | ------------ |
 | Every read was answered by the addressed unit in the framing's form, and leaving was confirmed | 0 | No |
 | The file does not allow it, or the vehicle is not the entry's (steps 1 and 2) | 1 | No. Nothing was sent in a raw session |
+| Under an `offers_no_vin` entry no control unit answered: neither `09 00` nor the proving `01 00` | 1 | Yes. Nothing was sent in a raw session |
 | The adapter failed while the vehicle was asked (a CAN error, a restart, a timeout) | 1 | Yes |
 | The driver did not enter the session: `refused: the raw session was not entered`, when nothing was heard on the bus or it did not take the sanction, or a fault while it set up. Nothing was sent | 1 | Yes |
 | A read failed (a CAN error, an unexpected reply, a restart), or the driver refused its frame (the time limit) | 1, after the report | Yes |
@@ -453,6 +459,9 @@ This is what `UnitReads` of the driver holds, unit by unit, and nothing more:
   is a service of the framing, a range that holds nothing, a unit with nothing to
   read, a unit named twice, a framing on a preset it is not defined on. So a file
   cannot grant more than the framing's read list, and the list is kept in one place.
+- **Names.** An entry name is printed and logged as it is given, on the command line
+  and in the file, so it must not hold a vehicle identification number or any other
+  identifier. The tool refuses only a name that is exactly shaped like such a number.
 - **Where it lies.** The file holds a vehicle identification number. It is read only
   where git does not track it (outside a git work tree, or ignored by git, asked as
   for the session log), and only if it is a regular file of at most 1 MiB. A link is

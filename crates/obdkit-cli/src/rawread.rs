@@ -17,7 +17,7 @@
 use crate::commands::obd_target;
 use crate::device::{
     bus_of, describe_raw_protocol, protocol_name, raw_bus_of, raw_protocol_name,
-    raw_protocol_named, Device, Paced, RawEnd, RawExchange, PROVING_REQUEST,
+    raw_protocol_named, Device, Paced, RawEnd, RawExchange, Wire, PROVING_REQUEST,
 };
 use crate::failure::{Failure, Kind};
 use crate::listen::{plural, prove_read_path, together, ReadPath};
@@ -422,15 +422,21 @@ impl Sanctions {
             .iter()
             .find(|entry| entry.name == name)
             .ok_or_else(|| refused(format!("{file} has no entry `{name}`")))?;
-        if raw_bus_of(entry.raw) != bus_of(protocol) {
-            return Err(refused(format!(
-                "entry `{name}` is for {}, which is not on the bus of --protocol {}. A raw \
-                 session is entered only on a bus whose bit rate an answered request has \
-                 proven (docs/first-vehicle.md, step 5), and this tool makes its requests \
-                 on --protocol",
-                raw_protocol_name(entry.raw),
-                protocol_name(protocol)
-            )));
+        // The one bus on which an answered request can prove the bit rate is the high
+        // speed bus at 500 kbit/s. No request and no raw session goes to another.
+        if raw_bus_of(entry.raw) != Wire::HighSpeed500 || bus_of(protocol) != Wire::HighSpeed500 {
+            return Err(Failure::new(
+                Kind::Sanction,
+                format!(
+                    "refused: entry `{name}` is for {}, and --protocol is {}. A raw session \
+                     is entered only on the high speed bus at 500 kbit/s, with a protocol \
+                     on that bus: it is the one bus whose bit rate an answered request of \
+                     this tool proves (docs/first-vehicle.md, step 5), and nothing is sent \
+                     on another. Nothing was opened and nothing was sent.",
+                    raw_protocol_name(entry.raw),
+                    protocol_name(protocol)
+                ),
+            ));
         }
         let mut units: Vec<&Unit> = Vec::new();
         for read in reads {
@@ -911,15 +917,17 @@ pub fn run<D: Device>(
         });
         let mut stopped = None;
         for (at, (read, answers_from)) in reads.iter().enumerate() {
+            // The pause between two frames is where a command spends its time, so it
+            // is looked at before the pause, during it and after it.
+            if stopped.is_none() && at > 0 {
+                pause(interval, interrupt);
+            }
             if stopped.is_none() && interrupt.raised() {
                 stopped = Some("the command was interrupted");
             }
             let outcome = if let Some(why) = stopped {
                 Outcome::NotSent(why)
             } else {
-                if at > 0 && !interval.is_zero() {
-                    std::thread::sleep(interval);
-                }
                 match raw.exchange(request_id, &read.frame(framing)) {
                     Ok(frames) => {
                         let form = form(framing, read, *answers_from, &frames);
@@ -1029,6 +1037,20 @@ pub fn run<D: Device>(
     Ok((report, together(failures)))
 }
 
+/// Waits `interval`, in slices, and ends the wait as soon as the command is told to
+/// stop.
+fn pause(interval: Duration, interrupt: &Interrupt) {
+    const SLICE: Duration = Duration::from_millis(10);
+    let started = std::time::Instant::now();
+    while !interrupt.raised() {
+        let left = interval.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
+}
+
 /// A session the driver did not enter. Nothing was sent.
 fn not_entered(error: &obdkit_stn::Error, privacy: &Privacy) -> Failure {
     match error {
@@ -1104,15 +1126,23 @@ fn identify<D: Device>(
                     .request(&target, &request)
                     .map_err(|error| Failure::driver(&error, privacy))?;
                 if answers.is_empty() || !device.framing_proven_for(&request) {
-                    return Err(refused(format!(
-                        "entry `{}` says that the vehicle offers no vehicle identification \
-                         number, and no control unit answered on --protocol {}: neither \
-                         `09 00` nor `01 00` to {}. Silence does not say that no number is \
-                         offered, and no answered request has shown the bit rate of this bus",
-                        plan.entry,
-                        protocol_name(protocol),
-                        target.request_id()
-                    )));
+                    // An unanswered proving request stops the procedure here as it
+                    // does everywhere else.
+                    return Err(Failure::new(
+                        Kind::NotShown,
+                        format!(
+                            "entry `{}` says that the vehicle offers no vehicle \
+                             identification number, and no control unit answered on \
+                             --protocol {}: neither `09 00` nor `01 00` to {}, which was not \
+                             answered as service 01 PID 00. Silence does not say that no \
+                             number is offered, and no answered request has shown the bit \
+                             rate of this bus. The raw session was not entered, and nothing \
+                             was sent in it.",
+                            plan.entry,
+                            protocol_name(protocol),
+                            target.request_id()
+                        ),
+                    ));
                 }
             }
             Ok(Identified::NotIdentified)

@@ -792,10 +792,12 @@ As built (`obdkit raw-read`, `docs/cli.md`, "Raw reads" and "The sanctions file"
   answers and none offers one. If none answers service 09, one has to answer `01 00`
   with a proof of the framing: silence gets no session. Nothing then identifies the
   vehicle but the operator having named the entry, and the tool says so.
-- The tool enters a session only on the bus of the protocol it makes its requests on,
-  and only after a request on that protocol has been answered in the same command:
+- The tool enters a session only on the high speed bus at 500 kbit/s, with a protocol
+  on that bus, and only after a request on that protocol has been answered in the
+  same command:
   the answer that carries the VIN, or for a vehicle that offers none the answer to
-  `09 00` or to `01 00`. An entry for a preset on another bus is refused (#141).
+  `09 00` or to `01 00`. An entry for a medium speed preset, and a protocol on another
+  bus or at another bit rate, are refused before the adapter is opened (#141).
 - The frame of a read is built by the driver (`Framing::read_request`), which sends
   nothing by building it, and a test holds every frame it builds against the read
   list. After the session the tool can send `01 00` and require the framing proven,

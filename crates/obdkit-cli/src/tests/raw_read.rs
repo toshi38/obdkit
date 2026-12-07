@@ -1185,15 +1185,22 @@ fn an_entry_without_a_number_is_only_for_a_vehicle_that_answers_and_offers_none(
             outcome.stderr.contains(
                 "error: entry `no-vin` says that the vehicle offers no vehicle \
                  identification number, and no control unit answered on --protocol \
-                 hs-can-500: neither `09 00` nor `01 00` to 7DF. Silence does not say that \
-                 no number is offered, and no answered request has shown the bit rate of \
-                 this bus. The raw session was not entered, and nothing was sent in it."
+                 hs-can-500: neither `09 00` nor `01 00` to 7DF, which was not answered as \
+                 service 01 PID 00. Silence does not say that no number is offered, and no \
+                 answered request has shown the bit rate of this bus. The raw session was \
+                 not entered, and nothing was sent in it."
             ),
             "{name}: {}",
             outcome.stderr
         );
         assert!(
             outcome.sanctions.is_empty() && outcome.raw_sent.is_empty(),
+            "{name}"
+        );
+        // An unanswered proving request stops the procedure, here as everywhere.
+        assert_eq!(
+            outcome.stderr.lines().last().unwrap(),
+            crate::STOP,
             "{name}"
         );
     }
@@ -1330,38 +1337,82 @@ fn a_read_the_entry_does_not_name_is_refused_before_the_adapter_is_opened() {
 }
 
 #[test]
-fn an_entry_for_another_bus_than_the_protocols_is_refused_before_the_adapter_is_opened() {
-    let text = sanctions().replace("raw-hs-500-29bit", "raw-ms-125-29bit");
-    let (_directory, file) = with_file("raw-other-bus", &text);
-    let outcome = raw_read(&file, &["example", "50:block:FB"], &[], Fake::new());
-    assert_eq!(outcome.code, 1);
-    assert!(outcome.opened.is_none());
-    assert!(
-        outcome.stderr.contains(
-            "entry `example` is for raw-ms-125-29bit, which is not on the bus of --protocol \
-             hs-can-500. A raw session is entered only on a bus whose bit rate an answered \
-             request has proven"
-        ),
-        "{}",
-        outcome.stderr
-    );
-    // And on the 250 kbit/s protocols, which have no raw preset on their bus.
-    let (_directory, file) = with_file("raw-250", &sanctions());
+fn a_raw_read_is_refused_on_every_bus_but_the_high_speed_bus_at_500_kbit() {
+    let high_speed = sanctions();
+    let medium_speed = sanctions().replace("raw-hs-500-29bit", "raw-ms-125-29bit");
+    // A medium speed entry with any protocol, the medium speed one among them, and a
+    // high speed entry with a protocol that is not on the high speed bus at 500
+    // kbit/s.
+    for (name, text, protocol) in [
+        ("ms-hs", &medium_speed, "hs-can-500"),
+        ("ms-ms", &medium_speed, "ms-can-125"),
+        ("ms-250", &medium_speed, "hs-can-250"),
+        ("hs-ms", &high_speed, "ms-can-125"),
+        ("hs-250", &high_speed, "hs-can-250"),
+        ("hs-250-29", &high_speed, "hs-can-250-29bit"),
+    ] {
+        let (_directory, file) = with_file(&format!("raw-bus-{name}"), text);
+        for entry in ["example", "no-vin"] {
+            let words = [
+                "raw-read",
+                entry,
+                "50:block:FB",
+                "--sanctions",
+                &file,
+                "--protocol",
+                protocol,
+            ];
+            // Nothing is scripted: a request or a session would fail the test.
+            let outcome = obdkit(&words, Fake::new());
+            assert_eq!(outcome.code, 1, "{name} {entry}");
+            assert!(outcome.opened.is_none(), "{name} {entry}");
+            assert!(
+                outcome
+                    .stderr
+                    .starts_with(&format!("error: refused: entry `{entry}` is for raw-"))
+                    && outcome
+                        .stderr
+                        .contains(&format!("and --protocol is {protocol}."))
+                    && outcome.stderr.contains(
+                        "A raw session is entered only on the high speed bus at 500 kbit/s"
+                    )
+                    && outcome
+                        .stderr
+                        .contains("Nothing was opened and nothing was sent."),
+                "{name} {entry}: {}",
+                outcome.stderr
+            );
+            assert!(!outcome.stderr.contains("stop:"), "{name} {entry}");
+        }
+    }
+    // Both protocols of the high speed bus at 500 kbit/s are taken.
+    let (_directory, file) = with_file("raw-bus-29bit", &high_speed);
+    let functional_29bit = CanTarget::obd_functional_29bit();
+    let fake = Fake::new()
+        .on(
+            functional_29bit,
+            &[0x09, 0x00],
+            &[(0x18DA_F110, &FOUR_TYPES)],
+        )
+        .on(
+            functional_29bit,
+            &[0x09, 0x02],
+            &[(0x18DA_F110, &message(&[0x49, 0x02, 0x01], FAKE_VIN, 0))],
+        )
+        .raw(answered());
     let words = [
         "raw-read",
         "example",
         "50:block:FB",
         "--sanctions",
         &file,
+        "--interval",
+        "0",
         "--protocol",
-        "hs-can-250",
+        "hs-can-500-29bit",
     ];
-    let outcome = obdkit(&words, Fake::new());
-    assert_eq!(outcome.code, 1);
-    assert!(outcome.opened.is_none());
-    assert!(outcome
-        .stderr
-        .contains("not on the bus of --protocol hs-can-250"));
+    let outcome = obdkit(&words, fake);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
 }
 
 /// The file with one thing in its first entry changed.
@@ -2438,5 +2489,48 @@ fn a_tool_built_on_a_driver_for_the_bench_says_so_first_on_every_run() {
             .unwrap()
             .contains("BUILD FOR THE BENCH"),
         obdkit_stn::BENCH
+    );
+}
+
+#[test]
+fn a_raw_read_that_is_told_to_stop_during_the_pause_does_not_send_the_next_frame() {
+    let (_directory, file) = with_file("raw-interrupted-pause", &sanctions());
+    let env = Env::without_session_log();
+    let mut fake = identified().raw(RawScript::entered().on(&READ_BLOCK, &[(ANSWERS, &FIRST)]));
+    // The signal arrives a little after the first frame, while the command waits out
+    // the pause before the second, which is not scripted.
+    fake.interrupted_after_frames = Some((1, env.interrupt.clone()));
+    fake.interrupt_delay = std::time::Duration::from_millis(60);
+    let words = [
+        "raw-read",
+        "example",
+        "50:block:FB",
+        "50:block:F5",
+        "--sanctions",
+        &file,
+        "--interval",
+        "2000",
+        "--protocol",
+        "hs-can-500",
+    ];
+    let started = std::time::Instant::now();
+    let outcome = obdkit_in(&words, fake, &env);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.raw_sent.len(), 1);
+    assert!(outcome.stdout.contains(
+        "Unit 50, block F5: `CB 50 B9 F5 00 00 00 00` to 000FFFFE\n  not sent: the command \
+         was interrupted\n"
+    ));
+    assert!(outcome.log.iter().any(|line| line == "raw session closed"));
+    assert!(outcome
+        .stderr
+        .contains("error: interrupted: the raw session was left"));
+    // The pause between the two requests for the vehicle's number is waited out, and
+    // the pause in the session is cut short.
+    let took = started.elapsed();
+    assert!(
+        took >= std::time::Duration::from_millis(2000)
+            && took < std::time::Duration::from_millis(3500),
+        "{took:?}"
     );
 }

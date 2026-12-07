@@ -475,8 +475,9 @@ a bit rate no answer has proven.
   control units can store communication fault codes for it. So: one listen, short and
   with a small count, with the identifiers a public source gives, and no second one
   with other settings.
-- No raw session is entered on this bus. `obdkit raw-read` refuses an entry for a bus
-  other than the one of `--protocol` (#141).
+- No raw session is entered on this bus, and no request is sent on it. `obdkit
+  raw-read` refuses a medium speed entry, and a medium speed `--protocol`, before the
+  adapter is opened (#141).
 
 ```sh
 cargo run --bin obdkit -- listen 01200021 --raw-protocol raw-ms-125-29bit --protocol hs-can-500 --frames 50 --duration 1000 --unproven-bit-rate --prove-read-path

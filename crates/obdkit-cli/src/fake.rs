@@ -102,6 +102,7 @@ struct ScriptedSession<'f> {
     log: Log,
     sent: &'f mut Vec<(CanId, Vec<u8>)>,
     interrupted_after_frames: Option<(usize, Interrupt)>,
+    interrupt_delay: Duration,
     frames: usize,
 }
 
@@ -114,7 +115,15 @@ impl RawExchange for ScriptedSession<'_> {
         self.frames += 1;
         if let Some((after, interrupt)) = &self.interrupted_after_frames {
             if self.frames == *after {
-                interrupt.raise();
+                if self.interrupt_delay.is_zero() {
+                    interrupt.raise();
+                } else {
+                    let (interrupt, delay) = (interrupt.clone(), self.interrupt_delay);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        interrupt.raise();
+                    });
+                }
             }
         }
         let (expected, outcome) = self
@@ -150,6 +159,9 @@ pub(crate) struct Fake {
     pub(crate) interrupted_while_listening: Option<Interrupt>,
     /// Raised when this many raw frames have been sent in a session.
     pub(crate) interrupted_after_frames: Option<(usize, Interrupt)>,
+    /// How long after that frame it is raised: nothing, or a time that falls into the
+    /// pause before the next frame.
+    pub(crate) interrupt_delay: Duration,
     pub(crate) log: Log,
     /// The requests made, as sent.
     pub(crate) sent: Vec<(CanTarget, Vec<u8>)>,
@@ -172,6 +184,7 @@ impl Fake {
             sanctions: Vec::new(),
             interrupted_while_listening: None,
             interrupted_after_frames: None,
+            interrupt_delay: Duration::ZERO,
             log: Log::default(),
             sent: Vec::new(),
             identity: Ok(Identity {
@@ -357,6 +370,7 @@ impl Device for Fake {
             log: Rc::clone(&self.log),
             sent: &mut self.raw_sent,
             interrupted_after_frames: self.interrupted_after_frames.clone(),
+            interrupt_delay: self.interrupt_delay,
             frames: 0,
         });
         assert!(
