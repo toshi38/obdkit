@@ -203,6 +203,7 @@ mod tests {
     use crate::adapter::{Adapter, CanId, Protocol};
     use crate::error::Error;
     use crate::isotp::Message;
+    use crate::raw::{IdFilter, Listen, ListenLimits, RawProtocol};
     use crate::request::ReadRequest;
     use crate::sim::{Ecu, Memory, Sim, SimLink};
 
@@ -253,7 +254,7 @@ mod tests {
         fn good() -> WriteRequest {
             request(engine(), &CLEAR, 5100)
         }
-        let cases: [(&str, Spoil, &str); 15] = [
+        let cases: [(&str, Spoil, &str); 17] = [
             (
                 "a functional address",
                 |_, _| request(CanTarget::obd_functional(), &CLEAR, 5100),
@@ -349,6 +350,29 @@ mod tests {
                     adapter.reinitialise().unwrap();
                     adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
                     adapter.set_adaptive_timing(false).unwrap();
+                    let read = ReadRequest::new(&[0x22, 0xF1, 0x87]).unwrap();
+                    adapter.can_request(&engine(), &read).unwrap();
+                    good()
+                },
+                "not confirmed a response timeout of 5100 ms",
+            ),
+            (
+                "a protocol selected again, and the unit read again",
+                |_, adapter| {
+                    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+                    let read = ReadRequest::new(&[0x22, 0xF1, 0x87]).unwrap();
+                    adapter.can_request(&engine(), &read).unwrap();
+                    good()
+                },
+                "not confirmed a response timeout of 5100 ms",
+            ),
+            (
+                "a listen, and the unit read again",
+                |_, adapter| {
+                    let filters = [IdFilter::exactly(CanId::new(0x7E8).unwrap())];
+                    let listen = Listen::new(RawProtocol::HsCan500Kbps11Bit, &filters).unwrap();
+                    let limits = ListenLimits::new(1, Duration::from_millis(200)).unwrap();
+                    adapter.listen(&listen, limits).unwrap();
                     let read = ReadRequest::new(&[0x22, 0xF1, 0x87]).unwrap();
                     adapter.can_request(&engine(), &read).unwrap();
                     good()

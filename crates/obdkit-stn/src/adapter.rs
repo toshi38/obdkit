@@ -643,6 +643,8 @@ impl Adapter {
         self.protocol = None;
         self.configured = None;
         self.framing = FramingProof::default();
+        // A timeout the adapter confirmed is not relied on across this.
+        self.confirmed_timeout_ms = None;
         self.expect_ok(&format!("STP {}", protocol.preset()))?;
         self.protocol = Some(protocol);
         Ok(())
@@ -1022,6 +1024,8 @@ impl Adapter {
         self.protocol = None;
         self.configured = None;
         self.framing = FramingProof::default();
+        // A timeout the adapter confirmed is not relied on across this.
+        self.confirmed_timeout_ms = None;
         let heard = self.monitor(listen, limits);
         if !self.ready {
             // The adapter restarted. Nothing more is written to it.
@@ -1188,6 +1192,8 @@ impl Adapter {
         self.protocol = None;
         self.configured = None;
         self.framing = FramingProof::default();
+        // A timeout the adapter confirmed is not relied on across this.
+        self.confirmed_timeout_ms = None;
         let mut timing_touched = false;
         let entered = self.enter_raw_session(&sanction, header, &mut timing_touched);
         if !self.ready {
@@ -1328,6 +1334,7 @@ impl Adapter {
         match self.leave_raw_preset(selected, Some(adaptive_timing)) {
             Ok(()) => {
                 self.in_raw_session = None;
+                self.confirmed_timeout_ms = None;
                 self.protocol = Some(selected);
                 Ok(())
             }

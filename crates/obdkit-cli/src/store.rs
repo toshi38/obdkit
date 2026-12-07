@@ -11,9 +11,10 @@
 //!   digits, drawn when the vehicle is first seen. No path derives from a vehicle
 //!   identification number. It is the one file that is written again, and only while
 //!   `index.lock` is locked, so that two first runs do not drop each other's entry.
-//!   It is made as a new file, and a store that has a vehicle's directory and no
-//!   index is refused: without the index nothing says whose a directory is, and a
-//!   vehicle would get a second one, free of the block of the first.
+//!   It is written whole under another name and then put in place, the first one
+//!   without writing over one that is there. A store that has a vehicle's directory
+//!   and no index is refused: without the index nothing says whose a directory is,
+//!   and a vehicle would get a second one, free of the block of the first.
 //! - `log.jsonl`: one record per line, each made durable before the step it
 //!   describes goes on. Each line carries the SHA-256 of the line before it.
 //! - A dry run also has `before.bin` (the saved value), `before.json` (what it is
@@ -489,19 +490,25 @@ impl Store {
         let name = format!("{VEHICLE_PREFIX}{}", hex(&random[..8]).to_lowercase());
         vehicles.insert(vin.to_owned(), json!(name));
         let text = format!("{}\n", json!({ "vehicles": vehicles }));
-        if std::fs::symlink_metadata(self.root.join(INDEX)).is_err() {
-            // The first index is a new file: one that is there by now is not
-            // written over.
-            write_new(&self.root, INDEX, text.as_bytes())?;
+        // A new file under another name, whole on disk, then put in place under the
+        // index's name: a run that reads the index without the lock sees it as it
+        // was or as it is, never in part.
+        let temporary = format!("{INDEX}.{}", std::process::id());
+        let _ = std::fs::remove_file(self.root.join(&temporary));
+        write_new(&self.root, &temporary, text.as_bytes())?;
+        let placed = if std::fs::symlink_metadata(self.root.join(INDEX)).is_err() {
+            // The first index: a link under the name fails if one is there by now,
+            // so that one is not written over.
+            std::fs::hard_link(self.root.join(&temporary), self.root.join(INDEX))
+                .and_then(|()| std::fs::remove_file(self.root.join(&temporary)))
         } else {
-            // A new file under another name, then the name changed over: a reader
-            // sees the index as it was or as it is.
-            let temporary = format!("{INDEX}.{}", std::process::id());
+            std::fs::rename(self.root.join(&temporary), self.root.join(INDEX))
+        };
+        if let Err(error) = placed {
             let _ = std::fs::remove_file(self.root.join(&temporary));
-            write_new(&self.root, &temporary, text.as_bytes())?;
-            std::fs::rename(self.root.join(&temporary), self.root.join(INDEX))?;
-            sync_directory(&self.root)?;
+            return Err(error);
         }
+        sync_directory(&self.root)?;
         Ok(self.root.join(name))
     }
 
