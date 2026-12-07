@@ -77,6 +77,120 @@
 //! }
 //! ```
 //!
+//! A plan is read through its report, and no field of it can be read or set from
+//! outside: not the gate, the operation, the vehicle, the unit, the saved answer or
+//! the report itself. It holds no request bytes. Each `compile_fail` below differs
+//! from the compiling block before it only in reading a field in place of the report:
+//!
+//! ```
+//! use obdkit_stn::write::Plan;
+//! use obdkit_stn::CanId;
+//! fn read(plan: &Plan) -> (&'static str, String, CanId, Vec<u8>) {
+//!     let report = plan.report();
+//!     (report.operation, report.vin.clone(), report.request_id, report.saved.clone())
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! use obdkit_stn::CanId;
+//! fn read(plan: &Plan) -> (&'static str, String, CanId, Vec<u8>) {
+//!     let report = plan.report();
+//!     (plan.operation.name(), report.vin.clone(), report.request_id, report.saved.clone())
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! use obdkit_stn::CanId;
+//! fn read(plan: &Plan) -> (&'static str, String, CanId, Vec<u8>) {
+//!     let report = plan.report();
+//!     (report.operation, plan.vehicle.vin().to_owned(), report.request_id, report.saved.clone())
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! use obdkit_stn::CanId;
+//! fn read(plan: &Plan) -> (&'static str, String, CanId, Vec<u8>) {
+//!     let report = plan.report();
+//!     (report.operation, report.vin.clone(), plan.target.request_id(), report.saved.clone())
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! use obdkit_stn::CanId;
+//! fn read(plan: &Plan) -> (&'static str, String, CanId, Vec<u8>) {
+//!     let report = plan.report();
+//!     (report.operation, report.vin.clone(), report.request_id, plan.codes_answer.clone())
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! use obdkit_stn::CanId;
+//! fn read(plan: &Plan) -> (&'static str, String, CanId, Vec<u8>) {
+//!     let report = &plan.report;
+//!     (report.operation, report.vin.clone(), report.request_id, report.saved.clone())
+//! }
+//! ```
+//!
+//! The gate a plan was made in is not to be had either, through a field or a
+//! function. The second of these differs from the first only in that:
+//!
+//! ```
+//! use obdkit_stn::write::Plan;
+//! fn number(plan: &Plan) -> u64 {
+//!     u64::from(plan.report().version)
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! fn number(plan: &Plan) -> u64 {
+//!     plan.gate
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Plan;
+//! fn number(plan: &Plan) -> u64 {
+//!     plan.gate()
+//! }
+//! ```
+//!
+//! A confirmed plan gives nothing of itself to read, not its plan and not the saved
+//! value, through a field or a function:
+//!
+//! ```
+//! use obdkit_stn::write::ConfirmedPlan;
+//! fn read(confirmed: &ConfirmedPlan) -> &ConfirmedPlan {
+//!     confirmed
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::{ConfirmedPlan, Plan};
+//! fn read(confirmed: &ConfirmedPlan) -> &Plan {
+//!     &confirmed.plan
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::{ConfirmedPlan, Plan};
+//! fn read(confirmed: &ConfirmedPlan) -> &Plan {
+//!     confirmed.plan()
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::ConfirmedPlan;
+//! fn read(confirmed: &ConfirmedPlan) -> &[u8] {
+//!     &confirmed.previewed
+//! }
+//! ```
+//!
 //! The adapter a gate holds cannot be taken out of it, to be used beside it:
 //!
 //! ```

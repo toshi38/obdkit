@@ -3,18 +3,23 @@
 //!
 //! [`WriteRequest`] is the write counterpart of [`ReadRequest`](crate::ReadRequest).
 //! Its fields are private to this file, and it has one constructor, which takes a
-//! [`Prechecked`]. A `Prechecked` is made in one place, at the end of
-//! `until_the_intent`, which is in this file too. So no code anywhere in the crate
-//! can make a request without those checks having passed and the intent being on
-//! record: the types say so, not a convention. The adapter's function that sends
-//! takes the request by value, so one request is sent once.
+//! [`ConfirmedPlan`] and a [`Prechecked`]. A confirmed plan is made only by
+//! `Plan::confirm`, after the person has typed. A `Prechecked` is made in one place,
+//! at the end of `until_the_intent`, which is in this file too. The bytes of the
+//! request are taken from the plan's operation, an entry of the closed list, and its
+//! target from the plan, whose fields are private to `gate.rs`. So no code anywhere
+//! in the crate can make a request without a confirmation, without those checks
+//! having passed and the intent being on record, or with bytes that are not the
+//! operation's: the types say so, not a convention. The adapter's function that
+//! sends takes the request by value, so one request is sent once.
 //!
 //! What the types do not say: that `until_the_intent` checks the right things, and
 //! that nothing is added to this file that makes a request another way. A test reads
 //! this file for the second (`tests/public_api.rs`), and review carries the first
 //! (`docs/write-gate.md`, decision D9).
 
-use super::gate::{host_power, in_words, listen_for_a_second_tester, Connected, Plan};
+use super::execute::ConfirmedPlan;
+use super::gate::{host_power, in_words, listen_for_a_second_tester, Connected};
 use super::{Digest, Host, Record, Records, Refusal, Rule};
 use crate::adapter::CanTarget;
 use std::time::Duration;
@@ -48,21 +53,27 @@ pub(super) struct Prechecked {
 }
 
 impl WriteRequest {
-    /// The request of `plan`, for the gate whose checks `prechecked` proves. This is
-    /// the one way a request is made. Refused if the proof is of another plan or
-    /// another gate.
-    pub(super) fn of(plan: &Plan, prechecked: Prechecked) -> Result<WriteRequest, Refusal> {
-        if prechecked.gate != plan.gate || prechecked.digest != plan.digest() {
+    /// The request of the plan a person confirmed, for the gate whose checks
+    /// `prechecked` proves. This is the one way a request is made. Its bytes are the
+    /// operation's, taken from the closed list of `operation.rs` here and from
+    /// nowhere else, and its target is the unit the plan was made for. Refused if the
+    /// proof is of another plan or another gate.
+    pub(super) fn of(
+        confirmed: &ConfirmedPlan,
+        prechecked: Prechecked,
+    ) -> Result<WriteRequest, Refusal> {
+        let plan = confirmed.plan();
+        if prechecked.gate != plan.gate() || prechecked.digest != plan.digest() {
             return Err(Refusal::new(
                 Rule::Adapter,
                 "the checks before the write were made for another plan",
             ));
         }
         Ok(WriteRequest {
-            target: plan.target,
-            bytes: plan.request.clone(),
+            target: plan.target(),
+            bytes: plan.operation().kind().request(),
             window: WRITE_RESPONSE_WINDOW,
-            cap: plan.operation.pending_cap(),
+            cap: plan.operation().pending_cap(),
         })
     }
 
@@ -98,12 +109,15 @@ impl Connected<'_> {
     /// marks the digest used (G9.2, G5.5); one voltage reading (G3.3).
     pub(super) fn until_the_intent(
         &mut self,
-        plan: &Plan,
-        previewed: &[u8],
+        confirmed: &ConfirmedPlan,
         records: &mut dyn Records,
         host: &mut dyn Host,
     ) -> Result<Prechecked, Refusal> {
-        if plan.gate != self.gate || plan.vehicle != self.vehicle || plan.target != self.target {
+        let plan = confirmed.plan();
+        if plan.gate() != self.gate
+            || *plan.vehicle() != self.vehicle
+            || plan.target() != self.target
+        {
             return Err(Refusal::new(
                 Rule::Adapter,
                 "the plan was not made in this adapter session for this control unit",
@@ -123,7 +137,7 @@ impl Connected<'_> {
         self.unit_voltages(records, voltages[voltages.len() - 1])?;
         self.standing_still(records)?;
         // G2.4: every answer the dry run saved, read again, byte for byte.
-        if self.read_value(records)?.bytes() != previewed {
+        if self.read_value(records)?.bytes() != confirmed.previewed() {
             return Err(Refusal::new(
                 Rule::ValueChanged,
                 "the trouble codes and their records, read straight before the write, are \
@@ -160,8 +174,8 @@ impl Connected<'_> {
         // used.
         let intent = Record::new("intent")
             .text("digest", plan.digest().to_string())
-            .text("to", plan.target.request_id().to_string())
-            .bytes("request", &plan.request);
+            .text("to", plan.target().request_id().to_string())
+            .bytes("request", &plan.operation().kind().request());
         records
             .intent(self.vehicle.vin(), &plan.digest(), &intent)
             .map_err(|error| {

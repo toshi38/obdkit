@@ -1980,24 +1980,57 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
     let body = &body[..body.find("\n    }\n").expect("its end")];
     let checked = body.find("self.until_the_intent(").expect("the checks");
     let made = body
-        .find("WriteRequest::of(&plan, prechecked)")
+        .find("WriteRequest::of(&confirmed, prechecked)")
         .expect("the request");
     let sent = body.find("self.send_once(request").expect("the send");
     assert!(checked < made && made < sent, "{body}");
     assert_eq!(uses("until_the_intent").len(), 2);
     assert_eq!(uses("send_once"), [at("write/execute.rs", 2)]);
 
+    // The request is made of a confirmed plan and the proof, and its bytes are the
+    // operation's, from the closed list: the plan holds no bytes of a request.
+    let start = sealed.find("pub(super) fn of(").expect("the constructor");
+    let constructor = &sealed[start..];
+    let constructor = &constructor[..constructor.find("\n    }\n").expect("its end")];
+    let flat = constructor.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("confirmed: &ConfirmedPlan, prechecked: Prechecked,"),
+        "{flat}"
+    );
+    assert!(
+        flat.contains("bytes: plan.operation().kind().request(),"),
+        "{flat}"
+    );
+    assert!(flat.contains("target: plan.target(),"), "{flat}");
     // A confirmed plan is made in one place, by `confirm`, and a plan in one place,
     // by `plan`.
     assert_eq!(executor.matches("Ok(ConfirmedPlan {").count(), 1);
     assert_eq!(executor.matches("ConfirmedPlan {").count(), 3);
     let gate = code("write/gate.rs");
     assert_eq!(gate.matches("Ok(Plan {").count(), 1);
-    assert_eq!(gate.matches("Plan {").count(), 3);
+    // The type, its one value, its functions, and the function that gives it the
+    // random value of a dry run, which changes the plan it is given and makes none.
+    assert_eq!(gate.matches("Plan {").count(), 4);
+    assert_eq!(gate.matches("-> Plan {").count(), 1);
     assert_eq!(executor.matches("impl Plan {").count(), 1);
     // Neither can be copied or built from data: each derives `Debug` and nothing
     // else, and no trait is written out for either.
     assert!(gate.contains("#[derive(Debug)]\npub struct Plan {"));
+    // The fields of a plan are private to the file that makes it, and the plan holds
+    // no request: nothing elsewhere in the module can set what a write sends.
+    let fields = &gate[gate.find("pub struct Plan {").unwrap()..];
+    let fields = &fields[..fields.find("\n}").unwrap()];
+    for line in fields.lines().skip(1) {
+        let line = line.trim();
+        assert!(!line.starts_with("pub"), "a field of a plan: {line}");
+        assert!(!line.starts_with("request"), "a field of a plan: {line}");
+    }
+    for (name, _) in &sources {
+        let text = code(name);
+        // No trait is written out for a plan, in any file.
+        assert!(!text.contains(" for Plan "), "{name}");
+        assert!(!text.contains(" for ConfirmedPlan "), "{name}");
+    }
     assert!(executor.contains("#[derive(Debug)]\npub struct ConfirmedPlan {"));
     for text in [&gate, &executor, &sealed] {
         for name in [

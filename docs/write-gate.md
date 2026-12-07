@@ -707,16 +707,31 @@ reference.
   in `src/write/sealed.rs` with the checks that stand before a write
   (`until_the_intent`) and the proof that they ran (`Prechecked`).
   - **What the types guarantee.** A request has one constructor, which takes a
-    `Prechecked`. A `Prechecked` is made in one place, as the last thing
-    `until_the_intent` does, after the intent is on record. Its fields and the
-    request's are private to that file. So no code anywhere in the crate makes a
-    request without those checks having passed. `Adapter::send_write` takes the
-    request by value, so one request is sent once.
+    `ConfirmedPlan` and a `Prechecked`. A `ConfirmedPlan` is made only by
+    `Plan::confirm`, after the person has authenticated and typed. A `Prechecked`
+    is made in one place, as the last thing `until_the_intent` does, after the
+    intent is on record, and it names the gate and the digest of the plan it was
+    made for, which the constructor holds against the confirmed plan. Its fields
+    and the request's are private to that file. The bytes of the request are taken
+    in the constructor from the plan's operation, an entry of the closed list in
+    `operation.rs`, and its target from the plan. A `Plan` holds no request bytes,
+    and its fields are private to `gate.rs`, where its one value is made. So no
+    code anywhere in the crate makes a request without a confirmation, without
+    those checks having passed, or with other bytes than the operation's, or to
+    another unit than the plan's. `Adapter::send_write` takes the request by value,
+    so one request is sent once.
   - **What a test guards.** `tests/public_api.rs` reads the sources: that the
     sealed file has those two types, one value of each, no `Self {`, no trait
-    written out and no other function; that `send_write` and `write_once` each
-    have one caller, matched by name so that a function taken as a value is
-    found; and that no trait is written out for `Connected`.
+    written out and no other function; that the constructor takes a confirmed
+    plan and the proof and its bytes are the operation's; that no field of a
+    `Plan` is public to any other file and none holds a request; that no trait is
+    written out for a `Plan` or a `ConfirmedPlan`; that `send_write` and
+    `write_once` each have one caller, matched by name so that a function taken
+    as a value is found; and that no trait is written out for `Connected`. The
+    documentation tests of the write module show, with a compiling twin for each,
+    that no field of a plan or a confirmed plan can be read from outside the
+    crate. A test of the gate holds the constructor to its proof: the checks of
+    one plan, or of another gate, make no request of another plan.
   - **What review carries.** That `until_the_intent` checks the right things in
     the right order, and that a change to the sealed file is what it says
     (decision D9). No type says that.

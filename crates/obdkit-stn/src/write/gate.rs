@@ -105,20 +105,21 @@ impl std::fmt::Debug for Connected<'_> {
     }
 }
 
-/// An operation bound to one vehicle, one control unit and the exact bytes that would
-/// be sent. Not `Clone`. The request bytes are private: they are shown in the
-/// [`Report`] and cannot be taken out as a request.
+/// An operation bound to one vehicle and one control unit. Not `Clone`. Its fields
+/// are private to this file, where the one plan is made, and are read through its
+/// functions. It holds no request bytes: what a write sends is taken from the
+/// operation, on the closed list of `operation.rs`, when the request is made. The
+/// bytes are shown in the [`Report`] and cannot be taken out as a request.
 #[derive(Debug)]
 pub struct Plan {
-    pub(super) gate: u64,
-    pub(super) operation: &'static Operation,
-    pub(super) vehicle: Vehicle,
-    pub(super) target: CanTarget,
-    pub(super) request: Vec<u8>,
+    gate: u64,
+    operation: &'static Operation,
+    vehicle: Vehicle,
+    target: CanTarget,
     /// The answer to the read of the code list, which is what is read again before
     /// the write and after it.
-    pub(super) codes_answer: Vec<u8>,
-    pub(super) report: Report,
+    codes_answer: Vec<u8>,
+    report: Report,
 }
 
 /// A final answer to a read.
@@ -798,7 +799,6 @@ impl<'a> Connected<'a> {
             operation,
             vehicle: self.vehicle.clone(),
             target: self.target,
-            request,
             codes_answer: first.codes_answer,
             report,
         })
@@ -1250,6 +1250,45 @@ impl Plan {
     /// What a dry run prints.
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// The gate that made the plan.
+    pub(super) fn gate(&self) -> u64 {
+        self.gate
+    }
+
+    /// The operation, an entry of the closed list.
+    pub(super) fn operation(&self) -> &'static Operation {
+        self.operation
+    }
+
+    /// The vehicle the plan was made for.
+    pub(super) fn vehicle(&self) -> &Vehicle {
+        &self.vehicle
+    }
+
+    /// The control unit the plan was made for.
+    pub(super) fn target(&self) -> CanTarget {
+        self.target
+    }
+
+    /// The answer to the read of the code list when the plan was made.
+    pub(super) fn codes_answer(&self) -> &[u8] {
+        &self.codes_answer
+    }
+
+    /// The plan with the random value `nonce` of a dry run in place of its own. Its
+    /// digest is then that dry run's only if everything else that was read now is
+    /// what was read then.
+    pub(super) fn with_dry_run_value(mut self, nonce: [u8; 16]) -> Plan {
+        self.report.nonce = nonce;
+        for (name, digest) in &mut self.report.parts {
+            if *name == DRY_RUN_PART {
+                *digest = Digest::of(&nonce);
+            }
+        }
+        self.report.digest = digest_of(&self.report.parts);
+        self
     }
 
     /// Keeps the record of the dry run, with the saved value, and returns only after

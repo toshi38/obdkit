@@ -5,10 +5,7 @@
 //! request, what the reply shows, the read back, the outcome. A reviewer reads
 //! `sealed.rs` and [`Connected::execute`] to know every write that can reach a bus.
 
-use super::gate::{
-    ask, codes_in, digest_of, in_words, read_back_record, refused, stored, Connected, Plan,
-    DRY_RUN_PART,
-};
+use super::gate::{ask, codes_in, in_words, read_back_record, refused, stored, Connected, Plan};
 use super::sealed::WriteRequest;
 use super::{
     Confirmation, Digest, Field, Host, Operator, OtherUnit, Outcome, ReadBack, Record, Records,
@@ -25,12 +22,27 @@ const RESPONSE_PENDING: u8 = 0x78;
 const READ_CODES: [u8; 3] = [0x19, 0x02, 0xFF];
 
 /// A plan whose digest was found in the record store and whose confirmation a person
-/// typed. Not `Clone`, no public constructor. Used up by [`Connected::execute`].
+/// typed. Not `Clone`, no public constructor: [`Plan::confirm`] makes it, after the
+/// person has typed, and nothing else does. Used up by [`Connected::execute`]. The
+/// request of a write is made from it, so that a confirmation is part of what the
+/// request proves.
 #[derive(Debug)]
 pub struct ConfirmedPlan {
     plan: Plan,
     /// The value the dry run saved, as the record store holds it.
     previewed: Vec<u8>,
+}
+
+impl ConfirmedPlan {
+    /// The plan the person confirmed.
+    pub(super) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The value the dry run saved, as the record store holds it.
+    pub(super) fn previewed(&self) -> &[u8] {
+        &self.previewed
+    }
 }
 
 impl Plan {
@@ -63,10 +75,10 @@ impl Plan {
     ) -> Result<ConfirmedPlan, Refusal> {
         self.executable()?;
         let dry_run = records
-            .previewed(self.vehicle.vin(), previewed)
+            .previewed(self.vehicle().vin(), previewed)
             .map_err(|why| Refusal::new(Rule::NoDryRun, why))?;
         if records
-            .used(self.vehicle.vin(), previewed)
+            .used(self.vehicle().vin(), previewed)
             .map_err(|why| Refusal::new(Rule::DigestUsed, why))?
         {
             return Err(Refusal::new(
@@ -79,17 +91,10 @@ impl Plan {
         // The digest of this plan with the random value of that dry run in place of
         // its own: equal only if everything else that was read now is what was read
         // then.
-        let mut plan = self;
-        plan.report.nonce = dry_run.nonce;
-        for (name, digest) in &mut plan.report.parts {
-            if *name == DRY_RUN_PART {
-                *digest = Digest::of(&dry_run.nonce);
-            }
-        }
-        plan.report.digest = digest_of(&plan.report.parts);
+        let plan = self.with_dry_run_value(dry_run.nonce);
         if plan.digest() != *previewed {
             let mut differing: Vec<&str> = plan
-                .report
+                .report()
                 .parts
                 .iter()
                 .filter(|(name, digest)| {
@@ -115,19 +120,19 @@ impl Plan {
         // With equal digests the saved values are equal. Held against each other all
         // the same: the value on disk is the one the last read before the write is
         // compared with.
-        if dry_run.saved != plan.report.saved {
+        if dry_run.saved != plan.report().saved {
             return Err(Refusal::new(
                 Rule::ValueChanged,
                 "the value the dry run saved is not the value read now",
             ));
         }
         records
-            .mirror(plan.vehicle.vin(), previewed)
+            .mirror(plan.vehicle().vin(), previewed)
             .map_err(|why| Refusal::new(Rule::Mirror, why))?;
         let confirmation = Confirmation {
-            operation: plan.operation.name(),
-            vin_tail: plan.vehicle.vin_tail().to_owned(),
-            irreversible: plan.operation.irreversible(),
+            operation: plan.operation().name(),
+            vin_tail: plan.vehicle().vin_tail().to_owned(),
+            irreversible: plan.operation().irreversible(),
             digest: *previewed,
         };
         operator
@@ -227,19 +232,18 @@ impl Connected<'_> {
     /// what the control unit may hold, and is never a retry.
     pub fn execute(
         mut self,
-        plan: ConfirmedPlan,
+        confirmed: ConfirmedPlan,
         records: &mut dyn Records,
         host: &mut dyn Host,
     ) -> Outcome {
-        let ConfirmedPlan { plan, previewed } = plan;
-        let digest = plan.digest();
-        let outcome = match self.until_the_intent(&plan, &previewed, records, host) {
+        let digest = confirmed.plan().digest();
+        let outcome = match self.until_the_intent(&confirmed, records, host) {
             Err(refusal) => {
                 self.restore_timing(records);
                 Outcome::Refused(refused(records, refusal))
             }
-            Ok(prechecked) => match WriteRequest::of(&plan, prechecked) {
-                Ok(request) => self.send_once(request, &plan, records),
+            Ok(prechecked) => match WriteRequest::of(&confirmed, prechecked) {
+                Ok(request) => self.send_once(request, confirmed.plan(), records),
                 Err(refusal) => {
                     self.restore_timing(records);
                     Outcome::Refused(refused(records, refusal))
@@ -324,8 +328,8 @@ impl Connected<'_> {
         };
         // The reads from here on wait as the caller's reads do.
         self.restore_timing(records);
-        let before = &plan.codes_answer;
-        let cap = plan.operation.pending_cap();
+        let before = plan.codes_answer();
+        let cap = plan.operation().pending_cap();
         match answer {
             WriteAnswer::RefusedWhole => {
                 let _ = records.append(

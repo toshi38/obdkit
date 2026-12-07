@@ -301,8 +301,10 @@ built writes to no control unit.
 - **One function sends, and a request is made from a proof.** `src/write/sealed.rs`
   holds the request (`WriteRequest`), the checks that stand before a write
   (`until_the_intent`) and the proof that they ran (`Prechecked`). A request has
-  one constructor, which takes the proof, and the proof is made as the last thing
-  the checks do, so no code in the crate makes a request without them.
+  one constructor, which takes the confirmed plan and the proof, and the proof is
+  made as the last thing the checks do, so no code in the crate makes a request
+  without a confirmation and those checks. Its bytes are taken there from the
+  plan's operation, on the closed list: a plan holds no request bytes.
   `Adapter::send_write`, private to the crate, takes the request by value, as
   `transmit_raw` takes an `Admitted`, so one request is sent once. It refuses,
   before anything is written, unless the adapter is set up for exactly that unit

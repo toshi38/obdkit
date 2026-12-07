@@ -1336,6 +1336,93 @@ fn a_plan_is_executed_only_by_the_gate_that_made_it() {
     assert!(!rig.store.used.contains(&digest));
 }
 
+/// A plan of the unit of `unit`, confirmed against the dry run `digest`.
+fn confirmed_in(
+    unit: &mut Connected<'_>,
+    tool: &Tool,
+    host: &mut Computer,
+    store: &mut Store,
+    person: &mut Person,
+    digest: &Digest,
+) -> ConfirmedPlan {
+    let plan = unit.plan(clear(), Value::None, tool, host, store).unwrap();
+    plan.confirm(digest, store, person).unwrap()
+}
+
+#[test]
+fn a_request_is_the_operation_s_bytes_to_the_planned_unit_and_needs_the_proof_of_its_own_plan() {
+    let mut rig = rig();
+    let (first, second) = (rig.dry_run().unwrap(), rig.dry_run().unwrap());
+    let mut unit = Connected::identify(&mut rig.adapter, rig.unit, &mut rig.store).unwrap();
+    let one = confirmed_in(
+        &mut unit,
+        &rig.tool,
+        &mut rig.host,
+        &mut rig.store,
+        &mut rig.person,
+        &first,
+    );
+    let two = confirmed_in(
+        &mut unit,
+        &rig.tool,
+        &mut rig.host,
+        &mut rig.store,
+        &mut rig.person,
+        &second,
+    );
+    // The checks of one plan do not make the request of another.
+    let checked = unit
+        .until_the_intent(&one, &mut rig.store, &mut rig.host)
+        .unwrap();
+    let refused = WriteRequest::of(&two, checked).unwrap_err();
+    assert_eq!(refused.rule, Rule::Adapter);
+    assert!(refused.why.contains("another plan"), "{}", refused.why);
+    // Its own do: the bytes of the operation on the list, to the unit of the plan,
+    // with the window and the cap of the design.
+    let checked = unit
+        .until_the_intent(&two, &mut rig.store, &mut rig.host)
+        .unwrap();
+    let request = WriteRequest::of(&two, checked).unwrap();
+    assert_eq!(request.bytes(), [0x14, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(request.bytes(), clear().kind().request());
+    let planned = CanTarget::physical(CanId::new(0x7E0).unwrap(), CanId::new(0x7E8).unwrap());
+    assert_eq!(*request.target(), planned.unwrap());
+    assert_eq!(request.window(), Duration::from_millis(5100));
+    assert_eq!(request.cap(), clear().pending_cap());
+    drop(unit);
+    // The checks of another gate do not make the request of a plan of this one, even
+    // for the same dry run, whose digest the two plans share.
+    let third = rig.dry_run().unwrap();
+    let mut unit = Connected::identify(&mut rig.adapter, rig.unit, &mut rig.store).unwrap();
+    let here = confirmed_in(
+        &mut unit,
+        &rig.tool,
+        &mut rig.host,
+        &mut rig.store,
+        &mut rig.person,
+        &third,
+    );
+    drop(unit);
+    let mut other = Connected::identify(&mut rig.adapter, rig.unit, &mut rig.store).unwrap();
+    let there = confirmed_in(
+        &mut other,
+        &rig.tool,
+        &mut rig.host,
+        &mut rig.store,
+        &mut rig.person,
+        &third,
+    );
+    assert_eq!(here.plan().digest(), there.plan().digest());
+    let checked = other
+        .until_the_intent(&there, &mut rig.store, &mut rig.host)
+        .unwrap();
+    let refused = WriteRequest::of(&here, checked).unwrap_err();
+    assert!(refused.why.contains("another plan"), "{}", refused.why);
+    drop(other);
+    // None of it put a write on the bus.
+    rig.assert_nothing_was_written("requests made and not sent");
+}
+
 #[test]
 fn a_unit_of_a_framing_on_raw_can_is_refused_before_anything_is_written() {
     let mut rig = rig();
