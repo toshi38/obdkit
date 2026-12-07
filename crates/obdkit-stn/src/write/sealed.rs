@@ -418,7 +418,9 @@ mod tests {
                 Err(Error::UnexpectedReply { reply, .. }) => {
                     assert_eq!(case, "a line that is not idle");
                     assert!(
-                        reply.contains("not idle, so the write was not sent"),
+                        reply
+                            .reveal()
+                            .contains("not idle, so the write was not sent"),
                         "{reply}"
                     );
                 }
@@ -576,7 +578,7 @@ mod tests {
                     assert!(at_work, "{reply:?}");
                     // The words quote nothing. The reply is kept for the record.
                     assert!(!what.contains("7E8") && !what.contains("STPX"), "{what}");
-                    assert!(!kept.is_empty(), "{reply:?}");
+                    assert!(kept.withholds_anything(), "{reply:?}");
                 }
                 other => panic!("{reply:?}: {other:?}"),
             }

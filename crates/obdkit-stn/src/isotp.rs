@@ -8,7 +8,7 @@
 //! than one frame is also segmented by the adapter, which acts on the control unit's flow
 //! control frames. If it prints them, they stand at the start of the reply.
 
-use crate::error::{Error, Result};
+use crate::error::{Detail, Error, Result};
 use std::fmt;
 
 /// How long CAN identifiers are: a property of the selected protocol.
@@ -69,7 +69,9 @@ impl CanFrame {
             .bytes()
             .filter(|byte| !byte.is_ascii_whitespace())
             .collect();
-        let bad = |why: &str| Error::Reassembly(format!("`{}`: {why}", line.trim()));
+        let bad = |why: &str| {
+            Error::Reassembly(Detail::quote(line.trim()).and(Detail::words(format!(": {why}"))))
+        };
         if !digits.iter().all(u8::is_ascii_hexdigit) {
             return Err(bad("not a CAN frame"));
         }
@@ -155,7 +157,7 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
 
     for frame in frames {
         let sender = frame.bits.format_id(frame.id);
-        let bad = |why: String| Error::Reassembly(format!("from {sender}: {why}"));
+        let bad = |why: String| Error::Reassembly(Detail::words(format!("from {sender}: {why}")));
         let Some(&pci) = frame.data.first() else {
             return Err(bad("frame without data".into()));
         };
@@ -236,22 +238,25 @@ pub fn reassemble(frames: &[CanFrame]) -> Result<Vec<Message>> {
             // A flow control frame answers a first frame. Those that answer a long request
             // come before anything else and are not given to this function.
             0x3 => {
-                return Err(bad(format!(
-                    "flow control frame `{}` that does not answer the start of a long request",
-                    hex(&frame.data)
-                )));
+                return Err(Error::Reassembly(
+                    Detail::words(format!("from {sender}: flow control frame "))
+                        .and(Detail::quote(hex(&frame.data)))
+                        .and(Detail::words(
+                            " that does not answer the start of a long request",
+                        )),
+                ));
             }
             other => return Err(bad(format!("unknown frame type {other:X}"))),
         }
     }
 
     if let Some(partial) = partials.first() {
-        return Err(Error::Reassembly(format!(
+        return Err(Error::Reassembly(Detail::words(format!(
             "from {}: message incomplete, {} of {} bytes received",
             partial.bits.format_id(partial.id),
             partial.data.len(),
             partial.expected
-        )));
+        ))));
     }
     Ok(messages)
 }
@@ -284,11 +289,14 @@ pub(crate) fn leading_flow_control(frames: &[CanFrame]) -> Result<usize> {
         }
         let sender = frame.bits.format_id(frame.id);
         if frame.data.len() < 3 {
-            return Err(Error::Reassembly(format!(
-                "from {sender}: flow control frame `{}` with {} bytes where 3 are needed",
-                hex(&frame.data),
-                frame.data.len()
-            )));
+            return Err(Error::Reassembly(
+                Detail::words(format!("from {sender}: flow control frame "))
+                    .and(Detail::quote(hex(&frame.data)))
+                    .and(Detail::words(format!(
+                        " with {} bytes where 3 are needed",
+                        frame.data.len()
+                    ))),
+            ));
         }
         match pci & 0x0F {
             0 => {
@@ -300,26 +308,33 @@ pub(crate) fn leading_flow_control(frames: &[CanFrame]) -> Result<usize> {
                 waiting = Some(frame);
             }
             2 => {
-                return Err(Error::FlowControlOverflow(format!(
-                    "from {sender}: flow control frame `{}`",
-                    hex(&frame.data)
-                )))
+                return Err(Error::FlowControlOverflow(
+                    Detail::words(format!("from {sender}: flow control frame "))
+                        .and(Detail::quote(hex(&frame.data))),
+                ))
             }
             status => {
-                return Err(Error::Reassembly(format!(
-                    "from {sender}: flow control frame `{}` with the unknown status {status:X}",
-                    hex(&frame.data)
-                )))
+                return Err(Error::Reassembly(
+                    Detail::words(format!("from {sender}: flow control frame "))
+                        .and(Detail::quote(hex(&frame.data)))
+                        .and(Detail::words(format!(
+                            " with the unknown status {status:X}"
+                        ))),
+                ))
             }
         }
     }
     if let Some(frame) = waiting {
-        return Err(Error::Reassembly(format!(
-            "from {}: the last flow control frame `{}` says wait, so the request was not \
-             sent in full",
-            frame.bits.format_id(frame.id),
-            hex(&frame.data)
-        )));
+        return Err(Error::Reassembly(
+            Detail::words(format!(
+                "from {}: the last flow control frame ",
+                frame.bits.format_id(frame.id)
+            ))
+            .and(Detail::quote(hex(&frame.data)))
+            .and(Detail::words(
+                " says wait, so the request was not sent in full",
+            )),
+        ));
     }
     Ok(count)
 }
@@ -362,7 +377,7 @@ mod tests {
 
     fn error_text(frames: &[CanFrame]) -> String {
         match reassemble(frames) {
-            Err(Error::Reassembly(text)) => text,
+            Err(Error::Reassembly(text)) => text.reveal(),
             other => panic!("expected a reassembly error, got {other:?}"),
         }
     }
@@ -411,7 +426,7 @@ mod tests {
             }
         }
         let text = |line: &str| match CanFrame::parse_line(line, IdBits::Eleven) {
-            Err(Error::Reassembly(text)) => text,
+            Err(Error::Reassembly(text)) => text.reveal(),
             other => panic!("{line}: {other:?}"),
         };
         assert!(text("7E8703410C1A55555555")
@@ -853,7 +868,15 @@ mod tests {
         let answer = frame(0x7E8, &[0x03, 0x62, 0xF1, 0x00]);
         match leading_flow_control(&[frame(0x7E8, &[0x32, 0x00, 0x00]), answer.clone()]) {
             Err(Error::FlowControlOverflow(which)) => {
-                assert_eq!(which, "from 7E8: flow control frame `32 00 00`")
+                assert_eq!(
+                    which,
+                    Detail::words("from 7E8: flow control frame ").and(Detail::quote("32 00 00"))
+                );
+                assert_eq!(which.reveal(), "from 7E8: flow control frame `32 00 00`");
+                assert_eq!(
+                    which.to_string(),
+                    "from 7E8: flow control frame <withheld: 1 line, 8 characters>"
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -869,7 +892,7 @@ mod tests {
         ] {
             match leading_flow_control(&frames) {
                 Err(Error::Reassembly(text)) => assert_eq!(
-                    text,
+                    text.reveal(),
                     "from 7E8: the last flow control frame `31 00 00` says wait, so the \
                      request was not sent in full"
                 ),
@@ -891,7 +914,7 @@ mod tests {
         for status in 3..=0xFu8 {
             match leading_flow_control(&[frame(0x7E8, &[0x30 | status, 0x00, 0x00])]) {
                 Err(Error::Reassembly(text)) => {
-                    assert!(text.contains("unknown status"), "{text}")
+                    assert!(text.reveal().contains("unknown status"), "{text}")
                 }
                 other => panic!("status {status:X}: {other:?}"),
             }
@@ -899,7 +922,7 @@ mod tests {
         for short in [&[0x30][..], &[0x30, 0x00], &[0x31], &[0x32, 0x00]] {
             match leading_flow_control(&[frame(0x7E8, short)]) {
                 Err(Error::Reassembly(text)) => {
-                    assert!(text.contains("where 3 are needed"), "{text}")
+                    assert!(text.reveal().contains("where 3 are needed"), "{text}")
                 }
                 other => panic!("{short:02X?}: {other:?}"),
             }

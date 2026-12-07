@@ -3,8 +3,8 @@
 use crate::link::Link;
 use crate::sim::{Ecu, Reception, Sim, SimLink, STREAM_BYTE_TIME};
 use crate::{
-    Adapter, CanId, CanTarget, Error, Fault, IdFilter, Listen, ListenLimits, Message, Protocol,
-    RawProtocol, ReadRequest,
+    Adapter, CanId, CanTarget, Detail, Error, Fault, IdFilter, Listen, ListenLimits, Message,
+    Protocol, RawProtocol, ReadRequest,
 };
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -466,7 +466,7 @@ fn a_frame_line_must_carry_as_many_data_bytes_as_its_length_digit_says() {
     ] {
         answer_to(&link, &[damaged]);
         match adapter.can_request(&engine_target(), &read(&[0x01, 0x0C])) {
-            Err(Error::Reassembly(text)) => assert!(text.contains(damaged), "{text}"),
+            Err(Error::Reassembly(text)) => assert!(text.reveal().contains(damaged), "{text}"),
             other => panic!("{damaged}: {other:?}"),
         }
     }
@@ -508,7 +508,7 @@ fn an_adapter_that_leaves_padding_off_the_line_gives_errors_that_name_the_mismat
     let (_, mut adapter) = vehicle_with(|sim| sim.omit_padding = true);
     match adapter.can_request(&engine_target(), &read(&[0x01, 0x00])) {
         Err(Error::Reassembly(text)) => assert_eq!(
-            text,
+            text.reveal(),
             "`7E88064100BE3FA813`: the length digit says 8 data bytes but the line carries 7: \
              characters were lost, or the adapter leaves bytes off the line"
         ),
@@ -517,7 +517,7 @@ fn an_adapter_that_leaves_padding_off_the_line_gives_errors_that_name_the_mismat
     // A shorter answer, and the functional target.
     match adapter.can_request(&engine_target(), &read(&[0x1A, 0x9B])) {
         Err(Error::Reassembly(text)) => assert!(
-            text.contains(
+            text.reveal().contains(
                 "`7E88025A9B`: the length digit says 8 data bytes but the line carries 3"
             ),
             "{text}"
@@ -587,6 +587,49 @@ fn a_fault_the_adapter_reports_comes_before_anything_else_in_the_reply() {
 }
 
 #[test]
+fn an_error_about_a_reply_prints_the_command_and_withholds_the_frames() {
+    // Frames made up for the test, as an answer with a vehicle identification number
+    // would start (Q is not allowed in one), each followed by something the driver
+    // refuses.
+    let first = "7E8 10 14 49 02 01 51 51 51";
+    let next = "7E8 21 51 51 51 51 51 51 51";
+    let replies: [&[&str]; 4] = [
+        &[first, "NO DATA"],
+        &[first, next, "NO DATA"],
+        &["7E8 21 51 51 51 51 51 51"],
+        &["7E8 4 30 51 51 51"],
+    ];
+    for lines in replies {
+        let (link, mut adapter) = vehicle();
+        {
+            let mut sim = link.0.borrow_mut();
+            sim.overrides.clear();
+            sim.overrides.push((
+                "0100".into(),
+                lines.iter().map(|line| line.to_string()).collect(),
+            ));
+        }
+        let error = adapter
+            .can_request(&engine_target(), &read(&[0x01, 0x00]))
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::UnexpectedReply { .. } | Error::Reassembly(_)),
+            "{lines:?}: {error}"
+        );
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("51 51"), "{lines:?}: {text}");
+            assert!(text.contains("<withheld: "), "{lines:?}: {text}");
+        }
+        if let Error::UnexpectedReply { command, .. } = &error {
+            assert_eq!(command, "STPX h:7E0, d:0100");
+            assert!(error.to_string().contains("`STPX h:7E0, d:0100`"));
+        }
+        assert!(error.withholds_anything());
+        assert!(error.reveal().contains("51 51 51"), "{}", error.reveal());
+    }
+}
+
+#[test]
 fn only_the_adapters_no_data_message_alone_means_no_answer() {
     let (link, mut adapter) = vehicle();
     let answer_with = |link: &SimLink, lines: &[&str]| {
@@ -609,7 +652,7 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
     match adapter.can_request(&engine_target(), &request) {
         Err(Error::UnexpectedReply { command, reply }) => {
             assert_eq!(command, "STPX h:7E0, d:0100");
-            assert_eq!(reply, "nothing before the prompt");
+            assert_eq!(reply, Detail::words("nothing before the prompt"));
         }
         other => panic!("an empty reply: {other:?}"),
     }
@@ -626,7 +669,7 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
         match adapter.can_request(&engine_target(), &request) {
             Err(Error::UnexpectedReply { command, reply }) => {
                 assert_eq!(command, "STPX h:7E0, d:0100");
-                assert_eq!(reply, lines.join(" | "));
+                assert_eq!(reply, Detail::quote_lines(lines));
             }
             other => panic!("{lines:?}: {other:?}"),
         }
@@ -635,7 +678,7 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
     answer_with(&link, &["NO DATA", "OK"]);
     assert!(matches!(
         adapter.can_request(&engine_target(), &request),
-        Err(Error::Reassembly(text)) if text.contains("`OK`")
+        Err(Error::Reassembly(text)) if text.reveal().contains("`OK`")
     ));
     answer_with(&link, &["NO DATA", "CAN ERROR"]);
     assert!(matches!(
@@ -657,7 +700,8 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
         match adapter.can_request(&engine_target(), &request) {
             Err(Error::Reassembly(text)) => {
                 assert!(
-                    text.contains("from 7E8: flow control frame `30 00 00 00 00 00 00 00`"),
+                    text.reveal()
+                        .contains("from 7E8: flow control frame `30 00 00 00 00 00 00 00`"),
                     "{text}"
                 );
             }
@@ -669,7 +713,7 @@ fn only_the_adapters_no_data_message_alone_means_no_answer() {
     for line in ["OK", "HELLO", "7E8", "41 00 BE 3F A8 13", "NO DATA 7E8"] {
         answer_with(&link, &[line]);
         match adapter.can_request(&engine_target(), &request) {
-            Err(Error::Reassembly(text)) => assert!(text.contains(line), "{text}"),
+            Err(Error::Reassembly(text)) => assert!(text.reveal().contains(line), "{text}"),
             other => panic!("{line}: {other:?}"),
         }
     }
@@ -1580,7 +1624,10 @@ fn a_frame_from_outside_a_29_bit_target_is_an_error() {
         match result {
             Err(Error::UnexpectedReply { reply, .. }) => {
                 // The identifier is named with all eight digits.
-                assert!(reply.contains(&format!("frame from {id:08X},")), "{reply}");
+                assert!(
+                    reply.reveal().contains(&format!("frame from {id:08X},")),
+                    "{reply}"
+                );
             }
             other => panic!("{id:08X}: {other:?}"),
         }
@@ -3159,7 +3206,7 @@ fn a_control_unit_with_no_room_for_the_request_is_an_error_of_its_own() {
     let request = identifiers(0xF100, 8);
     match adapter.can_request(&engine_target(), &request) {
         Err(Error::FlowControlOverflow(which)) => assert_eq!(
-            which,
+            which.reveal(),
             "from 7E8: flow control frame `32 00 00 55 55 55 55 55`"
         ),
         other => panic!("{other:?}"),
@@ -3177,7 +3224,9 @@ fn a_control_unit_with_no_room_for_the_request_is_an_error_of_its_own() {
     match adapter.can_request(&engine_target(), &request) {
         Err(Error::LongRequestUnanswered(why)) => assert_eq!(
             why,
-            "`STPX h:7E0, d:22F100F101F102F103F104F105F106F107` was answered `NO DATA`"
+            Detail::words(
+                "`STPX h:7E0, d:22F100F101F102F103F104F105F106F107` was answered `NO DATA`"
+            )
         ),
         other => panic!("{other:?}"),
     }
@@ -3398,7 +3447,7 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
     for lines in [&["NO DATA"][..], &[go, "NO DATA"], &[wait, go, "NO DATA"]] {
         answer_with(&link, lines);
         match adapter.can_request(&engine_target(), &request) {
-            Err(Error::LongRequestUnanswered(why)) => assert!(why.contains("`NO DATA`")),
+            Err(Error::LongRequestUnanswered(why)) => assert!(why.reveal().contains("`NO DATA`")),
             other => panic!("{lines:?}: {other:?}"),
         }
     }
@@ -3407,7 +3456,9 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
     for lines in [&[go][..], &[wait, go]] {
         answer_with(&link, lines);
         match adapter.can_request(&engine_target(), &request) {
-            Err(Error::UnexpectedReply { reply, .. }) => assert_eq!(reply, lines.join(" | ")),
+            Err(Error::UnexpectedReply { reply, .. }) => {
+                assert_eq!(reply, Detail::quote_lines(lines))
+            }
             other => panic!("{lines:?}: {other:?}"),
         }
     }
@@ -3421,7 +3472,9 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
     ] {
         answer_with(&link, lines);
         match adapter.can_request(&engine_target(), &request) {
-            Err(Error::UnexpectedReply { reply, .. }) => assert_eq!(reply, lines.join(" | ")),
+            Err(Error::UnexpectedReply { reply, .. }) => {
+                assert_eq!(reply, Detail::quote_lines(lines))
+            }
             other => panic!("{lines:?}: {other:?}"),
         }
     }
@@ -3434,7 +3487,8 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
         answer_with(&link, lines);
         match adapter.can_request(&engine_target(), &request) {
             Err(Error::Reassembly(text)) => assert!(
-                text.contains("does not answer the start of a long request"),
+                text.reveal()
+                    .contains("does not answer the start of a long request"),
                 "{text}"
             ),
             other => panic!("{lines:?}: {other:?}"),
@@ -3456,7 +3510,7 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
         answer_with(&link, lines);
         match adapter.can_request(&engine_target(), &request) {
             Err(Error::Reassembly(text)) => {
-                assert!(text.contains("says wait"), "{lines:?}: {text}")
+                assert!(text.reveal().contains("says wait"), "{lines:?}: {text}")
             }
             other => panic!("{lines:?}: {other:?}"),
         }
@@ -3464,18 +3518,21 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
     answer_with(&link, &["7E883300005555555555", answer]);
     assert!(matches!(
         adapter.can_request(&engine_target(), &request),
-        Err(Error::Reassembly(text)) if text.contains("unknown status 3")
+        Err(Error::Reassembly(text)) if text.reveal().contains("unknown status 3")
     ));
     answer_with(&link, &["7E823000", answer]);
     assert!(matches!(
         adapter.can_request(&engine_target(), &request),
-        Err(Error::Reassembly(text)) if text.contains("where 3 are needed")
+        Err(Error::Reassembly(text)) if text.reveal().contains("where 3 are needed")
     ));
     // One from an identifier that is not the target's.
     answer_with(&link, &["7E983000005555555555", answer]);
     match adapter.can_request(&engine_target(), &request) {
         Err(Error::UnexpectedReply { reply, .. }) => {
-            assert_eq!(reply, "frame from 7E9, which is not part of the target")
+            assert_eq!(
+                reply,
+                Detail::words("frame from 7E9, which is not part of the target")
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -3505,7 +3562,8 @@ fn only_flow_control_frames_that_a_long_request_can_draw_are_passed_over() {
     answer_with(&link, &[]);
     assert!(matches!(
         adapter.can_request(&engine_target(), &request),
-        Err(Error::UnexpectedReply { reply, .. }) if reply == "nothing before the prompt"
+        Err(Error::UnexpectedReply { reply, .. })
+            if reply == Detail::words("nothing before the prompt")
     ));
 
     // Each of these was followed by a fresh setup, and so is the last.
@@ -3542,7 +3600,7 @@ fn a_flow_control_frame_in_the_reply_to_a_single_frame_request_stays_an_error() 
             );
         } else {
             assert!(
-                matches!(&result, Err(Error::Reassembly(text)) if text.contains("flow control frame")),
+                matches!(&result, Err(Error::Reassembly(text)) if text.reveal().contains("flow control frame")),
                 "{lines:?}: {result:?}"
             );
         }
@@ -3663,7 +3721,7 @@ fn init_refuses_an_adapter_that_does_not_run_a_line_as_a_batch() {
             Err(Error::UnexpectedReply { command, reply }) => {
                 if command == "STBC 1" {
                     assert!(
-                        reply.contains("did not turn batched commands on"),
+                        reply.reveal().contains("did not turn batched commands on"),
                         "{reply}"
                     );
                 }
@@ -3730,7 +3788,7 @@ fn init_refuses_an_adapter_that_can_go_to_sleep_by_itself() {
         match Adapter::with_link(Box::new(link.clone())) {
             Err(Error::UnexpectedReply { command, reply }) => {
                 assert_eq!(command, "STSLCS", "{name}");
-                assert!(reply.contains(why), "{name}: {reply}");
+                assert!(reply.reveal().contains(why), "{name}: {reply}");
             }
             Err(other) => panic!("{name}: {other:?}"),
             Ok(_) => panic!("{name}: the adapter was accepted"),
@@ -3784,7 +3842,9 @@ fn an_answer_without_the_ok_of_the_terminator_is_never_returned_as_data() {
             Err(Error::UnexpectedReply { command, reply }) => {
                 assert_eq!(command, "STPX h:7E0, d:0100");
                 assert!(
-                    reply.contains("does not end with the `OK` of `ATSS`"),
+                    reply
+                        .reveal()
+                        .contains("does not end with the `OK` of `ATSS`"),
                     "{reply}"
                 );
             }

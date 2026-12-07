@@ -752,9 +752,13 @@ fn a_session_the_driver_does_not_enter_sends_nothing_and_stops_the_procedure() {
         ),
         (
             "line",
-            obdkit_stn::Error::Reassembly("`012000218ZZZFAKEF`: not a CAN frame".into()),
+            obdkit_stn::Error::Reassembly(
+                obdkit_stn::Detail::quote("012000218ZZZFAKEF")
+                    .and(obdkit_stn::Detail::words(": not a CAN frame")),
+            ),
             "error: the raw session was not entered, and nothing was sent in it.\nbad \
-             response framing (the adapter's line is withheld"
+             response framing: <withheld: 1 line, 17 characters>: not a CAN frame (what the \
+             adapter printed is withheld"
                 .into(),
             "driver",
         ),
@@ -836,17 +840,22 @@ fn an_exchange_that_fails_ends_the_reads_and_stops_the_procedure() {
             "outside",
             obdkit_stn::Error::UnexpectedReply {
                 command: "raw frame to 000FFFFE".into(),
-                reply: "a frame from 01200099, which the sanction expects no answers from".into(),
+                reply: obdkit_stn::Detail::words(
+                    "a frame from 01200099, which the sanction expects no answers from",
+                ),
             },
-            "The session sent nothing after it.\n`raw frame to 000FFFFE`: unexpected reply \
-             (the reply is withheld",
+            "The session sent nothing after it.\n`raw frame to 000FFFFE`: unexpected reply: a \
+             frame from 01200099, which the sanction expects no answers from",
             "driver",
         ),
         (
             "line",
-            obdkit_stn::Error::Reassembly("`012000218ZZZFAKEF`: not a CAN frame".into()),
-            "The session sent nothing after it.\nbad response framing (the adapter's line is \
-             withheld",
+            obdkit_stn::Error::Reassembly(
+                obdkit_stn::Detail::quote("012000218ZZZFAKEF")
+                    .and(obdkit_stn::Detail::words(": not a CAN frame")),
+            ),
+            "The session sent nothing after it.\nbad response framing: <withheld: 1 line, 17 \
+             characters>: not a CAN frame (what the adapter printed is withheld",
             "driver",
         ),
         (

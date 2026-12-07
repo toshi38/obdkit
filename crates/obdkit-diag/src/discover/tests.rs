@@ -2841,17 +2841,17 @@ fn a_stopped_discovery_prints_the_kind_of_failure_and_nothing_a_unit_sent() {
 
     let failures: Vec<Box<dyn Fn() -> Answers>> = vec![
         Box::new(|| {
-            Err(obdkit_stn::Error::Reassembly(format!(
-                "frame out of sequence: {line}"
-            )))
+            Err(obdkit_stn::Error::Reassembly(
+                format!("frame out of sequence: {line}").into(),
+            ))
         }),
         Box::new(|| {
             Err(obdkit_stn::Error::UnexpectedReply {
                 command: "22F190".into(),
-                reply: format!("{line} {text} {}", hex(FAKE_VIN)),
+                reply: format!("{line} {text} {}", hex(FAKE_VIN)).into(),
             })
         }),
-        Box::new(|| Err(obdkit_stn::Error::Reassembly(decimal(FAKE_VIN)))),
+        Box::new(|| Err(obdkit_stn::Error::Reassembly(decimal(FAKE_VIN).into()))),
         // A message from outside the target: the error holds the message itself.
         Box::new(|| Ok(vec![(0x7E9, record(0xF190, FAKE_VIN))])),
     ];
@@ -2912,7 +2912,7 @@ fn a_stopped_discovery_prints_the_kind_of_failure_and_nothing_a_unit_sent() {
 
         // The error is there, whole, for a caller that asks for it.
         let exposed = match stopped.error().expose() {
-            Error::Driver(error) => error.to_string(),
+            Error::Driver(error) => error.reveal(),
             other => other.to_string(),
         };
         assert!(

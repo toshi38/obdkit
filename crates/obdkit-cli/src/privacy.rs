@@ -19,8 +19,9 @@
 //!   under an identifier of the manufacturer's own. It may as well be a part number: the
 //!   bytes do not say;
 //! - what a driver error quotes of the adapter: the reply to any command, a frame, a
-//!   line. It is left out. A reply that was not understood can hold frames from the bus
-//!   whatever the command was, so no command is an exception;
+//!   line. The driver's error withholds it when it is printed (`obdkit_stn::Detail`), and
+//!   it is printed only with identifiers shown. A reply that was not understood can hold
+//!   frames from the bus whatever the command was, so no command is an exception;
 //! - an error of a kind this module does not know: its text is left out, because nothing
 //!   says what it quotes.
 //!
@@ -240,6 +241,9 @@ impl Privacy {
     /// like any other bytes, and the text of an error this function does not know is
     /// left out.
     pub fn diag_error(&self, error: &obdkit_diag::Error) -> String {
+        if let obdkit_diag::Error::Driver(error) = error {
+            return self.driver_error(error);
+        }
         if self.show {
             return error.to_string();
         }
@@ -253,7 +257,6 @@ impl Privacy {
                 self.answer_fault(fault),
                 self.hex(response)
             ),
-            obdkit_diag::Error::Driver(error) => self.driver_error(error),
             // These quote nothing that was received.
             obdkit_diag::Error::Refused(_)
             | obdkit_diag::Error::NoAnswer { .. }
@@ -288,36 +291,19 @@ impl Privacy {
         }
     }
 
-    /// An error of the driver in words. Whatever it quotes of the adapter is left out: the
-    /// reply to a command, a frame, a line. The command the driver wrote is printed. It
-    /// holds the request and nothing that was received.
+    /// An error of the driver in words. Whatever it quotes of the adapter (the reply to a
+    /// command, a frame, a line) is withheld by the driver's own `Display`, which says how
+    /// much it left out. The command the driver wrote is printed: it holds the request and
+    /// nothing that was received. With identifiers shown, the error is printed whole.
     pub fn driver_error(&self, error: &obdkit_stn::Error) -> String {
         if self.show {
-            return error.to_string();
+            return error.reveal();
         }
-        match error {
-            // These quote nothing the adapter printed.
-            obdkit_stn::Error::Io(_)
-            | obdkit_stn::Error::InvalidCommand(_)
-            | obdkit_stn::Error::Timeout { .. }
-            | obdkit_stn::Error::Fault { .. }
-            | obdkit_stn::Error::RequestRefused(_)
-            | obdkit_stn::Error::FramingUnproven(_)
-            | obdkit_stn::Error::AdapterReset => error.to_string(),
-            obdkit_stn::Error::UnexpectedReply { command, .. } => {
-                self.withheld(&format!("`{command}`: unexpected reply"), "the reply")
-            }
-            obdkit_stn::Error::Reassembly(_) => {
-                self.withheld("bad response framing", "the adapter's line")
-            }
-            obdkit_stn::Error::FlowControlOverflow(_) => {
-                self.withheld("the control unit has no room for the request", "its frame")
-            }
-            obdkit_stn::Error::LongRequestUnanswered(_) => self.withheld(
-                "no answer to a request longer than one frame, which may not have been \
-                 delivered",
-                "the adapter's reply",
-            ),
+        let text = error.to_string();
+        if error.withholds_anything() {
+            self.withheld(&text, "what the adapter printed")
+        } else {
+            text
         }
     }
 
@@ -506,20 +492,23 @@ mod tests {
 
     #[test]
     fn whatever_a_driver_error_quotes_of_the_adapter_is_withheld() {
+        use obdkit_stn::Detail;
         let frames = "7E8 21 51 51 51 49 49 49 4F";
         let command = crate::fake::driver_command(&crate::fake::engine(), &[0x22, 0xF1, 0x90]);
         assert_eq!(command, "STPX h:7E0, d:22F190");
         let errors = || {
             [
-                obdkit_stn::Error::Reassembly(format!("`{frames}`: out of order")),
+                obdkit_stn::Error::Reassembly(
+                    Detail::quote(frames).and(Detail::words(": out of order")),
+                ),
                 obdkit_stn::Error::UnexpectedReply {
                     command: command.clone(),
-                    reply: format!("{frames} | NO DATA"),
+                    reply: Detail::quote_lines([frames, "NO DATA"]),
                 },
                 // A reply that was not understood can hold frames whatever the command.
                 obdkit_stn::Error::UnexpectedReply {
                     command: "ATI".into(),
-                    reply: format!("{frames} | ELM327 v1.4b"),
+                    reply: Detail::quote_lines([frames, "ELM327 v1.4b"]),
                 },
                 obdkit_stn::Error::UnexpectedReply {
                     command: "STP 33".into(),
@@ -529,8 +518,12 @@ mod tests {
                     command: "STSN".into(),
                     reply: frames.into(),
                 },
-                obdkit_stn::Error::FlowControlOverflow(format!("from 7E8: `{frames}`")),
-                obdkit_stn::Error::LongRequestUnanswered(format!("`{frames}` then `NO DATA`")),
+                obdkit_stn::Error::FlowControlOverflow(
+                    Detail::words("from 7E8: flow control frame ").and(Detail::quote(frames)),
+                ),
+                obdkit_stn::Error::LongRequestUnanswered(
+                    Detail::quote(frames).and(Detail::words(" then `NO DATA`")),
+                ),
             ]
         };
         for (error, wrapped) in errors().into_iter().zip(errors()) {
@@ -538,21 +531,47 @@ mod tests {
             let text = privacy.driver_error(&error);
             assert!(!text.contains("51") && !text.contains("4F"), "{text}");
             assert!(text.contains("withheld") && text.contains("--show-identifiers"));
+            assert!(text.starts_with(&error.to_string()), "{text}");
             assert!(privacy.masked_anything());
             let full = Privacy::new(true);
-            assert_eq!(full.driver_error(&error), error.to_string());
+            assert_eq!(full.driver_error(&error), error.reveal());
             assert!(full.driver_error(&error).contains(frames));
             assert!(!full.masked_anything());
             let wrapped = obdkit_diag::Error::Driver(wrapped);
             let privacy = Privacy::new(false);
             assert_eq!(privacy.diag_error(&wrapped), text);
             assert!(privacy.masked_anything());
+            assert_eq!(Privacy::new(true).diag_error(&wrapped), error.reveal());
         }
         assert_eq!(
             Privacy::new(false).driver_error(&errors()[1]),
-            "`STPX h:7E0, d:22F190`: unexpected reply (the reply is withheld: it can hold \
-             identifiers, --show-identifiers prints it)"
+            "`STPX h:7E0, d:22F190`: unexpected reply: <withheld: 2 lines, 34 characters> \
+             (what the adapter printed is withheld: it can hold identifiers, \
+             --show-identifiers prints it)"
         );
+        assert_eq!(
+            Privacy::new(true).driver_error(&errors()[1]),
+            format!("`STPX h:7E0, d:22F190`: unexpected reply: `{frames} | NO DATA`")
+        );
+    }
+
+    #[test]
+    fn a_driver_error_in_the_drivers_own_words_is_printed_whole() {
+        let words = obdkit_stn::Error::UnexpectedReply {
+            command: "STPX h:7E0, d:0100".into(),
+            reply: obdkit_stn::Detail::words("nothing before the prompt"),
+        };
+        let privacy = Privacy::new(false);
+        assert_eq!(
+            privacy.driver_error(&words),
+            "`STPX h:7E0, d:0100`: unexpected reply: nothing before the prompt"
+        );
+        assert!(!privacy.masked_anything());
+        let framing = obdkit_stn::Error::Reassembly(obdkit_stn::Detail::words(
+            "from 7E8: consecutive frame numbered 3 where 2 was expected",
+        ));
+        assert_eq!(privacy.driver_error(&framing), framing.to_string());
+        assert!(!privacy.masked_anything());
     }
 
     #[test]

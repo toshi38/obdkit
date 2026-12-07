@@ -22,7 +22,7 @@
 //! [`Adapter::raw_session`]: crate::Adapter::raw_session
 
 use crate::adapter::{Adapter, CanId, Protocol};
-use crate::error::{Error, Fault, Result};
+use crate::error::{Detail, Error, Fault, Result};
 use crate::framing::{Framing, UnitReads};
 use crate::isotp::IdBits;
 use crate::raw::{parse, IdFilter, RawFrame, RawProtocol};
@@ -491,9 +491,10 @@ impl<'a> RawSession<'a> {
         if self.adapter.resynchronisations() != self.resynchronisations {
             return Err(Error::UnexpectedReply {
                 command: format!("raw frame to {id}"),
-                reply: "the adapter did not stay idle during the session, so the frame was \
-                        not sent"
-                    .into(),
+                reply: Detail::words(
+                    "the adapter did not stay idle during the session, so the frame was not \
+                     sent",
+                ),
             });
         }
         let (lines, at) = self.adapter.transmit_raw(frame)?;
@@ -536,9 +537,10 @@ pub(crate) fn frames_heard(
     lines: &[(Duration, String)],
     stopped_by_host: bool,
 ) -> Result<usize> {
-    let unexpected = |reply: String| Error::UnexpectedReply {
+    // Every reason below is in the driver's own words: none quotes a line.
+    let unexpected = |why: String| Error::UnexpectedReply {
         command: command.into(),
-        reply,
+        reply: Detail::words(why),
     };
     let stopped = lines.last().is_some_and(|(_, line)| line == STOPPED);
     let frame_lines = &lines[..lines.len() - usize::from(stopped)];
@@ -587,19 +589,20 @@ fn answers(
     lines: &[String],
     at: Duration,
 ) -> Result<Vec<RawFrame>> {
-    let unexpected = |reply: String| Error::UnexpectedReply {
+    let unexpected = |reply: Detail| Error::UnexpectedReply {
         command: format!("raw frame to {sent_on}"),
         reply,
     };
+    let words = |words: String| unexpected(Detail::words(words));
     if lines.is_empty() {
-        return Err(unexpected("nothing before the prompt".into()));
+        return Err(words("nothing before the prompt".into()));
     }
     let no_data = |line: &String| Fault::from_line(line) == Some(Fault::NoData);
     if lines.iter().any(no_data) {
         return if lines.len() == 1 {
             Ok(Vec::new())
         } else {
-            Err(unexpected(lines.join(" | ")))
+            Err(unexpected(Detail::quote_lines(lines)))
         };
     }
     let bits = sanction.protocol().id_bits();
@@ -613,7 +616,7 @@ fn answers(
                     IdBits::TwentyNine => IdBits::Eleven,
                 };
                 return Err(match parse(line, other) {
-                    Ok((id, _)) => unexpected(format!(
+                    Ok((id, _)) => words(format!(
                         "a frame from the {other} identifier {id}, and the preset has \
                          {bits} ones"
                     )),
@@ -622,7 +625,7 @@ fn answers(
             }
         };
         if !sanction.expects_answers_from(id) {
-            return Err(unexpected(format!(
+            return Err(words(format!(
                 "a frame from {id}, which the sanction expects no answers from"
             )));
         }
@@ -1018,7 +1021,7 @@ mod tests {
             match read(lines) {
                 Err(Error::UnexpectedReply { command, reply }) => {
                     assert_eq!(command, "raw frame to 000FFFFE");
-                    assert!(reply.contains(expected), "{reply}");
+                    assert!(reply.reveal().contains(expected), "{reply}");
                 }
                 other => panic!("{lines:?}: {other:?}"),
             }

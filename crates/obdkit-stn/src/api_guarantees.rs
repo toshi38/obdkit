@@ -1968,7 +1968,7 @@ mod tests {
         device.borrow_mut().flood_on = Some("ATRV");
         match adapter.voltage() {
             Err(Error::UnexpectedReply { reply, .. }) => {
-                assert!(reply.contains("without a prompt"), "{reply}")
+                assert!(reply.reveal().contains("without a prompt"), "{reply}")
             }
             other => panic!("expected the reply to be refused for its size, got {other:?}"),
         }

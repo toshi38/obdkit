@@ -17,7 +17,7 @@
 //! [`Adapter::listen`]: crate::Adapter::listen
 
 use crate::adapter::CanId;
-use crate::error::{Error, Result};
+use crate::error::{Detail, Error, Result};
 use crate::isotp::IdBits;
 use std::time::Duration;
 
@@ -293,9 +293,10 @@ pub(crate) fn capture(
     lines: &[(Duration, String)],
     stopped_by_host: bool,
 ) -> Result<Capture> {
-    let unexpected = |reply: String| Error::UnexpectedReply {
+    // Every reason below is in the driver's own words: none quotes a line.
+    let unexpected = |why: String| Error::UnexpectedReply {
         command: command.into(),
-        reply,
+        reply: Detail::words(why),
     };
     let stopped = lines.last().is_some_and(|(_, line)| line == STOPPED);
     let frame_lines = &lines[..lines.len() - usize::from(stopped)];
@@ -369,7 +370,8 @@ pub(crate) fn capture(
 /// hex digits, or eight), one length digit from 0 to 8, and exactly that many data bytes,
 /// with nothing between them.
 pub(crate) fn parse(line: &str, bits: IdBits) -> Result<(CanId, Vec<u8>)> {
-    let bad = |why: &str| Error::Reassembly(format!("`{line}`: {why}"));
+    let bad =
+        |why: &str| Error::Reassembly(Detail::quote(line).and(Detail::words(format!(": {why}"))));
     if !line.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(bad("not a CAN frame"));
     }
@@ -650,7 +652,7 @@ mod tests {
         match result {
             Err(Error::UnexpectedReply { command, reply }) => {
                 assert_eq!(command, "STM");
-                reply
+                reply.reveal()
             }
             other => panic!("{other:?}"),
         }

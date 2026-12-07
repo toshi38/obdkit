@@ -302,7 +302,8 @@ mod tests {
             reply: "000000000000 extra".into(),
         };
         let masked = Failure::driver(&error, &Privacy::new(false));
-        assert!(!masked.message.contains('0'), "{}", masked.message);
+        assert!(!masked.message.contains("000000"), "{}", masked.message);
+        assert!(!masked.message.contains("extra"), "{}", masked.message);
         assert!(masked.message.contains("withheld"));
         let shown = Failure::driver(&error, &Privacy::new(true));
         assert!(shown.message.contains("000000000000 extra"));

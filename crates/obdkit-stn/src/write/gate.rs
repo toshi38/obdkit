@@ -202,7 +202,7 @@ pub(super) fn ask(
                 })
                 .collect(),
         ),
-        Err(error) => record.text("error", error.to_string()),
+        Err(error) => record.text("error", error.reveal()),
     };
     records.append(&record).map_err(audit)?;
     result.map_err(|error| {
@@ -933,7 +933,7 @@ impl<'a> Connected<'a> {
         let reading = self.adapter.voltage();
         let record = match &reading {
             Ok(volts) => Record::new("voltage").number("adapter_volts", f64::from(*volts)),
-            Err(error) => Record::new("voltage").text("error", error.to_string()),
+            Err(error) => Record::new("voltage").text("error", error.reveal()),
         };
         records.append(&record).map_err(audit)?;
         let volts = reading.map_err(|error| {
@@ -1219,7 +1219,7 @@ pub(super) fn listen_for_a_second_tester(
                 })
                 .collect(),
         ),
-        Err(error) => record.text("error", error.to_string()),
+        Err(error) => record.text("error", error.reveal()),
     };
     records.append(&record).map_err(audit)?;
     let capture = heard.map_err(|error| {

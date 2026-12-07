@@ -1210,7 +1210,7 @@ error when it has masked or withheld something, also when the command fails:
 | A message that starts `62 F1 90` (UDS identifier F190) | The first three bytes and the three after them, the world manufacturer identifier; every other byte as `**` |
 | A message that starts `62 F1 8C` (UDS identifier F18C) or `49 02` (OBD VIN) | The first three bytes; every other byte as `**` |
 | Any other bytes: records, messages set aside, messages quoted in errors | Every run of eight or more printable characters, all of it, as `**` |
-| What a driver error quotes of the adapter: an unexpected reply to any command (a request, a setting, the serial number command), a damaged frame, a flow control frame, the reply to a long request | Withheld: the error names the command the driver wrote and says that the rest is withheld |
+| What a driver error quotes of the adapter: an unexpected reply to any command (a request, a setting, the serial number command), a damaged frame, a flow control frame, the reply to a long request | Withheld by the driver's own error, which prints how many lines and characters it left out (`<withheld: 2 lines, 34 characters>`). The command the driver wrote and the driver's own words are printed. With `--show-identifiers` the quote is printed between backticks |
 | An error of a kind the tool does not know | Its text is withheld: the error says so |
 | A frame heard by `listen` | Its data is not printed. Per identifier: how many frames, and the shortest and the longest. With `--show-identifiers` every frame with its data |
 | The capture file of `listen` | Every frame in full, always. It is raw: it is made only where git does not track it, and stays under `local/captures` |
@@ -1236,9 +1236,18 @@ the one exception to masking a whole identifier: it names the maker and no vehic
 
 The driver writes a request as `STPX h:7E0, d:22F190`, and that command is what an error
 names. No reply is quoted on the strength of its command: a reply that was not understood
-can hold frames from the bus whatever was asked, a reply to a setting included. A driver
-error that quotes nothing of the adapter (a CAN error, a timeout, a refused request) is
-printed as it is.
+can hold frames from the bus whatever was asked, a reply to a setting included. The driver
+holds what it quotes in a type that withholds it when the error is printed (`Detail`, see
+"What an error prints" in `docs/driver.md`), so the tool prints the error as the driver
+words it and adds a note when something was withheld:
+
+```text
+error: `STPX h:7E0, d:22F190`: unexpected reply: <withheld: 2 lines, 34 characters> (what the adapter printed is withheld: it can hold identifiers, --show-identifiers prints it)
+```
+
+A driver error that quotes nothing of the adapter (a CAN error, a timeout, a refused
+request, a frame from an identifier outside the target, a consecutive frame out of order)
+is printed as it is.
 
 ```text
 $ obdkit obd-info --protocol hs-can-500

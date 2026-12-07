@@ -29,6 +29,8 @@
 //! sleeps, so only the native mode is accepted.
 
 /// The command that prints the configuration.
+use crate::error::Detail;
+
 pub(crate) const SUMMARY: &str = "STSLCS";
 
 /// What a line of the summary holds.
@@ -61,23 +63,31 @@ const LINES: [(&str, Setting, bool); 12] = [
 
 /// Checks the reply to [`SUMMARY`]: `Ok` only if it reads as the manual describes it, the
 /// control mode is the native one, and every sleep trigger it lists is off. The error
-/// says what is wrong. Spaces are not compared, since the adapter pads the names.
-pub(crate) fn never_sleeps(lines: &[String]) -> Result<(), String> {
+/// says what is wrong, with the line it is about quoted. Spaces are not compared, since
+/// the adapter pads the names.
+pub(crate) fn never_sleeps(lines: &[String]) -> Result<(), Detail> {
+    let quoted = |line: &str, words: String| Detail::quote(line).and(Detail::words(words));
     let squeeze = |text: &str| -> String { text.chars().filter(|c| *c != ' ').collect() };
     let mut seen = [false; LINES.len()];
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
-            return Err(format!("`{line}` is not a line of the PowerSave summary"));
+            return Err(quoted(
+                line,
+                " is not a line of the PowerSave summary".into(),
+            ));
         };
         let (name, value) = (squeeze(name), squeeze(value));
         let Some(index) = LINES
             .iter()
             .position(|(known, _, _)| squeeze(known) == name)
         else {
-            return Err(format!("`{line}` is not a line of the PowerSave summary"));
+            return Err(quoted(
+                line,
+                " is not a line of the PowerSave summary".into(),
+            ));
         };
         if std::mem::replace(&mut seen[index], true) {
-            return Err(format!("`{line}` is in the PowerSave summary twice"));
+            return Err(quoted(line, " is in the PowerSave summary twice".into()));
         }
         let (known, setting, _) = LINES[index];
         let on = match value.split_once(',') {
@@ -88,31 +98,38 @@ pub(crate) fn never_sleeps(lines: &[String]) -> Result<(), String> {
         match (setting, on) {
             (Setting::ControlMode, _) if value == "NATIVE" => {}
             (Setting::ControlMode, _) => {
-                return Err(format!(
-                    "`{line}`: only the native PowerSave control mode is accepted, since in \
-                     any other the summary does not show everything that puts the adapter to \
-                     sleep"
+                return Err(quoted(
+                    line,
+                    ": only the native PowerSave control mode is accepted, since in any other \
+                     the summary does not show everything that puts the adapter to sleep"
+                        .into(),
                 ))
             }
             (Setting::Other, _) if !value.is_empty() => {}
             (Setting::SleepTrigger, Some(false)) | (Setting::WakeTrigger, Some(_)) => {}
             (Setting::SleepTrigger, Some(true)) => {
-                return Err(format!(
-                    "`{line}`: the {known} trigger is on, so this adapter can go to sleep by \
-                     itself. Waking up is a restart that the driver may not see. Turn the \
-                     trigger off before using the adapter with this driver"
+                return Err(quoted(
+                    line,
+                    format!(
+                        ": the {known} trigger is on, so this adapter can go to sleep by \
+                         itself. Waking up is a restart that the driver may not see. Turn the \
+                         trigger off before using the adapter with this driver"
+                    ),
                 ))
             }
             _ => {
-                return Err(format!(
-                    "`{line}` does not say whether {known} is on or off"
+                return Err(quoted(
+                    line,
+                    format!(" does not say whether {known} is on or off"),
                 ))
             }
         }
     }
     for ((known, _, required), seen) in LINES.iter().zip(seen) {
         if *required && !seen {
-            return Err(format!("the PowerSave summary has no {known} line"));
+            return Err(Detail::words(format!(
+                "the PowerSave summary has no {known} line"
+            )));
         }
     }
     Ok(())
@@ -138,7 +155,8 @@ mod tests {
 
     fn check(lines: &[&str]) -> Result<(), String> {
         let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
-        never_sleeps(&lines)
+        // The checks below read the whole text of the error.
+        never_sleeps(&lines).map_err(|why| why.reveal())
     }
 
     /// The recorded summary with one line replaced, or left out if `with` is empty.

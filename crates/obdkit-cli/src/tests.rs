@@ -1486,7 +1486,7 @@ fn a_failure_to_select_the_protocol_sends_nothing() {
     assert_eq!(outcome.code, 1);
     assert!(outcome
         .stderr
-        .contains("error: `STP 33`: unexpected reply (the reply is withheld"));
+        .contains("error: `STP 33`: unexpected reply: <withheld: "));
     assert!(outcome.sent.is_empty());
 }
 
@@ -2052,7 +2052,9 @@ fn a_vin_in_a_damaged_frame_is_not_printed_by_obd_info() {
             .fails(
                 functional(),
                 &[0x09, 0x02],
-                obdkit_stn::Error::Reassembly(format!("`{line}`: consecutive frame out of order")),
+                obdkit_stn::Error::Reassembly(
+                    format!("`{line}`: consecutive frame out of order").into(),
+                ),
             )
     };
     for json in [false, true] {
@@ -2085,7 +2087,7 @@ fn a_vin_in_frames_before_no_data_is_not_printed_by_uds_data() {
             &[0x22, 0xF1, 0x90],
             obdkit_stn::Error::UnexpectedReply {
                 command: driver_command(&engine(), &[0x22, 0xF1, 0x90]),
-                reply: reply.clone(),
+                reply: reply.clone().into(),
             },
         )
     };
@@ -2100,7 +2102,7 @@ fn a_vin_in_frames_before_no_data_is_not_printed_by_uds_data() {
         no_vin_in(&outcome);
         assert!(outcome
             .stderr
-            .contains("error: `STPX h:7E0, d:22F190`: unexpected reply (the reply is withheld"));
+            .contains("error: `STPX h:7E0, d:22F190`: unexpected reply: <withheld: "));
         assert!(outcome.stderr.contains("note: identifiers are masked"));
     }
     let args = with(
@@ -2125,7 +2127,7 @@ fn a_vin_in_an_unexpected_reply_is_not_printed_by_obd_info() {
                 &[0x09, 0x02],
                 obdkit_stn::Error::UnexpectedReply {
                     command: driver_command(&functional(), &[0x09, 0x02]),
-                    reply: reply.clone(),
+                    reply: reply.clone().into(),
                 },
             )
     };
@@ -2140,7 +2142,7 @@ fn a_vin_in_an_unexpected_reply_is_not_printed_by_obd_info() {
         no_vin_in(&outcome);
         assert!(outcome
             .stderr
-            .contains("error: `STPX h:7DF, d:0902`: unexpected reply (the reply is withheld"));
+            .contains("error: `STPX h:7DF, d:0902`: unexpected reply: <withheld: "));
         assert!(outcome.stderr.contains("note: identifiers are masked"));
     }
     let shown = obdkit(&with(&["obd-info", "--show-identifiers"], &HS), fake());
@@ -2162,7 +2164,7 @@ fn a_vin_in_an_unexpected_reply_is_not_printed_by_values() {
             &[0x22, 0x1E, 0x3B],
             obdkit_stn::Error::UnexpectedReply {
                 command: driver_command(&battery, &[0x22, 0x1E, 0x3B]),
-                reply: reply.clone(),
+                reply: reply.clone().into(),
             },
         )
     };
@@ -2170,7 +2172,7 @@ fn a_vin_in_an_unexpected_reply_is_not_printed_by_values() {
         &["values", file.path(), "PACK_VOLTAGE", "ENGINE_SPEED"],
         &HS,
     );
-    let withheld = "`STPX h:7E5, d:221E3B`: unexpected reply (the reply is withheld";
+    let withheld = "`STPX h:7E5, d:221E3B`: unexpected reply: <withheld: ";
 
     let outcome = obdkit(&args, fake());
     assert_eq!(outcome.code, 1);
@@ -2240,7 +2242,7 @@ fn an_adapter_reply_in_an_error_cannot_drive_the_terminal() {
         assert_eq!(outcome.code, 1);
         assert!(
             outcome.stderr.contains(&format!(
-                "error: `{command}`: unexpected reply `\\u{{1b}}[2Jx\\u{{7}}\\u{{8}}\\u{{7f}}`\n"
+                "error: `{command}`: unexpected reply: `\\u{{1b}}[2Jx\\u{{7}}\\u{{8}}\\u{{7f}}`\n"
             )),
             "{}",
             outcome.stderr
