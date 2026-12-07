@@ -41,7 +41,7 @@ cargo run -q --bin obdkit -- write clear-stored-trouble-codes --request 7E0 --re
 | `uds-dtcs` | UDS 19 02 to one control unit | `codes` with `status_bits` |
 | `values FILE ...` | What each definition names | `values`: each with its source and `verification`. `stopped` when the adapter failed part way |
 | `listen FILTER...` | Nothing while listening. With `--prove-read-path`, `01 00` afterwards | `frames`, `ended`, `identifiers` (counts and lengths, no data), `capture` (the file with every frame), `read_path_check` with `framing_proven` |
-| `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read. With `--prove-read-path`, `01 00` afterwards | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data), `answered_in_form`, `message` (`joined`, and `bytes` or `not_joined`) and `decoded` or `not_decoded`, then `session_closed`, and `read_path_check` with `framing_proven` |
+| `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read. With `--prove-read-path`, `01 00` afterwards | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data), `answered_in_form`, `message` (`joined`, and `bytes` or `not_joined`) and `decoded` (with `local` when the entry pins a meanings file) or `not_decoded`, then `session_closed`, and `read_path_check` with `framing_proven` |
 | `write OPERATION` (a dry run) | A listen that sends nothing, then read-only requests: UDS 22 and 19 to the one control unit, OBD 09 and 01 over the functional address. Nothing that changes the vehicle | As text: the vehicle by the end of its number, the unit, the bytes that would be sent, the trouble codes read, voltages, costs, notes, the plan digest, and the command the operator types to execute. With `--json`: `mode`, `vin_ends_in`, `requests`, `codes`, `digest`, `executable`, `execute_command` |
 
 Every report has `command`, `strays` (messages that answer nothing asked) and
@@ -76,6 +76,15 @@ Options:
   is opened, and a vehicle that does not give the entry's VIN gets no session: both
   end with exit 1 and no `stop:` line, and neither is worked around. A vehicle that
   gives another VIN is another vehicle, and the procedure starts at step 0 for it.
+- A meanings file (`docs/cli.md`, "The meanings file") gives trouble code texts and
+  the meaning of block bytes, from `local/data/`, pinned by its SHA-256 in the entry.
+  Never write, edit, copy or fetch that file, and never write or change its pin: both
+  are the operator's, after they have read the file. A refusal of the file (not
+  there, not the pinned digest, a field it does not have) ends the command with exit 1
+  before the adapter is opened: report it in those words and wait. What the file
+  prints is marked `From local/data/...`: say that it comes from the operator's file
+  and not from the tool, with the source and verification it gives. `Not decoded by`
+  the file is a finding about the answer, not a stop.
 - `NOT identified` in the report (`"identified_by": null` under `vehicle`) means that
   the vehicle offers no VIN and was not checked against the entry at all. Say so to
   the operator in those words and wait for them before anything else.
