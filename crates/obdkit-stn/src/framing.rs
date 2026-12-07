@@ -34,15 +34,22 @@ pub enum Framing {
     /// | ------- | ---------- | ------------- |
     /// | `A6` | an identifier of two bytes, then `01` | data by identifier |
     /// | `AE` | `1B` | the list of a unit's active trouble codes |
-    /// | `B9` | one block: `F5`, `FB` or `FC` | a data block: software part number, identity, configuration |
+    /// | `AE` | `31` | a trouble code with its status byte |
+    /// | `B9` | one block: `F0`, `F5`, `FB` or `FC` | a data block: identification, software part number, identity, configuration |
     ///
-    /// Everything else is refused: every other service, every other block, and a listed
-    /// service with other parameters than these. The three blocks are the ones the
-    /// cited source reads, from the units it describes. What a block number or an
-    /// identifier holds on any other unit is not known to this project, so the list is
-    /// an outer limit and admits nothing by itself: a frame is sent only if the
-    /// sanction also names its identifier, its block or the trouble code list for the
-    /// unit it goes to ([`UnitReads`]).
+    /// Everything else is refused: every other service, every other block, every other
+    /// sub-function of `AE`, and a listed service with other parameters than these. The
+    /// four blocks are the ones the cited sources read, from the units they describe,
+    /// and `AE 31` is described by one source. What a block number or an identifier
+    /// holds on any other unit is not known to this project, so the list is an outer
+    /// limit and admits nothing by itself: a frame is sent only if the sanction also
+    /// names its identifier, its block, the trouble code list or the trouble codes
+    /// with their status for the unit it goes to ([`UnitReads`]). Each of the two
+    /// reads of trouble codes is named on its own.
+    ///
+    /// An answer is one frame or several. [`Framing::join_answer`] puts the frames of
+    /// one response window together into one message and refuses what the framing's
+    /// rules do not make whole.
     ///
     /// An identifier of `A6` whose first byte is `A0` to `BF`, where the public
     /// descriptions put this framing's services, is refused whoever names it. A
@@ -65,13 +72,15 @@ const P1_PADDING: u8 = 0x00;
 /// the byte `01`.
 const P1_READ_BY_IDENTIFIER: u8 = 0xA6;
 const P1_READ_BY_IDENTIFIER_ENDING: u8 = 0x01;
-/// P1: read trouble codes, with the sub-function that lists them.
+/// P1: read trouble codes, with the sub-function that lists them and the one that
+/// gives a code with its status byte.
 const P1_READ_TROUBLE_CODES: u8 = 0xAE;
 const P1_LIST_TROUBLE_CODES: u8 = 0x1B;
-/// P1: read a data block, and the blocks that may be read: the software part number,
-/// the identity and the configuration.
+const P1_TROUBLE_CODES_WITH_STATUS: u8 = 0x31;
+/// P1: read a data block, and the blocks that may be read: the identification, the
+/// software part number, the identity and the configuration.
 const P1_READ_DATA_BLOCK: u8 = 0xB9;
-const P1_READABLE_BLOCKS: [u8; 3] = [0xF5, 0xFB, 0xFC];
+const P1_READABLE_BLOCKS: [u8; 4] = [0xF0, 0xF5, 0xFB, 0xFC];
 /// The first bytes of an `A6` identifier that are never admitted: the values the public
 /// descriptions give to the services of this framing.
 const P1_SERVICE_BYTES: std::ops::RangeInclusive<u8> = 0xA0..=0xBF;
@@ -96,6 +105,7 @@ pub struct UnitReads {
     identifiers: Vec<std::ops::RangeInclusive<u16>>,
     blocks: Vec<u8>,
     trouble_codes: bool,
+    trouble_codes_with_status: bool,
 }
 
 impl UnitReads {
@@ -106,6 +116,7 @@ impl UnitReads {
             identifiers: Vec::new(),
             blocks: Vec::new(),
             trouble_codes: false,
+            trouble_codes_with_status: false,
         }
     }
 
@@ -127,6 +138,22 @@ impl UnitReads {
         self
     }
 
+    /// Allows reading the unit's trouble codes with their status byte. This is a read
+    /// of its own: naming the list does not name it, and naming it does not name the
+    /// list.
+    pub fn trouble_codes_with_status(mut self) -> UnitReads {
+        self.trouble_codes_with_status = true;
+        self
+    }
+
+    /// Whether nothing is named to read from the unit.
+    fn names_nothing(&self) -> bool {
+        self.identifiers.is_empty()
+            && self.blocks.is_empty()
+            && !self.trouble_codes
+            && !self.trouble_codes_with_status
+    }
+
     fn names_identifier(&self, identifier: u16) -> bool {
         self.identifiers
             .iter()
@@ -143,6 +170,8 @@ pub enum FramingRead {
     Identifier(u16),
     /// The list of the unit's trouble codes.
     TroubleCodes,
+    /// The unit's trouble codes with their status byte.
+    TroubleCodesWithStatus,
 }
 
 impl Framing {
@@ -181,7 +210,7 @@ impl Framing {
     /// What the first frame of an answer to `read` from the unit at `unit` carries
     /// after its first byte, by the public description of the framing: the unit
     /// address, the service plus `40`, and the block or identifier that was asked for.
-    /// The trouble code list names neither, so for it these are the first two only.
+    /// A read of trouble codes names neither, so for it these are the first two only.
     /// The first byte is a marker and a count, which this does not describe.
     pub fn positive_answer_start(self, unit: u8, read: FramingRead) -> Vec<u8> {
         match self {
@@ -191,7 +220,7 @@ impl Framing {
                 match read {
                     FramingRead::Block(_) => start.extend_from_slice(&parameters),
                     FramingRead::Identifier(_) => start.extend_from_slice(&parameters[..2]),
-                    FramingRead::TroubleCodes => {}
+                    FramingRead::TroubleCodes | FramingRead::TroubleCodesWithStatus => {}
                 }
                 start
             }
@@ -267,6 +296,9 @@ fn p1_service(read: FramingRead) -> (u8, Vec<u8>) {
             )
         }
         FramingRead::TroubleCodes => (P1_READ_TROUBLE_CODES, vec![P1_LIST_TROUBLE_CODES]),
+        FramingRead::TroubleCodesWithStatus => {
+            (P1_READ_TROUBLE_CODES, vec![P1_TROUBLE_CODES_WITH_STATUS])
+        }
     }
 }
 
@@ -280,7 +312,7 @@ fn p1_check_units(units: &[UnitReads]) -> Result<()> {
         if units[..index].iter().any(|other| other.address == address) {
             return refused(format!("the unit address {address:02X} is named twice"));
         }
-        if unit.identifiers.is_empty() && unit.blocks.is_empty() && !unit.trouble_codes {
+        if unit.names_nothing() {
             return refused(format!(
                 "nothing is named to read from unit {address:02X}: no identifier, no block \
                  and not the trouble codes"
@@ -346,7 +378,9 @@ fn p1_admits_read(frame: &[u8], units: &[UnitReads]) -> Result<()> {
                 && parameters[2] == P1_READ_BY_IDENTIFIER_ENDING
                 && !P1_SERVICE_BYTES.contains(&parameters[0])
         }
-        P1_READ_TROUBLE_CODES => parameters == [P1_LIST_TROUBLE_CODES],
+        P1_READ_TROUBLE_CODES => {
+            parameters == [P1_LIST_TROUBLE_CODES] || parameters == [P1_TROUBLE_CODES_WITH_STATUS]
+        }
         P1_READ_DATA_BLOCK => parameters.len() == 1 && P1_READABLE_BLOCKS.contains(&parameters[0]),
         _ => false,
     };
@@ -366,7 +400,9 @@ fn p1_admits_read(frame: &[u8], units: &[UnitReads]) -> Result<()> {
         P1_READ_BY_IDENTIFIER => {
             unit.names_identifier(u16::from_be_bytes([parameters[0], parameters[1]]))
         }
-        P1_READ_TROUBLE_CODES => unit.trouble_codes,
+        // Each of the two reads of trouble codes is named on its own.
+        P1_READ_TROUBLE_CODES if parameters[0] == P1_LIST_TROUBLE_CODES => unit.trouble_codes,
+        P1_READ_TROUBLE_CODES => unit.trouble_codes_with_status,
         _ => unit.blocks.contains(&parameters[0]),
     };
     if !named {
@@ -398,10 +434,12 @@ mod tests {
         UnitReads::of(address)
             .identifiers(0x0000..=0x9FFF)
             .identifiers(0xC000..=0xFFFF)
+            .block(0xF0)
             .block(0xF5)
             .block(0xFB)
             .block(0xFC)
             .trouble_codes()
+            .trouble_codes_with_status()
     }
 
     fn admitted(frame: &[u8]) -> bool {
@@ -439,6 +477,9 @@ mod tests {
         if read != FramingRead::TroubleCodes {
             reads = reads.trouble_codes();
         }
+        if read != FramingRead::TroubleCodesWithStatus {
+            reads = reads.trouble_codes_with_status();
+        }
         reads
     }
 
@@ -450,6 +491,7 @@ mod tests {
                 UnitReads::of(unit).identifiers(identifier..=identifier)
             }
             FramingRead::TroubleCodes => UnitReads::of(unit).trouble_codes(),
+            FramingRead::TroubleCodesWithStatus => UnitReads::of(unit).trouble_codes_with_status(),
         }
     }
 
@@ -481,6 +523,7 @@ mod tests {
                 );
             }
             judge(unit, FramingRead::TroubleCodes, true);
+            judge(unit, FramingRead::TroubleCodesWithStatus, true);
         }
         for unit in [0x00, 0x40, 0x50, 0xFF] {
             for identifier in 0..=u16::MAX {
@@ -509,6 +552,14 @@ mod tests {
             p1.read_request(0x40, FramingRead::TroubleCodes),
             [0xCB, 0x40, 0xAE, 0x1B, 0, 0, 0, 0]
         );
+        assert_eq!(
+            p1.read_request(0x40, FramingRead::TroubleCodesWithStatus),
+            [0xCB, 0x40, 0xAE, 0x31, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            p1.read_request(0x50, FramingRead::Block(0xF0)),
+            [0xCB, 0x50, 0xB9, 0xF0, 0, 0, 0, 0]
+        );
         // The same frames the tests of the read list write out by hand.
         assert_eq!(
             p1.read_request(UNIT, FramingRead::Block(0xF5)),
@@ -535,9 +586,14 @@ mod tests {
             p1.positive_answer_start(0x40, FramingRead::TroubleCodes),
             [0x40, 0xEE]
         );
+        assert_eq!(
+            p1.positive_answer_start(0x40, FramingRead::TroubleCodesWithStatus),
+            [0x40, 0xEE]
+        );
         assert_eq!(p1.read_service(FramingRead::Block(0)), 0xB9);
         assert_eq!(p1.read_service(FramingRead::Identifier(0)), 0xA6);
         assert_eq!(p1.read_service(FramingRead::TroubleCodes), 0xAE);
+        assert_eq!(p1.read_service(FramingRead::TroubleCodesWithStatus), 0xAE);
     }
 
     #[test]
@@ -572,8 +628,8 @@ mod tests {
         match (service, parameters) {
             // An identifier whose first byte is a service of the framing is never read.
             (0xA6, [first, _, 0x01]) => !(0xA0..=0xBF).contains(first),
-            (0xAE, [0x1B]) => true,
-            (0xB9, [0xF5 | 0xFB | 0xFC]) => true,
+            (0xAE, [0x1B | 0x31]) => true,
+            (0xB9, [0xF0 | 0xF5 | 0xFB | 0xFC]) => true,
             _ => false,
         }
     }
@@ -596,7 +652,7 @@ mod tests {
             check(service, &[]);
             for first in 0..=0xFFu8 {
                 check(service, &[first]);
-                for second in [0x00, 0x01, 0x1B, 0x7E, 0xFB, 0xFF] {
+                for second in [0x00, 0x01, 0x1B, 0x31, 0x7E, 0xFB, 0xFF] {
                     check(service, &[first, second]);
                     for third in [0x00, 0x01, 0x02, 0xFF] {
                         check(service, &[first, second, third]);
@@ -615,10 +671,10 @@ mod tests {
         for last in 0..=0xFFu8 {
             check(0xA6, &[0x00, 0x7E, last]);
         }
-        // One list of trouble codes, three blocks, and every identifier but the 32 times
+        // Two reads of trouble codes, four blocks, and every identifier but the 32 times
         // 256 whose first byte is a service, each counted as often as the loops above
         // reach it.
-        assert_eq!(admitted_frames, 1 + 3 + 224 * 6 + (65_536 - 32 * 256) + 1);
+        assert_eq!(admitted_frames, 2 + 4 + 224 * 7 + (65_536 - 32 * 256) + 1);
     }
 
     #[test]
@@ -630,7 +686,7 @@ mod tests {
             0xA1, 0xA3, 0xA8, 0xA9, 0xAA, 0xAF, 0xB0, 0xB1, 0xB2, 0xB4, 0xB8, 0xBA,
         ] {
             for length in 0..=5 {
-                for fill in [0x00, 0x01, 0x11, 0x1B, 0xFB, 0xFF] {
+                for fill in [0x00, 0x01, 0x11, 0x1B, 0x31, 0xF0, 0xFB, 0xFF] {
                     let parameters = vec![fill; length];
                     assert!(
                         !admitted(&frame(UNIT, service, &parameters)),
@@ -643,15 +699,45 @@ mod tests {
         for service in [0xA5, 0xA7, 0xAB, 0xAC, 0xAD, 0xBB] {
             assert!(!admitted(&frame(UNIT, service, &[0x00, 0x7E, 0x01])));
             assert!(!admitted(&frame(UNIT, service, &[0xFB])));
+            assert!(!admitted(&frame(UNIT, service, &[0xF0])));
+            assert!(!admitted(&frame(UNIT, service, &[0x31])));
         }
     }
 
     #[test]
-    fn every_block_but_the_three_named_is_refused() {
+    fn every_block_but_the_four_named_is_refused() {
         let readable: Vec<u8> = (0..=0xFFu8)
             .filter(|block| admitted(&frame(UNIT, 0xB9, &[*block])))
             .collect();
-        assert_eq!(readable, [0xF5, 0xFB, 0xFC]);
+        assert_eq!(readable, [0xF0, 0xF5, 0xFB, 0xFC]);
+    }
+
+    #[test]
+    fn every_sub_function_of_the_trouble_code_service_but_the_two_named_is_refused() {
+        let readable: Vec<u8> = (0..=0xFFu8)
+            .filter(|sub_function| admitted(&frame(UNIT, 0xAE, &[*sub_function])))
+            .collect();
+        assert_eq!(readable, [0x1B, 0x31]);
+        // Neither takes anything after it: a code, a mask or a count behind the
+        // sub-function is another request.
+        for sub_function in [0x1B, 0x31] {
+            for extra in 0..=0xFFu8 {
+                assert!(!admitted(&frame(UNIT, 0xAE, &[sub_function, extra])));
+                assert!(!admitted(&frame(UNIT, 0xAE, &[sub_function, extra, 0x00])));
+                assert!(!admitted(&frame(UNIT, 0xAE, &[sub_function, 0x00, extra])));
+                // The same byte in the padding, where the marker does not count it.
+                let mut padded = frame(UNIT, 0xAE, &[sub_function]);
+                padded[4] = extra;
+                assert_eq!(admitted(&padded), extra == 0x00);
+            }
+        }
+        // Each is named on its own.
+        let list = frame(UNIT, 0xAE, &[0x1B]);
+        let status = frame(UNIT, 0xAE, &[0x31]);
+        let only_list = [UnitReads::of(UNIT).trouble_codes()];
+        let only_status = [UnitReads::of(UNIT).trouble_codes_with_status()];
+        assert!(admitted_under(&list, &only_list) && !admitted_under(&status, &only_list));
+        assert!(admitted_under(&status, &only_status) && !admitted_under(&list, &only_status));
     }
 
     #[test]
@@ -746,6 +832,14 @@ mod tests {
         let only_codes = [UnitReads::of(UNIT).trouble_codes()];
         assert!(admitted_under(&codes, &only_codes));
         assert!(!admitted_under(&block, &only_codes));
+        assert!(!admitted_under(&frame(UNIT, 0xAE, &[0x31]), &only_codes));
+        assert!(!admitted_under(&frame(UNIT, 0xB9, &[0xF0]), &only_block));
+        let only_identification = [UnitReads::of(UNIT).block(0xF0)];
+        assert!(admitted_under(
+            &frame(UNIT, 0xB9, &[0xF0]),
+            &only_identification
+        ));
+        assert!(!admitted_under(&block, &only_identification));
         // Every identifier against two ranges: exactly those in a range are read.
         let some = [UnitReads::of(UNIT)
             .identifiers(0x0005..=0x00B1)
@@ -792,14 +886,18 @@ mod tests {
         };
         assert_eq!(check(&[everything(0x50), everything(0x7A)]), "");
         assert_eq!(check(&[UnitReads::of(0x50).trouble_codes()]), "");
+        assert_eq!(
+            check(&[UnitReads::of(0x50).trouble_codes_with_status()]),
+            ""
+        );
         assert!(check(&[]).contains("no unit"));
         assert!(check(&[UnitReads::of(0x50)]).contains("nothing is named"));
         assert!(check(&[everything(0x50), everything(0x50)]).contains("named twice"));
-        // Every block but the three of the read list.
+        // Every block but the four of the read list.
         for block in 0..=0xFFu8 {
             assert_eq!(
                 check(&[UnitReads::of(0x50).block(block)]).is_empty(),
-                [0xF5, 0xFB, 0xFC].contains(&block),
+                [0xF0, 0xF5, 0xFB, 0xFC].contains(&block),
                 "{block:02X}"
             );
         }
@@ -839,6 +937,7 @@ mod tests {
                 identifiers: vec![0x0000..=0x7FFF, 0x8000..=0xFFFF],
                 blocks: Vec::new(),
                 trouble_codes: false,
+                trouble_codes_with_status: false,
             };
             assert_eq!(
                 admitted_under(&read, &[unit]),

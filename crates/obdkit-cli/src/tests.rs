@@ -2764,6 +2764,7 @@ fn nothing_is_said_or_sent_about_the_framing_when_the_driver_does_not_ask() {
 }
 
 mod listen;
+mod raw_answers;
 mod raw_read;
 mod session_log;
 mod skill;

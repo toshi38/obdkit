@@ -210,7 +210,8 @@
       case "raw-exchange":
         row(target, event, visible(event.event), visible(event.text),
           (typeof event.error === "string" || event.stage === "not-entered" ||
-           event.confirmed === false || event.in_form === false) ? "error" : "");
+           event.confirmed === false || event.in_form === false ||
+           event.read_whole === false) ? "error" : "");
         break;
       case "report":
         row(target, event, "report", visible(event.text).replace(/\n+$/, ""));

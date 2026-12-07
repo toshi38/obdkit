@@ -151,6 +151,7 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "starts `refused:` is a refusal (rule 3), not a mistake in the arguments",
         "`NOT identified` means the vehicle was not checked against the entry",
         "A vehicle that gives another VIN is another vehicle: step 0",
+        "or a finding about the answer that is not sent again either",
         "Never interrupt `obdkit listen` or `obdkit raw-read`",
         "pull the adapter, plug it in again, and\nrun `obdkit adapter` before anything else",
         "only if the operator says so",
@@ -182,6 +183,24 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         assert!(flowed(text).contains("NOT identified"));
     }
     assert!(COMMANDS.contains("`\"identified_by\": null`"));
+    // What it says of an answer that was joined and decoded, and of one that was not.
+    let commands = flowed(COMMANDS);
+    for needle in [
+        "The stop rules of step 5b hold for each",
+        "The tool has no text for a trouble code and no meaning for a status bit, a \
+         configuration byte or a digest. Neither do you",
+        "never piece an answer together from frames yourself",
+        "Do not run the read again to get a better answer",
+    ] {
+        assert!(
+            commands.contains(needle),
+            "COMMANDS.md no longer says `{needle}`"
+        );
+    }
+    for words in ["Not joined:", "Not decoded:", "Joined: one message of"] {
+        assert!(printed.contains(words), "{words}");
+        assert!(commands.contains(words), "{words}");
+    }
 }
 
 /// `text` with every run of white space as one space, so that a phrase is found

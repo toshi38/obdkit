@@ -90,7 +90,8 @@ of these steps takes `--protocol hs-can-500`: the procedure is for that bus only
   `Answered by the addressed unit in the framing's form: yes`, `Session closed` and
   `framing proven` in its last line. Stop: anything else. Do not send a second read
   to find out. Exit 1 with no `stop:` line is the sanctions file or the vehicle
-  refusing: rule 3. A vehicle that gives another VIN is another vehicle: step 0.
+  refusing (rule 3), or a finding about the answer that is not sent again either.
+  A vehicle that gives another VIN is another vehicle: step 0.
   `NOT identified` means the vehicle was not checked against the entry: say so to the
   operator and wait.
 - **Last, a bus whose bit rate no request has proven.** Only when the operator asks

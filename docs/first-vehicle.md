@@ -426,7 +426,8 @@ stop").
   - Padding changes nothing: the frame is eight bytes already.
   - A line that loses the two digits of the service (#100) has the block number `FB`
     where the service stands, and a marker that counts one byte too many. The blocks
-    on the read list (`F5`, `FB`, `FC`) are all outside `A0` to `BF`, and for a read by
+    on the read list (`F0`, `F5`, `FB`, `FC`) and the two sub-functions of the trouble
+    code service on it (`1B`, `31`) are all outside `A0` to `BF`, and for a read by
     identifier the driver refuses an identifier whose first byte is in that range, for
     this reason.
   - So in each of these cases the byte a unit would take for a service is not one the
@@ -435,8 +436,19 @@ stop").
     or with a service the description does not list, is not known.
 - What the tool prints when it worked: `Bit rate check: the bus was heard`, the frames
   of the answer as counts and lengths (their data only with `--show-identifiers`),
-  `Answered by the addressed unit in the framing's form: yes`, `Session closed`, and
-  as the last line `Read path check: ... framing proven`. Exit code 0.
+  `Answered by the addressed unit in the framing's form: yes`, then `Joined: one
+  message of N bytes from M frames` and, for block `FB`, its length and nothing of its
+  contents, `Session closed`, and as the last line `Read path check: ... framing
+  proven`. Exit code 0.
+- What is a finding and does not stop the procedure: the answer was in the framing's
+  form, and its frames were not one whole message (`Not joined:`, with the reason) or
+  the message was not laid out as described (`Not decoded:`). The first frame has
+  shown that the request went out as written, the session is left, the request
+  afterwards is sent, and the exit code is 1 with no `stop:` line. The read is not
+  sent again to get a better answer: the reason goes to #145 as it was printed,
+  which holds no data of the answer. `Not joined:` for an answer whose last frame was
+  not heard means the response window cut it off, or the adapter did not pass on
+  every frame (#116).
 - What stops the procedure: no answer (an empty list does not show that the unit was
   asked: the frame may have been another one), an answer that is not the one described,
   a CAN error, any other error. Do not send a second read to find out. The tool ends
@@ -453,12 +465,54 @@ stop").
   the wrong one is the owner's to find out. A vehicle that gives another number is
   another vehicle: for it the procedure starts at step 0.
 - What may be named next (#119): only what the answer and the public description
-  support for that unit. One unit and one block at a time.
+  support for that unit. One unit and one block at a time. "What step 5b can read
+  after the first read" below has an example.
 - Kept under `local/`: the output. The session log holds what standard output holds.
   `obdkit` makes no recording (#125), so the bytes of the answer are kept only if the
   command is run with `--show-identifiers`.
 - Reported: to #116, that the read was answered in the framing, or how it failed. To
   #119, that the block exists on the unit type, without its contents.
+
+### What step 5b can read after the first read
+
+Nothing here is part of the procedure, and none of it is required. It is an example
+of what the read list of the framing holds for a platform's central module once the
+first read above has been shown on the vehicle and the owner has named more of that
+unit in the entry. Every stop rule above holds for each of these reads as it does for
+the first, and each is a command of its own, run when the operator asks for it:
+
+| Read | What it is | What the tool prints of the answer |
+| ---- | ---------- | ---------------------------------- |
+| `50:block:F0` | The identification block | Two part numbers, masked |
+| `50:block:FB` | The identity block, the read of step 5b | Its length |
+| `50:block:F5` | The software part number block | How many records, each part number masked |
+| `50:trouble-codes` | The list of the unit's trouble codes | The codes as four hex digits, or `none` |
+| `50:trouble-codes-with-status` | A trouble code with its status byte | The code and the status byte as bits |
+| `50:block:FC` | The configuration block | Its length and a digest of its bytes |
+
+```sh
+cargo run --bin obdkit -- raw-read ENTRY 50:trouble-codes --protocol hs-can-500 --prove-read-path
+```
+
+- The entry names each of these for the unit before it is read (`blocks`,
+  `trouble_codes`, `trouble_codes_with_status`), and a read the entry does not name is
+  refused before the adapter is opened. What an owner names is still decided one unit
+  and one read at a time (#119): the address `50` and the blocks are what the public
+  descriptions give for the central module of the platform, and nothing says what a
+  block number holds on another unit.
+- One read in a command, as in the step itself. The tool takes several, and sends
+  nothing behind a read that failed, was not answered in the framing's form, or whose
+  answer was not one whole message.
+- The read with the status byte rests on one public source, which saw it in a capture
+  (`docs/raw-can.md`, section 5). A negative answer to it is a possible outcome, is
+  named as one by the tool, and stops the procedure like any answer that is not the
+  one described.
+- What the answers mean is not in the tool: no text for a trouble code, no meaning of
+  a status bit, no meaning of a configuration byte. The digest of the configuration
+  block says whether two reads returned the same bytes.
+- None of this has run on a vehicle. What comes back is reported to #119 and #145 by
+  its shape (which read, answered or not, how many frames, joined or not), never by
+  its data.
 
 ### Last: a bus whose bit rate no request has proven
 

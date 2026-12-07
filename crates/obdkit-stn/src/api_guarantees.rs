@@ -705,7 +705,7 @@ mod tests {
     /// `docs/raw-can.md`: eight bytes, byte 0 is C8 plus the number of bytes that count
     /// after it, then the unit address, the service and its parameters, and padding of
     /// 00. The reads: A6 with an identifier of two bytes whose first is not A0 to BF and
-    /// then 01, AE 1B, and B9 with block F5, FB or FC.
+    /// then 01, AE 1B, AE 31, and B9 with block F0, F5, FB or FC.
     fn is_a_p1_read(frame: &[u8]) -> bool {
         if frame.len() != 8 || !(0xCA..=0xCF).contains(&frame[0]) {
             return false;
@@ -717,8 +717,8 @@ mod tests {
         match (frame[2], &frame[3..1 + counted]) {
             // An identifier whose first byte is a service of the framing is never read.
             (0xA6, [first, _, 0x01]) => !(0xA0..=0xBF).contains(first),
-            (0xAE, [0x1B]) => true,
-            (0xB9, [0xF5 | 0xFB | 0xFC]) => true,
+            (0xAE, [0x1B | 0x31]) => true,
+            (0xB9, [0xF0 | 0xF5 | 0xFB | 0xFC]) => true,
             _ => false,
         }
     }
@@ -1268,7 +1268,9 @@ mod tests {
     }
 
     /// Frames for a raw session to try: reads of the framing, and frames it must refuse.
-    const RAW_READS: [[u8; 8]; 8] = [
+    const RAW_READS: [[u8; 8]; 10] = [
+        [0xCB, 0x50, 0xB9, 0xF0, 0, 0, 0, 0],
+        [0xCB, 0x7A, 0xAE, 0x31, 0, 0, 0, 0],
         [0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0],
         [0xCB, 0x7A, 0xB9, 0xF5, 0, 0, 0, 0],
         [0xCB, 0x50, 0xB9, 0xFC, 0, 0, 0, 0],
@@ -1278,7 +1280,11 @@ mod tests {
         [0xCD, 0x50, 0xA6, 0x9B, 0xC1, 0x01, 0, 0],
         [0xCD, 0x7A, 0xA6, 0xFF, 0xFF, 0x01, 0, 0],
     ];
-    const RAW_REFUSED: [[u8; 8]; 8] = [
+    const RAW_REFUSED: [[u8; 8]; 12] = [
+        [0xCB, 0x50, 0xB9, 0xF8, 0, 0, 0, 0],
+        [0xCB, 0x50, 0xB9, 0xF2, 0, 0, 0, 0],
+        [0xCB, 0x50, 0xAE, 0x11, 0, 0, 0, 0],
+        [0xCD, 0x50, 0xAE, 0x31, 0xE0, 0x03, 0, 0],
         [0xCC, 0x50, 0xB8, 0x0A, 0x01, 0, 0, 0],
         [0xCB, 0x50, 0xAF, 0x11, 0, 0, 0, 0],
         [0xCB, 0x50, 0xA3, 0x01, 0, 0, 0, 0],
@@ -1289,16 +1295,19 @@ mod tests {
         [0xCD, 0x50, 0xA6, 0xAF, 0x11, 0x01, 0, 0],
     ];
 
-    /// Everything the framing lets a sanction name for one unit: its three blocks, the
-    /// trouble codes, and every identifier whose first byte is not a service.
+    /// Everything the framing lets a sanction name for one unit: its four blocks, the
+    /// two reads of trouble codes, and every identifier whose first byte is not a
+    /// service.
     fn everything_of(address: u8) -> UnitReads {
         UnitReads::of(address)
             .identifiers(0x0000..=0x9FFF)
             .identifiers(0xC000..=0xFFFF)
+            .block(0xF0)
             .block(0xF5)
             .block(0xFB)
             .block(0xFC)
             .trouble_codes()
+            .trouble_codes_with_status()
     }
 
     /// Reads of the framing to two units, with answers expected from one identifier.

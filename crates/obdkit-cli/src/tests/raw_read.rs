@@ -354,6 +354,10 @@ fn one_read_of_one_unit_is_sent_under_a_sanction_that_names_only_that_read() {
              \x20 The data of the answer is not shown: it can hold identifiers\n\
              \x20 Answered by the addressed unit in the framing's form: yes. The first frame \
              carries the unit address 50, F9 (service B9 plus 40) and the block FB\n\
+             \x20 Joined: one message of 15 bytes from 3 frames\n\
+             \x20 Identity block: 13 bytes behind the block number. Nothing of it is \
+             decoded or shown: the public descriptions put a vehicle identification number \
+             in it\n\
              Session closed: the adapter is back on hs-can-500\n\
              Read path check: not made (--prove-read-path makes it)\n"
         )
@@ -443,6 +447,8 @@ fn a_raw_read_in_json_has_counts_and_lengths_and_the_proof() {
                 "form": "Answered by the addressed unit in the framing's form: yes. The \
                          first frame carries the unit address 50, F9 (service B9 plus 40) \
                          and the block FB",
+                "message": { "joined": true, "bytes": 15 },
+                "decoded": { "kind": "identity", "bytes": 13 },
             }],
             "session_closed": { "confirmed": true },
             "read_path_check": { "made": false },
@@ -514,7 +520,7 @@ fn several_reads_go_out_one_after_the_other_each_named_in_the_sanction() {
             &by_identifier,
             &[(ANSWERS, &[0xCD, 0x50, 0xE6, 0x01, 0xA0, 0x07])],
         )
-        .on(&codes, &[(ANSWERS, &[0xCA, 0x50, 0xEE])])
+        .on(&codes, &[(ANSWERS, &[0xCB, 0x50, 0xEE, 0x1B])])
         .on(
             &other_unit,
             &[(0x0120_0005, &[0xCC, 0x40, 0xF9, 0xFB, 0x01])],
@@ -537,7 +543,7 @@ fn several_reads_go_out_one_after_the_other_each_named_in_the_sanction() {
         "The first frame carries the unit address 50, E6 (service A6 plus 40) and the \
          identifier 01A0\n",
         "Unit 50, the trouble codes: `CB 50 AE 1B 00 00 00 00` to 000FFFFE\n  1 frame from \
-         01200021, of 3 bytes\n",
+         01200021, of 4 bytes\n",
         "The first frame carries the unit address 50, EE (service AE plus 40)\n",
         "Unit 40, block FB: `CB 40 B9 FB 00 00 00 00` to 000FFFFE\n  1 frame from 01200005, \
          of 5 bytes\n",
@@ -1673,10 +1679,15 @@ fn a_file_cannot_say_more_than_the_format_has() {
 #[test]
 fn a_grant_wider_than_the_read_list_of_the_framing_is_refused() {
     let cases: Vec<(String, &str)> = vec![
-        // A block that is not one of the three on the read list.
+        // A block that is not one of the four on the read list: the serial number
+        // and the software block among them.
         (
-            changed(r#"["FB", "F5"]"#, r#"["FB", "F0"]"#),
-            "block F0 is not on the read list of the framing",
+            changed(r#"["FB", "F5"]"#, r#"["FB", "F8"]"#),
+            "block F8 is not on the read list of the framing",
+        ),
+        (
+            changed(r#"["FB", "F5"]"#, r#"["F0", "F2"]"#),
+            "block F2 is not on the read list of the framing",
         ),
         (
             changed(r#"["FB", "F5"]"#, r#"["00"]"#),
@@ -1971,11 +1982,13 @@ fn nothing_in_the_tool_asks_the_driver_for_whole_frames_or_a_quiet_bus() {
         ("args.rs", include_str!("../args.rs")),
         ("commands.rs", include_str!("../commands.rs")),
         ("device.rs", include_str!("../device.rs")),
+        ("digest.rs", include_str!("../digest.rs")),
         ("failure.rs", include_str!("../failure.rs")),
         ("lib.rs", include_str!("../lib.rs")),
         ("listen.rs", include_str!("../listen.rs")),
         ("main.rs", include_str!("../main.rs")),
         ("privacy.rs", include_str!("../privacy.rs")),
+        ("rawanswer.rs", include_str!("../rawanswer.rs")),
         ("rawread.rs", include_str!("../rawread.rs")),
         ("reader.rs", include_str!("../reader.rs")),
         ("report.rs", include_str!("../report.rs")),
@@ -2016,12 +2029,14 @@ fn nothing_in_the_tool_asks_the_driver_for_whole_frames_or_a_quiet_bus() {
 #[test]
 fn every_sanction_the_tool_asks_for_refuses_a_silent_bus_and_names_a_framing() {
     let (_directory, file) = with_file("raw-sanction-shape", &sanctions());
-    let script = RawScript::entered()
-        .on(&READ_BLOCK, &[(ANSWERS, &FIRST)])
-        .on(
-            &[0xCB, 0x50, 0xB9, 0xF5, 0, 0, 0, 0],
-            &[(ANSWERS, &[0xCC, 0x50, 0xF9, 0xF5, 1])],
-        );
+    let script = answered().on(
+        &[0xCB, 0x50, 0xB9, 0xF5, 0, 0, 0, 0],
+        &[
+            (ANSWERS, &[0x8F, 0x50, 0xF9, 0xF5, 0x00, 0x30, 0x12, 0x45]),
+            (ANSWERS, &[0x09, 0x67, b' ', b'A', b'A', 0x00, 0x00, 0xC0]),
+            (ANSWERS, &[0x49, 0x00]),
+        ],
+    );
     let outcome = raw_read(
         &file,
         &["example", "50:block:FB", "50:block:F5"],
@@ -2356,7 +2371,7 @@ fn a_raw_read_that_is_told_to_stop_sends_no_further_frame_and_leaves_the_session
     let mut env = directory.env();
     env.signals = false;
     let interrupt = env.interrupt.clone();
-    let mut fake = identified().raw(RawScript::entered().on(&READ_BLOCK, &[(ANSWERS, &FIRST)]));
+    let mut fake = identified().raw(answered());
     // The signal arrives while the first frame is out. The second read and the
     // request afterwards are not scripted: sending either would fail the test.
     fake.interrupted_after_frames = Some((1, interrupt.clone()));
@@ -2496,7 +2511,7 @@ fn a_tool_built_on_a_driver_for_the_bench_says_so_first_on_every_run() {
 fn a_raw_read_that_is_told_to_stop_during_the_pause_does_not_send_the_next_frame() {
     let (_directory, file) = with_file("raw-interrupted-pause", &sanctions());
     let env = Env::without_session_log();
-    let mut fake = identified().raw(RawScript::entered().on(&READ_BLOCK, &[(ANSWERS, &FIRST)]));
+    let mut fake = identified().raw(answered());
     // The signal arrives a little after the first frame, while the command waits out
     // the pause before the second, which is not scripted.
     fake.interrupted_after_frames = Some((1, env.interrupt.clone()));

@@ -179,8 +179,9 @@ What an altered frame would be, for the first read of the P1 framing
   address `50`. The public descriptions put the framing's services in `A0` to `BF`.
 - Padding changes nothing in a frame of eight bytes.
 - A line that lost the two digits of the service (section 2) would have the block
-  number where the service stands. The blocks on the read list (`F5`, `FB`, `FC`) are
-  outside `A0` to `BF`, as is every identifier of `A6` the driver admits.
+  number where the service stands. The blocks on the read list (`F0`, `F5`, `FB`,
+  `FC`) are outside `A0` to `BF`, as are the two sub-functions of `AE` on it (`1B`,
+  `31`) and every identifier of `A6` the driver admits.
 
 In each case the byte in the place of the service is one the public description gives
 no meaning. That bounds the risk under that description. It is not evidence from a
@@ -360,9 +361,15 @@ them. The driver's side:
   session's answer filters, or of the other length, is `Error::UnexpectedReply`.
   `NO DATA` alone is an empty list.
 - A long answer is put together by the host under the framing's rules, from the frames
-  of one window. An incomplete one is an error with no partial answer. This part is not
-  built: `exchange` returns the frames of the window as they were printed, in order
-  (#118).
+  of one window. An incomplete one is an error with no partial answer. `exchange`
+  returns the frames of the window as they were printed, in order, and
+  `Framing::join_answer` makes the one message of them or says why they are not one
+  (section 5, "Answers of the P1 framing", and decision R7). It reads frames and sends
+  nothing: no description has the tester send anything to get the rest of an answer.
+- An answer the response window cut off is refused like any other incomplete one. The
+  window is fixed at 200 ms for the P1 framing. Whether that is long enough for the
+  longest answer of a unit is not known, and neither is whether the adapter prints
+  every frame of an answer of several frames (#116).
 - If answers turn out to need `ATCAF0`, the session sends it on entering and leaving
   becomes a full `reinitialise` (section 2).
 
@@ -465,20 +472,38 @@ impl Framing {
     /// The frame of one read. It builds bytes, on the read list or not, and sends
     /// nothing: `RawSession::exchange` admits a frame or refuses it.
     pub fn read_request(self, unit: u8, read: FramingRead) -> Vec<u8>;
+    /// The one message the frames of a response window are, from the unit at `unit`
+    /// and the identifier `from`, or why they are not one. It reads frames and sends
+    /// nothing.
+    pub fn join_answer(self, unit: u8, from: CanId, frames: &[RawFrame])
+        -> Result<FramingMessage, JoinError>;
 }
 
-/// One read of a framing: a block, an identifier, the trouble code list.
-pub enum FramingRead { Block(u8), Identifier(u16), TroubleCodes }
+/// One read of a framing: a block, an identifier, the trouble code list, the trouble
+/// codes with their status.
+pub enum FramingRead { Block(u8), Identifier(u16), TroubleCodes, TroubleCodesWithStatus }
 
 /// What may be read from one unit of a framing: nothing until it is named.
-pub struct UnitReads { /* address, identifiers, blocks, trouble codes */ }
+pub struct UnitReads { /* address, identifiers, blocks, the two reads of trouble codes */ }
 
 impl UnitReads {
     pub fn of(address: u8) -> UnitReads;
     pub fn identifiers(self, identifiers: RangeInclusive<u16>) -> UnitReads;
     pub fn block(self, block: u8) -> UnitReads;
     pub fn trouble_codes(self) -> UnitReads;
+    pub fn trouble_codes_with_status(self) -> UnitReads;
 }
+
+/// One message of a framing: the unit it names as its sender, and its bytes from the
+/// service byte of the answer on.
+pub struct FramingMessage { /* unit, data */ }
+
+/// Why frames are not one whole message. It holds counts, places and the first byte of
+/// a frame, never the data of a message.
+#[non_exhaustive]
+pub enum JoinError { /* no frames, another identifier, a frame too short, a count
+    that cannot be, no start, a start inside a message, a counter out of sequence,
+    frames after the end, no end, another unit */ }
 
 /// A frame a sanction has admitted. Private fields, made only in the sanction's
 /// module, and the only thing the functions that write a transmit line take.
@@ -560,25 +585,56 @@ presets 32 and 52, to the identifier `000FFFFE`:
 | ------- | ---------- | ------------- |
 | `A6` | an identifier of two bytes, then `01` | data by identifier |
 | `AE` | `1B` | the list of a unit's active trouble codes |
-| `B9` | one block: `F5`, `FB` or `FC` | a data block: software part number, identity, configuration |
+| `AE` | `31` | a trouble code with its status byte |
+| `B9` | one block: `F0`, `F5`, `FB` or `FC` | a data block: identification, software part number, identity, configuration |
 
 A request is eight bytes: `C8` plus the number of bytes that count after byte 0, the
 unit address, the service, its parameters, and `00` up to the end. Everything else is
-refused, among it every other block and the reads the sources name that are not on
-this list yet (#119). Only the layout is tracked here: what the bytes of a block mean
+refused, among it every other block, every other sub-function of `AE`, either
+sub-function with anything behind it, and the reads the sources name that are not on
+this list (#119). Only the layout is tracked here: what the bytes of a block mean
 is not (`docs/write-gate.md`, decision D7).
+
+Where each read comes from. Every source was read for framing and layout only:
+
+| Read | Sources | What they say |
+| ---- | ------- | ------------- |
+| `B9` with a block | spnda/volvo_vida_db `scripts/d2.py`; Tigo2000/Volvo-VIDA `ECU-Commands.txt`; fenugrec/freediag `scantool/diag_l7_d2.c`; MarvinParanoid/VolvoDiagToolkit `docs/volvo-protocol.md` | "Read Data Block By Offset", one byte behind the service and nothing behind that. freediag: the request for "reading non-volatile data" |
+| Block `F0` | najnesnaj/moosesnif `doc/makingsense/partnumber.rst` and `respons.rst`; MarvinParanoid `docs/volvo-protocol.md` | A capture of `CB 50 B9 F0` answered with `F9 F0` and two part numbers; the block map names it identification |
+| Blocks `F5`, `FB`, `FC` | MarvinParanoid `docs/volvo-protocol.md` and `docs/config.md`; moosesnif `partnumber.rst` for `F5` | Software part numbers, identity, configuration |
+| `AE 1B` | MarvinParanoid `docs/volvo-protocol.md` and `tests/test_dtc.py` | "list the module's active codes", with the request and its answers as captured |
+| `AE 31` | MarvinParanoid `docs/volvo-protocol.md`, **one source** | "a code with its status byte", written with nothing behind the sub-function, where the requests that take a code are written `AE 70 <code>` and `AE 18 <code>` |
+
+What the sources do not say, and what is done about it:
+
+- No source lists every sub-function of `AE`, and none states that no sub-function
+  changes anything. All of them name the service a read of trouble codes and have
+  clearing as another service, `AF`. So two sub-functions are on the list, each with
+  nothing behind it, and no other.
+- One source notes that the units it describes refuse a clear unless a read of trouble
+  codes came before it. A read of trouble codes may therefore change what a unit
+  accepts next. Nothing in this project sends a clear.
+- `AE 31` rests on one source, which saw the exchange in a capture and does not send
+  it. Its answer is decoded only in the one layout that source shows.
+- Not on the list: block `F8`, which the block map names a serial number (it returns
+  an identifier and adds nothing to a diagnosis); block `F2`, named software in the
+  same map, with no layout anywhere and a capture in which the central module answers
+  blocks `F1` to `F4` with a negative response; and `BB`, which two sources call a
+  read and one a write.
 
 What the list supports, and what it does not:
 
-- The three blocks are the ones the cited source reads with `B9`, on the units it
-  describes. What a block number holds on another unit is not known.
+- The four blocks are the ones the cited sources read with `B9`, on the units they
+  describe. What a block number holds on another unit is not known.
 - For `A6` the list has no identifiers: the sources give examples, not a map. Whether
   a read by identifier can reach data that must not be read, an immobiliser code among
   it, is open (#119).
 - So the list is an outer limit and admits nothing by itself. A frame is sent only if
-  the sanction names its identifier, its block or the trouble codes for the unit it
-  goes to (`UnitReads`). On a vehicle the first sanction names one block of one unit
-  that the public description gives for it, and what may be named after that is #119.
+  the sanction names its identifier, its block, the trouble code list or the trouble
+  codes with their status for the unit it goes to (`UnitReads`). Each of the two
+  reads of trouble codes is named on its own. On a vehicle the first sanction names
+  one block of one unit that the public description gives for it, and what may be
+  named after that is #119.
 - An identifier of `A6` whose first byte is `A0` to `BF` is refused whoever names it,
   because of what a line that loses characters becomes (section 2).
 
@@ -606,6 +662,80 @@ How a non-read is kept out of the session:
   finds the transmit line composed once and the private function called from
   `RawSession::exchange` alone; and compile-fail tests that the private function, the
   session's adapter and the sanction's fields cannot be reached from outside the crate.
+
+### Answers of the P1 framing
+
+An answer is one frame or several, on the identifier of the unit that answers. The
+unit sends every frame behind the one request: no source has the tester send anything
+in between, and one says "One request, one response, no ISO-TP". So putting an answer
+together needs no frame of the driver's, and `Framing::join_answer` reads frames and
+sends nothing.
+
+How the frames belong together, from spnda/volvo_vida_db `scripts/d2.py`, which states
+the rule, and from the captures in najnesnaj/moosesnif `doc/makingsense/partnumber.rst`
+and MarvinParanoid/VolvoDiagToolkit `tests/test_dtc.py`, which show it (`8F`, `09`,
+`0A` and so on, then `4C` or `4E`):
+
+| Byte 0, two highest bits | The frame | Three lowest bits | What counts |
+| ------------------------ | --------- | ----------------- | ----------- |
+| `11` (`C8` plus a count) | a message of one frame | how many bytes count after byte 0 | the unit address, then that many bytes less one |
+| `10` (`8F`) | the first of several | not looked at | the unit address, then six bytes |
+| `00` (`08` plus a counter) | a consecutive frame | a counter: 1 after the first frame, up by one each frame, 0 after 7 | seven bytes |
+| `01` (`48` plus a count) | the last frame | how many bytes count after byte 0 | that many bytes |
+
+- Bits 3 to 5 of byte 0 are not looked at. One source gives other values for one
+  block (a first frame `9x`, consecutive frames `1x`), which are the same kinds and the
+  same counter under the two highest and the three lowest bits. What the bits between
+  mean is not stated anywhere.
+- The message is the unit address and then the bytes of the answer: the service plus
+  `40`, what the request named, and the data. A negative answer is `7F`, the service
+  that was asked and one byte.
+- Refused, with nothing returned: no frame, a frame from another identifier than the
+  unit's, frames that do not begin with a single or a first frame, a consecutive frame
+  whose counter is not the next one (a frame missing, repeated or out of order), a
+  second start before the end, a first or consecutive frame of fewer than eight bytes,
+  a single or last frame shorter than its count, a count that cannot be, frames behind
+  the end, a first frame with no last frame, and a message that names another unit
+  than the one that was asked.
+- **What the rule cannot see.** A last frame carries a count and no counter, the
+  counter has eight values, and the framing has no length of the whole message. Frames
+  lost directly before the last frame, and eight consecutive frames lost in a row,
+  leave frames that fit the rule, and the message comes out short. Two consecutive
+  frames with the same counter that changed places are taken in the order they were
+  heard. One source reports a short block of exactly this kind. A caller that knows
+  the layout of an answer holds the message against it, and the tool does so where a
+  layout is known. For a block that is reported as a length and a digest only, a
+  shorter block shows as another length and another digest, and as nothing else
+  (#147).
+- Bytes of a frame behind the ones that count are not looked at: the captures show
+  `00` and other values there.
+
+What an answer holds, as far as a layout is cited. `obdkit raw-read` reads it
+(`crates/obdkit-cli/src/rawanswer.rs`), and nothing else is decoded:
+
+| Answer to | Layout | Source |
+| --------- | ------ | ------ |
+| `AE 1B` | `EE 1B`, then codes of two bytes, ended by `00 00` or by the end of the message. A unit with none answers one frame that counts `EE 1B` and nothing more. Bytes can follow the end of the list, and nothing says what they are | MarvinParanoid `docs/volvo-protocol.md`, `tests/test_dtc.py` |
+| `AE 31` | `EE 31`, a code of two bytes and one status byte. No more than this one triple is described | MarvinParanoid `docs/volvo-protocol.md`, one source |
+| `B9 F0` | `F9 F0`, then fifteen bytes: a part number of five bytes in binary coded decimal and three characters, and one of four bytes and three characters | moosesnif `respons.rst`, which quotes the item definition and two answers that fit it |
+| `B9 F5` | `F9 F5`, then records of twelve bytes: a part number of five bytes in binary coded decimal, three characters, four more bytes | moosesnif `partnumber.rst`, one source, two answers that fit |
+| `A6` | `E6`, the identifier, then the data | every source that describes `A6` |
+
+Not tracked, by decision D7 of `docs/write-gate.md`:
+
+- What the bytes of the identity block (`FB`) and of the configuration block (`FC`)
+  mean. The sources say it of both, from observing a factory tool. The tool reports
+  the identity block as a length, and the configuration block as a length and the
+  SHA-256 of its bytes, which says whether two reads returned the same block and
+  nothing about any option.
+- Texts for trouble codes. A code is printed as its four hex digits.
+- The meaning of the bits of a status byte. One value, `11`, is in a public capture
+  with a code that capture's description calls confirmed, and the tool says that of
+  that value as something observed. Every status byte is printed as its bits with the
+  statement that their meaning is not confirmed.
+- Decoding that needs any of this would read it from a file under `local/data/`,
+  pinned as D7 says, through the one function that turns a message into what it
+  holds. That is not built (#146).
 
 Whole-frame patterns (`unclassified`) are for a bus where no framing is known: the
 caller lists frames, each with its exact length and bytes, and the session sends only a
@@ -786,8 +916,10 @@ As built (`obdkit raw-read`, `docs/cli.md`, "Raw reads" and "The sanctions file"
   entry is not looked up by the VIN: the VIN is read over the checked read path and
   has to be the one the named entry carries. The session's sanction names the reads
   of that command and nothing else of the entry.
-- The second form is not built: no read of the framing is known to return the VIN
-  (#139). In its place an entry can say that the vehicle offers no VIN. The tool then
+- The second form is not built (#139). The public descriptions put the VIN in the
+  identity block of the P1 framing, whose frames the driver joins, and one of them
+  describes where it stands. The tool decodes nothing of that block. In its place an
+  entry can say that the vehicle offers no VIN. The tool then
   asks OBD service 09 all the same and enters the session only if a control unit
   answers and none offers one. If none answers service 09, one has to answer `01 00`
   with a proof of the framing: silence gets no session. Nothing then identifies the
@@ -827,6 +959,18 @@ is 32 and 52, so a sanction with a transmit entry exists only for such a preset.
 cargo feature `bench` allows two more things and nothing else: whole-frame patterns
 (`unclassified`) on any of the four presets, and `on_a_quiet_bus`.
 
+**R7. Answers are joined in the driver and decoded in the tool, and neither guesses.**
+How the frames of an answer belong together is part of the framing, like the marker of
+a request: it is written down once, next to the read list, and tested there against
+frames cut by the public description (`src/answer.rs`). Joining returns one whole
+message or an error, never a part, and it does not change what stops the first raw
+read on a vehicle: that is still the first frame carrying the unit address, the
+service plus `40` and what was asked for. What a message holds is the tool's
+(`obdkit raw-read`): it decodes only a layout that a public source states, reports
+the identity block as a length and the configuration block as a length and a digest,
+and treats an answer that does not fit its layout as not decoded. Data that would give
+bytes a meaning stays out of the tracked tree (D7 of `docs/write-gate.md`).
+
 ## 9. Status
 
 - Raw receive is built and has its status in `docs/driver.md`: every line of it has
@@ -840,7 +984,13 @@ cargo feature `bench` allows two more things and nothing else: whole-frame patte
 - On a bus: nothing. No raw frame of the driver's has been on a bus, no answer has
   been received, and the bit rate check has heard no frame.
 - Not built: messages of several frames and everything else that writes
-  (`docs/write-gate.md`), and the joining of long answers (#118).
+  (`docs/write-gate.md`).
+- Joining an answer of several frames, and decoding what it holds, are built and have
+  run against frames written by hand from the public descriptions: in the driver's
+  tests, through a session of the simulated adapter, and in the tool's tests against
+  its scripted adapter. No answer of a control unit has been joined or decoded. The
+  markers, the layouts and the status byte are all from public descriptions, and
+  confirming them on a vehicle is #145.
 - The command-line side is built: `obdkit listen` and `obdkit raw-read`
   (`docs/cli.md`). With nothing on the adapter's plug `listen` has run on all four
   presets and heard nothing. `raw-read` ends there at its first request, which asks
@@ -858,4 +1008,5 @@ cargo feature `bench` allows two more things and nothing else: whole-frame patte
   request and to answers. The adapter accepts each of those lines, which is all that
   no bus can show.
 - The Volvo P1 framing is from public descriptions. The bus speeds and pins are from
-  the same sources. None of it has been sent to a control unit (#119).
+  the same sources. None of it has been sent to a control unit (#119). The read of a
+  trouble code with its status (`AE 31`) rests on one of them.

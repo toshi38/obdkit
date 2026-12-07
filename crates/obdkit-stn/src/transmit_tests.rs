@@ -3,8 +3,8 @@
 use crate::link::Link;
 use crate::sim::{Ecu, RawAnswers, RawUnit, Sim, SimLink, Traffic, STREAM_BYTE_TIME};
 use crate::{
-    Adapter, CanId, CanTarget, Error, Fault, Framing, IdFilter, Listen, ListenLimits, Message,
-    Protocol, RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest, UnitReads,
+    Adapter, CanId, CanTarget, Error, Fault, Framing, IdFilter, JoinError, Listen, ListenLimits,
+    Message, Protocol, RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest, UnitReads,
 };
 use std::time::Duration;
 
@@ -563,8 +563,16 @@ fn a_frame_the_sanction_does_not_cover_is_refused_and_nothing_is_written() {
         [0xCB, UNIT, 0xA3, 0x01, 0, 0, 0, 0],
         [0xCB, UNIT, 0xB2, 0x01, 0, 0, 0, 0],
         [0xCA, UNIT, 0xA1, 0, 0, 0, 0, 0],
-        // A block that is not on the read list.
+        // Blocks that are not on the read list: an immobiliser block of the public
+        // block map, the serial number and the software block.
         [0xCB, UNIT, 0xB9, 0x01, 0, 0, 0, 0],
+        [0xCB, UNIT, 0xB9, 0xF8, 0, 0, 0, 0],
+        [0xCB, UNIT, 0xB9, 0xF2, 0, 0, 0, 0],
+        // Sub-functions of the trouble code service that are not on it, and the one
+        // that is with a code behind it.
+        [0xCB, UNIT, 0xAE, 0x01, 0, 0, 0, 0],
+        [0xCD, UNIT, 0xAE, 0x70, 0xE0, 0x03, 0, 0],
+        [0xCD, UNIT, 0xAE, 0x31, 0xE0, 0x03, 0, 0],
     ] {
         refused_with(&mut session, request_id(), &frame, "not on the read list");
     }
@@ -573,6 +581,9 @@ fn a_frame_the_sanction_does_not_cover_is_refused_and_nothing_is_written() {
     for frame in [
         [0xCB, UNIT, 0xB9, 0xFC, 0, 0, 0, 0],
         [0xCB, UNIT, 0xB9, 0xF5, 0, 0, 0, 0],
+        [0xCB, UNIT, 0xB9, 0xF0, 0, 0, 0, 0],
+        // The trouble codes with their status are not named by naming the list.
+        [0xCB, UNIT, 0xAE, 0x31, 0, 0, 0, 0],
         [0xCD, UNIT, 0xA6, 0x01, 0x00, 0x01, 0, 0],
         [0xCD, UNIT, 0xA6, 0xFF, 0xFF, 0x01, 0, 0],
     ] {
@@ -607,19 +618,34 @@ fn only_the_three_reading_services_ever_reach_the_adapter() {
     // Every service byte, in each shape a read has: what the adapter transmitted is
     // exactly the frames whose service and parameters are on the list written out here.
     let (link, mut adapter) = on_a_bus(|sim| sim.raw_units.clear());
-    let mut session = adapter.raw_session(sanction(), TEN_SECONDS).unwrap();
+    let everything = UnitReads::of(UNIT)
+        .block(0xF0)
+        .block(0xF5)
+        .block(0xFB)
+        .block(0xFC)
+        .identifiers(0x0000..=0x00FF)
+        .trouble_codes()
+        .trouble_codes_with_status();
+    let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
+        .reads(request_id(), Framing::VolvoP1, &[everything])
+        .unwrap()
+        .answers_from(IdFilter::exactly(extended(ANSWER_ID)))
+        .unwrap();
+    let mut session = adapter.raw_session(sanction, TEN_SECONDS).unwrap();
     let mut expected = Vec::new();
     for service in 0..=0xFFu8 {
         for frame in [
             [0xCA, UNIT, service, 0, 0, 0, 0, 0],
             [0xCB, UNIT, service, 0x1B, 0, 0, 0, 0],
+            [0xCB, UNIT, service, 0x31, 0, 0, 0, 0],
+            [0xCB, UNIT, service, 0xF0, 0, 0, 0, 0],
             [0xCB, UNIT, service, 0xFB, 0, 0, 0, 0],
             [0xCC, UNIT, service, 0x00, 0x7E, 0, 0, 0],
             [0xCD, UNIT, service, 0x00, 0x7E, 0x01, 0, 0],
         ] {
             let reads = matches!(
                 (service, frame[0], frame[3]),
-                (0xA6, 0xCD, _) | (0xAE, 0xCB, 0x1B) | (0xB9, 0xCB, 0xFB)
+                (0xA6, 0xCD, _) | (0xAE, 0xCB, 0x1B | 0x31) | (0xB9, 0xCB, 0xF0 | 0xFB)
             );
             match session.exchange(request_id(), &frame) {
                 Ok(answer) => {
@@ -631,9 +657,128 @@ fn only_the_three_reading_services_ever_reach_the_adapter() {
             }
         }
     }
-    assert_eq!(expected.len(), 3);
+    assert_eq!(expected.len(), 5);
     assert_eq!(transmitted(&link), expected);
-    assert_eq!(link.0.borrow().count("STPX"), 3);
+    assert_eq!(link.0.borrow().count("STPX"), 5);
+    session.close().unwrap();
+}
+
+#[test]
+fn every_sub_function_and_every_block_is_sent_only_when_it_is_on_the_read_list() {
+    // The two services with a list of their own, over every value of the byte behind
+    // the service, under a sanction that names all the framing lets it name.
+    let (link, mut adapter) = on_a_bus(|sim| sim.raw_units.clear());
+    let everything = UnitReads::of(UNIT)
+        .block(0xF0)
+        .block(0xF5)
+        .block(0xFB)
+        .block(0xFC)
+        .trouble_codes()
+        .trouble_codes_with_status();
+    let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
+        .reads(request_id(), Framing::VolvoP1, &[everything])
+        .unwrap()
+        .answers_from(IdFilter::exactly(extended(ANSWER_ID)))
+        .unwrap();
+    let mut session = adapter.raw_session(sanction, TEN_SECONDS).unwrap();
+    let mut sent = Vec::new();
+    for parameter in 0..=0xFFu8 {
+        for service in [0xAE, 0xB9] {
+            let frame = [0xCB, UNIT, service, parameter, 0, 0, 0, 0];
+            match session.exchange(request_id(), &frame) {
+                Ok(_) => sent.push((service, parameter)),
+                Err(Error::RequestRefused(_)) => {}
+                Err(other) => panic!("{frame:02X?}: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        sent,
+        [
+            (0xAE, 0x1B),
+            (0xAE, 0x31),
+            (0xB9, 0xF0),
+            (0xB9, 0xF5),
+            (0xB9, 0xFB),
+            (0xB9, 0xFC)
+        ]
+    );
+    assert_eq!(link.0.borrow().count("STPX"), 6);
+    session.close().unwrap();
+}
+
+#[test]
+fn the_frames_of_an_exchange_are_joined_into_the_units_message_or_refused() {
+    // The answers the simulated unit gives, through a session, into the framing's
+    // rules: three frames of a block and one frame of a value.
+    let (_link, mut adapter) = vehicle();
+    let mut session = adapter.raw_session(sanction(), TEN_SECONDS).unwrap();
+    let p1 = Framing::VolvoP1;
+    let from = extended(ANSWER_ID);
+    let frames = session.exchange(request_id(), &READ_BLOCK).unwrap();
+    assert_eq!(frames.len(), 3);
+    let message = p1.join_answer(UNIT, from, &frames).unwrap();
+    assert_eq!(message.unit(), UNIT);
+    assert_eq!(
+        message.data(),
+        [
+            0xF9, 0xFB, 0x11, 0x12, 0x13, 0x14, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x31,
+            0x32
+        ]
+    );
+    // The same frames are no message of another unit, of another identifier, or with
+    // one of them missing.
+    assert_eq!(
+        p1.join_answer(0x51, from, &frames),
+        Err(JoinError::OtherUnit {
+            asked: 0x51,
+            named: UNIT
+        })
+    );
+    assert_eq!(
+        p1.join_answer(UNIT, extended(0x0120_0005), &frames),
+        Err(JoinError::OtherIdentifier { frame: 1 })
+    );
+    assert_eq!(
+        p1.join_answer(UNIT, from, &frames[..2]),
+        Err(JoinError::Incomplete { frames: 2 })
+    );
+    assert_eq!(
+        p1.join_answer(UNIT, from, &frames[1..]),
+        Err(JoinError::NoStart { marker: 0x09 })
+    );
+    let value = session.exchange(request_id(), &READ_VALUE).unwrap();
+    let message = p1.join_answer(UNIT, from, &value).unwrap();
+    assert_eq!(message.data(), [0xE6, 0x00, 0x7E, 0x03, 0xF2]);
+    // Nothing heard is no message.
+    let nothing = session.exchange(request_id(), &READ_CODES).unwrap();
+    assert_eq!(
+        p1.join_answer(UNIT, from, &nothing),
+        Err(JoinError::NoFrames)
+    );
+    session.close().unwrap();
+}
+
+#[test]
+fn an_answer_the_response_window_cuts_off_is_refused_and_not_returned_in_part() {
+    // A unit that takes longer than the window of 200 ms for its last frame: the
+    // session returns the frames it heard, and they are no whole message.
+    let slow = RawUnit::new_29bit(REQUEST_ID, ANSWER_ID).answer(
+        &READ_BLOCK,
+        &[
+            (5, &BLOCK_ANSWER[0]),
+            (100, &BLOCK_ANSWER[1]),
+            (400, &BLOCK_ANSWER[2]),
+        ],
+    );
+    let (_link, mut adapter) = on_a_bus(|sim| sim.raw_units = vec![slow]);
+    let mut session = adapter.raw_session(sanction(), TEN_SECONDS).unwrap();
+    let frames = session.exchange(request_id(), &READ_BLOCK).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        Framing::VolvoP1.join_answer(UNIT, extended(ANSWER_ID), &frames),
+        Err(JoinError::Incomplete { frames: 2 })
+    );
     session.close().unwrap();
 }
 
@@ -1306,8 +1451,8 @@ fn answers_the_adapter_ignores_for_their_first_byte_read_as_no_answer() {
     // If the adapter drops frames whose first byte is not a valid ISO 15765 PCI byte,
     // the answers of this framing never arrive, and the driver cannot tell.
     // A later frame of a long answer whose first byte happens to read as a consecutive
-    // frame is kept, so such an answer comes back with a hole the driver cannot see
-    // either.
+    // frame is kept, so such an answer comes back with frames missing. The session
+    // cannot see that. Joining can: what is left has no start.
     let continued = [0x21, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27];
     let long = RawUnit::new_29bit(REQUEST_ID, ANSWER_ID)
         .answer(&READ_BLOCK, &[(5, &BLOCK_ANSWER[0]), (15, &continued)])
@@ -1322,6 +1467,10 @@ fn answers_the_adapter_ignores_for_their_first_byte_read_as_no_answer() {
     assert_eq!(
         ids_and_data(&answer),
         [(extended(ANSWER_ID), continued.to_vec())]
+    );
+    assert_eq!(
+        Framing::VolvoP1.join_answer(UNIT, extended(ANSWER_ID), &answer),
+        Err(JoinError::NoStart { marker: 0x21 })
     );
     session.close().unwrap();
     assert_eq!(transmitted(&link).len(), 2);

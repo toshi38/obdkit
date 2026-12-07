@@ -1113,6 +1113,59 @@ fn a_listen_and_a_raw_session_are_shown_with_what_the_log_says_of_them() {
 }
 
 #[test]
+fn what_a_raw_read_decoded_is_shown_as_text_and_an_answer_not_read_whole_is_marked() {
+    let decoded = "Unit 50, the trouble codes: `CB 50 AE 1B 00 00 00 00` to 000FFFFE\n  \
+                   Answered by the addressed unit in the framing's form: yes.\n  Joined: one \
+                   message of 6 bytes from 1 frame\n  Trouble codes: E003, <i>0C15</i>";
+    let masked = "Unit 50, block F0: `CB 50 B9 F0 00 00 00 00` to 000FFFFE\n  Joined: one \
+                  message of 17 bytes from 3 frames\n  Part number: ********** ***";
+    let cut_off = "Unit 50, block FC: `CB 50 B9 FC 00 00 00 00` to 000FFFFE\n  Not joined: \
+                   the frames are not one whole message of the framing";
+    let played = vec![
+        json!({ "do": "open" }),
+        hello("2026-01-01.jsonl"),
+        started("read", "raw-read"),
+        logged(
+            "read",
+            "raw-exchange",
+            json!({ "in_form": true, "read_whole": true, "text": decoded }),
+        ),
+        logged(
+            "read",
+            "raw-exchange",
+            json!({ "in_form": true, "read_whole": true, "text": masked }),
+        ),
+        logged(
+            "read",
+            "raw-exchange",
+            json!({ "in_form": true, "read_whole": false, "text": cut_off }),
+        ),
+        // A line of the log without the field is not marked.
+        logged(
+            "read",
+            "raw-exchange",
+            json!({ "in_form": true, "text": "Unit 50, block FB" }),
+        ),
+        finished("read", 1, false),
+    ];
+    let Some(page) = page_after(steps(&played)) else {
+        return;
+    };
+    let read = page["commands"][0]["text"].as_str().unwrap();
+    // The decoded lines are on the page as the log has them, as text.
+    for shown in [decoded, masked, cut_off] {
+        assert!(read.contains(shown), "{shown}: {read}");
+    }
+    // An answer that was not read whole is marked like an error, and only that one.
+    // The row behind the four is the end of the command.
+    assert_eq!(
+        page["commands"][0]["rows"].as_array().unwrap()[..4],
+        [json!(""), json!(""), json!("error"), json!("")]
+    );
+    assert_eq!(page["commands"][0]["badge"], "FAILED, EXIT 1");
+}
+
+#[test]
 fn a_command_with_no_end_in_the_log_does_not_hide_a_later_stop() {
     let open = json!({ "do": "open" });
     let mut played = vec![
