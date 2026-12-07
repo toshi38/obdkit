@@ -709,15 +709,24 @@ impl<'a> Connected<'a> {
                 format!("{} {}", tool.version, tool.commit).into_bytes(),
             ),
         ];
-        let parts: Vec<(&'static str, Digest)> = parts
+        // A value drawn for this plan alone, so that two dry runs of a unit that has
+        // not changed have two digests, and a digest that was used up can be followed
+        // by another.
+        let nonce = records.nonce().map_err(|error| {
+            Refusal::new(
+                Rule::Audit,
+                format!(
+                    "no random value could be drawn for the plan ({})",
+                    error.kind()
+                ),
+            )
+        })?;
+        let mut parts: Vec<(&'static str, Digest)> = parts
             .into_iter()
             .map(|(name, bytes)| (name, Digest::of(&bytes)))
             .collect();
-        let mut covered = b"obdkit-plan 1\n".to_vec();
-        for (name, digest) in &parts {
-            covered.extend_from_slice(format!("{name}:{digest}\n").as_bytes());
-        }
-        let digest = Digest::of(&covered);
+        parts.push((DRY_RUN_PART, Digest::of(&nonce)));
+        let digest = digest_of(&parts);
         let report = Report {
             operation: operation.name(),
             version: operation.version(),
@@ -746,6 +755,7 @@ impl<'a> Connected<'a> {
             saved,
             saved_sha256,
             expected_after: EXPECTED_AFTER,
+            nonce,
             adapter_voltages,
             unit_voltages,
             speeds,
@@ -761,6 +771,7 @@ impl<'a> Connected<'a> {
                     .text("operation", operation.name())
                     .number("version", f64::from(operation.version()))
                     .text("digest", digest.to_string())
+                    .bytes("nonce", &nonce)
                     .text("saved_sha256", saved_sha256.to_string())
                     .text("tool", format!("{} {}", tool.version, tool.commit))
                     .flag("unit_type_listed", listed.is_some())
@@ -1085,6 +1096,19 @@ impl<'a> Connected<'a> {
     }
 }
 
+/// The name of the part of a digest that is the random value of one dry run.
+pub(super) const DRY_RUN_PART: &str = "dry run";
+
+/// The digest over the parts of a plan: a line that names the format, then each part's
+/// name and SHA-256.
+pub(super) fn digest_of(parts: &[(&'static str, Digest)]) -> Digest {
+    let mut covered = b"obdkit-plan 1\n".to_vec();
+    for (name, digest) in parts {
+        covered.extend_from_slice(format!("{name}:{digest}\n").as_bytes());
+    }
+    Digest::of(&covered)
+}
+
 /// G3.5: the host is on mains power, or its battery is at the floor or above.
 pub(super) fn host_power(host: &mut dyn Host) -> Result<Power, Refusal> {
     let power = host.power().map_err(|why| {
@@ -1210,7 +1234,9 @@ impl Plan {
     /// The digest of the plan (`docs/write-gate.md`, G5.1): a SHA-256 over the
     /// operation name and version, the vehicle identification number, the unit's
     /// identifiers and identification, the request bytes, the saved value, the value
-    /// expected after, and the tool's version and commit.
+    /// expected after, the tool's version and commit, and a random value drawn for
+    /// this plan. A plan made for an execute takes the value of the dry run it is
+    /// confirmed against, in [`Plan::confirm`].
     pub fn digest(&self) -> Digest {
         self.report.digest
     }

@@ -554,6 +554,8 @@ pub struct Report {
     pub saved_sha256: Digest,
     /// The value expected after, in words.
     pub expected_after: &'static str,
+    /// The random value drawn for this plan, which is part of the digest.
+    pub nonce: [u8; 16],
     /// The adapter's voltage readings, in volts, in the order they were taken.
     pub adapter_voltages: Vec<f32>,
     /// The voltage each control unit reports over the legislated address, by the
@@ -650,6 +652,8 @@ pub struct Previewed {
     pub saved: Vec<u8>,
     /// The parts the dry run's digest covered, each with its SHA-256.
     pub parts: Vec<(String, Digest)>,
+    /// The random value that dry run drew for its plan.
+    pub nonce: [u8; 16],
 }
 
 /// The record store, as the gate uses it (`docs/write-gate.md`, G4.8, G5 and
@@ -679,6 +683,9 @@ pub trait Records {
 
     /// Appends one record and returns only after it is on disk.
     fn append(&mut self, record: &Record) -> io::Result<()>;
+
+    /// Sixteen random bytes for one plan, from the operating system.
+    fn nonce(&mut self) -> io::Result<[u8; 16]>;
 
     /// G2.2 and G5.2: keeps the record of a dry run, with its report and its saved
     /// value, and returns only after all of it is on disk.
@@ -724,6 +731,11 @@ impl Confirmation {
 /// The person at the keyboard. An implementation reads from a terminal and from
 /// nothing else: no argument, no environment variable, no file.
 pub trait Operator {
+    /// Has the operating system authenticate the person, before anything is asked of
+    /// them. An error when that cannot be done or was not passed. It shows that
+    /// someone who can authenticate as the account was present, and nothing more.
+    fn authenticate(&mut self, confirmation: &Confirmation) -> std::result::Result<(), String>;
+
     /// Asks for the confirmation and returns the line that was typed, without its
     /// line ending. An error when no person can be asked.
     fn typed(&mut self, confirmation: &Confirmation) -> std::result::Result<String, String>;

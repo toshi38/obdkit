@@ -1084,10 +1084,23 @@ fn the_write_gate_is_shown_as_the_log_has_it_and_the_page_has_nothing_that_confi
         logged(
             "go",
             "write-gate",
-            json!({ "stage": "ended", "text": "outcome: verified" }),
+            json!({ "stage": "ended", "outcome": "verified", "text": "outcome: verified" }),
         ),
         finished("go", 0, false),
     ];
+    // How a row is styled is read from the script: waiting for a person is not a
+    // refusal, and an outcome nobody asked for is marked like an error.
+    let script = include_str!("page.js");
+    let start = script.find("case \"write-gate\":").unwrap();
+    let case = &script[start..start + script[start..].find("break;").unwrap()];
+    assert!(!case.contains("\"confirmation\""), "{case}");
+    for outcome in ["unknown", "mismatch", "rejected"] {
+        assert!(
+            case.contains(&format!("event.outcome === \"{outcome}\"")),
+            "{outcome}"
+        );
+    }
+    assert!(case.contains("? \"error\" :"));
     let Some(page) = page_after(steps(&played)) else {
         return;
     };

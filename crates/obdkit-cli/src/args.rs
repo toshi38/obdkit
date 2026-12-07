@@ -54,12 +54,16 @@ docs/first-vehicle.md, step by step and in order. A write is not part of it.
                         voltage, session, speed and this computer's power, and prints
                         the plan with its digest. It sends nothing that changes the
                         vehicle. With --execute and --plan it does all of that again,
-                        asks for a typed confirmation and sends the request once. The
+                        has the operating system authenticate the person, asks for a
+                        typed confirmation and sends the request once. The vehicles
+                        file and the record store are local/vehicles.yaml and
+                        local/writes of the checkout the tool was built from. The
                         only operation: clear-stored-trouble-codes (UDS service 14 to
                         one control unit). Needs --request and --response
   resolve RECORD        for an execute whose outcome was not recorded: read back what
                         the control unit holds and record it. RECORD is the directory
-                        of that execute in the record store. It only reads
+                        of that execute in the record store. It only reads, on the
+                        protocol of the record: --protocol is not needed
   watch                 serve the operator page, which shows the session log as it is
                         written. It opens no adapter and sends nothing. It takes only
                         --listen and --session-log
@@ -73,14 +77,8 @@ docs/first-vehicle.md, step by step and in order. A write is not part of it.
                         eight for a 29-bit identifier (uds-data, uds-dtcs, write)
   --response ID         identifier it answers from (uds-data, uds-dtcs, write)
   --execute             send the request of the plan (write). Needs --plan, and a
-                        person at a terminal: the confirmation has no other way in
+                        person at a terminal who can authenticate as this account
   --plan DIGEST         the digest a dry run printed, 64 hex digits (write --execute)
-  --vehicles FILE       the list of vehicles, which says which may be written to and
-                        where their records are kept (write, resolve; default
-                        local/vehicles.yaml). Not inside a git work tree unless git
-                        ignores it
-  --write-store DIR     the record store (write, resolve; default local/writes). It has
-                        to be the one the vehicle's entry names
   --mask BYTE           status mask, two hex digits (uds-dtcs; default FF)
   --unit ID             read every value of this control unit (values)
   --model-year YEAR     the vehicle's model year: values defined for other years are not
@@ -183,17 +181,11 @@ pub enum Command {
         response: CanId,
         /// The digest of the dry run to execute. `None` is a dry run.
         execute: Option<Digest>,
-        /// The vehicles file, when not the default.
-        vehicles: Option<String>,
-        /// The record store, when not the default.
-        store: Option<String>,
     },
     /// Read back what a control unit holds for an execute without an outcome.
     Resolve {
         /// The directory of that execute's record.
         record: String,
-        vehicles: Option<String>,
-        store: Option<String>,
     },
     /// Serve the operator page on this port of 127.0.0.1.
     Watch {
@@ -282,7 +274,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Fai
 }
 
 /// The options that take a value.
-const OPTIONS: [&str; 21] = [
+const OPTIONS: [&str; 19] = [
     "--port",
     "--baud",
     "--protocol",
@@ -302,8 +294,6 @@ const OPTIONS: [&str; 21] = [
     "--sanctions",
     "--session-limit",
     "--plan",
-    "--vehicles",
-    "--write-store",
 ];
 
 /// The flags that belong to `listen` and to no other command.
@@ -546,14 +536,11 @@ impl Given {
                         ))
                     }
                 };
-                let (vehicles, store) = self.write_files()?;
                 Command::Write {
                     operation: operation.clone(),
                     request,
                     response,
                     execute,
-                    vehicles,
-                    store,
                 }
             }
             "resolve" => {
@@ -564,11 +551,8 @@ impl Given {
                     )
                 })?;
                 nothing_more(more)?;
-                let (vehicles, store) = self.write_files()?;
                 Command::Resolve {
                     record: record.clone(),
-                    vehicles,
-                    store,
                 }
             }
             "watch" => {
@@ -659,6 +643,37 @@ impl Given {
                 text.parse::<u32>().ok().filter(|baud| *baud > 0)
             })?
             .unwrap_or(DEFAULT_BAUD);
+        if let Command::Resolve { .. } = command {
+            // The protocol is the one of the record. One that is given is held
+            // against it when the record has been read.
+            let names: Vec<&str> = PROTOCOLS.iter().map(|(name, _)| *name).collect();
+            let protocol = self.take_as(
+                "--protocol",
+                &format!("one of {}", names.join(", ")),
+                |text| {
+                    PROTOCOLS
+                        .iter()
+                        .find(|(name, _)| *name == text)
+                        .map(|(_, protocol)| *protocol)
+                },
+            )?;
+            return match self.options.first() {
+                Some((option, _)) => {
+                    Err(Failure::usage(format!("{option} does not apply to {name}")))
+                }
+                None => Ok(Invocation {
+                    command,
+                    port,
+                    baud,
+                    protocol,
+                    timeout_ms: None,
+                    interval_ms: DEFAULT_INTERVAL_MS,
+                    json: self.json,
+                    show_identifiers: false,
+                    session_log,
+                }),
+            };
+        }
         let (protocol, timeout_ms, interval_ms) = if command == Command::Adapter {
             (None, None, DEFAULT_INTERVAL_MS)
         } else {
@@ -731,19 +746,6 @@ impl Given {
             show_identifiers: self.show_identifiers,
             session_log,
         })
-    }
-
-    /// The vehicles file and the record store of a write command, when they are not
-    /// the defaults.
-    fn write_files(&mut self) -> Result<(Option<String>, Option<String>), Failure> {
-        let vehicles = self.take("--vehicles");
-        let store = self.take("--write-store");
-        for (option, value) in [("--vehicles", &vehicles), ("--write-store", &store)] {
-            if value.as_deref() == Some("") {
-                return Err(Failure::usage(format!("{option} takes a path, not ``")));
-            }
-        }
-        Ok((vehicles, store))
     }
 
     /// Refuses the flags of `listen` for `command`, which is another one.

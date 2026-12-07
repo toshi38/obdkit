@@ -6,7 +6,8 @@
 //! only where git does not track it. It is YAML, and this module reads the block style
 //! such a file is written in and nothing else: mappings and lists by indentation, and
 //! values on one line. Anything else in the file is refused with its line number, and
-//! so is a key under `writes` that this module does not know. No YAML library is in
+//! so is a key that this module does not know, in the entry of a vehicle that is
+//! written to and under its `writes`. No YAML library is in
 //! the workspace, and this file is all that would need one.
 //!
 //! ```yaml
@@ -27,6 +28,11 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_VEHICLES_FILE: &str = "local/vehicles.yaml";
 /// The largest vehicles file that is read, in bytes.
 const MAX_BYTES: u64 = 1024 * 1024;
+
+/// The keys the entry of a vehicle that is written to may have.
+const VEHICLE_KEYS: [&str; 8] = [
+    "make", "model", "year", "engine", "name", "notes", "vin", "writes",
+];
 
 /// A value of the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +305,20 @@ impl Vehicles {
         if found.next().is_some() {
             return Err(format!("{file} has two entries with the vehicle's `vin`"));
         }
+        // A key this tool does not know is refused, here as under `writes`: a key that
+        // was meant to be `writes` or `vin` and is spelt otherwise says nothing.
+        if let Node::Map(entries) = vehicle {
+            if let Some((key, _)) = entries
+                .iter()
+                .find(|(key, _)| !VEHICLE_KEYS.contains(&key.as_str()))
+            {
+                return Err(format!(
+                    "{file}: `{key}` in the vehicle's entry is not something this tool \
+                     knows. Its keys: {}",
+                    VEHICLE_KEYS.join(", ")
+                ));
+            }
+        }
         let Some(writes @ Node::Map(entries)) = vehicle.get("writes") else {
             return Err(format!(
                 "the vehicle's entry in {file} has no `writes`: it is not listed as one \
@@ -480,6 +500,14 @@ vehicles:
             "    writes:\n      store: s\n      units:\n        - request: 7E0\n          serial: A\n          wildcard: yes\n"
         ))
         .contains("`wildcard` of a unit"));
+        // A key of the entry that the tool does not know, a misspelt `writes` among
+        // them.
+        assert!(refused(&entry("    write:\n      store: s\n"))
+            .contains("`write` in the vehicle's entry"));
+        assert!(
+            refused(&entry("    writable: yes\n    writes:\n      store: s\n"))
+                .contains("`writable` in the vehicle's entry")
+        );
         let twice = format!("vehicles:\n  - vin: {NUMBER}\n  - vin: {NUMBER}\n");
         assert!(refused(&twice).contains("two entries"));
         // A vehicle that is not this one is not this one.

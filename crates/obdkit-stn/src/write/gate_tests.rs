@@ -91,6 +91,10 @@ struct Store {
     /// Run when a record of this kind is appended for the nth time, counted from 0.
     hooks: Vec<(&'static str, usize, Hook)>,
     seen: HashMap<&'static str, usize>,
+    /// How many random values were drawn. Each is the count, so that a failure can be
+    /// replayed.
+    nonces: u8,
+    fail_nonce: bool,
 }
 
 impl Store {
@@ -109,6 +113,8 @@ impl Store {
             fail_save: false,
             hooks: Vec::new(),
             seen: HashMap::new(),
+            nonces: 0,
+            fail_nonce: false,
         }
     }
 
@@ -169,6 +175,14 @@ impl Records for Store {
         Ok(())
     }
 
+    fn nonce(&mut self) -> io::Result<[u8; 16]> {
+        if self.fail_nonce {
+            return Err(Store::failed());
+        }
+        self.nonces += 1;
+        Ok([self.nonces; 16])
+    }
+
     fn save(&mut self, report: &Report) -> io::Result<()> {
         if self.fail_save {
             return Err(Store::failed());
@@ -183,6 +197,7 @@ impl Records for Store {
                     .iter()
                     .map(|(name, digest)| (name.to_string(), *digest))
                     .collect(),
+                nonce: report.nonce,
             },
         );
         Ok(())
@@ -219,11 +234,24 @@ struct Person {
     /// What is typed, or why nobody can be asked. `None` types what is asked for.
     types: Option<std::result::Result<String, String>>,
     asked: Vec<Confirmation>,
+    /// Why the operating system did not authenticate the person, if it did not.
+    not_authenticated: Option<String>,
+    authenticated: usize,
     /// Run while the person types.
     meanwhile: Option<Box<dyn FnMut()>>,
 }
 
 impl Operator for Person {
+    fn authenticate(&mut self, _: &Confirmation) -> std::result::Result<(), String> {
+        match &self.not_authenticated {
+            Some(why) => Err(why.clone()),
+            None => {
+                self.authenticated += 1;
+                Ok(())
+            }
+        }
+    }
+
     fn typed(&mut self, confirmation: &Confirmation) -> std::result::Result<String, String> {
         self.asked.push(confirmation.clone());
         if let Some(meanwhile) = &mut self.meanwhile {
@@ -286,6 +314,8 @@ fn rig_with(prepare: impl FnOnce(&mut Sim)) -> Rig {
         person: Person {
             types: None,
             asked: Vec::new(),
+            not_authenticated: None,
+            authenticated: 0,
             meanwhile: None,
         },
         host: Computer {
@@ -436,7 +466,8 @@ fn a_dry_run_reads_everything_sends_nothing_that_writes_and_keeps_its_record() {
             "requests",
             "saved value",
             "expected after",
-            "tool"
+            "tool",
+            "dry run"
         ]
     );
     // The order: the listen before anything else, then the reads, the vehicle, the
@@ -462,8 +493,14 @@ fn a_dry_run_reads_everything_sends_nothing_that_writes_and_keeps_its_record() {
     assert_eq!(reads(&[0x19, 0x06, 0x01, 0x23, 0x45, 0xFF]), 2);
     // Nothing is read for the code that has nothing stored.
     assert_eq!(reads(&[0x19, 0x04, 0x0A, 0xBC, 0xDE, 0xFF]), 0);
-    // A second dry run of the same vehicle gives the same digest.
-    assert_eq!(rig.dry_run().unwrap(), digest);
+    // A second dry run of the same vehicle, which has not changed, has a digest of its
+    // own: it differs in the random value of the dry run and in nothing else.
+    let second = rig.dry_run().unwrap();
+    assert_ne!(second, digest);
+    let (first, second) = (&rig.store.dry_runs[&digest], &rig.store.dry_runs[&second]);
+    assert_eq!(first.saved, second.saved);
+    assert_eq!(first.parts[..7], second.parts[..7]);
+    assert_ne!(first.parts[7], second.parts[7]);
 }
 
 #[test]
@@ -571,7 +608,9 @@ fn an_execute_sends_the_clear_once_after_its_intent_and_reads_back() {
     assert_eq!(kinds.last(), Some(&"outcome"));
     let before_the_write = rig.store.events[last("write")].writes_on_the_bus;
     assert_eq!(before_the_write, 1);
-    // The person was asked once, for this operation and this vehicle.
+    // The person was authenticated and then asked, once each, for this operation and
+    // this vehicle.
+    assert_eq!(rig.person.authenticated, 1);
     assert_eq!(rig.person.asked.len(), 1);
     assert_eq!(
         rig.person.asked[0].expected(),
@@ -1072,6 +1111,11 @@ const EXECUTE_CASES: &[(&str, Spoil, Rule)] = &[
         Rule::Confirmation,
     ),
     (
+        "G5.6: the operating system does not authenticate the person",
+        |rig| rig.person.not_authenticated = Some("no password was given".into()),
+        Rule::Confirmation,
+    ),
+    (
         "G5.6: nobody can be asked",
         |rig| rig.person.types = Some(Err("standard input is not a terminal".into())),
         Rule::Confirmation,
@@ -1296,6 +1340,50 @@ fn a_unit_of_a_framing_on_raw_can_is_refused_before_anything_is_written() {
     let refused = Connected::identify(&mut rig.adapter, unit, &mut rig.store).unwrap_err();
     assert_eq!(refused.rule, Rule::NoOperation);
     assert_eq!(rig.sim(|sim| sim.written.len()), written);
+}
+
+#[test]
+fn a_person_who_is_not_authenticated_is_not_asked_to_type() {
+    let mut rig = rig();
+    let digest = rig.dry_run().unwrap();
+    rig.person.not_authenticated = Some("sudo is not there".into());
+    let outcome = rig.execute(&digest);
+    assert_eq!(refusal(&outcome).rule, Rule::Confirmation);
+    assert_eq!(refusal(&outcome).why, "sudo is not there");
+    assert!(rig.person.asked.is_empty());
+    rig.assert_nothing_was_written("not authenticated");
+    assert!(!rig.store.used.contains(&digest));
+}
+
+#[test]
+fn a_digest_that_was_used_up_with_nothing_sent_is_followed_by_another_dry_run() {
+    let mut rig = rig();
+    let digest = rig.dry_run().unwrap();
+    // The voltage sags straight before the write: the intent is on record, the digest
+    // is used, and nothing was sent. The unit holds what it held.
+    rig.store
+        .on("intent", 0, |sim| sim.voltages.push_back("11.9V".into()));
+    let outcome = rig.execute(&digest);
+    assert_eq!(refusal(&outcome).rule, Rule::AdapterVoltage);
+    rig.assert_nothing_was_written("the first attempt");
+    assert!(rig.store.used.contains(&digest));
+    // The same digest again is refused as used.
+    let again = rig.execute(&digest);
+    assert_eq!(refusal(&again).rule, Rule::DigestUsed);
+    assert!(refusal(&again).why.contains("a digest of its own"));
+    rig.assert_nothing_was_written("the used digest");
+    // Another dry run of the unchanged unit has another digest, and executes.
+    let next = rig.dry_run().unwrap();
+    assert_ne!(next, digest);
+    assert_eq!(rig.execute(&next), Outcome::Verified);
+    assert_eq!(
+        writes_on_the_bus(&rig.link),
+        [(0x7E0, CLEAR_FRAME.to_vec())]
+    );
+    // A plan that cannot draw its random value is no plan.
+    let mut rig = self::rig();
+    rig.store.fail_nonce = true;
+    assert_eq!(rig.dry_run().unwrap_err().rule, Rule::Audit);
 }
 
 // ---- what the control unit and the adapter do with the write

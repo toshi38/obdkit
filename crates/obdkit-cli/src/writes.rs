@@ -11,16 +11,18 @@
 
 use crate::args::Command;
 use crate::commands::Bus;
-use crate::device::{protocol_name, Device, GateEnd, GateJob};
+use crate::device::{protocol_name, Device, GateEnd, GateJob, PROTOCOLS};
 use crate::failure::{Failure, Kind};
+use crate::privacy::Privacy;
 use crate::report::{escaped, Body, Report as Printed};
 use crate::session::{Env, Session};
-use crate::store::{self, Attempt, Started, Store, DEFAULT_STORE};
-use crate::vehicles::{Vehicles, DEFAULT_VEHICLES_FILE};
+use crate::store::{self, Attempt, Started, Store};
+use crate::vehicles::Vehicles;
 use obdkit_diag::NegativeResponseCode;
 use obdkit_stn::write::{
-    Confirmation, Digest, DryRun, Host, Operation, Operator, OtherUnit, Outcome, Power, ReadBack,
-    Refusal, Report, Resolution, StoredCode, Surroundings, Tool, UnitTarget,
+    Confirmation, Digest, DryRun, Field, Host, Operation, Operator, OtherUnit, Outcome, Power,
+    ReadBack, Record, Records, Refusal, Report, Resolution, StoredCode, Surroundings, Tool,
+    UnitTarget,
 };
 use obdkit_stn::{CanId, CanTarget, Protocol};
 use serde_json::{json, Map, Value as Json};
@@ -32,8 +34,36 @@ use std::path::{Path, PathBuf};
 
 /// Why a confirmation is not taken when nobody is at a terminal.
 pub const NOT_A_TERMINAL: &str = "standard input is not a terminal. The confirmation of a \
-    write is typed by a person at a terminal, and there is no other way to give it: no \
-    option, no environment variable, no file. Run the command yourself in a terminal";
+    write is typed at a terminal, after the operating system has authenticated the \
+    person there. No option, no environment variable and no file supplies it. Run the \
+    command yourself in a terminal";
+
+/// The files of the write gate, under the `local/` of the checkout this tool was
+/// built from. The command line cannot name another place.
+const VEHICLES_FILE: &str = "vehicles.yaml";
+const STORE: &str = "writes";
+
+/// The `local/` directory of the checkout this tool was built from: where the
+/// vehicles file and the record store are, whatever directory the tool is run in.
+fn local(env: &Env) -> Result<PathBuf, Failure> {
+    #[cfg(test)]
+    let built = env.local.clone();
+    #[cfg(not(test))]
+    let built: Option<PathBuf> = {
+        let _ = env;
+        None
+    };
+    let local = built.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local"));
+    match store::real(&local) {
+        Ok(local) if local.is_dir() => Ok(local),
+        _ => Err(Failure::input(format!(
+            "{} is not there: the vehicles file and the record store of the write gate \
+             are in the `local/` of the checkout this tool was built from, and nowhere \
+             else",
+            local.display()
+        ))),
+    }
+}
 
 /// What a write command does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +85,9 @@ pub struct WritePlan {
     request: CanId,
     response: CanId,
     mode: Mode,
-    store: PathBuf,
+    protocol: Protocol,
+    /// The `local/` directory, which holds the vehicles file and the record store.
+    local: PathBuf,
     vehicles: Vehicles,
 }
 
@@ -96,21 +128,20 @@ impl WritePlan {
     /// Works out the plan for a `write` or a `resolve` command. The vehicles file is
     /// read here, and for `resolve` the record. No adapter is opened and nothing is
     /// sent.
-    pub fn prepare(command: &Command, protocol: Protocol) -> Result<WritePlan, Failure> {
-        let files = |vehicles: &Option<String>, store: &Option<String>| {
-            let file = vehicles.as_deref().unwrap_or(DEFAULT_VEHICLES_FILE);
-            let vehicles = Vehicles::load(file).map_err(Failure::input)?;
-            let store = PathBuf::from(store.as_deref().unwrap_or(DEFAULT_STORE));
-            Ok::<_, Failure>((vehicles, store))
-        };
+    pub fn prepare(
+        command: &Command,
+        protocol: Option<Protocol>,
+        env: &Env,
+    ) -> Result<WritePlan, Failure> {
+        let local = local(env)?;
+        let file = local.join(VEHICLES_FILE);
+        let vehicles = Vehicles::load(&file.display().to_string()).map_err(Failure::input)?;
         match command {
             Command::Write {
                 operation,
                 request,
                 response,
                 execute,
-                vehicles,
-                store,
             } => {
                 let Some(operation) = obdkit_stn::write::operation(operation) else {
                     return Err(Failure::usage(format!(
@@ -118,59 +149,89 @@ impl WritePlan {
                         names()
                     )));
                 };
-                let unit = unit_of(*request, *response, protocol)?;
-                let (vehicles, store) = files(vehicles, store)?;
+                let protocol =
+                    protocol.ok_or_else(|| Failure::usage("the command needs --protocol"))?;
+                if execute.is_some() && obdkit_stn::BENCH {
+                    return Err(Failure::new(
+                        Kind::WriteRefused,
+                        "this is a build for the bench, and such a build does not execute a \
+                         write. Nothing was opened",
+                    ));
+                }
                 Ok(WritePlan {
                     operation,
-                    unit,
+                    unit: unit_of(*request, *response, protocol)?,
                     request: *request,
                     response: *response,
                     mode: match execute {
                         Some(digest) => Mode::Execute(*digest),
                         None => Mode::DryRun,
                     },
-                    store,
+                    protocol,
+                    local,
                     vehicles,
                 })
             }
-            Command::Resolve {
-                record,
-                vehicles,
-                store,
-            } => {
-                let (vehicles, store) = files(vehicles, store)?;
-                let record = std::path::absolute(Path::new(record))
-                    .map_err(|error| Failure::input(format!("{record}: {error}")))?;
+            Command::Resolve { record } => {
+                let given = Path::new(record);
+                let record = store::real(given).map_err(Failure::input)?;
                 let started = store::started(&record).map_err(Failure::input)?;
-                // The record has to be one of this store: its vehicle's directory is
-                // where the dry run it belongs to is looked up.
-                let root = std::path::absolute(&store)
-                    .map_err(|error| Failure::input(format!("{}: {error}", store.display())))?;
-                if record.parent()
-                    != Some(
-                        root.join(store::vehicle_directory_name(&started.vin))
-                            .as_path(),
-                    )
-                {
-                    return Err(Failure::input(format!(
-                        "{} is not a record of the store {}",
-                        record.display(),
-                        root.display()
-                    )));
-                }
-                if started.resolved {
-                    return Err(Failure::input(format!(
-                        "{}: the record has an outcome, or was resolved before. There is \
-                         nothing to resolve",
-                        record.display()
-                    )));
-                }
                 let Some(operation) = obdkit_stn::write::operation(&started.operation) else {
                     return Err(Failure::input(format!(
                         "{}: the record is of an operation this tool does not have",
                         record.display()
                     )));
                 };
+                // The record has to be one of this store: its vehicle's directory is
+                // where the dry run it belongs to is looked up.
+                let probe = Store::new(
+                    &local.join(STORE),
+                    &local,
+                    vehicles.clone(),
+                    Attempt::Resolve,
+                    operation.name(),
+                    plan_text,
+                )
+                .map_err(Failure::input)?;
+                let vehicle = probe
+                    .vehicle_directory(&started.vin)
+                    .map_err(Failure::input)?;
+                if record.parent().map(Path::to_path_buf) != vehicle || vehicle.is_none() {
+                    return Err(Failure::input(format!(
+                        "{} is not a record of the store {}",
+                        record.display(),
+                        local.join(STORE).display()
+                    )));
+                }
+                if probe
+                    .has_outcome(&started.vin, &started.digest)
+                    .map_err(Failure::input)?
+                {
+                    return Err(Failure::input(format!(
+                        "{}: the record has an outcome, or was resolved before. There is \
+                         nothing to resolve",
+                        record.display()
+                    )));
+                }
+                // The protocol is the one of the record. One that is given has to be
+                // that one.
+                let recorded = PROTOCOLS
+                    .iter()
+                    .find(|(name, _)| *name == started.protocol)
+                    .map(|(_, protocol)| *protocol);
+                let Some(recorded) = recorded else {
+                    return Err(Failure::input(format!(
+                        "{}: the record names no protocol this tool has",
+                        record.display()
+                    )));
+                };
+                if protocol.is_some_and(|given| given != recorded) {
+                    return Err(Failure::usage(format!(
+                        "the execute of this record ran on --protocol {}, and resolve reads \
+                         on that one. Leave --protocol out, or give that one",
+                        started.protocol
+                    )));
+                }
                 let ids = (
                     identifier(&started.request_id),
                     identifier(&started.response_id),
@@ -183,16 +244,23 @@ impl WritePlan {
                 };
                 Ok(WritePlan {
                     operation,
-                    unit: unit_of(request, response, protocol)?,
+                    unit: unit_of(request, response, recorded)?,
                     request,
                     response,
                     mode: Mode::Resolve { record, started },
-                    store,
+                    protocol: recorded,
+                    local,
                     vehicles,
                 })
             }
             _ => Err(Failure::usage("not a write command")),
         }
+    }
+
+    /// The protocol the command runs on: the one given, or for `resolve` the one of
+    /// the record.
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
     }
 
     /// What the command will do, in words, one line each, for standard error.
@@ -243,9 +311,12 @@ fn tool() -> Tool {
 }
 
 /// Reads the confirmation: one line from `input`, without its ending, and only when
-/// `terminal` says that a person is at a terminal.
+/// `terminal` says that the tool is at a terminal. Whatever was typed before the
+/// question is discarded by `discard` first, so that a line typed ahead does not
+/// answer a question nobody has read.
 fn typed_at(
     terminal: bool,
+    discard: &mut dyn FnMut() -> Result<(), String>,
     input: &mut dyn BufRead,
     notes: &mut dyn Write,
     confirmation: &Confirmation,
@@ -258,6 +329,7 @@ fn typed_at(
     } else {
         ""
     };
+    discard()?;
     let asked = writeln!(
         notes,
         "obdkit: about to send {} to the vehicle whose identification number ends in \
@@ -277,17 +349,129 @@ fn typed_at(
     }
 }
 
+/// Discards what was typed at the terminal on standard input and not read yet
+/// (`tcflush` with `TCIFLUSH`, through the `nix` crate, which the serial port brings
+/// in already and which has a safe call for it).
+#[cfg(not(test))]
+fn discard_typeahead() -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    nix::sys::termios::tcflush(
+        std::io::stdin().as_raw_fd(),
+        nix::sys::termios::FlushArg::TCIFLUSH,
+    )
+    .map_err(|error| format!("what was typed ahead could not be discarded: {error}"))
+}
+
+/// One call of a program: whether it could be run, and whether it succeeded.
+pub(crate) type Call<'a> = &'a mut dyn FnMut(&[&str], bool) -> std::io::Result<bool>;
+
+/// The program, by its full path, so that nothing on `PATH` stands in for it.
+const SUDO: &str = "/usr/bin/sudo";
+
+/// The steps of the authentication, each a call of `/usr/bin/sudo` with fixed
+/// arguments. The second argument of `call` says whether the terminal is attached.
+/// Nothing sudo prints is read.
+pub(crate) fn authenticate_with(call: Call<'_>) -> Result<(), String> {
+    let absent = |error: std::io::Error| {
+        format!(
+            "{SUDO} could not be run ({error}), so the operating system cannot be asked to \
+             authenticate the person at the terminal"
+        )
+    };
+    // Forget an authentication that is still held from earlier.
+    call(&["-k"], false).map_err(absent)?;
+    // Would the system ask at all? Without a terminal and with nothing held, this
+    // succeeds only for an account that sudo lets through unasked.
+    if call(&["-k", "-n", "-v"], false).map_err(absent)? {
+        return Err(format!(
+            "{SUDO} lets this account through without asking for anything, so it cannot \
+             show that a person is present. A write is not executed from such an account"
+        ));
+    }
+    // Ask, with the terminal attached, and forget it again whatever the answer.
+    let passed = call(&["-v"], true);
+    let forgotten = call(&["-k"], false);
+    match (passed.map_err(absent)?, forgotten) {
+        (true, Ok(true)) => Ok(()),
+        (true, _) => Err(format!(
+            "{SUDO} authenticated the person and the authentication could not be dropped \
+             again (`sudo -k`)"
+        )),
+        (false, _) => Err(format!(
+            "the operating system did not authenticate the person at the terminal (`sudo \
+             -v`): a wrong password, nobody there, or an account that may not use sudo"
+        )),
+    }
+}
+
+/// Has the operating system authenticate the person at the terminal, through
+/// `sudo`: it asks for the account's password, or what the system has in its place
+/// (a fingerprint, for example). Nothing is run as root: `-v` only has the person
+/// authenticate, and `-k` forgets it again.
+///
+/// What it shows: that someone who can authenticate as this account was at the
+/// terminal. What it does not: a program that holds the password passes it too.
+#[cfg(not(test))]
+fn sudo_authenticates() -> Result<(), String> {
+    authenticate_with(&mut |arguments, terminal| {
+        let mut command = std::process::Command::new(SUDO);
+        command.args(arguments);
+        if !terminal {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+        command.status().map(|status| status.success())
+    })
+}
+
 /// The person, at the terminal the tool was started in.
 struct Terminal<'a> {
     notes: &'a mut dyn Write,
     session: &'a Session,
-    /// In the tests of this crate, what a person types. The tool as it is built for
-    /// use has no such field: there the terminal is the only way in.
+    /// In the tests of this crate, what the operating system says of the person and
+    /// what a person types. The tool as it is built for use has no such fields:
+    /// there the terminal is the only way in.
+    #[cfg(test)]
+    authenticated: Option<Result<(), String>>,
     #[cfg(test)]
     scripted: Option<Result<String, String>>,
 }
 
 impl Operator for Terminal<'_> {
+    fn authenticate(&mut self, confirmation: &Confirmation) -> Result<(), String> {
+        self.session.step("write-gate", |_| {
+            json!({
+                "stage": "authentication",
+                "text": format!(
+                    "waiting for the operating system to authenticate the person at the \
+                     terminal, for {} on the vehicle whose identification number ends in {}",
+                    confirmation.operation, confirmation.vin_tail
+                ),
+            })
+        });
+        #[cfg(test)]
+        let authenticated = match self.authenticated.take() {
+            Some(scripted) => scripted,
+            None => Err(NOT_A_TERMINAL.into()),
+        };
+        #[cfg(not(test))]
+        let authenticated = {
+            if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+                return Err(NOT_A_TERMINAL.into());
+            }
+            let _ = writeln!(
+                self.notes,
+                "obdkit: the operating system now asks for the password of this account, \
+                 to show that a person is here. Nothing is run with it."
+            )
+            .and_then(|()| self.notes.flush());
+            discard_typeahead().and_then(|()| sudo_authenticates())
+        };
+        authenticated
+    }
+
     fn typed(&mut self, confirmation: &Confirmation) -> Result<String, String> {
         self.session.step("write-gate", |_| {
             json!({
@@ -303,20 +487,46 @@ impl Operator for Terminal<'_> {
         let typed = match self.scripted.take() {
             Some(Ok(line)) => {
                 let line = format!("{line}\n");
-                typed_at(true, &mut line.as_bytes(), self.notes, confirmation)
+                typed_at(
+                    true,
+                    &mut || Ok(()),
+                    &mut line.as_bytes(),
+                    self.notes,
+                    confirmation,
+                )
             }
             Some(Err(why)) => Err(why),
-            None => typed_at(false, &mut std::io::empty(), self.notes, confirmation),
+            None => typed_at(
+                false,
+                &mut || Ok(()),
+                &mut std::io::empty(),
+                self.notes,
+                confirmation,
+            ),
         };
         #[cfg(not(test))]
         let typed = {
             let stdin = std::io::stdin();
             let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
-            typed_at(terminal, &mut stdin.lock(), self.notes, confirmation)
+            typed_at(
+                terminal,
+                &mut discard_typeahead,
+                &mut stdin.lock(),
+                self.notes,
+                confirmation,
+            )
         };
         typed
     }
 }
+
+/// The programs the computer is asked through, each by its full path.
+const PMSET: &str = "/usr/bin/pmset";
+const CAFFEINATE: &str = "/usr/bin/caffeinate";
+const SYSTEMD_INHIBIT: &str = "/usr/bin/systemd-inhibit";
+const KILL: &str = "/bin/kill";
+/// How long the program that keeps the computer awake is given to fail.
+const AWAKE_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The computer the tool runs on.
 struct Machine {
@@ -383,6 +593,48 @@ pub(crate) fn power_from_sysfs(directory: &Path) -> Result<Power, String> {
         })
 }
 
+/// Starts `command` in a process group of its own and returns it only if it is
+/// still running after `settle`: a program that ends at once keeps nothing awake.
+pub(crate) fn started_and_running(
+    mut command: std::process::Command,
+    settle: std::time::Duration,
+) -> Result<std::process::Child, String> {
+    use std::os::unix::process::CommandExt;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    std::thread::sleep(settle);
+    match child.try_wait() {
+        Ok(None) => Ok(child),
+        Ok(Some(status)) => Err(format!(
+            "{program} ended at once ({status}), so nothing keeps this computer awake"
+        )),
+        Err(error) => {
+            stop_group(&mut child);
+            Err(format!("{program}: {error}"))
+        }
+    }
+}
+
+/// Ends a process started by [`started_and_running`], and every process it started.
+pub(crate) fn stop_group(child: &mut std::process::Child) {
+    // The group has the number of its first process.
+    let group = format!("-{}", child.id());
+    let _ = std::process::Command::new(KILL)
+        .args(["-TERM", "--", &group])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Host for Machine {
     fn power(&mut self) -> Result<Power, String> {
         #[cfg(test)]
@@ -390,10 +642,13 @@ impl Host for Machine {
             return scripted.clone();
         }
         if cfg!(target_os = "macos") {
-            let output = std::process::Command::new("pmset")
+            let output = std::process::Command::new(PMSET)
                 .args(["-g", "batt"])
                 .output()
-                .map_err(|error| format!("pmset: {error}"))?;
+                .map_err(|error| format!("{PMSET}: {error}"))?;
+            if !output.status.success() {
+                return Err(format!("{PMSET} failed ({})", output.status));
+            }
             power_from_pmset(&String::from_utf8_lossy(&output.stdout))
         } else {
             power_from_sysfs(Path::new("/sys/class/power_supply"))
@@ -408,12 +663,12 @@ impl Host for Machine {
         if self.awake.is_some() {
             return Ok(());
         }
-        let mut command = if cfg!(target_os = "macos") {
-            let mut command = std::process::Command::new("caffeinate");
+        let command = if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new(CAFFEINATE);
             command.args(["-i", "-s", "-w", &std::process::id().to_string()]);
             command
         } else {
-            let mut command = std::process::Command::new("systemd-inhibit");
+            let mut command = std::process::Command::new(SYSTEMD_INHIBIT);
             command.args([
                 "--what=sleep:idle",
                 "--who=obdkit",
@@ -423,20 +678,13 @@ impl Host for Machine {
             ]);
             command
         };
-        let child = command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|error| format!("{:?}: {error}", command.get_program()))?;
-        self.awake = Some(child);
+        self.awake = Some(started_and_running(command, AWAKE_SETTLE)?);
         Ok(())
     }
 
     fn may_sleep(&mut self) {
         if let Some(mut child) = self.awake.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_group(&mut child);
         }
     }
 }
@@ -508,11 +756,14 @@ fn code_line(code: &StoredCode) -> String {
     )
 }
 
-/// A number a control unit reports of itself: its bytes, and as text where it is
-/// text.
+/// A number a control unit reports of itself: its bytes as hex digits, and as text
+/// as well where it is at most 32 letters, digits, spaces, dots, underscores and
+/// hyphens. Anything else a control unit sends is shown as hex digits only, on
+/// standard output, in `report.txt`, in the session log and on the page: text from a
+/// vehicle is data, and is not printed as it came.
 fn number(bytes: &[u8]) -> String {
-    let printable = bytes.iter().all(|byte| (0x20..0x7F).contains(byte));
-    if printable && !bytes.is_empty() {
+    let plain = |byte: &u8| byte.is_ascii_alphanumeric() || b" ._-".contains(byte);
+    if !bytes.is_empty() && bytes.len() <= 32 && bytes.iter().all(plain) {
         format!("{} \"{}\"", hex(bytes), String::from_utf8_lossy(bytes))
     } else {
         hex(bytes)
@@ -956,7 +1207,8 @@ pub(crate) fn run<D: Device>(
     };
     let operation = plan.operation;
     let mut store = Store::new(
-        &plan.store,
+        &plan.local.join(STORE),
+        &plan.local,
         plan.vehicles.clone(),
         attempt,
         operation.name(),
@@ -964,9 +1216,30 @@ pub(crate) fn run<D: Device>(
     )
     .map_err(Failure::input)?;
     let tool = tool();
+    let protocol = protocol_name(bus.protocol);
+    // The record starts with the tool, the adapter and the protocol. The adapter's
+    // serial number is masked here as it is everywhere.
+    let privacy = Privacy::new(false);
+    let identity = device
+        .identity()
+        .map_err(|error| Failure::driver(&error, &privacy))?;
+    let text = |text: &str| Field::Text(text.to_owned());
+    let _ = store.append(&Record {
+        kind: "adapter",
+        fields: vec![
+            ("device", text(&identity.device)),
+            ("firmware", text(&identity.firmware)),
+            ("serial", text(&privacy.serial(&identity.serial))),
+            ("protocol", text(protocol)),
+            ("tool_version", text(&tool.version)),
+            ("tool_commit", text(&tool.commit)),
+        ],
+    });
     let mut operator = Terminal {
         notes,
         session,
+        #[cfg(test)]
+        authenticated: env.authenticated.clone(),
         #[cfg(test)]
         scripted: env.typed.clone(),
     };
@@ -975,9 +1248,8 @@ pub(crate) fn run<D: Device>(
         #[cfg(test)]
         scripted: env.power.clone(),
     };
-    let protocol = protocol_name(bus.protocol);
     let unit_words = format!(
-        "--protocol {protocol} --request {} --response {}",
+        "--request {} --response {} --protocol {protocol}",
         plan.request, plan.response
     );
     let saved;
@@ -992,7 +1264,6 @@ pub(crate) fn run<D: Device>(
             previewed: *digest,
         },
         Mode::Resolve { started, .. } => {
-            use obdkit_stn::write::Records;
             saved = store
                 .previewed(&started.vin, &started.digest)
                 .map_err(Failure::input)?
@@ -1021,10 +1292,10 @@ pub(crate) fn run<D: Device>(
         },
     );
     drop(host);
-    let finished = store.finish();
+    store.finish();
     let record = store.directory().map(Path::to_path_buf);
     let resolve_command = format!(
-        "obdkit resolve {} --protocol {protocol}",
+        "{RUN} resolve {}",
         record
             .as_ref()
             .map_or("RECORD".to_owned(), |record| record.display().to_string())
@@ -1042,7 +1313,7 @@ pub(crate) fn run<D: Device>(
                 )
             });
             let command = format!(
-                "obdkit write {} {unit_words} --execute --plan {}",
+                "{RUN} write {} {unit_words} --execute --plan {}",
                 operation.name(),
                 report.digest
             );
@@ -1072,32 +1343,43 @@ pub(crate) fn run<D: Device>(
         GateEnd::Resolved(Ok(Resolution { found })) => {
             let mut lines = Vec::new();
             read_back_lines(&found, &mut lines);
-            let (word, failure) = match &found {
-                ReadBack::Unreadable(_) => (
-                    "unreadable",
-                    Some(Failure::new(
-                        Kind::WriteUnknown,
-                        "the value could not be read back, so the write is still without an \
-                         outcome",
-                    )),
-                ),
-                ReadBack::Unchanged => ("unchanged", None),
-                ReadBack::AsExpected => ("as expected", None),
-                ReadBack::Other(_) => ("other", None),
+            let (word, read) = match &found {
+                ReadBack::Unreadable(_) => ("unreadable", false),
+                ReadBack::Unchanged => ("unchanged", true),
+                ReadBack::AsExpected => ("as expected", true),
+                ReadBack::Other(_) => ("other", true),
             };
-            let mut failure = failure;
-            if let (Mode::Resolve { record: of, .. }, None, Some(by)) =
-                (&plan.mode, &failure, &record)
+            // What was found is a line of this attempt's own record, under the chain
+            // of hashes of its log.
+            if let Mode::Resolve {
+                started,
+                record: of,
+            } = &plan.mode
             {
-                match store::mark_resolved(of, word, by) {
-                    Ok(()) => lines.push(
-                        "This is recorded as the outcome of that write. Nothing was sent \
-                         that changes the vehicle, and the write was not repeated."
-                            .into(),
-                    ),
-                    Err(why) => failure = Some(Failure::input(why)),
-                }
+                let _ = store.append(&Record {
+                    kind: "resolution",
+                    fields: vec![
+                        ("digest", text(&started.digest.to_string())),
+                        ("of", text(&of.display().to_string())),
+                        ("found", text(word)),
+                        ("resolved", Field::Flag(read)),
+                    ],
+                });
             }
+            let failure = if read {
+                lines.push(
+                    "This is recorded as the outcome of that write. Nothing was sent that \
+                     changes the vehicle, and the write was not repeated."
+                        .into(),
+                );
+                None
+            } else {
+                Some(Failure::new(
+                    Kind::WriteUnknown,
+                    "the value could not be read back, so the write is still without an \
+                     outcome",
+                ))
+            };
             (
                 WriteReport::Ended {
                     outcome: "resolved",
@@ -1109,27 +1391,47 @@ pub(crate) fn run<D: Device>(
             )
         }
     };
-    let text = report.text_of();
-    store.shown(&text);
+    let shown = report.text_of();
+    store.shown(&shown);
+    let outcome = match &report {
+        WriteReport::DryRun {
+            not_executable: None,
+            ..
+        } => "planned",
+        WriteReport::DryRun { .. } => "not executable",
+        WriteReport::Ended { outcome, .. } => outcome,
+    };
     session.step("write-gate", |_| {
         json!({
             "stage": "ended",
+            "outcome": outcome,
             "text": match &report {
                 WriteReport::DryRun { not_executable: None, .. } =>
                     "dry run complete: a plan is pending. It is executed only by a person, \
-                     at a terminal, with the command and the confirmation the report \
-                     shows".to_owned(),
+                     at a terminal, with the command the report shows".to_owned(),
                 WriteReport::DryRun { .. } =>
                     "dry run complete: its plan cannot be executed".to_owned(),
                 WriteReport::Ended { outcome, .. } => format!("outcome: {outcome}"),
             },
         })
     });
-    let failure = match (failure, finished) {
-        (None, Err(why)) => Some(Failure::input(format!(
-            "the record of this attempt could not be kept: {why}"
-        ))),
-        (failure, _) => failure,
+    // A record that could not be kept is said, whatever else happened: the store may
+    // hold an intent with no outcome, or less than the report says.
+    let failure = match store.failure() {
+        Some(why) => Some(Failure::new(
+            Kind::WriteRecord,
+            format!(
+                "the record of this attempt could not be kept whole ({}). What the report \
+                 above says happened did happen{}. Look at the record store before \
+                 anything else is done with this vehicle",
+                escaped(why),
+                match &failure {
+                    Some(failure) => format!(" ({})", failure.message),
+                    None => String::new(),
+                }
+            ),
+        )),
+        None => failure,
     };
     Ok(Printed {
         protocol: Some(bus.protocol),
@@ -1138,6 +1440,10 @@ pub(crate) fn run<D: Device>(
         stopped: failure,
     })
 }
+
+/// How the tool is started from the root of its checkout, which is how the command
+/// a report prints is run as it is printed.
+const RUN: &str = "cargo run -q --bin obdkit --";
 
 fn attempt_words(attempt: Attempt) -> &'static str {
     match attempt {
@@ -1195,18 +1501,47 @@ mod tests {
     #[test]
     fn a_confirmation_is_read_only_at_a_terminal_and_is_the_line_as_typed() {
         let mut notes = Vec::new();
+        let discarded = std::cell::Cell::new(0);
         let typed = |terminal: bool, input: &str, notes: &mut Vec<u8>| {
-            typed_at(terminal, &mut input.as_bytes(), notes, &confirmation())
+            // What was typed ahead is discarded before the question is written.
+            let written = notes.len();
+            let mut discard = || {
+                discarded.set(discarded.get() + 1);
+                Ok(())
+            };
+            let line = typed_at(
+                terminal,
+                &mut discard,
+                &mut input.as_bytes(),
+                notes,
+                &confirmation(),
+            );
+            assert!(!terminal || notes.len() > written);
+            line
         };
         // Not a terminal: nothing is asked and nothing is read, whatever is waiting
         // on standard input.
         let refused = typed(false, "clear-stored-trouble-codes FAKEZZ\n", &mut notes);
         assert_eq!(refused.unwrap_err(), NOT_A_TERMINAL);
         assert!(notes.is_empty());
+        assert_eq!(discarded.get(), 0);
         // At a terminal the question is written, and the answer is the line without
         // its ending, with nothing trimmed or changed besides.
         let line = typed(true, "clear-stored-trouble-codes FAKEZZ\r\n", &mut notes);
         assert_eq!(line.unwrap(), "clear-stored-trouble-codes FAKEZZ");
+        assert_eq!(discarded.get(), 1);
+        // If what was typed ahead cannot be discarded, nothing is asked or read.
+        let mut failing = || Err("no terminal to discard from".to_owned());
+        let mut unasked = Vec::new();
+        let line = typed_at(
+            true,
+            &mut failing,
+            &mut "clear-stored-trouble-codes FAKEZZ\n".as_bytes(),
+            &mut unasked,
+            &confirmation(),
+        );
+        assert_eq!(line.unwrap_err(), "no terminal to discard from");
+        assert!(unasked.is_empty());
         let asked = String::from_utf8(notes.clone()).unwrap();
         assert!(asked.contains("ends in FAKEZZ") && asked.contains("cannot be undone"));
         // The question does not hold the line to type in one piece.
@@ -1219,6 +1554,140 @@ mod tests {
         assert!(typed(true, "", &mut notes)
             .unwrap_err()
             .contains("ended before anything was typed"));
+    }
+
+    #[test]
+    fn the_person_is_authenticated_by_sudo_only_where_sudo_would_ask() {
+        // Each case: what the calls of sudo answer, in order, and what comes of it.
+        type Answer = std::io::Result<bool>;
+        let absent = || -> Answer { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) };
+        let run = |answers: Vec<Answer>| {
+            let mut answers = answers.into_iter();
+            let mut calls: Vec<(String, bool)> = Vec::new();
+            let result = authenticate_with(&mut |arguments, terminal| {
+                calls.push((arguments.join(" "), terminal));
+                answers.next().expect("a call the test did not expect")
+            });
+            (result, calls)
+        };
+        let call = |arguments: &str, terminal: bool| (arguments.to_owned(), terminal);
+        // The way through: forget, find that sudo would ask, ask at the terminal,
+        // forget again. Only the asking has the terminal.
+        let (result, calls) = run(vec![Ok(true), Ok(false), Ok(true), Ok(true)]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            [
+                call("-k", false),
+                call("-k -n -v", false),
+                call("-v", true),
+                call("-k", false)
+            ]
+        );
+        // sudo is not there: nothing more is called.
+        let (result, calls) = run(vec![absent()]);
+        assert!(result.unwrap_err().contains("could not be run"));
+        assert_eq!(calls.len(), 1);
+        // An account sudo lets through unasked shows nothing: the person is not asked.
+        let (result, calls) = run(vec![Ok(true), Ok(true)]);
+        assert!(result.unwrap_err().contains("without asking for anything"));
+        assert_eq!(calls.len(), 2);
+        // A wrong password, or an account that may not use sudo. The authentication
+        // is dropped again all the same.
+        let (result, calls) = run(vec![Ok(true), Ok(false), Ok(false), Ok(true)]);
+        assert!(result.unwrap_err().contains("did not authenticate"));
+        assert_eq!(calls.last(), Some(&call("-k", false)));
+        // Authenticated, and the authentication could not be dropped: refused.
+        let (result, _) = run(vec![Ok(true), Ok(false), Ok(true), Ok(false)]);
+        assert!(result.unwrap_err().contains("could not be dropped"));
+        let (result, _) = run(vec![Ok(true), Ok(false), Ok(true), absent()]);
+        assert!(result.unwrap_err().contains("could not be dropped"));
+        // No argument ever names a command to run.
+        let (_, calls) = run(vec![Ok(true), Ok(false), Ok(true), Ok(true)]);
+        for (arguments, _) in calls {
+            assert!(arguments
+                .split(' ')
+                .all(|word| ["-k", "-n", "-v"].contains(&word)));
+        }
+        assert_eq!(SUDO, "/usr/bin/sudo");
+    }
+
+    #[test]
+    fn what_was_typed_ahead_at_a_terminal_is_discarded() {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use nix::sys::termios::{tcflush, FlushArg};
+        use nix::unistd::{close, read, write};
+        // A pseudo-terminal: what is written to its first end is what was typed at the
+        // second.
+        let Ok(pty) = nix::pty::openpty(None, None) else {
+            // No pseudo-terminal can be had here. The seam is tested above.
+            return;
+        };
+        let (keyboard, terminal) = (pty.master, pty.slave);
+        fcntl(terminal, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        let pending = |terminal| {
+            let mut buffer = [0u8; 64];
+            // A line needs a moment to pass through the terminal.
+            for _ in 0..50 {
+                if let Ok(count) = read(terminal, &mut buffer) {
+                    return Some(String::from_utf8_lossy(&buffer[..count]).into_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            None
+        };
+        // Typed and not discarded: it is read.
+        write(keyboard, b"clear-stored-trouble-codes FAKEZZ\n").unwrap();
+        assert_eq!(
+            pending(terminal).as_deref(),
+            Some("clear-stored-trouble-codes FAKEZZ\n")
+        );
+        // Typed ahead and discarded, as the tool does before it asks: nothing is left
+        // to answer the question.
+        write(keyboard, b"clear-stored-trouble-codes FAKEZZ\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tcflush(terminal, FlushArg::TCIFLUSH).unwrap();
+        assert_eq!(pending(terminal), None);
+        // And what is typed after that is read.
+        write(keyboard, b"yes\n").unwrap();
+        assert_eq!(pending(terminal).as_deref(), Some("yes\n"));
+        close(keyboard).unwrap();
+        close(terminal).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_keeps_the_computer_awake_has_to_be_running_and_is_ended_with_its_group() {
+        let settle = std::time::Duration::from_millis(200);
+        // A program that is not there, and one that ends at once, keep nothing awake.
+        let missing = std::process::Command::new("/usr/bin/no-such-program-of-obdkit");
+        assert!(started_and_running(missing, settle).is_err());
+        let ended = std::process::Command::new("/usr/bin/true");
+        let why = started_and_running(ended, settle).unwrap_err();
+        assert!(why.contains("ended at once"), "{why}");
+        // One that runs is kept, and ended with every process it started.
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", "/bin/sleep 30 & wait"]);
+        let mut child = started_and_running(shell, settle).unwrap();
+        let group = child.id().to_string();
+        let members = || {
+            let listed = std::process::Command::new("/bin/ps")
+                .args(["-o", "pid=", "-g", &group])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&listed.stdout)
+                .split_whitespace()
+                .count()
+        };
+        // Where `ps` cannot list a group this way, the count is nothing both times.
+        let before = members();
+        stop_group(&mut child);
+        std::thread::sleep(settle);
+        assert_eq!(members(), 0, "{before} before");
+        assert!(child.try_wait().unwrap().is_some());
+        // The programs are named by their full paths.
+        for program in [PMSET, CAFFEINATE, SYSTEMD_INHIBIT, KILL, SUDO] {
+            assert!(program.starts_with('/'), "{program}");
+        }
     }
 
     #[test]
@@ -1367,6 +1836,22 @@ mod tests {
         });
         assert_eq!(none, "000001 status 00: no bit set");
         assert_eq!(number(b"SIM-PART"), "53494D2D50415254 \"SIM-PART\"");
+        assert_eq!(number(b"A b.c_d-9"), "4120622E635F642D39 \"A b.c_d-9\"");
         assert_eq!(number(&[0x00, 0xFF]), "00FF");
+        // Text is shown only when it is short and plain. A quote, a slash, a line
+        // break, an escape and anything long is hex digits and nothing else.
+        for bytes in [
+            &b"say \"hi\""[..],
+            b"a/b",
+            b"a\nb",
+            b"\x1b[31m",
+            b"semi;colon",
+            b"caf\xC3\xA9",
+            &[b'A'; 33],
+            b"",
+        ] {
+            assert_eq!(number(bytes), hex(bytes), "{bytes:02X?}");
+        }
+        assert!(number(&[b'A'; 32]).ends_with('"'));
     }
 }

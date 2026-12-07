@@ -17,13 +17,16 @@ only when the operator asks for it by name. `docs/write-gate.md` is the design.
    (rule 3). A unit type that is not on the operation's list cannot be written to
    until a reviewed change lists it: the record of that dry run is the evidence such
    a change cites.
-4. If the operator decides to go ahead, give them the command the report printed
-   under "To execute it", unchanged. They type it, and the confirmation it asks for,
-   in their own terminal. You wait, and then read the outcome on the operator page
-   or from what they tell you.
+4. If the operator decides to go ahead, give them the one command line the report
+   printed under "To execute it", unchanged, and nothing else: never the line to
+   type as the confirmation, and never a password. They type it in their own
+   terminal, where the operating system asks them to authenticate and the tool then
+   asks for the confirmation. You wait, and then read the outcome on the operator
+   page or from what they tell you.
 5. Outcomes: exit 0 is verified. Exit 11 (rejected), 12 (mismatch) and 13 (unknown)
-   each say what the control unit holds. Nothing is ever sent a second time, by the
-   tool or by you. After exit 13 with a write that could not be verified, every
-   further write to that vehicle is refused until `obdkit resolve`, which only
-   reads, has been run on the record the report names. Run it only when the
-   operator asks.
+   each say what the control unit holds, and 14 says that the record of the attempt
+   could not be kept. Nothing is ever sent a second time, by the tool or by you.
+   After exit 13 with a write that could not be verified, every further write to
+   that vehicle is refused until the operator has run `obdkit resolve`, which only
+   reads, on the record the report names. That command is theirs as well: give it
+   to them as the report printed it.

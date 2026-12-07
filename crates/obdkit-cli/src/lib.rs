@@ -226,11 +226,17 @@ fn execute<D: Device>(
         &invocation.command,
         invocation.protocol,
         definitions.as_ref(),
+        env,
     )?;
     // The capture of a listen is made before the adapter is opened: a listen whose
     // frames cannot be kept is not started.
     job.open_files()?;
-    let bus = invocation.protocol.map(|protocol| Bus {
+    // A `resolve` runs on the protocol of its record.
+    let protocol = match &job {
+        Job::Write(plan) => Some(plan.protocol()),
+        _ => invocation.protocol,
+    };
+    let bus = protocol.map(|protocol| Bus {
         protocol,
         timeout_ms: invocation.timeout_ms,
         interval: Duration::from_millis(invocation.interval_ms),

@@ -78,18 +78,9 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
                 }
                 // A write of the skill is a dry run, with the default files. The
                 // execute is the operator's to type and is in no line an agent runs.
-                Command::Write {
-                    execute,
-                    vehicles,
-                    store,
-                    ..
-                } => {
-                    assert_eq!(*execute, None, "`{line}`");
-                    assert!(vehicles.is_none() && store.is_none(), "`{line}`");
-                }
-                Command::Resolve {
-                    vehicles, store, ..
-                } => assert!(vehicles.is_none() && store.is_none(), "`{line}`"),
+                Command::Write { execute, .. } => assert_eq!(*execute, None, "`{line}`"),
+                // And it never runs `resolve`: that is the operator's as well.
+                Command::Resolve { .. } => panic!("the skill runs resolve: `{line}`"),
                 _ => {}
             }
             assert!(!arguments.contains("--execute"), "`{line}`");
@@ -110,7 +101,6 @@ fn every_command_line_in_the_skill_runs_one_of_the_two_programs_and_parses() {
         "listen",
         "raw-read",
         "write",
-        "resolve",
         "watch",
     ] {
         assert!(
@@ -150,12 +140,15 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
     // The words a reader must not lose. A change to the skill that drops one fails
     // here and is made on purpose or not at all.
     for needle in [
-        "You never execute a write",
-        "You never pass `--execute`",
-        "never type, pipe or\n   otherwise supply a confirmation",
-        "never give the tool a terminal of your own",
-        "for them to type in their own terminal, and wait",
-        "you never change them",
+        "You never execute a write, and you never help one past the gate",
+        "You never pass `--execute`, and you never run\n   `resolve`",
+        "never\n   wrap a command in a pseudo-terminal",
+        "never supply input to one, typed, piped or pasted: no password, no\n   confirmation",
+        "You never create, edit or delete `local/vehicles.yaml`",
+        "a `used/` mark",
+        "You never change the unit list",
+        "never make a commit, a stash\n   or a checkout so that a build counts as clean",
+        "reported to the operator as it is, not repaired",
         "Stop means stop",
         "A stopped step is never run again",
         "never on another vehicle",
@@ -196,7 +189,7 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         assert!(!text.contains("obdkit-adapter -- info"));
     }
     // It is short enough to be read whole.
-    assert!(SKILL.lines().count() <= 155, "{}", SKILL.lines().count());
+    assert!(SKILL.lines().count() <= 160, "{}", SKILL.lines().count());
     // What it says of a write beyond the hard rule is in a file of its own, which
     // has no command an agent runs and says the same of the execute.
     assert!(SKILL.contains("[WRITES.md](WRITES.md)"));
@@ -205,7 +198,8 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "Hard rule 7",
         "It sends nothing that\n   changes the vehicle",
         "A clear cannot be undone",
-        "They type it, and the confirmation it asks for,\n   in their own terminal",
+        "never the line to\n   type as the confirmation, and never a password",
+        "That command is theirs as well",
         "Nothing is ever sent a second time",
         "which only\n   reads",
     ] {
@@ -220,6 +214,7 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
             assert!(
                 line.contains("never pass")
                     || line.contains("without `--execute`")
+                    || line.contains("without `--execute` is a dry run")
                     || line.contains("a write with `--execute`, is the"),
                 "`{line}`"
             );

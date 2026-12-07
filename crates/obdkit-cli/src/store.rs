@@ -1,27 +1,35 @@
 //! The record store of the write gate, on disk (`docs/write-gate.md`, G5.2 and
 //! section 7).
 //!
-//! One configured location, by default `local/writes`, with a directory per vehicle,
-//! named by a digest of its identification number, and under it one directory per
-//! attempt:
+//! One location, `writes` under the `local/` of the checkout the tool was built from,
+//! with a directory per vehicle and under it one directory per attempt:
 //! `<UTC time>-<operation>-<kind>`, where the kind is `dry-run`, `execute` or
 //! `resolve`. An attempt that ends before the vehicle is known is kept under
 //! `unidentified`.
 //!
+//! - `index.json` names each vehicle's directory: `vehicle-` and sixteen random hex
+//!   digits, drawn when the vehicle is first seen. No path derives from a vehicle
+//!   identification number. It is the one file that is written again.
 //! - `log.jsonl`: one record per line, each made durable before the step it
-//!   describes goes on. Each line carries the SHA-256 of the line before it, so a
-//!   shortened or changed log shows.
+//!   describes goes on. Each line carries the SHA-256 of the line before it.
 //! - A dry run also has `before.bin` (the saved value), `before.json` (what it is
 //!   and its SHA-256) and `report.txt`. The log line that reports the save holds
 //!   that SHA-256, so the chain covers the saved value.
 //! - `used/<digest>` in the vehicle's directory marks a digest that an execute was
 //!   started with.
-//! - `resolved.json` in the directory of an execute says that `resolve` read the
-//!   value back for it.
+//! - What `resolve` found is a line in the log of its own attempt.
+//!
+//! What the chain of hashes shows, and what it does not: a line that was changed,
+//! removed from the middle or put in shows. Lines removed from the end do not, and
+//! neither does a record that was deleted whole. So the block on a vehicle does not
+//! rest on the logs alone: every `used` mark needs an execute record with an intent
+//! and an outcome that says what the unit holds, or a line of a `resolve`, and a
+//! mark without one blocks. Someone who removes a mark by hand, or writes a log with
+//! a chain of their own, is not stopped by anything here.
 //!
 //! Everything here holds identifiers in full and bytes read from a vehicle. It is
-//! written only where git does not track it, by the rule the session log uses, and
-//! nothing here is ever deleted or changed by the tool.
+//! written only where git does not track it, by the rule the session log uses. No
+//! record is ever deleted or changed by the tool.
 
 use crate::digest::sha256_hex;
 use crate::session::{ignored_by_git, open, timestamp, Opening};
@@ -29,28 +37,19 @@ use crate::vehicles::{Vehicles, Writes};
 use obdkit_stn::write::{Digest, Field, Previewed, Record, Records, Report};
 use obdkit_stn::CanId;
 use serde_json::{json, Map, Value as Json};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The record store when `--write-store` is not given.
-pub const DEFAULT_STORE: &str = "local/writes";
+const INDEX: &str = "index.json";
 const LOG: &str = "log.jsonl";
 const BEFORE: &str = "before.bin";
 const BEFORE_FACTS: &str = "before.json";
 const REPORT: &str = "report.txt";
-const RESOLVED: &str = "resolved.json";
 const USED: &str = "used";
 const UNIDENTIFIED: &str = "unidentified";
 /// The largest file of a record that is read back, in bytes.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-
-/// The name of a vehicle's directory in the store: `vehicle-` and the first sixteen
-/// hex digits of the SHA-256 of its identification number. The number itself is in
-/// the records and not in any path, so that a path can be printed, logged and typed.
-pub fn vehicle_directory_name(vin: &str) -> String {
-    format!("vehicle-{}", &sha256_hex(vin.as_bytes())[..16])
-}
 
 /// What a command does with the gate, as the name of its record says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +72,9 @@ impl Attempt {
 /// The record of one attempt, and the store it is kept in.
 pub struct Store {
     root: PathBuf,
+    /// The directory a path of the vehicles file that does not start at the root of
+    /// the file system is taken from: the `local/` directory.
+    base: PathBuf,
     vehicles: Vehicles,
     attempt: Attempt,
     operation: String,
@@ -87,7 +89,9 @@ pub struct Store {
     lines: u64,
     /// The SHA-256 of the line written last.
     previous: String,
-    /// The text of the report of a dry run, set before the gate saves it.
+    /// The first record that could not be made durable, in words.
+    failure: Option<String>,
+    /// The text of the report of a dry run.
     report_text: fn(&Report) -> String,
 }
 
@@ -109,16 +113,68 @@ fn field_json(field: &Field) -> Json {
     }
 }
 
-/// Writes `bytes` to the new file `name` in `directory` and returns after they are on
-/// disk. Refused if the file exists, and where git would track it.
+/// `path` with every link in it followed, as far as it exists: the part that exists
+/// as the system names it, and the rest behind it. Two paths that lead to one place
+/// are equal after this.
+pub(crate) fn real(path: &Path) -> Result<PathBuf, String> {
+    let path = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut existing = path.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut real) => {
+                real.extend(rest.iter().rev());
+                return Ok(real);
+            }
+            // A link whose target is not there leads nowhere that can be named.
+            Err(_)
+                if existing
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+            {
+                return Err(format!("{}: a link that leads nowhere", existing.display()))
+            }
+            Err(_) => match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_owned());
+                    existing = parent;
+                }
+                _ => return Err(format!("{}: no part of the path exists", path.display())),
+            },
+        }
+    }
+}
+
+/// Makes the names in `directory` durable: a file that was made there is on disk
+/// under its name only after this.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
+}
+
+/// Writes `bytes` to the new file `name` in `directory` and returns after the file
+/// and its name are on disk. Refused if the file exists, and where git would track
+/// it.
 fn write_new(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = open(directory, name, Opening::New).map_err(io_error)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    file.sync_all()?;
+    sync_directory(directory)
 }
 
+/// The bytes of the regular file at `path`. A link is not followed, and neither is
+/// one in the place of the directory it is in.
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let refused = |why: String| format!("{}: {why}", path.display());
+    let linked = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .map_err(|error| refused(error.to_string()))
+    };
+    if linked(path)? || path.parent().map(linked).transpose()?.unwrap_or(false) {
+        return Err(refused(
+            "a link, and a record is not read through one".into(),
+        ));
+    }
     let metadata = std::fs::metadata(path).map_err(|error| refused(error.to_string()))?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
         return Err(refused("not a regular file of a size a record has".into()));
@@ -126,10 +182,24 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| refused(error.to_string()))
 }
 
+/// How the end of a log is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// Every line ends with its line feed. A dry run and a mirror copy are whole or
+    /// not used.
+    Whole,
+    /// A last line without its line feed was being written when the tool or the
+    /// computer stopped. It is taken as not there: what stands before it is the
+    /// record. For the record of an execute, so that an intent whose outcome was
+    /// never written can be resolved.
+    MayBeTorn,
+}
+
 /// The lines of a log, after the chain of hashes has been checked from the first line
 /// to the last: each line is a JSON object numbered in order, and holds the SHA-256
-/// of the line before it.
-pub(crate) fn read_log(path: &Path) -> Result<Vec<Map<String, Json>>, String> {
+/// of the line before it. This shows a line that was changed, removed from the
+/// middle or put in. It does not show lines removed from the end.
+pub(crate) fn read_log(path: &Path, end: End) -> Result<Vec<Map<String, Json>>, String> {
     let text =
         String::from_utf8(read(path)?).map_err(|_| format!("{}: not text", path.display()))?;
     let broken = |number: usize, why: &str| {
@@ -138,12 +208,15 @@ pub(crate) fn read_log(path: &Path) -> Result<Vec<Map<String, Json>>, String> {
             path.display()
         )
     };
-    if !text.is_empty() && !text.ends_with('\n') {
-        return Err(broken(text.lines().count(), "does not end"));
+    let mut whole: Vec<&str> = text.split('\n').collect();
+    // What stands behind the last line feed: nothing, or a line that has no end.
+    let torn = whole.pop().unwrap_or("");
+    if !torn.is_empty() && end == End::Whole {
+        return Err(broken(whole.len() + 1, "does not end"));
     }
     let mut lines = Vec::new();
     let mut previous = String::new();
-    for (index, line) in text.lines().enumerate() {
+    for (index, line) in whole.into_iter().enumerate() {
         let number = index + 1;
         let Ok(Json::Object(object)) = serde_json::from_str::<Json>(line) else {
             return Err(broken(number, "is not a record"));
@@ -171,7 +244,12 @@ fn text<'a>(line: &'a Map<String, Json>, name: &str) -> Option<&'a str> {
     line.get(name).and_then(Json::as_str)
 }
 
-/// The directories of a vehicle's attempts of one kind, oldest first.
+fn is_true(line: &Map<String, Json>, name: &str) -> bool {
+    line.get(name) == Some(&json!(true))
+}
+
+/// The directories of a vehicle's attempts of one kind, oldest first. A link among
+/// them is refused.
 fn attempts(vehicle: &Path, attempt: Attempt) -> Result<Vec<PathBuf>, String> {
     let entries = match std::fs::read_dir(vehicle) {
         Ok(entries) => entries,
@@ -181,13 +259,24 @@ fn attempts(vehicle: &Path, attempt: Attempt) -> Result<Vec<PathBuf>, String> {
     let ending = format!("-{}", attempt.name());
     let mut found = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(|error| format!("{}: {error}", vehicle.display()))?
-            .path();
+        let entry = entry.map_err(|error| format!("{}: {error}", vehicle.display()))?;
+        let path = entry.path();
         // A second record of the same moment has a number behind its name.
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let name = name.trim_end_matches(|c: char| c == '-' || c.is_ascii_digit());
-        if path.is_dir() && name.ends_with(&ending) {
+        if !name.ends_with(&ending) {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if kind.is_symlink() {
+            return Err(format!(
+                "{}: a link, and a record is not read through one",
+                path.display()
+            ));
+        }
+        if kind.is_dir() {
             found.push(path);
         }
     }
@@ -202,57 +291,53 @@ pub struct Started {
     pub operation: String,
     pub request_id: String,
     pub response_id: String,
+    /// The protocol the execute ran on, by its name on the command line.
+    pub protocol: String,
     pub digest: Digest,
-    /// Whether the record has an outcome that says what the unit holds, or has been
-    /// resolved since.
-    pub resolved: bool,
+    /// Whether the record has an intent. Without one nothing was sent.
+    pub intent: bool,
+    /// Whether the record has an outcome that says what the unit holds.
+    pub outcome: bool,
 }
 
 /// Reads the record of an execute in `directory`: its chain of hashes, the vehicle
-/// and the unit it identified, and the intent it recorded.
+/// and the unit it identified, the protocol, and the digest it was confirmed or
+/// started with. A last line that was never finished is taken as not there.
 pub fn started(directory: &Path) -> Result<Started, String> {
-    let lines = read_log(&directory.join(LOG))?;
+    let lines = read_log(&directory.join(LOG), End::MayBeTorn)?;
     let no = |what: &str| format!("{}: the record has no {what}", directory.display());
-    let identity = lines
-        .iter()
-        .find(|line| kind(line) == "identity")
-        .ok_or_else(|| no("identified vehicle"))?;
-    let intent = lines
-        .iter()
-        .find(|line| kind(line) == "intent")
-        .ok_or_else(|| no("intent: nothing was started that could be without an outcome"))?;
+    let find = |wanted: &str| lines.iter().find(|line| kind(line) == wanted);
+    let identity = find("identity").ok_or_else(|| no("identified vehicle"))?;
     let field = |line: &Map<String, Json>, name: &str| {
         text(line, name).map(str::to_owned).ok_or_else(|| no(name))
     };
-    let plan = lines.iter().find(|line| kind(line) == "plan");
-    let outcome = lines
-        .iter()
-        .any(|line| kind(line) == "outcome" && line.get("resolved") == Some(&json!(true)));
+    // The digest is in the intent, and before that in the line that says the
+    // confirmation was typed: a digest is marked used between the two.
+    let digest = find("intent")
+        .or_else(|| find("confirmed"))
+        .and_then(|line| text(line, "digest"))
+        .and_then(Digest::parse)
+        .ok_or_else(|| {
+            no("confirmed digest: the execute was refused before it could have marked one used")
+        })?;
     Ok(Started {
         vin: field(identity, "vin")?,
-        operation: plan
+        operation: find("plan")
             .and_then(|plan| text(plan, "operation"))
             .ok_or_else(|| no("plan"))?
             .to_owned(),
         request_id: field(identity, "request_id")?,
         response_id: field(identity, "response_id")?,
-        digest: text(intent, "digest")
-            .and_then(Digest::parse)
-            .ok_or_else(|| no("digest"))?,
-        resolved: outcome || directory.join(RESOLVED).exists(),
+        protocol: find("adapter")
+            .and_then(|adapter| text(adapter, "protocol"))
+            .ok_or_else(|| no("protocol"))?
+            .to_owned(),
+        digest,
+        intent: find("intent").is_some(),
+        outcome: lines
+            .iter()
+            .any(|line| kind(line) == "outcome" && is_true(line, "resolved")),
     })
-}
-
-/// Says in the record of an execute that `resolve` read the value back for it, with
-/// what it found and where its own record is. The record itself is not changed.
-pub fn mark_resolved(directory: &Path, found: &str, by: &Path) -> Result<(), String> {
-    let facts = json!({
-        "found": found,
-        "resolved_by": by.display().to_string(),
-        "time": timestamp(SystemTime::now()),
-    });
-    write_new(directory, RESOLVED, format!("{facts}\n").as_bytes())
-        .map_err(|error| format!("{}: {error}", directory.join(RESOLVED).display()))
 }
 
 impl Store {
@@ -260,16 +345,17 @@ impl Store {
     /// written there.
     pub fn new(
         root: &Path,
+        base: &Path,
         vehicles: Vehicles,
         attempt: Attempt,
         operation: &str,
         report_text: fn(&Report) -> String,
     ) -> Result<Store, String> {
-        let root =
-            std::path::absolute(root).map_err(|error| format!("{}: {error}", root.display()))?;
+        let root = real(root)?;
         ignored_by_git(&root.join("obdkit-file"))?;
         Ok(Store {
             root,
+            base: base.to_path_buf(),
             vehicles,
             attempt,
             operation: operation.to_owned(),
@@ -280,6 +366,7 @@ impl Store {
             waiting: Vec::new(),
             lines: 0,
             previous: String::new(),
+            failure: None,
             report_text,
         })
     }
@@ -289,8 +376,69 @@ impl Store {
         self.directory.as_deref()
     }
 
-    fn vehicle_directory(&self, vin: &str) -> PathBuf {
-        self.root.join(vehicle_directory_name(vin))
+    /// The first record of this attempt that could not be made durable, if one could
+    /// not. The record of the attempt is then not whole.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    fn failed<T>(&mut self, what: &str, result: io::Result<T>) -> io::Result<T> {
+        if let Err(error) = &result {
+            self.failure
+                .get_or_insert_with(|| format!("{what}: {error}"));
+        }
+        result
+    }
+
+    /// The names of the vehicles' directories, by identification number.
+    fn index(&self) -> Result<Map<String, Json>, String> {
+        let path = self.root.join(INDEX);
+        if !path.exists() {
+            return Ok(Map::new());
+        }
+        let damaged = || format!("{}: not the index this tool wrote", path.display());
+        let index: Json = serde_json::from_slice(&read(&path)?).map_err(|_| damaged())?;
+        match index.get("vehicles") {
+            Some(Json::Object(vehicles)) => Ok(vehicles.clone()),
+            _ => Err(damaged()),
+        }
+    }
+
+    /// The directory of the vehicle with this identification number, if it has one.
+    pub fn vehicle_directory(&self, vin: &str) -> Result<Option<PathBuf>, String> {
+        let name = match self.index()?.get(vin) {
+            None => return Ok(None),
+            Some(Json::String(name)) => name.clone(),
+            Some(_) => return Err(format!("{}: damaged", self.root.join(INDEX).display())),
+        };
+        let fits = name
+            .strip_prefix("vehicle-")
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if !fits {
+            return Err(format!("{}: damaged", self.root.join(INDEX).display()));
+        }
+        Ok(Some(self.root.join(name)))
+    }
+
+    /// The directory of the vehicle, made with a random name and put in the index
+    /// if the vehicle has none.
+    fn vehicle_directory_made(&mut self, vin: &str) -> io::Result<PathBuf> {
+        if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
+            return Ok(directory);
+        }
+        let random = self.nonce()?;
+        let name = format!("vehicle-{}", hex(&random[..8]).to_lowercase());
+        let mut vehicles = self.index().map_err(io_error)?;
+        vehicles.insert(vin.to_owned(), json!(name));
+        // A new file under another name, then the name changed over: a reader sees
+        // the index as it was or as it is.
+        let temporary = format!("{INDEX}.{}", std::process::id());
+        let _ = std::fs::remove_file(self.root.join(&temporary));
+        let text = format!("{}\n", json!({ "vehicles": vehicles }));
+        write_new(&self.root, &temporary, text.as_bytes())?;
+        std::fs::rename(self.root.join(&temporary), self.root.join(INDEX))?;
+        sync_directory(&self.root)?;
+        Ok(self.root.join(name))
     }
 
     /// Makes the directory of this attempt under `parent` and opens its log.
@@ -305,6 +453,8 @@ impl Store {
             let directory = parent.join(name);
             match open(&directory, LOG, Opening::New) {
                 Ok(log) => {
+                    sync_directory(&directory)?;
+                    sync_directory(parent)?;
                     self.directory = Some(directory);
                     self.log = Some(log);
                     for record in std::mem::take(&mut self.waiting) {
@@ -343,7 +493,7 @@ impl Store {
         Ok(())
     }
 
-    /// Adds what was shown to the person to the record, as far as that works.
+    /// Adds what was shown to the person to the record.
     pub fn shown(&mut self, shown: &str) {
         let _ = self.append(&Record {
             kind: "shown",
@@ -353,17 +503,16 @@ impl Store {
 
     /// Ends the attempt. One that never knew its vehicle is kept under
     /// `unidentified`, so that it leaves a record all the same.
-    pub fn finish(&mut self) -> Result<(), String> {
+    pub fn finish(&mut self) {
         if self.log.is_none() && !self.waiting.is_empty() {
             let parent = self.root.join(UNIDENTIFIED);
-            self.begin(&parent).map_err(|error| error.to_string())?;
+            let begun = self.begin(&parent);
+            let _ = self.failed("the record of the attempt", begun);
         }
-        Ok(())
     }
 
-    /// The directory of the dry run of `vin` that saved under `digest`, the lines of
-    /// its log, and the line that reports the save: the newest whose chain of hashes
-    /// holds.
+    /// The directory of the dry run of `vin` that saved under `digest`, and the
+    /// lines of its log: the newest whose chain of hashes holds.
     fn dry_run(
         &self,
         vin: &str,
@@ -371,11 +520,13 @@ impl Store {
     ) -> Result<(PathBuf, Vec<Map<String, Json>>), String> {
         let wanted = digest.to_string();
         let mut problem = None;
-        for directory in attempts(&self.vehicle_directory(vin), Attempt::DryRun)?
-            .into_iter()
-            .rev()
-        {
-            match read_log(&directory.join(LOG)) {
+        let vehicle = self.vehicle_directory(vin)?;
+        let directories = match &vehicle {
+            Some(vehicle) => attempts(vehicle, Attempt::DryRun)?,
+            None => Vec::new(),
+        };
+        for directory in directories.into_iter().rev() {
+            match read_log(&directory.join(LOG), End::Whole) {
                 Ok(lines) => {
                     let saved = lines.iter().any(|line| {
                         kind(line) == "saved" && text(line, "digest") == Some(wanted.as_str())
@@ -394,6 +545,41 @@ impl Store {
                 .to_owned(),
         })
     }
+
+    /// Whether the write that was started with `digest` has an outcome on record: an
+    /// execute with an intent for it and an outcome that says what the unit holds,
+    /// or a line of a `resolve` that read the value back for it.
+    pub fn has_outcome(&self, vin: &str, digest: &Digest) -> Result<bool, String> {
+        let Some(vehicle) = self.vehicle_directory(vin)? else {
+            return Ok(false);
+        };
+        let wanted = digest.to_string();
+        let of_this = |line: &Map<String, Json>| text(line, "digest") == Some(wanted.as_str());
+        for directory in attempts(&vehicle, Attempt::Execute)? {
+            let lines = read_log(&directory.join(LOG), End::MayBeTorn)?;
+            let intent = lines
+                .iter()
+                .any(|line| kind(line) == "intent" && of_this(line));
+            let outcome = lines
+                .iter()
+                .any(|line| kind(line) == "outcome" && of_this(line) && is_true(line, "resolved"));
+            if intent && outcome {
+                return Ok(true);
+            }
+        }
+        for directory in attempts(&vehicle, Attempt::Resolve)? {
+            // A record of a resolve that does not hold together resolves nothing.
+            let Ok(lines) = read_log(&directory.join(LOG), End::Whole) else {
+                continue;
+            };
+            if lines.iter().any(|line| {
+                kind(line) == "resolution" && of_this(line) && is_true(line, "resolved")
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Records for Store {
@@ -401,8 +587,10 @@ impl Records for Store {
         if self.log.is_some() {
             return Ok(());
         }
-        let parent = self.vehicle_directory(vin);
-        self.begin(&parent)
+        let begun = self
+            .vehicle_directory_made(vin)
+            .and_then(|parent| self.begin(&parent));
+        self.failed("the record of the attempt", begun)
     }
 
     fn approve(
@@ -412,13 +600,12 @@ impl Records for Store {
         serial_number: Option<&[u8]>,
     ) -> Result<(), String> {
         let writes = self.vehicles.writes(vin)?;
-        let named = std::path::absolute(&writes.store)
-            .map_err(|error| format!("the store of the vehicle's entry: {error}"))?;
+        let named = real(&self.base.join(&writes.store))
+            .map_err(|why| format!("the store of the vehicle's entry: {why}"))?;
         if named != self.root {
             return Err(
-                "the record store this tool is configured with is not the one the vehicle's \
-                 entry names (`store` under `writes`). The records of a vehicle are kept in \
-                 one place"
+                "the record store of this tool is not the one the vehicle's entry names \
+                 (`store` under `writes`). The records of a vehicle are kept in one place"
                     .into(),
             );
         }
@@ -451,18 +638,62 @@ impl Records for Store {
     }
 
     fn unresolved(&mut self, vin: &str) -> Result<Option<String>, String> {
-        for directory in attempts(&self.vehicle_directory(vin), Attempt::Execute)? {
+        let Some(vehicle) = self.vehicle_directory(vin)? else {
+            return Ok(None);
+        };
+        // Every digest an execute was started with needs its outcome.
+        let marks = vehicle.join(USED);
+        let entries = match std::fs::read_dir(&marks) {
+            Ok(entries) => entries.collect::<Result<Vec<_>, _>>(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| format!("{}: {error}", marks.display()))?;
+        let mut digests = Vec::new();
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(digest) = name.to_str().and_then(Digest::parse) else {
+                return Err(format!(
+                    "{}: something that is not the mark of a digest",
+                    entry.path().display()
+                ));
+            };
+            digests.push(digest);
+        }
+        // And every execute that recorded an intent, should its mark be gone.
+        let executes = attempts(&vehicle, Attempt::Execute)?;
+        for directory in &executes {
             if Some(directory.as_path()) == self.directory() {
                 continue;
             }
-            let lines = read_log(&directory.join(LOG))?;
-            let has = |wanted: &str| lines.iter().any(|line| kind(line) == wanted);
-            let outcome = lines
-                .iter()
-                .any(|line| kind(line) == "outcome" && line.get("resolved") == Some(&json!(true)));
-            if has("intent") && !outcome && !directory.join(RESOLVED).exists() {
-                return Ok(Some(directory.display().to_string()));
+            let lines = read_log(&directory.join(LOG), End::MayBeTorn)?;
+            let intent = lines.iter().find(|line| kind(line) == "intent");
+            if let Some(digest) = intent
+                .and_then(|line| text(line, "digest"))
+                .and_then(Digest::parse)
+            {
+                if !digests.contains(&digest) {
+                    digests.push(digest);
+                }
             }
+        }
+        digests.sort_by_key(Digest::to_string);
+        for digest in digests {
+            if self.has_outcome(vin, &digest)? {
+                continue;
+            }
+            // The record to resolve is the execute that was confirmed with the digest.
+            for directory in &executes {
+                if started(directory).is_ok_and(|started| started.digest == digest) {
+                    return Ok(Some(directory.display().to_string()));
+                }
+            }
+            return Ok(Some(format!(
+                "{}, a mark with no record of the execute that made it: nothing here \
+                 says what was sent. Read the control unit, and remove the mark by hand \
+                 once it is known what it holds",
+                marks.join(digest.to_string()).display()
+            )));
         }
         Ok(None)
     }
@@ -472,12 +703,20 @@ impl Records for Store {
             self.waiting.push(record.clone());
             return Ok(());
         }
-        self.write(record)
+        let written = self.write(record);
+        self.failed("a line of the record", written)
+    }
+
+    fn nonce(&mut self) -> io::Result<[u8; 16]> {
+        let mut random = [0u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        Ok(random)
     }
 
     fn save(&mut self, report: &Report) -> io::Result<()> {
         let Some(directory) = self.directory.clone() else {
-            return Err(io_error("the record has no directory yet".into()));
+            let none = Err(io_error("the record has no directory yet".into()));
+            return self.failed("the saved value", none);
         };
         let optional = |bytes: &Option<Vec<u8>>| bytes.as_deref().map(hex);
         let facts = json!({
@@ -496,9 +735,10 @@ impl Records for Store {
             "sha256": report.saved_sha256.to_string(),
             "digest": report.digest.to_string(),
         });
-        write_new(&directory, BEFORE, &report.saved)?;
-        write_new(&directory, BEFORE_FACTS, format!("{facts}\n").as_bytes())?;
-        write_new(&directory, REPORT, (self.report_text)(report).as_bytes())
+        let saved = write_new(&directory, BEFORE, &report.saved)
+            .and_then(|()| write_new(&directory, BEFORE_FACTS, format!("{facts}\n").as_bytes()))
+            .and_then(|()| write_new(&directory, REPORT, (self.report_text)(report).as_bytes()));
+        self.failed("the saved value", saved)
     }
 
     fn previewed(&mut self, vin: &str, digest: &Digest) -> Result<Previewed, String> {
@@ -530,11 +770,13 @@ impl Records for Store {
             .iter()
             .filter(of_this)
             .find(|line| kind(line) == "plan")
-            .and_then(|line| line.get("parts"))
-            .and_then(Json::as_array)
             .ok_or_else(|| changed("the log has no plan for the digest"))?;
         let mut parts = Vec::new();
-        for part in plan {
+        for part in plan
+            .get("parts")
+            .and_then(Json::as_array)
+            .ok_or_else(|| changed("the plan has no parts"))?
+        {
             let pair = part.as_array().map(Vec::as_slice);
             let Some([Json::String(name), Json::String(digest)]) = pair else {
                 return Err(changed("a part of the plan is not a name and a digest"));
@@ -543,15 +785,27 @@ impl Records for Store {
                 Digest::parse(digest).ok_or_else(|| changed("a part of the plan has no digest"))?;
             parts.push((name.clone(), digest));
         }
-        Ok(Previewed { saved, parts })
+        let digits = text(plan, "nonce").unwrap_or("");
+        let mut nonce = [0u8; 16];
+        if digits.len() != 32 || !digits.is_ascii() {
+            return Err(changed("the plan has no random value"));
+        }
+        for (index, byte) in nonce.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&digits[2 * index..2 * index + 2], 16)
+                .map_err(|_| changed("the plan has no random value"))?;
+        }
+        Ok(Previewed {
+            saved,
+            parts,
+            nonce,
+        })
     }
 
     fn used(&mut self, vin: &str, digest: &Digest) -> Result<bool, String> {
-        Ok(self
-            .vehicle_directory(vin)
-            .join(USED)
-            .join(digest.to_string())
-            .exists())
+        Ok(match self.vehicle_directory(vin)? {
+            Some(vehicle) => vehicle.join(USED).join(digest.to_string()).exists(),
+            None => false,
+        })
     }
 
     fn mirror(&mut self, vin: &str, digest: &Digest) -> Result<(), String> {
@@ -567,8 +821,8 @@ impl Records for Store {
                     .into(),
             );
         };
-        let mirror =
-            std::path::absolute(&mirror).map_err(|error| format!("the mirror: {error}"))?;
+        // Both as the system names them, so that a link to the store is the store.
+        let mirror = real(&self.base.join(&mirror)).map_err(|why| format!("the mirror: {why}"))?;
         if mirror.starts_with(&self.root) || self.root.starts_with(&mirror) {
             return Err(
                 "the mirror is inside the record store, or the store inside the mirror: a \
@@ -577,13 +831,16 @@ impl Records for Store {
             );
         }
         let (directory, _) = self.dry_run(vin, digest)?;
-        let name = directory.file_name().unwrap_or_default();
-        let copy = mirror.join(vehicle_directory_name(vin)).join(name);
+        let vehicle = directory.parent().and_then(Path::file_name);
+        let (Some(vehicle), Some(name)) = (vehicle, directory.file_name()) else {
+            return Err("the record of the dry run has no place in the store".into());
+        };
+        let copy = mirror.join(vehicle).join(name);
         let failed = |what: &str, why: String| format!("the mirror copy: {what}: {why}");
         for file in [LOG, BEFORE, BEFORE_FACTS, REPORT] {
             let original = read(&directory.join(file))?;
             let target = copy.join(file);
-            if !target.exists() {
+            if std::fs::symlink_metadata(&target).is_err() {
                 write_new(&copy, file, &original)
                     .map_err(|error| failed("could not be written", error.to_string()))?;
             }
@@ -601,14 +858,14 @@ impl Records for Store {
 
     fn intent(&mut self, vin: &str, digest: &Digest, intent: &Record) -> io::Result<()> {
         // The mark is a new file: a digest that was marked before cannot be marked
-        // again, whichever process tries.
-        let marks = self.vehicle_directory(vin).join(USED);
-        let when = format!("{}\n", timestamp(SystemTime::now()));
-        write_new(&marks, &digest.to_string(), when.as_bytes())?;
-        if let Ok(directory) = std::fs::File::open(&marks) {
-            // So that the name of the mark is on disk as well.
-            let _ = directory.sync_all();
-        }
+        // again, whichever process tries. The file and its name are on disk before
+        // the intent is.
+        let marked = self.vehicle_directory_made(vin).and_then(|vehicle| {
+            let when = format!("{}\n", timestamp(SystemTime::now()));
+            write_new(&vehicle.join(USED), &digest.to_string(), when.as_bytes())?;
+            sync_directory(&vehicle)
+        });
+        self.failed("the mark of the used digest", marked)?;
         self.append(intent)
     }
 }

@@ -23,6 +23,11 @@ libc = "0.2"
 # For leaving a listen or a raw session in order when the process is told to stop: the
 # crate forbids unsafe code, and this registers a signal handler behind a safe interface.
 signal-hook = "0.3"
+# For discarding what was typed ahead at the terminal before the confirmation of a
+# write is asked for (`tcflush`): the crate forbids unsafe code, and this has a safe
+# call for it. Already in the workspace through the driver's serial port, at this
+# version.
+nix = { version = "0.26", default-features = false, features = ["term", "fs"] }
 
 [[bin]]
 name = "obdkit"

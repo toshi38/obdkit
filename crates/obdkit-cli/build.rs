@@ -38,6 +38,7 @@ fn main() {
         "../obdkit-stn",
         "../obdkit-diag",
         "../obdkit-defs",
+        "../../Cargo.toml",
         "../../Cargo.lock",
     ] {
         println!("cargo:rerun-if-changed={path}");

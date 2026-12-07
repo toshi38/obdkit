@@ -68,6 +68,7 @@ impl<'d> Job<'d> {
         command: &Command,
         protocol: Option<Protocol>,
         definitions: Option<&'d Definitions>,
+        env: &crate::session::Env,
     ) -> Result<Job<'d>, Failure> {
         let needs_protocol = || Failure::usage("the command needs --protocol");
         Ok(match command {
@@ -125,9 +126,9 @@ impl<'d> Job<'d> {
                     *prove_read_path,
                 )?)
             }
-            Command::Write { .. } | Command::Resolve { .. } => Job::Write(
-                crate::writes::WritePlan::prepare(command, protocol.ok_or_else(needs_protocol)?)?,
-            ),
+            Command::Write { .. } | Command::Resolve { .. } => {
+                Job::Write(crate::writes::WritePlan::prepare(command, protocol, env)?)
+            }
             Command::Values {
                 selection,
                 model_year,

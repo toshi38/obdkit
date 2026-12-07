@@ -7,8 +7,8 @@
 //! write that can reach a bus.
 
 use super::gate::{
-    ask, codes_in, host_power, in_words, read_back_record, refused, saved_codes_answer, stored,
-    Connected, Plan,
+    ask, codes_in, digest_of, host_power, in_words, read_back_record, refused, saved_codes_answer,
+    stored, Connected, Plan, DRY_RUN_PART,
 };
 use super::{
     Confirmation, Digest, Host, Operator, OtherUnit, Outcome, ReadBack, Record, Records, Refusal,
@@ -108,11 +108,23 @@ impl Plan {
             return Err(Refusal::new(
                 Rule::DigestUsed,
                 "an execute was started with this digest before. Each execute is one \
-                 attempt: make another dry run, which reads the control unit as it is now",
+                 attempt: make another dry run, which reads the control unit as it is now \
+                 and has a digest of its own",
             ));
         }
-        if self.digest() != *previewed {
-            let mut differing: Vec<&str> = self
+        // The digest of this plan with the random value of that dry run in place of
+        // its own: equal only if everything else that was read now is what was read
+        // then.
+        let mut plan = self;
+        plan.report.nonce = dry_run.nonce;
+        for (name, digest) in &mut plan.report.parts {
+            if *name == DRY_RUN_PART {
+                *digest = Digest::of(&dry_run.nonce);
+            }
+        }
+        plan.report.digest = digest_of(&plan.report.parts);
+        if plan.digest() != *previewed {
+            let mut differing: Vec<&str> = plan
                 .report
                 .parts
                 .iter()
@@ -139,7 +151,7 @@ impl Plan {
         // With equal digests the saved values are equal. Held against each other all
         // the same: the value on disk is the one the last read before the write is
         // compared with.
-        if dry_run.saved != self.report.saved {
+        if dry_run.saved != plan.report.saved {
             return Err(Refusal::new(
                 Rule::ValueChanged,
                 "the value the dry run saved is not the value read now",
@@ -152,14 +164,17 @@ impl Plan {
             ));
         };
         records
-            .mirror(self.vehicle.vin(), previewed)
+            .mirror(plan.vehicle.vin(), previewed)
             .map_err(|why| Refusal::new(Rule::Mirror, why))?;
         let confirmation = Confirmation {
-            operation: self.operation.name(),
-            vin_tail: self.vehicle.vin_tail().to_owned(),
-            irreversible: self.operation.irreversible(),
+            operation: plan.operation.name(),
+            vin_tail: plan.vehicle.vin_tail().to_owned(),
+            irreversible: plan.operation.irreversible(),
             digest: *previewed,
         };
+        operator
+            .authenticate(&confirmation)
+            .map_err(|why| Refusal::new(Rule::Confirmation, why))?;
         let typed = operator
             .typed(&confirmation)
             .map_err(|why| Refusal::new(Rule::Confirmation, why))?;
@@ -186,7 +201,7 @@ impl Plan {
                 )
             })?;
         Ok(ConfirmedPlan {
-            plan: self,
+            plan: plan,
             previewed_codes,
         })
     }

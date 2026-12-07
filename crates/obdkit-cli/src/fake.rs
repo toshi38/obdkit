@@ -450,6 +450,8 @@ pub(crate) struct Gate {
     pub(crate) outcome: Outcome,
     /// What `resolve` finds.
     pub(crate) found: ReadBack,
+    /// Something a test does between the confirmation and the intent.
+    pub(crate) before_intent: Option<Box<dyn Fn()>>,
 }
 
 impl Gate {
@@ -523,6 +525,7 @@ impl Gate {
                 vec![
                     ("operation", text(report.operation)),
                     ("digest", text(&report.digest.to_string())),
+                    ("nonce", Field::Bytes(report.nonce.to_vec())),
                     ("parts", Field::List(parts)),
                 ],
             ))
@@ -560,7 +563,10 @@ impl Gate {
             }
             Err(why) => return refuse(surroundings, Rule::DigestUsed, why),
         }
-        if report.digest != previewed || dry_run.saved != report.saved {
+        if report.digest != previewed
+            || dry_run.saved != report.saved
+            || dry_run.nonce != report.nonce
+        {
             let why = "what was read now is not what the dry run previewed".to_owned();
             return refuse(surroundings, Rule::DigestDiffers, why);
         }
@@ -573,6 +579,9 @@ impl Gate {
             irreversible: report.irreversible,
             digest: previewed,
         };
+        if let Err(why) = surroundings.operator.authenticate(&confirmation) {
+            return refuse(surroundings, Rule::Confirmation, why);
+        }
         match surroundings.operator.typed(&confirmation) {
             Ok(typed) if typed == confirmation.expected() => {}
             Ok(_) => {
@@ -588,6 +597,13 @@ impl Gate {
                 ("request", Field::Bytes(report.requests[0].bytes.clone())),
             ],
         };
+        let _ = surroundings.records.append(&Record {
+            kind: "confirmed",
+            fields: vec![("digest", Field::Text(previewed.to_string()))],
+        });
+        if let Some(before_intent) = &self.before_intent {
+            before_intent();
+        }
         if let Err(error) = surroundings
             .records
             .intent(&report.vin, &previewed, &intent)
@@ -604,7 +620,10 @@ impl Gate {
         );
         let _ = surroundings.records.append(&Record {
             kind: "outcome",
-            fields: vec![("resolved", Field::Flag(resolved))],
+            fields: vec![
+                ("digest", Field::Text(previewed.to_string())),
+                ("resolved", Field::Flag(resolved)),
+            ],
         });
         self.outcome.clone()
     }

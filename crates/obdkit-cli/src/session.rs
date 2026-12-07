@@ -131,6 +131,12 @@ pub struct Env {
     /// nothing else.
     #[cfg(test)]
     pub(crate) typed: Option<Result<String, String>>,
+    /// In the tests of this crate, whether the operating system authenticated the
+    /// person, and the `local/` directory of the write gate.
+    #[cfg(test)]
+    pub(crate) authenticated: Option<Result<(), String>>,
+    #[cfg(test)]
+    pub(crate) local: Option<std::path::PathBuf>,
     /// In the tests of this crate, the power state of the computer.
     #[cfg(test)]
     pub(crate) power: Option<Result<obdkit_stn::write::Power, String>>,
@@ -145,6 +151,10 @@ impl Env {
             signals: true,
             #[cfg(test)]
             typed: None,
+            #[cfg(test)]
+            authenticated: None,
+            #[cfg(test)]
+            local: None,
             #[cfg(test)]
             power: None,
         }
@@ -621,6 +631,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::WriteRejected => "write-rejected",
         Kind::WriteMismatch => "write-mismatch",
         Kind::WriteUnknown => "write-unknown",
+        Kind::WriteRecord => "write-record",
         Kind::Output => "output",
     }
 }

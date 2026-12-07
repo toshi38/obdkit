@@ -28,7 +28,6 @@ cargo run -q --bin obdkit -- raw-read example 50:block:F5 --protocol hs-can-500 
 cargo run -q --bin obdkit -- raw-read example 50:trouble-codes --protocol hs-can-500 --prove-read-path --json
 cargo run -q --bin obdkit -- raw-read example 50:block:FC --protocol hs-can-500 --prove-read-path --json
 cargo run -q --bin obdkit -- write clear-stored-trouble-codes --request 7E0 --response 7E8 --protocol hs-can-500
-cargo run -q --bin obdkit -- resolve local/writes/vehicle-0123456789abcdef/2026-01-01T120000000Z-clear-stored-trouble-codes-execute --protocol hs-can-500
 ```
 
 | Command | Sends | In the report |
@@ -44,7 +43,6 @@ cargo run -q --bin obdkit -- resolve local/writes/vehicle-0123456789abcdef/2026-
 | `listen FILTER...` | Nothing while listening. With `--prove-read-path`, `01 00` afterwards | `frames`, `ended`, `identifiers` (counts and lengths, no data), `capture` (the file with every frame), `read_path_check` with `framing_proven` |
 | `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read. With `--prove-read-path`, `01 00` afterwards | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data), `answered_in_form`, `message` (`joined`, and `bytes` or `not_joined`) and `decoded` or `not_decoded`, then `session_closed`, and `read_path_check` with `framing_proven` |
 | `write OPERATION` (a dry run) | A listen that sends nothing, then read-only requests: UDS 22 and 19 to the one control unit, OBD 09 and 01 over the functional address. Nothing that changes the vehicle | As text: the vehicle by the end of its number, the unit, the bytes that would be sent, the trouble codes read, voltages, costs, notes, the plan digest, and the command the operator types to execute. With `--json`: `mode`, `vin_ends_in`, `requests`, `codes`, `digest`, `executable`, `execute_command` |
-| `resolve RECORD` | The same listen and reads, and the read of the trouble codes. Nothing that changes the vehicle | What the control unit holds for a write whose outcome was not recorded |
 
 Every report has `command`, `strays` (messages that answer nothing asked) and
 `identifiers_masked`. A result per control unit has `control_unit` and either `result`
@@ -82,11 +80,11 @@ Options:
   the vehicle offers no VIN and was not checked against the entry at all. Say so to
   the operator in those words and wait for them before anything else.
 - `write`: `OPERATION` is `clear-stored-trouble-codes`, the only one. `--request` and
-  `--response` name the one control unit. The functional address is refused. Leave
-  `--vehicles` and `--write-store` at their defaults. The execute option and the
-  digest that goes with it are the operator's to type (SKILL.md, rule 7): the report
-  of the dry run prints that command whole. `--show-identifiers` does not apply.
-- `resolve`: `RECORD` is the directory the report of an execute names. It only reads.
+  `--response` name the one control unit. The functional address is refused. The
+  vehicles file and the record store are fixed places under `local/` and have no
+  option. The execute option, the digest that goes with it, and `resolve` are the
+  operator's to type (SKILL.md, rule 7): the report prints each of those commands
+  whole. `--show-identifiers` does not apply.
 - `--show-identifiers`: hard rule 5. It also prints the data of raw frames.
 - `--session-log`, `--no-session-log`: where the session log is kept. Leave them
   alone: the operator page reads the default place.
@@ -143,7 +141,9 @@ Exit codes: 0 everything asked for was read or is not supported, 1 something fai
 opened. A write command has four more: 10 refused (nothing was sent that changes the
 vehicle; also a dry run whose plan cannot be executed), 11 the control unit refused
 the write, 12 the write was confirmed and the value read back is not the expected
-one, 13 the outcome is not known. None of them is followed by another attempt. A line that starts `refused:` is exit 1 and is a refusal, never a typo. When the failure stops the procedure of `docs/first-vehicle.md`, the last line
+one, 13 the outcome is not known, 14 the record of the attempt could not be kept.
+None of them is followed by another attempt, and 13 and 14 end with the `stop:`
+line. A line that starts `refused:` is exit 1 and is a refusal, never a typo. When the failure stops the procedure of `docs/first-vehicle.md`, the last line
 of standard error starts `stop:`. A failure without it is a finding.
 
 ## The operator page

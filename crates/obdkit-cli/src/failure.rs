@@ -53,6 +53,8 @@ pub enum Kind {
     /// A write may have been sent and its outcome is not known from its answer, or
     /// `resolve` could not read the value back.
     WriteUnknown,
+    /// The record of a write command could not be kept whole.
+    WriteRecord,
     /// The output could not be written.
     Output,
 }
@@ -83,8 +85,8 @@ impl Failure {
 
     /// The process exit code: 2 for arguments that do not make a command, a code of
     /// its own for each way a write command ends that is not a completed dry run or a
-    /// verified write (10 refused, 11 rejected, 12 mismatch, 13 unknown), and 1 for
-    /// everything else.
+    /// verified write (10 refused, 11 rejected, 12 mismatch, 13 unknown, 14 a record
+    /// that could not be kept), and 1 for everything else.
     pub fn exit_code(&self) -> u8 {
         match self.kind {
             Kind::Usage => 2,
@@ -92,6 +94,7 @@ impl Failure {
             Kind::WriteRejected => 11,
             Kind::WriteMismatch => 12,
             Kind::WriteUnknown => 13,
+            Kind::WriteRecord => 14,
             _ => 1,
         }
     }
@@ -121,10 +124,13 @@ impl Failure {
             | Kind::CaptureLost => true,
             Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
             Kind::Usage | Kind::Input | Kind::Sanction | Kind::Interrupted | Kind::Output => false,
-            // A write is not a step of that procedure: it comes after it.
-            Kind::WriteRefused | Kind::WriteRejected | Kind::WriteMismatch | Kind::WriteUnknown => {
-                false
-            }
+            // A write is not a step of that procedure: it comes after it. A refusal,
+            // a rejection and a mismatch are answers.
+            Kind::WriteRefused | Kind::WriteRejected | Kind::WriteMismatch => false,
+            // What a control unit holds is not known, or the record of what was done
+            // is not whole: nothing more is done to the vehicle until a person has
+            // looked.
+            Kind::WriteUnknown | Kind::WriteRecord => true,
         }
     }
 
