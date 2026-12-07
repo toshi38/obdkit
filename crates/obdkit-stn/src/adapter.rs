@@ -367,6 +367,10 @@ pub struct Adapter {
     /// is unchanged.
     configured: Option<(CanTarget, u64)>,
     response_timeout_ms: u16,
+    /// The response timeout the adapter answered `OK` to since it was initialised, or
+    /// `None` while it has confirmed none: a write is sent only on a confirmed one,
+    /// because its line carries no timeout of its own.
+    confirmed_timeout_ms: Option<u16>,
     /// Whether the adapter's adaptive timing is on, or `None` when the adapter did not
     /// confirm the last setting of it.
     adaptive_timing: Option<bool>,
@@ -510,6 +514,7 @@ impl Adapter {
             protocol: None,
             configured: None,
             response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
+            confirmed_timeout_ms: None,
             adaptive_timing: None,
             in_raw_session: None,
             framing: FramingProof::default(),
@@ -538,6 +543,7 @@ impl Adapter {
         self.configured = None;
         self.framing = FramingProof::default();
         self.response_timeout_ms = DEFAULT_RESPONSE_TIMEOUT_MS;
+        self.confirmed_timeout_ms = None;
         self.adaptive_timing = None;
         self.channel.begin_initialisation()?;
         // The reset below closes the protocol and puts the settings of a session back.
@@ -661,8 +667,10 @@ impl Adapter {
         }
         // Until the adapter has said OK it may be using either value: allow for the longer.
         self.response_timeout_ms = self.response_timeout_ms.max(milliseconds);
+        self.confirmed_timeout_ms = None;
         self.expect_ok(&format!("STPTO {milliseconds}"))?;
         self.response_timeout_ms = milliseconds;
+        self.confirmed_timeout_ms = Some(milliseconds);
         Ok(())
     }
 
@@ -1438,8 +1446,11 @@ impl Adapter {
     ///   not read through;
     /// - an answer has shown that the adapter puts the ISO 15765-2 length byte in
     ///   front of a request of one frame (the framing proof);
-    /// - adaptive timing is off, so that the timeout written with the request is the
-    ///   wait after every frame;
+    /// - adaptive timing is off, so that the response timeout is the wait after every
+    ///   frame;
+    /// - the adapter has answered `OK` to a response timeout (`STPTO`) equal to the
+    ///   request's window since it was initialised. The line carries no timeout of its
+    ///   own (`t:`), so the adapter waits that one;
     /// - the line is idle.
     ///
     /// Once the line has been written there is no error, only an answer, and the
@@ -1476,19 +1487,22 @@ impl Adapter {
         }
         if self.configured != Some((target, self.channel.resynchronisations())) {
             return refused(format!(
-                "the adapter is not set up for {} by a read that came before, or it has                  been resynchronised since",
+                "the adapter is not set up for {} by a read that came before, or it has \
+                 been resynchronised since",
                 target.request
             ));
         }
         if !self.framing.single_frame {
             return Err(Error::FramingUnproven(format!(
-                "a write to {}: no answer has shown yet that the adapter puts the ISO                  15765-2 length byte in front of a request",
+                "a write to {}: no answer has shown yet that the adapter puts the ISO \
+                 15765-2 length byte in front of a request",
                 target.request
             )));
         }
         if self.adaptive_timing != Some(false) {
             return refused(
-                "adaptive timing is not off, so the timeout of the write would not be                  the wait after every frame"
+                "adaptive timing is not off, so the response timeout would not be the \
+                 wait after every frame"
                     .into(),
             );
         }
@@ -1501,6 +1515,13 @@ impl Adapter {
                 ))
             }
         };
+        // The line carries no timeout: the adapter waits the one it confirmed.
+        if self.confirmed_timeout_ms != Some(timeout_ms) {
+            return refused(format!(
+                "the adapter has not confirmed a response timeout of {timeout_ms} ms \
+                 (`STPTO`) since it was initialised, and the line of a write carries none"
+            ));
+        }
         // The adapter is silent for at most its window before a frame and after one.
         // An answer that comes at the cap is followed by one more window before the
         // prompt, so the host gives the adapter the cap, the window and its slack.
@@ -1509,7 +1530,7 @@ impl Adapter {
             silence,
             limit: request.cap() + silence,
         };
-        let written = self.channel.write_once(&request, timeout_ms, patience);
+        let written = self.channel.write_once(&request, patience);
         let written = self.note_restart(written)?;
         // Whatever comes back, the setup is not relied on again without a fresh one.
         self.configured = None;

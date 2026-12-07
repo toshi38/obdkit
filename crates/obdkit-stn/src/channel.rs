@@ -370,10 +370,13 @@ impl Channel {
     /// Writes the one line that carries a write, once, and says what became of it.
     ///
     /// This is the one place that composes a write line: `STPX` with the identifier of
-    /// the one control unit (`h:`), the response timeout in milliseconds (`t:`) and the
-    /// bytes (`d:`), always all three, in that order, and nothing else, with the ending every
-    /// line has. The identifier, the bytes and the timeout are taken from a
-    /// [`WriteRequest`], a value only the executor of the write module can make, so no
+    /// the one control unit (`h:`) and the bytes (`d:`), always both, in that order, and
+    /// nothing else, with the ending every line has. It is the shape of a read line. The
+    /// line carries no response timeout (`t:`): the adapter waits the one set with
+    /// `STPTO`, which the caller has set and the adapter has confirmed before the write.
+    /// A digit of a timeout in the line would be one that a lost run of characters can
+    /// join to the identifier or the data. The identifier and the bytes are taken from
+    /// a [`WriteRequest`], a value only the executor of the write module can make, so no
     /// other bytes can be handed to this function.
     ///
     /// An error means that the line was not written: the command could not be a line,
@@ -392,7 +395,6 @@ impl Channel {
     pub(crate) fn write_once(
         &mut self,
         request: &WriteRequest,
-        timeout_ms: u16,
         patience: Patience,
     ) -> Result<WriteLine> {
         let target = request.target().request_id();
@@ -401,9 +403,7 @@ impl Channel {
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect();
-        // The data stands last, so that no character lost from the line can join the
-        // digits of the timeout to the data.
-        let command = format!("STPX h:{target}, t:{timeout_ms}, d:{bytes}");
+        let command = format!("STPX h:{target}, d:{bytes}");
         self.check(&command)?;
         if !self.shaped || !self.echo_off {
             return Err(Error::InvalidCommand(

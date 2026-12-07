@@ -765,9 +765,6 @@ pub struct Sim {
     pub raw_transmit_pads: bool,
     /// What becomes of an answer on an ISO 11898 preset.
     pub raw_answers: RawAnswers,
-    /// The adapter passes over the timeout given with a message (`t:`) and waits its
-    /// own. The manual says the one given "overrides" the other.
-    pub message_timeout_ignored: bool,
     /// What the adapter answers to the next questions for its voltage, one each. After
     /// them it answers `12.6V`.
     pub voltages: VecDeque<String>,
@@ -964,7 +961,6 @@ impl Sim {
             raw_transmit_adds_pci: false,
             raw_transmit_pads: false,
             raw_answers: RawAnswers::AsOnTheBus,
-            message_timeout_ignored: false,
             voltages: VecDeque::new(),
             fail_next_write: false,
             deaf_for: Duration::ZERO,
@@ -2394,11 +2390,8 @@ impl Sim {
         payload: Vec<u8>,
         response_timeout: Option<Duration>,
     ) -> Vec<String> {
-        // A timeout given with the message stands in place of the adapter's own, unless
-        // a test has the adapter pass it over.
-        let response_timeout = response_timeout
-            .filter(|_| !self.message_timeout_ignored)
-            .unwrap_or(self.response_timeout);
+        // A timeout given with the message stands in place of the adapter's own.
+        let response_timeout = response_timeout.unwrap_or(self.response_timeout);
         let started = self.clock;
         if let Some(after) = self.restart_in_request.take() {
             self.restart_due = Some(started + after);

@@ -336,14 +336,18 @@ write is sent under it:
   batched commands off and refuses a line with a `|` in it, and no end of such a line is
   hex digits.
 - G6.2 A write is never a line of hex digits. On ISO 15765 it is
-  `STPX h:<identifier>, t:<milliseconds>, d:<bytes>|ATSS`, so the identifier it goes
-  to and the time the adapter waits for its answer are in the same line as its data
-  and do not depend on an earlier command. The data stands last, so that no
-  character lost from the line joins digits of the timeout to the data. The manual
-  keys each parameter of `STPX` by its letter and states no order. Every example
-  in it has the data before the timeout, so this order is to be shown on the real
-  adapter (#150): an adapter that does not take it answers `?` and sends nothing. A write on a raw framing is the
-  raw transmit line of `docs/raw-can.md`, which has the same shape.
+  `STPX h:<identifier>, d:<bytes>|ATSS`, the shape of a read line, which has run on
+  the real adapter (`docs/driver.md`). The identifier it goes to is in the same line
+  as its data. The time the adapter waits for its answer is not in the line: the
+  manual has `t:` only override the timeout set with `STPTO`, and the gate sets
+  that one (`STPTO 5100`) straight before the write and has the adapter confirm it.
+  The function that sends refuses unless the adapter has answered `OK` to that
+  timeout since it was initialised, and adaptive timing is off (G9.6). A timeout in
+  the line would be digits that a run of lost characters can join to the
+  identifier: without `7E0, t:5` the line `STPX h:7E0, t:5100, d:14FFFFFF` is the
+  clear on 100, and without `E0, t:51` the clear on 700, which the read back of the
+  target cannot see. A write on a raw framing is the raw transmit line of
+  `docs/raw-can.md`, which has the same shape and its window in `t:`.
 - G6.3 The reply to the write line must end with the `OK` of `ATSS`. Only an adapter
   with batched commands on, one that has not restarted since initialisation, prints it.
   That `OK` is the proof, in the reply to the write itself, that the write was run by
@@ -366,25 +370,39 @@ write is sent under it:
 What it leaves open, each tracked by an issue:
 
 - Characters lost from the middle of a line (#100). On an adapter that has not
-  restarted the reply is whole, so the gate cannot tell. What every loss of one
-  character, and of two characters next to each other, makes of the write line
-  `STPX h:7E0, t:5100, d:14FFFFFF|ATSS` on the simulated adapter, which a test
-  holds to this list:
-  - The clear itself, with another timeout or none (a character of `t:5100`, a
-    space). With a shorter timeout the answer may be missed, which is an unknown
-    outcome and a read back.
-  - A line the adapter refuses with `?`: anything lost from `STPX`, a parameter
-    letter, a colon, a comma, the terminator, a single digit of the data (an odd
-    number of digits), and, on the simulated adapter, a digit of the identifier.
-  - Three other requests, each to the target: `14 FF FF` (the clear with a group of
-    two bytes, which a unit refuses for its length), and `1F FF FF` and `FF FF FF`
-    (services ISO 14229-1 does not define).
-  - With the data last, no such loss leaves a service of the "Never" list. With the
-    data before the timeout it did: `d:1100`, an ECU reset, was one loss away.
-  - Not covered by the simulator: a real adapter may take an identifier of fewer
-    digits (`h:7E`, `h:E0`) and send the clear to a low identifier, which the read
-    back of the target cannot see. And losses of more than two characters, or in
-    two places, make more than this list.
+  restarted the reply is whole, so the gate cannot tell. What every run of lost
+  characters, of any length and from any place, makes of the write line
+  `STPX h:7E0, d:14FFFFFF|ATSS` on the simulated adapter, which a test holds to
+  this list:
+  - The clear itself, to the target: a space lost, the terminator (an unknown
+    outcome, since its `OK` is missing), or the beginning of the line up to the
+    data, which leaves digits that go to the identifier of the setup (`ATSH`), the
+    target.
+  - Nothing sent: anything else lost from `STPX`, a parameter letter, a colon, a
+    comma, any digit of the identifier (on the simulated adapter, which takes three
+    digits or eight), an odd number of digits of the data, or a run that joins the
+    identifier to the data. No run leaves another identifier in the line: without
+    its `d:` the line has no data, and with it the identifier keeps its own end.
+  - Ten other requests, each to the target, by the identifier of its setup:
+    - `14 FF FF` to 7E0: the clear with a group of two bytes. ISO 14229-1 has a
+      unit refuse it for its length. KWP2000 gives a clear a group of two bytes,
+      and `FF FF` is its every group: a KWP2000 unit on CAN may take it as a clear.
+      It is still a clear, of the same unit, and the answer and the read back say
+      what it did.
+    - `14 FF` to 7E0 and `14` to 7E0: the clear with a group of one byte and of
+      none, which ISO 14229-1 has a unit refuse for their length.
+    - `1F FF FF` to 7E0, `1F FF` to 7E0 and `1F` to 7E0, and `FF FF FF` to 7E0,
+      `FF FF` to 7E0 and `FF` to 7E0: request services ISO 14229-1 does not
+      define.
+    - `4F FF FF` to 7E0: the beginning lost up to the first digit of the data
+      leaves seven digits, and the adapter drops the last (as it was measured to
+      do with a line of hex digits, `docs/driver.md`). 4F is in the range ISO
+      14229-1 gives to the answers of OBD services, not to a request.
+  - No such run leaves a service of the "Never" list.
+  - Not gone through: losses in two or more places of one line, which make more
+    than this list. Not covered by the simulator: a real adapter may take an
+    identifier of other than three or eight digits (`h:7E`, `h:E0`) and send the
+    clear to it, which the read back of the target cannot see.
   On a restarted adapter, a line that loses both its beginning and its terminator
   leaves hex digits that are broadcast. Not observed in 320 trials. The read-back
   (G2.5) is what catches a wrong write to the target. Decision D6.
@@ -523,9 +541,10 @@ is gathered there, in the order that changes least first.
   (`docs/driver.md`, "Response pending"; unconfirmed on a bus, #32).
 - G9.6 **Adaptive timing** is switched off for the write exchange and a fixed timeout
   used, so a fast earlier answer cannot shorten the wait. Stage 1: 5.1 seconds (the
-  default enhanced response time of a control unit, 5 s, and a margin), written with
-  the request and set as the adapter's response timeout as well, since the manual
-  does not say which of the two the adapter waits after a frame has arrived. The host
+  default enhanced response time of a control unit, 5 s, and a margin), set as the
+  adapter's response timeout (`STPTO`) straight before the write. The write line
+  carries no timeout of its own (G6.2), and the function that sends refuses unless
+  the adapter has confirmed that one and adaptive timing is off. The host
   gives the unit the operation's cap for its answer, 30 seconds for a clear, and the
   adapter one more window and two seconds to return its prompt: 37.1 seconds in
   all. An answer that comes within 30 seconds is taken, a later one is an unknown
@@ -865,8 +884,8 @@ of the clear is empty.
   interface on a bus (#116): no read can show it.
 - The read-only evidence of G8.2 for the unit type: a dry run of the operation on the
   vehicle, and the reviewed change that puts the type on the operation's list.
-- The gate's own lines on the real adapter with no bus: the write line with its
-  timeout, and the reply a restarted adapter gives it (#150).
+- The gate's own lines on the real adapter with no bus: the write line, and the
+  reply a restarted adapter gives it (#150).
 
 ### Stage 1: clear stored trouble codes on one control unit
 
@@ -1248,13 +1267,13 @@ unlock.
   is empty. A dry run on a vehicle makes the evidence a reviewed change needs to
   list a type (G4.3, G8.4). #151 has the path to a first clear, and the requirements
   a real unit may not meet.
-- **Simulator only, and to be confirmed:** the write line with `t:` before `d:` on an
-  ISO 15765 preset and what the adapter waits after a frame of the answer (#32,
-  #91). The simulated adapter can be told to pass the timeout of the line over, to
-  handle "response pending" itself with a shorter wait, and a simulated unit to
-  answer "busy" while it clears and to support fewer status bits: in each the gate
-  ends verified only when the clear was read back, and unknown otherwise. what a
-  restarted adapter does with that line on a bus (#99), the listen on a vehicle's bus
+- **Simulator only, and to be confirmed:** what the adapter waits after a frame of
+  the answer to the write, with `ATAT0` and `STPTO 5100` and no `t:` in the line
+  (#32, #91). The simulated adapter can be told to handle "response pending" itself
+  with a shorter wait, and a simulated unit to answer "busy" while it clears and to
+  support fewer status bits: in each the gate ends verified only when the clear was
+  read back, and unknown otherwise. What a restarted adapter does with the write
+  line on a bus (#99), the listen on a vehicle's bus
   (#111), the host's power state as `pmset` and `/sys/class/power_supply` give it and
   the two programs that keep a computer awake (#150).
 - **Not run in any test:** the calls of `sudo`, `pmset`, `caffeinate` and

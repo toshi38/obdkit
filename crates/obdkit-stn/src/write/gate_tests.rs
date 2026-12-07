@@ -637,12 +637,21 @@ fn an_execute_sends_the_clear_once_after_its_intent_and_reads_back() {
 }
 
 #[test]
-fn the_write_line_names_its_identifier_its_bytes_and_its_timeout_and_is_written_once() {
+fn the_write_line_names_its_identifier_and_its_bytes_and_is_written_once() {
     let mut rig = rig();
     assert_eq!(rig.run(), Outcome::Verified);
     let log = rig.sim(|sim| sim.log.clone());
     let writes: Vec<&String> = log.iter().filter(|line| line.contains("d:14")).collect();
-    assert_eq!(writes, ["STPX h:7E0, t:5100, d:14FFFFFF|ATSS"]);
+    // The shape of a read line, with no timeout of its own: the adapter waits the one
+    // the gate set and the adapter confirmed straight before it.
+    assert_eq!(writes, ["STPX h:7E0, d:14FFFFFF|ATSS"]);
+    let write = log.iter().position(|line| line.contains("d:14")).unwrap();
+    let set = log[..write]
+        .iter()
+        .rposition(|line| line.starts_with("STPTO"))
+        .unwrap();
+    assert_eq!(log[set], "STPTO 5100|ATSS");
+    assert!(log.iter().all(|line| !line.contains("t:")), "{log:?}");
     // No line of the session is hex digits, and every line after the initialisation
     // has the ending.
     let first_shaped = log.iter().position(|line| line == "STBC 1").unwrap() + 1;
@@ -655,7 +664,7 @@ fn the_write_line_names_its_identifier_its_bytes_and_its_timeout_and_is_written_
         let digits = line.split("d:").nth(1).unwrap();
         let service = u8::from_str_radix(&digits[..2], 16).unwrap();
         assert!(
-            READ_ONLY.contains(&service) || *line == "STPX h:7E0, t:5100, d:14FFFFFF|ATSS",
+            READ_ONLY.contains(&service) || *line == "STPX h:7E0, d:14FFFFFF|ATSS",
             "{line}"
         );
     }
@@ -701,7 +710,7 @@ fn the_gate_works_on_a_bus_with_29_bit_identifiers() {
         [(0x18DA_10F1, CLEAR_FRAME.to_vec())]
     );
     let log = rig.sim(|sim| sim.log.clone());
-    assert!(log.contains(&"STPX h:18DA10F1, t:5100, d:14FFFFFF|ATSS".to_owned()));
+    assert!(log.contains(&"STPX h:18DA10F1, d:14FFFFFF|ATSS".to_owned()));
 }
 
 // ---- one requirement violated at a time
@@ -1902,15 +1911,6 @@ fn an_adapter_or_a_unit_that_behaves_another_way_the_manual_allows_is_never_veri
         other => panic!("{other:?}"),
     }
     assert!(read_back_after(&rig) >= clear().pending_cap());
-    // The adapter passes over the timeout written with the request and waits its
-    // own: the gate has set that one to the same time, so the answer is heard.
-    let mut rig = self::rig();
-    rig.sim(|sim| sim.message_timeout_ignored = true);
-    rig.memory(0, |memory| {
-        memory.clear_pending_at = vec![Duration::from_secs(2)];
-        memory.clear_answers_after = Duration::from_secs(6);
-    });
-    assert_eq!(rig.run(), Outcome::Verified);
     // A unit that is still at work when its limit has passed, and answers reads with
     // "busy" until it is done: the read back fails, and the write stays unresolved.
     let mut rig = self::rig();
@@ -1963,7 +1963,7 @@ fn the_write_line() -> (usize, String) {
 #[test]
 fn a_restart_at_any_byte_of_the_write_line_transmits_nothing_and_is_never_retried() {
     let (number, line) = the_write_line();
-    assert_eq!(line, "STPX h:7E0, t:5100, d:14FFFFFF|ATSS");
+    assert_eq!(line, "STPX h:7E0, d:14FFFFFF|ATSS");
     let mut outcomes = HashMap::new();
     // The line as written has its carriage return after it: one byte more.
     for lost in 0..=line.len() + 1 {
@@ -2012,7 +2012,7 @@ fn a_restart_banner_in_place_of_the_reply_is_an_unknown_outcome() {
     let mut rig = rig();
     let digest = rig.dry_run().unwrap();
     rig.store.on("intent", 0, |sim| {
-        sim.restart_on = Some("STPXH:7E0,T:5100,D:14FFFFFF".into());
+        sim.restart_on = Some("STPXH:7E0,D:14FFFFFF".into());
     });
     let outcome = rig.execute(&digest);
     match outcome {
@@ -2341,59 +2341,75 @@ fn with_characters_lost(
 }
 
 #[test]
-fn every_loss_of_one_or_two_characters_from_the_write_line_is_the_clear_refused_or_listed() {
-    // `docs/write-gate.md`, decision D6, and #100: what one or two characters lost
-    // from the write line make of it, on the simulated adapter. Either the clear
-    // itself goes out (a character of the timeout or a space was lost), or the
-    // adapter refuses the line, or another request goes out, and every such request
-    // is in the list written out here and in the document.
+fn every_run_of_characters_lost_from_the_write_line_is_the_clear_nothing_or_a_listed_request() {
+    // `docs/write-gate.md`, G6 and decision D6, and #100: what a run of characters
+    // lost from the write line makes of it on the simulated adapter, for every run of
+    // every length. Either the clear itself goes out to the target, or nothing goes
+    // out (the adapter refuses what is left, or what is left sends nothing), or
+    // another request goes out, and every such request is in the list written out
+    // here and in the document, with the identifier it goes to. Losses in two or more
+    // places of one line are not gone through.
     let (number, line) = the_write_line();
-    assert_eq!(line, "STPX h:7E0, t:5100, d:14FFFFFF|ATSS");
+    assert_eq!(line, "STPX h:7E0, d:14FFFFFF|ATSS");
     let mut others = std::collections::BTreeMap::new();
-    let (mut clears, mut refused) = (0, 0);
-    for length in 1..=2 {
-        for start in 0..=line.len() - length {
-            let (writes, outcome) = with_characters_lost(number, start..start + length);
-            let lost = &line[start..start + length];
-            assert!(writes.len() <= 1, "`{lost}` at {start}: {writes:02X?}");
+    let (mut clears, mut nothing) = (0, 0);
+    for start in 0..line.len() {
+        for end in start + 1..=line.len() {
+            let (writes, outcome) = with_characters_lost(number, start..end);
+            let case = format!("`{}` at {start}", &line[start..end]);
+            assert!(writes.len() <= 1, "{case}: {writes:02X?}");
             match writes.first() {
-                None => refused += 1,
+                None => {
+                    nothing += 1;
+                    assert!(
+                        matches!(outcome, Outcome::Refused(_) | Outcome::Unknown { .. }),
+                        "{case}: {outcome:?}"
+                    );
+                }
                 Some((0x7E0, frame)) if frame[..] == CLEAR_FRAME => clears += 1,
                 Some((id, frame)) => {
                     // Never taken for the clear: the outcome is not `Verified`.
-                    assert_ne!(outcome, Outcome::Verified, "`{lost}` at {start}");
-                    let digits: Vec<String> = frame.iter().map(|b| format!("{b:02X}")).collect();
+                    assert_ne!(outcome, Outcome::Verified, "{case}");
+                    // A single frame: its length, then the request.
+                    assert_eq!(frame[0] >> 4, 0, "{case}: {frame:02X?}");
+                    let request = &frame[1..=usize::from(frame[0])];
+                    let digits: Vec<String> = request.iter().map(|b| format!("{b:02X}")).collect();
                     others
                         .entry(format!("{id:03X}: {}", digits.join(" ")))
                         .or_insert_with(Vec::new)
-                        .push(format!("`{lost}` at {start}"));
+                        .push(case);
                 }
-            }
-            if writes.is_empty() {
-                assert!(
-                    matches!(outcome, Outcome::Refused(_) | Outcome::Unknown { .. }),
-                    "`{lost}` at {start}: {outcome:?}"
-                );
             }
         }
     }
     let listed: Vec<&str> = others.keys().map(String::as_str).collect();
     assert_eq!(listed, LOST_CHARACTER_REQUESTS, "{others:#?}");
-    assert!(clears > 0 && refused > 0, "{clears} {refused}");
+    assert!(clears > 0 && nothing > 0, "{clears} {nothing}");
+    // The document names each, with the identifier it goes to.
+    let document = include_str!("../../../../docs/write-gate.md");
+    for request in LOST_CHARACTER_REQUESTS {
+        let (id, bytes) = request.split_once(": ").unwrap();
+        assert!(
+            document.contains(&format!("`{bytes}` to {id}")),
+            "`{bytes}` to {id} is not in docs/write-gate.md"
+        );
+    }
 }
 
-/// Every request other than the clear that a loss of one or two characters from the
-/// write line puts on the simulated bus: the identifier and the frame.
-///
-/// - `14 FF FF`: the clear with a group of two bytes, which a unit refuses for its
-///   length.
-/// - `1F FF FF` and `FF FF FF`: services ISO 14229-1 does not define.
-///
-/// With the data last in the line, no loss joins digits of the timeout to the data,
-/// and none leaves a service of the never list. A lost digit of the identifier is
-/// refused by the simulated adapter, which takes three digits or eight.
-const LOST_CHARACTER_REQUESTS: [&str; 3] = [
-    "7E0: 03 14 FF FF 00 00 00 00",
-    "7E0: 03 1F FF FF 00 00 00 00",
-    "7E0: 03 FF FF FF 00 00 00 00",
+/// Every request other than the clear that a run of characters lost from the write
+/// line puts on the simulated bus: the identifier and the request. Each goes to the
+/// target, whose identifier the adapter has from the setup of the reads before
+/// (`ATSH`), whether the line still names it or not. `docs/write-gate.md`, G6, says
+/// what each is.
+const LOST_CHARACTER_REQUESTS: [&str; 10] = [
+    "7E0: 14",
+    "7E0: 14 FF",
+    "7E0: 14 FF FF",
+    "7E0: 1F",
+    "7E0: 1F FF",
+    "7E0: 1F FF FF",
+    "7E0: 4F FF FF",
+    "7E0: FF",
+    "7E0: FF FF",
+    "7E0: FF FF FF",
 ];

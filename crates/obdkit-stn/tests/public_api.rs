@@ -1819,10 +1819,10 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
     };
     let at = |name: &str, count: usize| (name.to_owned(), count);
 
-    // The line is composed once, in the channel, with the data last, from a write
-    // request and nothing else, and handed to the link once.
+    // The line is composed once, in the channel, with the identifier and the data and
+    // no timeout, from a write request and nothing else, and handed to the link once.
     let channel = code("channel.rs");
-    let line = "format!(\"STPX h:{target}, t:{timeout_ms}, d:{bytes}\")";
+    let line = "format!(\"STPX h:{target}, d:{bytes}\")";
     assert_eq!(channel.matches(line).count(), 1);
     let start = channel
         .find("pub(crate) fn write_once(")

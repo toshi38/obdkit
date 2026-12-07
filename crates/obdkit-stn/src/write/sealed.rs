@@ -26,7 +26,8 @@ use std::time::Duration;
 const WRITE_RESPONSE_WINDOW: Duration = Duration::from_millis(5100);
 
 /// A request that changes a control unit: the unit it goes to, its bytes, the response
-/// timeout written with it and how long the unit is given in all for its answer.
+/// timeout the adapter has to have confirmed before it is written, and how long the
+/// unit is given in all for its answer.
 ///
 /// Nothing outside this file can make one, and nothing outside the crate can name it.
 #[derive(Debug)]
@@ -130,9 +131,9 @@ impl Connected<'_> {
             ));
         }
         // G9.6: a fixed timeout. Adaptive timing off makes the response timeout the
-        // wait after every frame. The timeout is written with the request as well, and
-        // set here too, so that the wait does not rest on which of the two the adapter
-        // uses once a frame has arrived. Both are put back after the write.
+        // wait after every frame. The line of the write carries no timeout of its own,
+        // so the adapter waits the one set here, and the function that sends refuses
+        // unless the adapter has confirmed it. Both are put back after the write.
         let Some(adaptive) = self.adapter.adaptive_timing() else {
             return Err(Refusal::new(
                 Rule::Adapter,
@@ -221,6 +222,7 @@ mod tests {
         let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
         adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
         adapter.set_adaptive_timing(false).unwrap();
+        adapter.set_response_timeout(5100).unwrap();
         let read = ReadRequest::new(&[0x22, 0xF1, 0x87]).unwrap();
         assert_eq!(adapter.can_request(&engine(), &read).unwrap().len(), 1);
         (link, adapter)
@@ -237,7 +239,7 @@ mod tests {
         fn good() -> WriteRequest {
             request(engine(), &CLEAR, 5100)
         }
-        let cases: [(&str, Spoil, &str); 12] = [
+        let cases: [(&str, Spoil, &str); 15] = [
             (
                 "a functional address",
                 |_, _| request(CanTarget::obd_functional(), &CLEAR, 5100),
@@ -304,6 +306,40 @@ mod tests {
                     good()
                 },
                 "adaptive timing is not off",
+            ),
+            (
+                "another response timeout than the window",
+                |_, adapter| {
+                    adapter.set_response_timeout(250).unwrap();
+                    good()
+                },
+                "not confirmed a response timeout of 5100 ms",
+            ),
+            (
+                "a response timeout the adapter did not confirm",
+                |link, adapter| {
+                    link.0
+                        .borrow_mut()
+                        .overrides
+                        .push(("STPTO5100".into(), vec!["?".into()]));
+                    assert!(adapter.set_response_timeout(5100).is_err());
+                    let read = ReadRequest::new(&[0x22, 0xF1, 0x87]).unwrap();
+                    adapter.can_request(&engine(), &read).unwrap();
+                    good()
+                },
+                "not confirmed a response timeout of 5100 ms",
+            ),
+            (
+                "an adapter initialised again, whose timeout is its default",
+                |_, adapter| {
+                    adapter.reinitialise().unwrap();
+                    adapter.set_protocol(Protocol::HsCan500Kbps).unwrap();
+                    adapter.set_adaptive_timing(false).unwrap();
+                    let read = ReadRequest::new(&[0x22, 0xF1, 0x87]).unwrap();
+                    adapter.can_request(&engine(), &read).unwrap();
+                    good()
+                },
+                "not confirmed a response timeout of 5100 ms",
             ),
             (
                 "no protocol selected",
@@ -394,10 +430,7 @@ mod tests {
             sim.transmitted[transmitted..],
             [(0x7E0, vec![0x04, 0x14, 0xFF, 0xFF, 0xFF, 0, 0, 0])]
         );
-        assert_eq!(
-            sim.log.last().unwrap(),
-            "STPX h:7E0, t:5100, d:14FFFFFF|ATSS"
-        );
+        assert_eq!(sim.log.last().unwrap(), "STPX h:7E0, d:14FFFFFF|ATSS");
     }
 
     /// What the function makes of a reply that the adapter prints in place of running
@@ -412,7 +445,7 @@ mod tests {
 
     #[test]
     fn refused_is_only_the_whole_line_echoed_and_answered_with_a_question_mark() {
-        const LINE: &str = "STPX h:7E0, t:5100, d:14FFFFFF|ATSS";
+        const LINE: &str = "STPX h:7E0, d:14FFFFFF|ATSS";
         let (_, mut adapter, answer) = answer_to_reply(format!("{LINE}\r?\r\r>").as_bytes());
         assert_eq!(answer, WriteAnswer::RefusedWhole);
         // The driver is stopped, as after any restart.
@@ -512,7 +545,7 @@ mod tests {
         }
         // No reply at all.
         let (link, mut adapter) = ready();
-        link.0.borrow_mut().hang_on = Some("STPXH:7E0,T:5100,D:14FFFFFF".into());
+        link.0.borrow_mut().hang_on = Some("STPXH:7E0,D:14FFFFFF".into());
         let answer = adapter.send_write(request(engine(), &CLEAR, 5100)).unwrap();
         match answer {
             WriteAnswer::Unknown { what, .. } => assert!(what.contains("no prompt"), "{what}"),

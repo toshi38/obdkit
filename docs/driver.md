@@ -307,15 +307,18 @@ built writes to no control unit.
   `transmit_raw` takes an `Admitted`, so one request is sent once. It refuses,
   before anything is written, unless the adapter is set up for exactly that unit
   by the reads before it and has not been resynchronised since, the framing is
-  proven, adaptive timing is off and the line is idle. It never sets a target up
-  itself.
+  proven, adaptive timing is off, the adapter has answered `OK` to a response
+  timeout (`STPTO`) equal to the write's window since it was initialised, and the
+  line is idle. It never sets a target up itself.
 - **The checks are made twice.** Once for the plan, and again straight before the
   write, after the person has typed: the listen for a second tester, the session,
   the voltages, the speed, the host's power and the value.
-- **The line.** `STPX h:<identifier>, t:<milliseconds>, d:<bytes>` with the ending
-  every line has, composed in one place (`Channel::write_once`) and written once.
-  The data stands last, so that a lost character cannot join the timeout to it.
-  The reply is read by the rule of `docs/write-gate.md`, G6.4: with the `OK` of the
+- **The line.** `STPX h:<identifier>, d:<bytes>` with the ending every line has,
+  the shape of a read line, composed in one place (`Channel::write_once`) and
+  written once. It carries no timeout (`t:`): the manual has `t:` only override the
+  one set with `STPTO`, which the gate sets and the adapter confirms before the
+  write. A timeout in the line would be digits that a run of lost characters can
+  join to the identifier or to the data (`docs/write-gate.md`, G6). The reply is read by the rule of `docs/write-gate.md`, G6.4: with the `OK` of the
   terminator and a clean answer of the unit it is an answer; the whole line echoed
   and then `?` is a restarted adapter that refused it; everything else is an unknown
   outcome, after which the adapter is initialised again and only read from. The
@@ -391,8 +394,8 @@ hex digits longer than seven bytes is segmented, or `STPX h:<identifier>, d:<dat
 command that "will turn on segmentation but will revert segmentation back to its previous
 state (on or off) after sending the message", with the header given in the command ("If
 omitted, the value set by ATSH is used"). The driver uses `STPX` with both `h:` and `d:`,
-and for a request nothing else (`r:`, `l:`, `x:` and `f:` are never sent, and `t:` only
-with a raw frame: see "Raw sessions"). With `STCSEGT` what goes
+and for a request or a write nothing else (`r:`, `l:`, `x:` and `f:` are never sent,
+and `t:` only with a raw frame: see "Raw sessions"). With `STCSEGT` what goes
 on the bus would depend on a setting that a restart turns off, and the transmit identifier
 on `ATSH`, which a restart sets back to the functional address. With `STPX` neither
 depends on the adapter's state. A request of one frame is sent with the same command:
@@ -615,7 +618,7 @@ same bytes as a line of hex digits:
 - The transmit identifier is the one given with `h:` ("If omitted, the value set by ATSH
   is used"). The driver always gives it.
 - The response timeout is the one set with `STPTO`, unless `t:` is given, which for a
-  request it never is ("ATAT setting is still obeyed"). The number of responses waited for is the
+  request and for a write it never is ("ATAT setting is still obeyed"). The number of responses waited for is the
   same as for a line of hex digits: `r:` is never given.
 - The command "will turn on segmentation but will revert segmentation back to its
   previous state". For up to seven bytes that is one frame. The manual does not say
@@ -1446,8 +1449,9 @@ produces a timeout.
 ## Status
 
 **The write gate has run against the simulated adapter only.** No line it writes for a
-write has been sent to a real adapter: the write line with its timeout (`t:` on an
-ISO 15765 preset), the reply a restarted adapter gives it, the listen it starts
+write has been sent to a real adapter: the write line (which has the shape of a read
+line, measured below, with the data of a write), the reply a restarted adapter gives
+it, the listen it starts
 with, and its waits. Nothing of it has run on a bus or a vehicle
 (`docs/write-gate.md`, section 10). Reads, listens and raw sessions write what they
 wrote before: the gate adds lines and changes none.

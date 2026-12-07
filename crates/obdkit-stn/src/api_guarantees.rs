@@ -2392,11 +2392,11 @@ mod tests {
             "3E00",
             "2EF19000",
             "1003",
-            // Services that write, in a message.
+            // Services that write, in a message. The third is the line of a write,
+            // which only the gate of the write module composes.
             "STPX h:7E0, d:2EF19000",
             "STPX h:7E0, d:1003",
             "STPX h:7E0, d:14FFFFFF",
-            // The line of a write, which only the gate of the write module composes.
             "STPX h:7E0, d:14FFFFFF, t:5100",
             "STPX h:7E0, d:3101FF00",
             "STPX h:7E0, d:2701",
