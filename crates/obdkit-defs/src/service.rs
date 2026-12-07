@@ -21,7 +21,6 @@ const READ_ONLY_SERVICES: &[(u8, &str)] = &[
     (0x1A, "KWP2000 read ECU identification"),
     (0x21, "KWP2000 read data by local identifier"),
     (0x22, "UDS read data by identifier"),
-    (0x3E, "tester present"),
 ];
 
 /// Whether `service` only reads from a control unit.
@@ -59,7 +58,7 @@ mod tests {
         // Written out here, not derived from the list, so a change to the list fails this test.
         let allowed = [
             0x01u8, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A,
-            0x21, 0x22, 0x3E,
+            0x21, 0x22,
         ];
         for service in 0u8..=0xFF {
             assert_eq!(

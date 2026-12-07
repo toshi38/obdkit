@@ -28,7 +28,6 @@ const READ_ONLY_SERVICES: &[(u8, &str)] = &[
     (0x1A, "KWP2000 read ECU identification"),
     (0x21, "KWP2000 read data by local identifier"),
     (0x22, "UDS read data by identifier"),
-    (0x3E, "tester present"),
 ];
 
 /// Longest request that fits an ISO 15765-2 single frame with normal addressing.
@@ -73,9 +72,6 @@ pub(crate) const MAX_REQUEST: usize = 1 + 2 * MAX_IDENTIFIERS;
 ///   report type reads. Bit 7 of the sub-function suppresses the positive response: the
 ///   control unit does the same read and does not answer. The longest defined request is
 ///   seven bytes, so none above that is accepted.
-/// - **Tester present, 3E.** One sub-function byte, 00, or 80 to suppress the answer.
-///   KWP2000 has a "response required" byte in its place. Nothing longer is defined. Either
-///   form keeps a session alive that another tester opened and changes nothing else.
 /// - **KWP2000 12, 13, 17, 18, 1A, 21.** A record number, a group of trouble codes, a
 ///   trouble code, a status, an identification option, a local identifier. No request is
 ///   longer than five bytes. No longer form is accepted for any of them.
@@ -205,7 +201,6 @@ mod tests {
             &[0x01, 0x00][..],
             &[0x22, 0xF1, 0x90],
             &[0x19, 0x02, 0xFF],
-            &[0x3E, 0x00],
             &[0x03],
         ] {
             assert_eq!(ReadRequest::new(bytes).unwrap().bytes(), bytes);
@@ -217,7 +212,7 @@ mod tests {
         // Written out here, not derived from the list, so a change to the list fails this test.
         let allowed = [
             0x01u8, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A,
-            0x21, 0x22, 0x3E,
+            0x21, 0x22,
         ];
         for service in 0u8..=0xFF {
             let result = ReadRequest::new(&[service, 0x00]);
@@ -259,6 +254,19 @@ mod tests {
                 "service 0x{service:02X} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn tester_present_is_refused_in_every_form() {
+        // It reads nothing, and its one effect is to keep a session open that some
+        // tester started, this one or another.
+        for bytes in [&[0x3E][..], &[0x3E, 0x00], &[0x3E, 0x80], &[0x3E, 0x01]] {
+            assert!(
+                refusal(bytes).contains("service 0x3E is not on the read-only list"),
+                "{bytes:02X?}"
+            );
+        }
+        assert_eq!(ReadRequest::service_name(0x3E), None);
     }
 
     #[test]
@@ -326,8 +334,6 @@ mod tests {
         for bytes in [
             &[0x19, 0x02, 0xFF, 0, 0, 0, 0, 0, 0][..],
             &[0x19, 0x82, 0xFF, 0, 0, 0, 0, 0, 0],
-            &[0x3E, 0x00, 0, 0, 0, 0, 0, 0, 0],
-            &[0x3E, 0x80, 0, 0, 0, 0, 0, 0, 0],
             &[0x21, 0x01, 0x02, 0xFF, 0, 0, 0, 0, 0],
             &[0x01, 0x00, 0x04, 0x05, 0x0C, 0x0D, 0x11, 0x1F, 0x21],
         ] {
@@ -488,7 +494,7 @@ mod tests {
                 }
             }
         }
-        assert!(inert.len() > 100);
+        assert_eq!(inert.len(), 100);
         // A first frame followed by consecutive frames in sequence, a consecutive
         // frame with nothing in progress, a flow control frame nobody waits for: each
         // is among the runs of three, with every padding.

@@ -13,9 +13,8 @@ use obdkit_stn::{
 use std::collections::HashSet;
 use std::path::Path;
 
-const READ_ONLY: [u8; 17] = [
+const READ_ONLY: [u8; 16] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
-    0x3E,
 ];
 
 /// A small fixed-seed generator, so a failure can be replayed.
@@ -164,9 +163,8 @@ fn the_lengths_of_a_request_are_these_and_no_others() {
 #[test]
 fn a_longer_request_gives_no_other_service_a_form_of_its_own() {
     // What follows the service in a request above seven bytes is refused whatever it is:
-    // sub-functions with and without the bit that suppresses the positive response, the
-    // tester present variants, local identifiers with a transmission mode, lists of
-    // parameter identifiers.
+    // sub-functions with and without the bit that suppresses the positive response,
+    // local identifiers with a transmission mode, lists of parameter identifiers.
     let mut random = Random(0x0BD0_1003);
     for service in READ_ONLY {
         if service == 0x22 {
@@ -759,6 +757,93 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/write/run.rs")),
         ["dry_run", "execute", "resolve"]
     );
+    // The record store on disk: none of these reaches an adapter. What it can reach
+    // is checked in `the_record_store_reaches_files_and_nothing_else`.
+    assert_eq!(
+        public_functions(include_str!("../src/write/store.rs")),
+        [
+            "real",
+            "read_log",
+            "started",
+            "new",
+            "directory",
+            "failure",
+            "vehicle_directory",
+            "adapter_record",
+            "resolution",
+            "shown",
+            "finish",
+            "has_outcome"
+        ]
+    );
+}
+
+#[test]
+fn the_record_store_reaches_files_and_nothing_else() {
+    // The store is inside the crate, where Rust privacy does not stop it from naming
+    // the link, the channel or the gate's sealed types. This reads its source for what
+    // it names. It is a check of the text, and review carries the rest.
+    let store = include_str!("../src/write/store.rs");
+    // What it takes from the crate is in its `use` lines, and nothing else: the
+    // record types of the gate and the identifier type.
+    let paths: Vec<&str> = store
+        .lines()
+        .filter(|line| line.contains("crate::") || line.contains("super::"))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "use super::{Digest, Field, Previewed, ReadBack, Record, Records, Report, Tool};",
+            "use crate::adapter::CanId;",
+        ]
+    );
+    for name in [
+        "Adapter",
+        "Connected",
+        "Link",
+        "Channel",
+        "link::",
+        "channel::",
+        "ReadRequest",
+        "WriteRequest",
+        "send_write",
+        "write_once",
+        "can_request",
+        "raw_session",
+        "transmit",
+        "sealed",
+        "Prechecked",
+        "ConfirmedPlan",
+        "gate::",
+        "run::",
+        // Files are written through `obdkit-local` alone, and no program is run.
+        ".write_all(",
+        "fs::write",
+        "File::create",
+        "OpenOptions",
+        "std::process",
+    ] {
+        assert!(!store.contains(name), "the record store names {name}");
+    }
+    // And `obdkit-local`'s writing functions are called from the store and from no
+    // other file of the driver.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (name, text) in source_files(&root) {
+        let calls = [
+            "obdkit_local",
+            "append_durably(",
+            "write_new(",
+            "new_directory(",
+        ]
+        .iter()
+        .filter(|call| text.contains(*call))
+        .count();
+        if name == "write/store.rs" {
+            assert_eq!(calls, 4, "{name}");
+        } else {
+            assert_eq!(calls, 0, "{name} writes files through obdkit-local");
+        }
+    }
 }
 
 /// Every `.rs` file under `directory`, with its path below it and its text.

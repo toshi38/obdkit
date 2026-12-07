@@ -10,14 +10,15 @@ rust-version.workspace = true
 [dependencies]
 obdkit-defs = { path = "../obdkit-defs" }
 obdkit-diag = { path = "../obdkit-diag" }
+obdkit-local = { path = "../obdkit-local" }
 obdkit-stn = { path = "../obdkit-stn" }
 # For `--json` output, and with serde for reading the sanctions file as it stands, a
 # repeated field included. Both are already in the workspace through obdkit-defs.
 serde = "1"
 serde_json = "1"
 
-# For the two flags the session log is opened with (no link followed, no waiting on a
-# pipe). Already in the workspace through the driver's serial port.
+# For the two flags the sanctions file is opened with (no link followed, no waiting on
+# a pipe). Already in the workspace through the driver's serial port.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # For leaving a listen or a raw session in order when the process is told to stop: the

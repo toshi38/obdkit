@@ -14,16 +14,16 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// Seventeen characters standing in for a vehicle identification number.
-const NUMBER: &[u8; 17] = b"ZZZS1MULATEDZZZZZ";
+pub(super) const NUMBER: &[u8; 17] = b"ZZZS1MULATEDZZZZZ";
 const OTHER_NUMBER: &[u8; 17] = b"ZZZS1MULATEDZZZZY";
-const OPERATION: &str = "clear-stored-trouble-codes";
-const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(super) const OPERATION: &str = "clear-stored-trouble-codes";
+pub(super) const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 /// The code the simulated unit has stored, with a snapshot record, and one it lists
 /// with nothing stored.
-const STORED: ([u8; 3], u8) = ([0x01, 0x23, 0x45], 0x2F);
+pub(super) const STORED: ([u8; 3], u8) = ([0x01, 0x23, 0x45], 0x2F);
 const NOT_STORED: ([u8; 3], u8) = ([0x0A, 0xBC, 0xDE], 0x50);
 /// The one frame a clear puts on the bus: a single frame of four bytes.
-const CLEAR_FRAME: [u8; 8] = [0x04, 0x14, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00];
+pub(super) const CLEAR_FRAME: [u8; 8] = [0x04, 0x14, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00];
 
 fn with(head: &[u8], tail: &[u8]) -> Vec<u8> {
     [head, tail].concat()
@@ -39,7 +39,7 @@ fn memory() -> Memory {
 
 /// The unit that is written to: it identifies itself, reports its session, the
 /// speed and its voltage, and has a fault memory.
-fn engine() -> Ecu {
+pub(super) fn engine() -> Ecu {
     Ecu::new(0x7E0, 0x7E8)
         .answer(&[0x22, 0xF1, 0x90], &with(&[0x62, 0xF1, 0x90], NUMBER))
         .answer(&[0x09, 0x02], &with(&[0x49, 0x02, 0x01], NUMBER))
@@ -59,7 +59,7 @@ fn engine() -> Ecu {
 }
 
 /// Another unit on the bus, which a request on the functional address reaches too.
-fn gearbox() -> Ecu {
+pub(super) fn gearbox() -> Ecu {
     Ecu::new(0x7E1, 0x7E9).remembering(Memory::new(&[([0x07, 0x00, 0x01], 0x09)]))
 }
 
@@ -234,15 +234,15 @@ impl Records for Store {
 }
 
 /// The person at the keyboard.
-struct Person {
+pub(super) struct Person {
     /// What is typed, or why nobody can be asked. `None` types what is asked for.
-    types: Option<std::result::Result<String, String>>,
-    asked: Vec<Confirmation>,
+    pub(super) types: Option<std::result::Result<String, String>>,
+    pub(super) asked: Vec<Confirmation>,
     /// Why the operating system did not authenticate the person, if it did not.
-    not_authenticated: Option<String>,
-    authenticated: usize,
+    pub(super) not_authenticated: Option<String>,
+    pub(super) authenticated: usize,
     /// Run while the person types.
-    meanwhile: Option<Box<dyn FnMut()>>,
+    pub(super) meanwhile: Option<Box<dyn FnMut()>>,
 }
 
 impl Operator for Person {
@@ -269,12 +269,12 @@ impl Operator for Person {
 }
 
 /// The computer.
-struct Computer {
+pub(super) struct Computer {
     /// Shared, so that a test can change it while the person types.
-    power: Rc<RefCell<std::result::Result<Power, String>>>,
-    awake: std::result::Result<(), String>,
-    kept_awake: usize,
-    released: usize,
+    pub(super) power: Rc<RefCell<std::result::Result<Power, String>>>,
+    pub(super) awake: std::result::Result<(), String>,
+    pub(super) kept_awake: usize,
+    pub(super) released: usize,
 }
 
 impl Host for Computer {
@@ -341,7 +341,7 @@ fn rig() -> Rig {
     rig_with(|_| {})
 }
 
-fn clear() -> &'static Operation {
+pub(super) fn clear() -> &'static Operation {
     operation(OPERATION).unwrap()
 }
 
@@ -418,14 +418,13 @@ impl Rig {
 }
 
 /// The services that only read, written out from `docs/driver.md`.
-const READ_ONLY: [u8; 17] = [
+const READ_ONLY: [u8; 16] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
-    0x3E,
 ];
 
 /// Every frame the adapter put on the bus that is not a read: anything but a single
 /// frame that carries a read-only service, and a flow control frame.
-fn writes_on_the_bus(link: &SimLink) -> Vec<(u32, Vec<u8>)> {
+pub(super) fn writes_on_the_bus(link: &SimLink) -> Vec<(u32, Vec<u8>)> {
     link.0
         .borrow()
         .transmitted

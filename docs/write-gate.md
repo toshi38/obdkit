@@ -32,10 +32,12 @@ gate in this document like any other.
 - **Write**: any request that is not on the read-only list in
   `crates/obdkit-stn/src/request.rs`. That includes requests that carry no data but
   change state: clearing trouble codes, changing session, security access, reset,
-  routines, input/output control. Tester present (3E) stays a read-only service, but
-  inside a write sequence it is sent by the gate, because there it keeps a non-default
-  session open. For a manufacturer framing on raw CAN, a write is any frame whose service
-  is not on that framing's read list (`docs/raw-can.md`, section 5).
+  routines, input/output control. Tester present (3E) is not on the read-only list
+  either: it reads nothing and keeps a non-default session open. Inside a write sequence
+  that holds a session (stage 2 and later) it is sent by the gate, as a request of the
+  write module to the target's physical address, never as a `ReadRequest`. For a
+  manufacturer framing on raw CAN, a write is any frame whose service is not on that
+  framing's read list (`docs/raw-can.md`, section 5).
 - **Operation**: one reviewed, named thing the tool can do to one kind of control unit,
   for example "clear stored trouble codes". Operations are a list, not a general API.
 - **Plan**: an operation bound at run time to one vehicle, one control unit and the exact
@@ -407,7 +409,8 @@ What it leaves open, each tracked by an issue:
       leaves seven digits, and the adapter drops the last (as it was measured to
       do with a line of hex digits, `docs/driver.md`). 4F is in the range ISO
       14229-1 gives to the answers of OBD services, not to a request.
-  - On the simulated adapter no such run leaves a service of the "Never" list.
+  - On the simulated adapter no such run leaves a service of the "Never" list, or
+    OBD service 04, which section 6 puts outside what the gate will build.
   - **An odd number of digits in `d:` is an assumption of the simulator.** The
     manual does not say what `STPX` does with one. Two other readings are possible
     on the real adapter, and they differ:
@@ -416,7 +419,8 @@ What it leaves open, each tracked by an issue:
       `4F FF FF`, and every other odd run gives a request already in the list above.
     - It puts a 0 in front. Then a lost `1` gives `04 FF FF FF` to 7E0, which a unit
       may take as OBD service 04, clear emission-related diagnostic information,
-      which also sets the readiness monitors back: a service of the "Never" list.
+      which also sets the readiness monitors back: a request outside what the gate
+      will build (section 6, stage 1 and "Never").
       `d:1FFFFFF` gives `01 FF FF FF`, a read of OBD service 01, and the others
       give `01 4F ...` and `0F ...`.
     Which one the adapter does is to be shown on the real adapter with no bus,
@@ -609,11 +613,23 @@ Writing is part of the library, in the crates that read:
   It is compiled always. Rust privacy stops at the crate boundary, so the executor sits
   in the crate that owns the private `channel`: no public function anywhere accepts a
   non-read request as bytes.
+- The record store on disk is in `obdkit-stn` as well, in `src/write/store.rs`: the
+  one implementation of `Records` that keeps records, next to the gate that writes
+  them, so that the gate's tests run with it (`src/write/store_tests.rs`). Its files
+  are made and written through the crate `obdkit-local`, which also opens the tool's
+  session log and captures. That puts file and git code inside the crate's privacy
+  boundary, where Rust does not stop it from naming the link, the channel or the
+  sealed types. What guards it is a check of its text in `tests/public_api.rs` and
+  review: the only paths into the crate are its two `use` lines, which name the
+  gate's record types and `CanId`; it names no adapter, link, channel, request,
+  sealed type, gate or transmit code, calls no `.write_all`, `fs::write`,
+  `File::create` or `OpenOptions` and nothing of `std::process`; and no other file of
+  the driver calls `obdkit-local`.
 - The command-line tool `obdkit` (`crates/obdkit-cli`, `docs/cli.md`) gains the write
   commands (plan, execute, restore, resolve) next to its read commands, with the
-  record store on disk and the terminal interaction. Built: `write OPERATION` (the
-  dry run, and with `--execute --plan <digest>` the execute) and `resolve RECORD`.
-  `restore` belongs to stage 2.
+  vehicles file and the terminal interaction, and uses the driver's record store.
+  Built: `write OPERATION` (the dry run, and with `--execute --plan <digest>` the
+  execute) and `resolve RECORD`. `restore` belongs to stage 2.
 
 What stays as it is: `link` and `channel` are private. `Adapter::can_request` keeps
 taking `ReadRequest` only, and the read-only list does not grow. The crate's guarantee
@@ -845,8 +861,9 @@ Where they are: `crates/obdkit-stn/src/write/gate_tests.rs` (one refusal per rul
 every outcome, the restart at each byte of the write line, lost characters, and the
 faults combined at random), the tests of `src/write/sealed.rs` (the function that
 sends, and the reply of the write line) and of `src/write/execute.rs`, `tests/public_api.rs` and
-`src/api_guarantees.rs` (the seal), and `crates/obdkit-cli/src/tests/writes.rs` (the
-commands, the store, the confirmation).
+`src/api_guarantees.rs` (the seal), `src/write/store_tests.rs` (the gate and the record
+store on disk in one run), and `crates/obdkit-cli/src/tests/writes.rs` (the commands,
+the store, the confirmation).
 
 - **Negative tests, one per rule.** G4.9 and G4.10 among them: a frame heard on a
   listened identifier, a failed listen, a speed that is not zero and a speed that cannot
@@ -930,11 +947,11 @@ of the clear is empty.
   interface on a bus (#116): no read can show it.
 - The read-only evidence of G8.2 for the unit type: a dry run of the operation on the
   vehicle, and the reviewed change that puts the type on the operation's list (#151).
-  Before that change: the real gate run against the record store on disk in one test
-  (#154). The two are tested apart, and a type is not listed until they have run
-  together. And what the real adapter does with an odd number of digits in `d:`,
-  shown with `STPX h:7E0, d:14FFFFF|ATSS` and no bus (G6, #150): one of its
-  readings turns a lost `1` into OBD service 04.
+  Before that change: the real gate run against the record store on disk in one
+  test, which is built (#154, `crates/obdkit-stn/src/write/store_tests.rs`), and what
+  the real adapter does with an odd number of digits in `d:`, shown with
+  `STPX h:7E0, d:14FFFFF|ATSS` and no bus (G6, #150): one of its readings turns a lost
+  `1` into OBD service 04.
 - The gate's own lines on the real adapter with no bus: the write line, and the
   reply a restarted adapter gives it (#150).
 
@@ -1310,12 +1327,14 @@ unlock.
 ## 10. Status
 
 - **Built: stage 1 for ISO 15765**, the gate and the UDS clear, in
-  `crates/obdkit-stn/src/write` and `crates/obdkit-cli` (`write`, `resolve`, the
-  record store, the vehicles file, the confirmation at a terminal).
+  `crates/obdkit-stn/src/write` (with the record store on disk) and
+  `crates/obdkit-cli` (`write`, `resolve`, the vehicles file, the confirmation at a
+  terminal).
 - **Nothing of it has been sent to a vehicle, to a bus or to a real adapter.** Every
   test runs against the simulated adapter and a simulated control unit with a fault
-  memory, both written from the manual and from ISO 14229-1, and against a scripted
-  gate in the command-line tool. That covers the gate, not any control unit (G8.1).
+  memory, both written from the manual and from ISO 14229-1, with the record store in
+  memory and on disk, and against a scripted gate in the command-line tool. That covers
+  the gate, not any control unit (G8.1).
 - **The tool as built writes to no control unit.** The operation's list of unit types
   is empty. A dry run on a vehicle makes the evidence a reviewed change needs to
   list a type (G4.3, G8.4). #151 has the path to a first clear, and the requirements
@@ -1329,11 +1348,23 @@ unlock.
   line on a bus (#99), the listen on a vehicle's bus
   (#111), the host's power state as `pmset` and `/sys/class/power_supply` give it and
   the two programs that keep a computer awake (#150).
+- **The gate and the record store on disk in one run**
+  (`crates/obdkit-stn/src/write/store_tests.rs`), against the simulated adapter: a
+  dry run kept on disk and read back as planned, an execute confirmed against it with
+  its mirror copy and its used digest, every outcome (verified, rejected, mismatch,
+  unknown with each read back, and a unit still at work), the block a write without
+  an outcome puts on the vehicle and `resolve` lifting it, a used digest refused, a
+  mark whose record was deleted, an intent left without its mark, a log cut back or
+  torn after its intent, a log changed in its middle, and an index entry whose
+  directory was never made. The adapter's line and the resolution line of `resolve`,
+  which the tool adds around the gate, are made with the store's own functions. The
+  test's `resolve` does not build the unit from the record or hold the protocol
+  against it, as the tool's does first: the command line's tests cover those. A record
+  that cannot be written after the intent is tested in the halves only: with the
+  store in memory in the driver, and with the scripted gate in the tool (#157).
 - **Not run in any test:** the calls of `sudo`, `pmset`, `caffeinate` and
   `systemd-inhibit` themselves (their order, their arguments and the reading of
-  what they return are tested), and the real gate against the record store on disk
-  in one run: the driver's tests use a store in memory and the tool's tests a
-  scripted gate, because the simulated adapter is private to the driver (#154).
+  what they return are tested).
 - **Not built:** a write on a framing on raw CAN (section 6 says why the P1 clear is
   not admitted, and #149), stages 2 and 3, `restore`, sessions and tester present,
   G3.4, and reading every unit that discovery knows after a broadcast (the gate

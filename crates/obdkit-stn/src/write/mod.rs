@@ -23,7 +23,8 @@
 //!
 //! What the gate cannot know itself it asks of its caller through three traits:
 //! [`Records`] (the record store on disk), [`Operator`] (the person) and [`Host`] (the
-//! computer's power). The command-line tool implements them.
+//! computer's power). [`store::Store`] is the record store on disk, which the
+//! command-line tool uses, and the tool implements the other two.
 //!
 //! **Nothing here has been sent to a vehicle or to a real adapter.** Every part has
 //! run against the simulated adapter only. The operation's list of unit types is
@@ -267,9 +268,12 @@ mod gate;
 mod operation;
 mod run;
 mod sealed;
+pub mod store;
 
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod store_tests;
 
 pub use digest::Digest;
 pub use execute::ConfirmedPlan;
@@ -815,7 +819,8 @@ pub struct Previewed {
 }
 
 /// The record store, as the gate uses it (`docs/write-gate.md`, G4.8, G5 and
-/// section 7). The command-line tool keeps it on disk under `local/`.
+/// section 7). [`store::Store`] keeps it on disk, under `local/` for the command-line
+/// tool.
 ///
 /// A vehicle is named by its identification number in full, which the store keeps
 /// under `local/` and nowhere else. Every function that returns an error refuses the

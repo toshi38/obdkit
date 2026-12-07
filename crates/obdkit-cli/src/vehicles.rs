@@ -22,6 +22,7 @@
 //!           serial: ABC123
 //! ```
 
+use obdkit_stn::write::store::VehicleEntries;
 use std::path::{Path, PathBuf};
 
 /// The largest vehicles file that is read, in bytes.
@@ -245,17 +246,7 @@ fn parse(text: &str) -> Result<Node, String> {
     }
 }
 
-/// What the entry of a vehicle says about writing to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Writes {
-    /// Where the vehicle's records are kept.
-    pub store: PathBuf,
-    /// Where the copy of a dry run record goes before an execute.
-    pub mirror: Option<PathBuf>,
-    /// The control units named, each by its request identifier and its serial number
-    /// as bytes.
-    pub units: Vec<(String, Vec<u8>)>,
-}
+pub use obdkit_stn::write::store::Writes;
 
 /// The vehicles file, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +378,13 @@ impl Vehicles {
             mirror: path("mirror")?,
             units,
         })
+    }
+}
+
+/// The store asks the vehicles file what the entry of a vehicle says.
+impl VehicleEntries for Vehicles {
+    fn writes(&self, vin: &str) -> Result<Writes, String> {
+        Vehicles::writes(self, vin)
     }
 }
 

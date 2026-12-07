@@ -404,12 +404,20 @@ fn a_mixed_signalset_loads_the_reads_and_reports_the_rest() {
 
 #[test]
 fn read_only_services_outside_the_schema_are_skipped() {
-    for service in ["09", "19", "1A", "3E"] {
+    for service in ["09", "19", "1A"] {
         assert_eq!(
             skip_reason(json!({ "cmd": { service: "02" } }), plain_fmt()),
             SkipReason::UnsupportedService(service.into())
         );
     }
+}
+
+#[test]
+fn tester_present_is_not_read_only() {
+    assert_eq!(
+        skip_reason(json!({ "cmd": { "3E": "00" } }), plain_fmt()),
+        SkipReason::NotReadOnly { service: 0x3E }
+    );
 }
 
 #[test]

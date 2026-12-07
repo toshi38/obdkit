@@ -273,7 +273,7 @@ fn a_recording_with_a_frame_in_it_is_refused() {
             // Put together so that the leak scanner does not take it for a number.
             ["7E80641203157", "5641AA"].concat(),
         ),
-        // The supported PIDs themselves, a negative response and tester present.
+        // The supported PIDs themselves, a negative response and an identification read.
         (
             "STP 33\r",
             "STPX h:7E0, d:0100\r",
@@ -286,8 +286,8 @@ fn a_recording_with_a_frame_in_it_is_refused() {
         ),
         (
             "STP 33\r",
-            "STPX h:7E0, d:3E00\r",
-            "7E8027E005555555555".to_string(),
+            "STPX h:7E0, d:1A9B\r",
+            "7E8025A9B5555555555".to_string(),
         ),
         // 29-bit, with and without the length digit, with spaces, in lower case.
         (
@@ -397,7 +397,7 @@ fn a_request_answered_by_the_adapter_alone_passes() {
         ("STPX h:7E0, d:0100\r", "CAN ERROR\r\r|OK\r\r>"),
         ("STPX h:7E0, d:0100\r", "NO DATA\r\r|OK\r\r>"),
         ("STPX h:7E0, d:22F190\r", "BUS ERROR\r\r>"),
-        ("STPX h:7E0, d:3E00\r", "?\r\r>"),
+        ("STPX h:7E0, d:1A9B\r", "?\r\r>"),
     ] {
         let recording = on_a_bus("STP 33\r", &[('>', request), ('<', reply)]);
         let scrubbed = scrub(&recording).unwrap();

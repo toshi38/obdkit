@@ -12,9 +12,8 @@ use crate::{
 };
 use std::time::Duration;
 
-const READ_ONLY: [u8; 17] = [
+const READ_ONLY: [u8; 16] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
-    0x3E,
 ];
 
 /// The services whose requests could be another request without the length byte.
@@ -70,7 +69,6 @@ fn answers(unit: Ecu) -> Ecu {
         .answer(&[0x22, 0xF1, 0x90], &[0x62, 0xF1, 0x90, 0x31, 0x32])
         .answer(&[0x22, 0xF1, 0x01], &[0x62, 0xF1, 0x01, 0x33])
         .answer(&[0x22, 0xFF, 0xFF], &[0x7F, 0x22, 0x31])
-        .answer(&[0x3E, 0x00], &[0x7E, 0x00])
         .answer(&[0x1A, 0x9B], &[0x5A, 0x9B, 0x01])
         // What a unit does with a service it does not know, and with the one a request
         // would turn into without its length byte.
@@ -262,8 +260,8 @@ fn on_a_bus_where_nothing_answers_every_first_byte_is_sent_or_refused_as_the_rul
             }
         }
     }
-    // Eleven services are sent with anything after them, and `01 00` of the other six.
-    assert_eq!(sent, 11 * 4 * 256 + 1);
+    // Ten services are sent with anything after them, and `01 00` of the other six.
+    assert_eq!(sent, 10 * 4 * 256 + 1);
     assert_eq!(refused, 6 * 4 * 256 - 1);
     assert_eq!(requests_sent(&link).len(), sent);
     // Silence proves nothing.
@@ -310,7 +308,6 @@ fn any_answer_that_shows_the_request_was_understood_proves_it() {
         (&[0x01, 0x00][..], &[0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13][..]),
         (&[0x09, 0x02], VIN_ANSWER),
         (&[0x22, 0xF1, 0x90], &[0x62, 0xF1, 0x90, 0x31]),
-        (&[0x3E, 0x00], &[0x7E, 0x00]),
         (&[0x1A, 0x9B], &[0x5A, 0x9B, 0x01]),
         (&[0x0A], &[0x4A, 0x00]),
         (&[0x01, 0x00], &[0x7F, 0x01, 0x12]),
@@ -742,9 +739,9 @@ fn frames_that_read_as_parts_of_a_longer_message_come_to_nothing_on_such_an_adap
         );
     }
     assert_eq!(link.0.borrow().frames_ignored_by_units, 0);
-    // Out of sequence, with nothing in progress, and a flow control frame nobody
-    // waits for (`3E 00`): ignored.
-    for request in [&[0x22, 0xF1, 0x90][..], &[0x21, 0x01], &[0x3E, 0x00]] {
+    // Out of sequence, and with nothing in progress: ignored. No request on the
+    // read-only list starts with 3, so none reads as a flow control frame.
+    for request in [&[0x22, 0xF1, 0x90][..], &[0x21, 0x01]] {
         assert_eq!(
             adapter
                 .can_request(&engine_target(), &read(request))
@@ -753,7 +750,7 @@ fn frames_that_read_as_parts_of_a_longer_message_come_to_nothing_on_such_an_adap
         );
     }
     let sim = link.0.borrow();
-    assert_eq!(sim.frames_ignored_by_units, 3);
+    assert_eq!(sim.frames_ignored_by_units, 2);
     assert!(sim.taken_by_units.is_empty());
     drop(sim);
     assert_eq!(proven(&adapter), (false, false));

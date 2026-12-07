@@ -230,7 +230,7 @@ fn a_service_that_is_not_read_only_is_refused() {
 fn every_service_is_either_refused_or_one_values_can_be_read_with() {
     let usable = [0x01u8, 0x09, 0x1A, 0x21, 0x22];
     let read_only_without_a_value_layout = [
-        0x02u8, 0x03, 0x05, 0x06, 0x07, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x3E,
+        0x02u8, 0x03, 0x05, 0x06, 0x07, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19,
     ];
     for service in 0u8..=0xFF {
         let mut json = example();
@@ -262,6 +262,8 @@ fn a_request_cannot_be_built_for_a_service_that_writes() {
     assert!(Request::new(0x22, &[0x1E]).is_err());
     assert!(Request::new(0x22, &[0x1E, 0x3B, 0x00]).is_err());
     assert!(Request::new(0x21, &[0x04]).is_ok());
+    // Tester present reads nothing and keeps a session open.
+    assert!(Request::new(0x3E, &[0x00]).is_err());
 }
 
 #[test]

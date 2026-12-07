@@ -1,0 +1,18 @@
+[package]
+name = "obdkit-local"
+version = "0.1.0"
+description = "Files that hold data of a vehicle: made only where git does not track them, written durably"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# For the two flags a file is opened with (no link followed, no waiting on a pipe) and
+# for the lock of a file. Both are already in the workspace through the driver's serial
+# port, at these versions.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "0.26", default-features = false, features = ["fs"] }
+
+[lints]
+workspace = true

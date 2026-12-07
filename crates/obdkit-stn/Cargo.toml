@@ -18,6 +18,12 @@ bench = []
 
 [dependencies]
 serialport = { version = "4.10", default-features = false, optional = true }
+# For the record store of the write gate (`src/write/store.rs`): its files are made and
+# written through this, only where git does not track them.
+obdkit-local = { path = "../obdkit-local" }
+# For the lines of the record store's logs and its index. Already in the workspace
+# through obdkit-defs.
+serde_json = "1"
 
 [[bin]]
 name = "obdkit-adapter"

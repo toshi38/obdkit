@@ -96,10 +96,11 @@ A request, which is what `Adapter::can_request` sends, is limited on four sides:
 
 - **Services.** `Adapter::can_request` takes a `ReadRequest`, which can only be built from
   a service on the read-only list in `src/request.rs`: OBD services 01, 02, 03, 05, 06, 07,
-  09 and 0A; KWP2000 12, 13, 17, 18, 1A and 21; UDS 19 and 22; and tester present (3E).
+  09 and 0A; KWP2000 12, 13, 17, 18, 1A and 21; and UDS 19 and 22.
   Clearing fault codes, session changes, security access, writes, I/O control, routines and
-  transfers are refused before anything is sent. Tester present does not change a control
-  unit, but it does keep alive a session that another tester has opened.
+  transfers are refused before anything is sent. So is tester present (3E): it reads
+  nothing, and its one effect is to keep alive a session that some tester opened, this
+  one or another.
 - **Size.** A request of 1 to 7 bytes, an ISO 15765-2 single frame, can be any service on
   the list. Longer requests exist for one service only: UDS 22 (read data by identifier)
   with 4 to 32 whole data identifiers, which is 9, 11, 13 and so on up to 65 bytes. They go
@@ -332,6 +333,9 @@ built writes to no control unit.
   twice: a unit that is still at work is not read as unchanged.
 - **What the gate asks of its caller**: a record store (`Records`), the person
   (`Operator`) and the computer (`Host`). It reads no file and no terminal itself.
+  The record store on disk is `write::store::Store`, which reads and writes files
+  and names no adapter: the command-line tool uses it, and the gate's tests run with
+  it against the simulated adapter.
 
 ## Layers
 
@@ -366,13 +370,13 @@ host never builds a first or consecutive frame.
   so no suppress-positive-response bit, and nothing follows the identifiers. A long
   request is accepted only as the service and 4 to 32 whole identifiers (an odd length
   from 9 to 65 bytes). Up to three identifiers fit one frame.
-- No other service on the list has a request above seven bytes. OBD services 01 to 0A take
-  at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
+- No other service on the list has a request above seven bytes. OBD services 01 to 0A
+  take at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
   answer, the read is the same), then a mask, a trouble code or a record number, seven
-  bytes at most. Tester present (3E) is one sub-function byte. The KWP2000 services take a
-  record number, a group, a code, a status, an option or a local identifier; none is
-  longer than five bytes. So every one of them is refused above seven bytes, whatever
-  follows the service, including sub-functions with bit 7 set.
+  bytes at most. The KWP2000 services take a record number, a group, a code, a status,
+  an option or a local identifier; none is longer than five bytes. So every one of them
+  is refused above seven bytes, whatever follows the service, including sub-functions
+  with bit 7 set.
 - Service 22 is also KWP2000 read data by common identifier, which takes one identifier.
   The KWP2000 standard defines no form of it with several, and how a KWP2000 control unit
   treats a long one is not known.
@@ -760,7 +764,7 @@ bytes):
 
 So a request of one frame is sent unproven when the high nibble of its first byte is
 not 0, or the low nibble is 0 or more than 7. Of the read-only services that is 09,
-0A, 12, 13, 17, 18, 19, 1A, 21, 22 and 3E. One more request is sent unproven: exactly
+0A, 12, 13, 17, 18, 19, 1A, 21 and 22. One more request is sent unproven: exactly
 `01 00`. Without its length byte it is a single frame of one byte carrying service 00,
 with or without padding, since the length it states is one. No diagnostic protocol
 this project knows defines service 00 (ISO 14229-1 and SAE J1979 reserve it). The
