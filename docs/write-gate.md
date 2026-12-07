@@ -1261,7 +1261,7 @@ unlock.
   `systemd-inhibit` themselves (their order, their arguments and the reading of
   what they return are tested), and the real gate against the record store on disk
   in one run: the driver's tests use a store in memory and the tool's tests a
-  scripted gate, because the simulated adapter is private to the driver.
+  scripted gate, because the simulated adapter is private to the driver (#154).
 - **Not built:** a write on a framing on raw CAN (section 6 says why the P1 clear is
   not admitted, and #149), stages 2 and 3, `restore`, sessions and tester present,
   G3.4, and reading every unit that discovery knows after a broadcast (the gate

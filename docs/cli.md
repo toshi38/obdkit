@@ -1350,7 +1350,7 @@ Nothing in this tool has run against a vehicle, a control unit or a real bus. `w
 and `resolve` have not run against a real adapter either: they have run against a
 scripted gate in this crate and, in the driver, against the simulated adapter. The
 real gate has not run against the record store on disk in one test, because the
-simulated adapter is private to the driver. The check for a terminal and the calls
+simulated adapter is private to the driver (#154). The check for a terminal and the calls
 of `sudo`, `pmset`, `caffeinate` and `systemd-inhibit` themselves have not run in a
 test: the order and arguments of the `sudo` calls, the parsing of the power state,
 the discarding of typed-ahead input on a pseudo-terminal and the starting and
