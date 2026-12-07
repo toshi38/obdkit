@@ -112,7 +112,8 @@
   - The first connection to a vehicle follows `docs/first-vehicle.md` in order: the
     adapter alone, the proving request, ordinary reads, listening at a proven bit
     rate, then one raw read of one unit. A later step is permitted on a vehicle once
-    the one before it has been shown on that vehicle. Nothing has run on one yet.
+    the one before it has been shown on that vehicle, and the tools hold that against
+    the record of the procedure (`obdkit-local`, below). Nothing has run on one yet.
   - It can also listen (`Adapter::listen`, `src/raw.rs`), which sends nothing: it takes
     no identifier to send to and no data.
   - The record store of the write gate on disk (`src/write/store.rs`) is here, next to
@@ -123,8 +124,10 @@
     lines (the gate's record types and `CanId`), that it names no adapter, link,
     channel, request, sealed type, gate or transmit code, that it calls no
     `.write_all`, `fs::write`, `File::create`, `OpenOptions` or `std::process`, and
-    that no other file of the driver calls `obdkit-local`. Keep all of it. With the
-    store, the driver always depends on `obdkit-local`, `libc`, `nix` and `serde_json`.
+    that no other file of the driver calls `obdkit-local`, but the program
+    `obdkit-adapter`, which names `obdkit_local::procedure` and nothing else of it.
+    Keep all of it. With the store, the driver always depends on `obdkit-local`,
+    `libc`, `nix` and `serde_json`.
 - Every line the driver writes once batched commands are on ends with `|ATSS`, and a
   request is always `STPX` with its identifier, never a line of hex digits, so that an
   adapter which restarts and reads the end of a line transmits nothing. The channel is
@@ -194,6 +197,14 @@
     (`Failure::stops_the_procedure`). Keep that rule, the procedure's steps 3, 4 and 5
     and the skill in step, and keep hints in error messages from saying what the procedure
     forbids on a vehicle.
+  - Every command that uses a bus, but `adapter` and `resolve`, is held against the
+    record of the procedure (`src/procedure.rs`) before anything is made or opened,
+    and a refusal opens nothing. What is put on record comes from what a command read
+    anyway: the record asks the adapter nothing, and a command sends the same with it
+    as without it (a test holds that). The record is written by the tools when a step's
+    condition is met and never by hand; `procedure-reset` needs a person at a terminal
+    as an execute does, and no option, variable or file stands in for them. Keep all of
+    it, and keep `docs/first-vehicle.md`, "The record of the steps", true.
   - `obdkit watch` (`src/watch.rs`) serves the operator page on 127.0.0.1 only, reads
     the session log and nothing else, and never opens the adapter. Its responder
     answers `GET` on four fixed paths under a loopback `Host`, and the page's script
@@ -201,11 +212,20 @@
 - `crates/obdkit-local`: files that hold data of a vehicle, made only where git does not
   track them (`ignored_by_git`), opened without following a link, and written durably.
   The session log, a capture and the record store all go through it. It knows nothing
-  of an adapter.
+  of an adapter. It has the record of the first vehicle procedure (`src/procedure.rs`,
+  under `local/procedure` of the main checkout, found through git's common directory so
+  that every worktree shares it): which steps were shown on which vehicle, keyed by a
+  random directory per vehicle with an index of identification numbers, never a path
+  derived from one. `obdkit` and `obdkit-adapter` both keep it and check it. Its lines
+  are chained by SHA-256 (`src/sha256.rs`, held against the driver's in a test). A
+  stop, a command whose lock nothing holds and that has no end, a broken chain and a
+  torn last line block until a reset; a line is never changed or deleted.
 - `.claude/skills/obdkit/`: the skill an agent follows to run `obdkit` for an operator.
   Its hard rule for writes: an agent runs the dry run and never the execute, which
   the operator types. Keep that rule, and keep the execute out of every command line
-  of the skill (a test holds it).
+  of the skill (a test holds it). Likewise the agent reads the record of the
+  procedure with `obdkit procedure` and never changes it or runs `procedure-reset`
+  (a test holds that too).
   Tests in `crates/obdkit-cli` and in `obdkit-adapter` parse every command line in it,
   so a change to a command or an option changes the skill in the same pull request.
   It restates the stop conditions of `docs/first-vehicle.md`; keep the two in step.

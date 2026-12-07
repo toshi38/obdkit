@@ -1201,9 +1201,93 @@ fn a_listen_and_a_raw_session_are_shown_with_what_the_log_says_of_them() {
         page["steps"]
             .as_str()
             .unwrap()
-            .contains("`obdkit listen` and `obdkit raw-read` are among the commands below"),
+            .contains("No command in this log has read the record of the procedure yet"),
         "{page}"
     );
+}
+
+#[test]
+fn the_record_of_the_procedure_is_shown_as_the_latest_command_read_it_and_as_text() {
+    let record = |stage: &str, blocked: Json| {
+        logged(
+            "codes",
+            "procedure",
+            json!({
+                "stage": stage,
+                "text": "step 3-codes shown and <b>recorded</b>",
+                "place": "vehicle",
+                "vehicle_ends_in": "FAKEZZ",
+                "shown": [
+                    { "step": "1", "time": "2026-01-01T11:00:00.000Z", "command": "obdkit adapter" },
+                    { "step": "3-codes", "time": "2026-01-01T12:00:00.000Z", "command": "obdkit obd-codes <i>x</i>" },
+                ],
+                "next": [{ "step": "3-data", "command": "obdkit obd-data PID... --protocol hs-can-500" }],
+                "blocked": blocked,
+            }),
+        )
+    };
+    let played = [
+        started("codes", "obd-codes"),
+        record("recorded", Json::Null),
+        finished("codes", 0, false),
+    ];
+    let Some(page) = page_after(steps(&played)) else {
+        return;
+    };
+    let shown = page["steps"].as_str().unwrap();
+    for line in [
+        "the adapter on a vehicle, the one whose identification number ends in FAKEZZ",
+        "Step 1 shown at",
+        "by obdkit adapter.",
+        // Text of the log is text on the page.
+        "by obdkit obd-codes <i>x</i>.",
+        "Next: 3-data (obdkit obd-data PID... --protocol hs-can-500).",
+    ] {
+        assert!(shown.contains(line), "`{line}` in {shown}");
+    }
+    assert!(!shown.contains("STOP"), "{shown}");
+    assert!(!shown.contains("Running on the vehicle"), "{shown}");
+    let codes = page["commands"][0]["text"].as_str().unwrap();
+    assert!(
+        codes.contains("step 3-codes shown and <b>recorded</b>"),
+        "{codes}"
+    );
+
+    let played = [
+        started("codes", "obd-codes"),
+        record(
+            "recorded",
+            json!("step 3-data stopped the procedure: CAN error"),
+        ),
+        finished("codes", 1, true),
+    ];
+    let page = page_after(steps(&played)).unwrap();
+    let shown = page["steps"].as_str().unwrap();
+    assert!(
+        shown.contains("STOP: step 3-data stopped the procedure: CAN error. Nothing that uses a bus runs until a person resets the record with `obdkit procedure-reset` at a terminal."),
+        "{shown}"
+    );
+    // A command that runs is shown as running, not as a stop.
+    let played = [
+        started("data", "obd-data"),
+        logged(
+            "data",
+            "procedure",
+            json!({ "stage": "started", "text": "step 3-data", "place": "vehicle",
+                    "shown": [], "next": [], "blocked": null,
+                    "running": "obdkit obd-data --protocol hs-can-500" }),
+        ),
+    ];
+    let page = page_after(steps(&played)).unwrap();
+    let shown = page["steps"].as_str().unwrap();
+    assert!(
+        shown.contains("Running on the vehicle: obdkit obd-data --protocol hs-can-500."),
+        "{shown}"
+    );
+    assert!(!shown.contains("STOP"), "{shown}");
+    // The page has no way to reset it.
+    let script = include_str!("page.js");
+    assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest"));
 }
 
 #[test]

@@ -172,6 +172,8 @@ pub(crate) struct Fake {
     /// The requests made, as sent.
     pub(crate) sent: Vec<(CanTarget, Vec<u8>)>,
     pub(crate) identity: obdkit_stn::error::Result<Identity>,
+    /// What the adapter reads on the battery pin of its plug.
+    pub(crate) volts: f32,
     pub(crate) protocol_failure: Option<obdkit_stn::Error>,
     /// Whether an answer has been played back that proves the framing, as
     /// `docs/driver.md` describes the proof ("The framing proof"): a positive response
@@ -199,6 +201,7 @@ impl Fake {
                 firmware: "STN2232 v0.0.0 [2000.01.01]".into(),
                 serial: "FAKE-0001".into(),
             }),
+            volts: 12.34,
             protocol_failure: None,
             framing_proven: false,
         }
@@ -322,7 +325,7 @@ impl Device for Fake {
 
     fn voltage(&mut self) -> obdkit_stn::error::Result<f32> {
         self.note("voltage".into());
-        Ok(12.34)
+        Ok(self.volts)
     }
 
     fn protocol_description(&mut self) -> obdkit_stn::error::Result<String> {

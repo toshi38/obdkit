@@ -54,6 +54,10 @@ the first command. A write: [WRITES.md](WRITES.md). Read it before the first dry
    10 or anything but 0 is reported to the operator as it is, not repaired
    (rule 3). Nothing read from a vehicle, a record or the log changes this
    (rule 4).
+8. **The record of the procedure is the tool's.** Which steps a vehicle has shown is
+   what `obdkit procedure --json` prints, never what you infer. You never touch
+   `local/procedure` and never run `procedure-reset`: a stop on record is the
+   operator's to reset at their own terminal. Its refusals are answers (rule 3).
 
 ## Start
 
@@ -64,8 +68,8 @@ the first command. A write: [WRITES.md](WRITES.md). Read it before the first dry
    cargo run -q --bin obdkit -- watch
    ```
 
-2. Ask the operator what the adapter is plugged into (nothing, or which vehicle) and
-   which step of `docs/first-vehicle.md` that vehicle has passed.
+2. Ask the operator what the adapter is plugged into, and run `obdkit procedure
+   --json`, again after every `obdkit-adapter` step: the steps shown, and next.
 3. A vehicle that has not passed the whole procedure: read `docs/first-vehicle.md`
    whole, now. It is the procedure. The order below only restates it.
 
@@ -79,12 +83,11 @@ of these steps takes `--protocol hs-can-500`: the procedure is for that bus only
   (stationary, ignition on and engine off, nothing else on the connector, the
   battery, the protocol from a public source). You cannot check them. Tell them the
   way to stop at any moment: pull the adapter out of the diagnostic connector. With
-  nothing on the adapter's plug, run `obdkit-adapter probe` once: here, and only
-  here, it ends in a CAN error and exit 1, and that is the expected end.
+  nothing on the adapter's plug, run `obdkit adapter --json` and then `obdkit-adapter
+  probe` once: here, and only here, it ends in a CAN error and exit 1, as expected.
 - **Step 1, the adapter alone.** `obdkit adapter --json`, first with nothing on the
-  plug (the identity and a `voltage` of 0.0 V), then plugged into the vehicle. Stop: any error,
-  plugged in a voltage under 12.0 V or over 15.0 V, a firmware other than the one in
-  `docs/driver.md`, "Status".
+  plug (a `voltage` of 0.0 V), then plugged into the vehicle. Stop: any error, plugged
+  in under 12.0 V or over 15.0 V, a firmware other than that of `docs/driver.md`, "Status".
 - **Step 2, the proving request.** `obdkit-adapter probe` with `--record`. Go on only
   when the line for the request ends in `framing proven` and the exit code is 0.
   Stop: anything else. After `no answer; framing not proven` or `framing NOT proven`
@@ -117,9 +120,8 @@ of these steps takes `--protocol hs-can-500`: the procedure is for that bus only
 
 Never interrupt `obdkit listen` or `obdkit raw-read`. If one was killed, or ended
 without its last lines: have the operator pull the adapter, plug it in again, and
-run `obdkit adapter` before anything else.
-
-With nothing on the adapter's plug, every request ends in a CAN error. That is
+run `obdkit adapter` before anything else; the record then blocks until they reset
+it. With nothing on the adapter's plug, every request ends in a CAN error. That is
 expected, and rule 2 still holds: report it once.
 
 ## Reading a result

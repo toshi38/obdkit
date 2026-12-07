@@ -1864,3 +1864,90 @@ fn text_from_a_control_unit_is_shown_as_text_only_when_it_is_plain() {
         assert_eq!(text.matches("Plan digest").count(), 1, "{text}");
     }
 }
+
+// ---- the record of the first vehicle procedure
+
+/// The surroundings of [`env`], with the record of the procedure in `scratch`, on which
+/// the steps up to `last` have been shown with the scripted adapter on the vehicle
+/// `vin`.
+fn on_record(scratch: &Scratch, last: obdkit_local::procedure::Step, vin: &str) -> Env {
+    let directory = scratch.root.join("procedure");
+    let record = obdkit_local::procedure::Record::at(&directory);
+    let identity = Fake::new().identity.unwrap();
+    super::procedure::shown_on(&record, &identity, last, vin);
+    Env {
+        procedure: Some(directory),
+        ..env(None)
+    }
+}
+
+#[test]
+fn a_dry_run_comes_after_steps_3_and_4a_of_the_procedure_on_the_vehicle() {
+    use obdkit_local::procedure::Step;
+    let words = [&["write", OPERATION][..], &ENGINE].concat();
+    let scratch = Scratch::new("procedure-early");
+    let early = on_record(&scratch, Step::Unit, NUMBER);
+    let ran = scratch.run(&words, Fake::new(), &early);
+    assert_eq!(ran.code, 10, "{}", ran.stderr);
+    assert!(ran.stderr.contains("error: refused: "), "{}", ran.stderr);
+    assert!(ran.stderr.contains("after step 4a"), "{}", ran.stderr);
+    assert_eq!(ran.opened, None);
+    assert!(!scratch.store().join("index.json").exists());
+
+    let scratch = Scratch::new("procedure-ready");
+    let ready = on_record(&scratch, Step::ListenRecorded, NUMBER);
+    let ran = scratch.run(&words, Fake::new().plays(gate(Outcome::Verified)), &ready);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(scratch.records("-dry-run").len(), 1);
+    let record = obdkit_local::procedure::Record::at(ready.procedure.as_deref().unwrap());
+    assert!(record.status().unwrap().blocked.is_none());
+}
+
+#[test]
+fn a_write_is_held_against_the_vehicle_and_the_adapter_the_record_has() {
+    use obdkit_local::procedure::Step;
+    let words = [&["write", OPERATION][..], &ENGINE].concat();
+    // The gate reads another identification number than the record's vehicle.
+    let scratch = Scratch::new("procedure-vehicle");
+    let other = on_record(&scratch, Step::ListenRecorded, "ZZZFAKEFAKEFAKEZY");
+    let ran = scratch.run(&words, Fake::new().plays(gate(Outcome::Verified)), &other);
+    assert_eq!(ran.code, 10, "{}", ran.stderr);
+    assert!(
+        ran.stdout
+            .contains("The steps of docs/first-vehicle.md were shown on another vehicle")
+            || ran
+                .stderr
+                .contains("The steps of docs/first-vehicle.md were shown on another vehicle"),
+        "{}{}",
+        ran.stdout,
+        ran.stderr
+    );
+    assert_masked(&ran);
+    // Another adapter than the one of the connection.
+    let scratch = Scratch::new("procedure-adapter");
+    let env = on_record(&scratch, Step::ListenRecorded, NUMBER);
+    let mut another = Fake::new();
+    another.identity = Ok(obdkit_stn::Identity {
+        serial: "FAKE-0002".into(),
+        ..another.identity.unwrap()
+    });
+    let ran = scratch.run(&words, another, &env);
+    assert_eq!(ran.code, 10, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("the adapter, or its firmware, is not the one"),
+        "{}",
+        ran.stderr
+    );
+    assert!(!scratch.store().join("index.json").exists());
+    // A resolve is held against nothing: a write without an outcome is never held up.
+    assert_eq!(
+        crate::procedure::classify(
+            &Command::Resolve {
+                record: "local/writes/x".into()
+            },
+            None
+        ),
+        None
+    );
+}

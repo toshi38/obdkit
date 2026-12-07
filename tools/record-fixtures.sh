@@ -40,6 +40,7 @@ tool=$root/target/debug/obdkit-adapter
 # The build for the bench, kept apart from the tool that is used otherwise.
 cargo build --quiet --bin obdkit-adapter --features bench --target-dir "$root/target/bench"
 bench_tool=$root/target/bench/debug/obdkit-adapter
+cargo build --quiet --bin obdkit
 
 never_publish=$main/local/never-publish.txt
 can_error='CAN error (is the adapter connected to a powered bus?)'
@@ -116,9 +117,17 @@ record() {
     "$tool" scrub "$captures/$name.raw.rec" "$fixtures/$name.rec" --never-publish "$never_publish"
 }
 
+# `info` is not held against the record of docs/first-vehicle.md, and has to be the
+# first thing an adapter that was plugged in again hears, so that it starts with echo
+# on: it comes before `obdkit adapter`.
 if [ "${1:-}" = "--replugged" ]; then
     record info-echo-on info on
 fi
+
+# The record (local/procedure, `obdkit procedure`) lets the scenarios that are no step
+# of it run only with the adapter on no vehicle: `obdkit adapter` puts on record that
+# nothing is on its plug. It prints nothing kept here.
+"$root/target/debug/obdkit" adapter --no-session-log >/dev/null
 
 # Every other fixture starts from the same state: an adapter that the driver has
 # initialised (echo off, batched commands on) with the 500 kbps 11-bit preset selected. A probe that is not

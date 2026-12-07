@@ -55,6 +55,9 @@ pub enum Kind {
     WriteUnknown,
     /// The record of a write command could not be kept whole.
     WriteRecord,
+    /// The record of the first vehicle procedure does not permit the command, or
+    /// cannot be read: nothing was opened and nothing was sent.
+    Procedure,
     /// The output could not be written.
     Output,
 }
@@ -123,7 +126,12 @@ impl Failure {
             | Kind::NotShown
             | Kind::CaptureLost => true,
             Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
-            Kind::Usage | Kind::Input | Kind::Sanction | Kind::Interrupted | Kind::Output => false,
+            Kind::Usage
+            | Kind::Input
+            | Kind::Sanction
+            | Kind::Interrupted
+            | Kind::Procedure
+            | Kind::Output => false,
             // A write is not a step of that procedure: it comes after it. A refusal,
             // a rejection and a mismatch are answers.
             Kind::WriteRefused | Kind::WriteRejected | Kind::WriteMismatch => false,

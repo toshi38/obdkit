@@ -1,5 +1,6 @@
 //! Talks to an OBDLink adapter: `info` prints what it is, `probe` sends one OBD request.
 
+use obdkit_local::procedure::{Begun, Outcome as Recorded, Record, Step, Use};
 use obdkit_stn::recording::scrub;
 use obdkit_stn::{
     Adapter, CanId, CanTarget, Ended, Error, Framing, IdFilter, Listen, ListenLimits, Protocol,
@@ -33,6 +34,13 @@ const USAGE: &str =
   scrub   make a fixture that can be published out of the raw recording RAW
 
   Each call is printed with how it ended. The exit status is 1 if any call failed.
+
+  Every scenario but info and reset is held against the record of
+  docs/first-vehicle.md in local/procedure (`obdkit procedure` shows it). With the
+  adapter on a vehicle, as far as the record knows, only probe, run unit, run listen
+  and run raw-session run, each with --record and only after the steps before it;
+  when one ends as its step must, the step is put on record, and a failure is a stop
+  that blocks every command until a person resets the record.
 
   --port    serial device (default: the only /dev/cu.usbserial-* device)
   --baud    baud rate the adapter is set to (default 115200)
@@ -200,17 +208,66 @@ fn run(options: Options) -> Result<(), String> {
     };
     if let Some(file) = &options.record {
         ignored_by_git(Path::new(file))?;
+        // Said here, before the record of the procedure is asked: a name that is taken
+        // is a mistake in the arguments, and nothing has been sent.
+        if std::fs::symlink_metadata(file).is_ok() {
+            return Err(format!(
+                "{file} is there already: a recording is a new file"
+            ));
+        }
     }
     let port = match options.port {
         Some(port) => port,
         None => find_port(Path::new("/dev"))?,
     };
-    let mut adapter = match &options.record {
+    // Held against the record of the procedure before the adapter is opened.
+    let held = procedure_use(scenario, options.record.is_some()).map(|what| (record(), what));
+    let begun = match &held {
+        Some((record, what)) => {
+            let (begun, _) = record
+                .begin(*what, &command_line(scenario))
+                .map_err(|why| {
+                    format!(
+                        "refused: {why}. Nothing was opened and nothing was sent. `obdkit \
+                         procedure` shows the record"
+                    )
+                })?;
+            Some(begun)
+        }
+        None => None,
+    };
+    let end = |outcome: Recorded, answered: bool| {
+        if let (Some((record, _)), Some(begun)) = (&held, &begun) {
+            let said = match begun {
+                // A bus answered while the record had the adapter on no vehicle.
+                Begun::NoVehicle if answered => record.bus_answered(&command_line(scenario)),
+                _ => record.end(begun, &outcome, "unknown"),
+            };
+            match said {
+                Ok(said) if said.is_empty() => {}
+                Ok(said) => eprintln!("procedure: {said}"),
+                Err(why) => eprintln!(
+                    "procedure: the record could not be written: {why}. Until a person has \
+                     looked and reset it with `obdkit procedure-reset`, the record may \
+                     refuse every command"
+                ),
+            }
+        }
+    };
+    let opened = match &options.record {
         Some(file) => Adapter::open_recording(&port, options.baud, Path::new(file)),
         None => Adapter::open(&port, options.baud),
-    }
-    .map_err(|error| format!("{port}: {error}"))?;
+    };
+    let mut adapter = match opened {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            let message = format!("{port}: {error}");
+            end(Recorded::Failed(masked(&message)), false);
+            return Err(message);
+        }
+    };
     let (mut calls, mut failed) = (0, 0);
+    let mut lines = Vec::new();
     play(&mut adapter, scenario, &mut |what, result| {
         calls += 1;
         let (line, stops) = outcome(what, &result);
@@ -221,7 +278,9 @@ fn run(options: Options) -> Result<(), String> {
                 eprintln!("error: {line}");
             }
         }
+        lines.push((line, stops));
     });
+    end(ended(scenario, &lines), answered(&lines));
     match failed {
         0 => Ok(()),
         _ => Err(format!(
@@ -229,6 +288,89 @@ fn run(options: Options) -> Result<(), String> {
              requires. On a vehicle this stops the procedure."
         )),
     }
+}
+
+/// The record of `docs/first-vehicle.md`, in the `local/` of the main checkout of the
+/// repository this tool was built from, which `obdkit` keeps as well.
+fn record() -> Record {
+    Record::of_checkout(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+/// The scenario as the record has it.
+fn command_line(scenario: Scenario) -> String {
+    let name = Scenario::ALL
+        .iter()
+        .find(|(_, known)| *known == scenario)
+        .map_or("?", |(name, _)| *name);
+    format!("obdkit-adapter run {name} --record")
+}
+
+/// What a scenario is for the record of the procedure: the four that are steps, when
+/// they make a recording as the procedure has them do, and every other that uses a
+/// bus, which runs only with the adapter on no vehicle. `None` for the two that send
+/// nothing on a bus: `info` and `reset`.
+fn procedure_use(scenario: Scenario, recorded: bool) -> Option<Use> {
+    let step = match scenario {
+        Scenario::Info | Scenario::Reset => return None,
+        Scenario::Probe => Step::Probe,
+        Scenario::Unit => Step::Unit,
+        Scenario::Listen => Step::ListenRecorded,
+        Scenario::RawSession => Step::RawSession,
+        _ => return Some(Use::NotOnAVehicle),
+    };
+    Some(match recorded {
+        true => Use::Step(step),
+        false => Use::NotOnAVehicle,
+    })
+}
+
+/// How a scenario ended, for the record: a line that stops the procedure is a stop,
+/// and the step is shown when every line ended as `docs/first-vehicle.md` says, the
+/// request afterwards with `framing proven`.
+fn ended(scenario: Scenario, lines: &[(String, bool)]) -> Recorded {
+    if let Some((line, _)) = lines.iter().find(|(_, stops)| *stops) {
+        return Recorded::Failed(line.clone());
+    }
+    let ends = |start: &str, end: &str| {
+        lines
+            .iter()
+            .any(|(line, _)| line.starts_with(start) && line.ends_with(end))
+    };
+    let proven = ends("request 01 00 to ", "; framing proven");
+    let shown = proven
+        && match scenario {
+            Scenario::Listen => lines.iter().any(|(line, _)| {
+                line.starts_with("listen on ")
+                    && (line.ends_with("ended by the frame limit")
+                        || line.ends_with("ended by the time limit"))
+            }),
+            Scenario::RawSession => ends(
+                "enter and leave a raw session",
+                ": the bus was heard, and nothing was sent",
+            ),
+            _ => true,
+        };
+    match shown {
+        true => Recorded::Shown { vin: None },
+        false => Recorded::NotShown("the scenario did not end as its step must".into()),
+    }
+}
+
+/// Whether something on a bus answered in the scenario: a control unit answered a
+/// request, a listen heard a frame, or a raw session heard the bus.
+fn answered(lines: &[(String, bool)]) -> bool {
+    lines.iter().any(|(line, _)| {
+        let Some((what, text)) = line.split_once(": ") else {
+            return false;
+        };
+        (what.starts_with("request ")
+            && !text.starts_with("error: ")
+            && !text.starts_with("no answer"))
+            || (what.starts_with("listen ")
+                && !text.starts_with("0 frames")
+                && !text.starts_with("error: "))
+            || text == "the bus was heard, and nothing was sent"
+    })
 }
 
 /// Whether `outcome`, the text of a call that ended without an error, is one that
@@ -712,6 +854,102 @@ mod tests {
             &format!("`{}`", REFUSED.trim_end_matches(": ")),
         ] {
             assert!(skill.contains(phrase), "the skill does not say {phrase}");
+        }
+    }
+
+    #[test]
+    fn the_four_steps_are_held_against_the_record_and_every_other_scenario_runs_on_no_vehicle() {
+        for (name, scenario) in Scenario::ALL.iter().copied() {
+            let expected = match name {
+                "info" | "reset" => None,
+                "probe" => Some(Use::Step(Step::Probe)),
+                "unit" => Some(Use::Step(Step::Unit)),
+                "listen" => Some(Use::Step(Step::ListenRecorded)),
+                "raw-session" => Some(Use::Step(Step::RawSession)),
+                _ => Some(Use::NotOnAVehicle),
+            };
+            assert_eq!(procedure_use(scenario, true), expected, "{name}");
+            // Without a recording no scenario is a step.
+            let unrecorded = expected.map(|_| Use::NotOnAVehicle);
+            assert_eq!(procedure_use(scenario, false), unrecorded, "{name}");
+        }
+        assert_eq!(
+            command_line(Scenario::Unit),
+            "obdkit-adapter run unit --record"
+        );
+        // The record is the one `obdkit` keeps.
+        assert!(record().root().ends_with("local/procedure"));
+    }
+
+    #[test]
+    fn a_step_is_shown_by_the_lines_of_its_step_and_a_line_that_stops_is_a_stop() {
+        let line = |text: &str| {
+            (
+                text.to_string(),
+                stops_the_procedure(text.split_once(": ").unwrap().1),
+            )
+        };
+        let proven = line("request 01 00 to everyone: 7E8: 41 00 BE 3F A8 13; framing proven");
+        let selected = line("select 500 kbps CAN: done");
+        assert_eq!(
+            ended(Scenario::Probe, &[selected.clone(), proven.clone()]),
+            Recorded::Shown { vin: None }
+        );
+        let unproven = line("request 01 00 to everyone: no answer; framing not proven");
+        assert!(matches!(
+            ended(Scenario::Probe, &[selected.clone(), unproven]),
+            Recorded::Failed(why) if why.contains("framing not proven")
+        ));
+        let heard = line("listen on 500 kbps raw CAN with 29-bit identifiers for one second: 3 frames, ended by the time limit");
+        assert_eq!(
+            ended(Scenario::Listen, &[selected.clone(), heard, proven.clone()]),
+            Recorded::Shown { vin: None }
+        );
+        // A listen whose request afterwards was not made shows nothing.
+        let heard = line("listen on 500 kbps raw CAN with 29-bit identifiers for one second: 3 frames, ended by the frame limit");
+        assert!(matches!(
+            ended(Scenario::Listen, &[selected.clone(), heard]),
+            Recorded::NotShown(_)
+        ));
+        let session = line("enter and leave a raw session on 500 kbps raw CAN with 29-bit identifiers: the bus was heard, and nothing was sent");
+        assert_eq!(
+            ended(
+                Scenario::RawSession,
+                &[selected.clone(), session, proven.clone()]
+            ),
+            Recorded::Shown { vin: None }
+        );
+        let refused = line("enter and leave a raw session on 500 kbps raw CAN with 29-bit identifiers: refused: nothing was heard");
+        assert!(matches!(
+            ended(
+                Scenario::RawSession,
+                &[selected.clone(), refused, proven.clone()]
+            ),
+            Recorded::Failed(_)
+        ));
+        // An error of any call stops.
+        let (failed, stops) = outcome("select 500 kbps CAN", &Err(obdkit_stn::Error::AdapterReset));
+        assert!(matches!(
+            ended(Scenario::Unit, &[(failed, stops), proven]),
+            Recorded::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_bus_answered_when_a_unit_answered_a_frame_was_heard_or_the_bus_was_heard() {
+        let line = |text: &str| (text.to_string(), false);
+        for (lines, expected) in [
+            (vec![line("request 01 00 to everyone: error: CAN error on `STPX`")], false),
+            (vec![line("request 01 00 to everyone: no answer; framing not proven")], false),
+            (vec![line("request 01 00 to everyone: 7E8: 41 00 00; framing proven")], true),
+            (vec![line("request 01 00 to one control unit: 7E8: 7F 01 11; framing proven")], true),
+            (vec![line("listen on 500 kbps raw CAN with 29-bit identifiers for one second: 0 frames, ended by the time limit")], false),
+            (vec![line("listen on 500 kbps raw CAN with 29-bit identifiers for one second: 2 frames, ended by the time limit")], true),
+            (vec![line("enter and leave a raw session on 500 kbps raw CAN with 29-bit identifiers: refused: nothing was heard")], false),
+            (vec![line("enter and leave a raw session on 500 kbps raw CAN with 29-bit identifiers: the bus was heard, and nothing was sent")], true),
+            (vec![line("select 500 kbps CAN: done")], false),
+        ] {
+            assert_eq!(answered(&lines), expected, "{lines:?}");
         }
     }
 

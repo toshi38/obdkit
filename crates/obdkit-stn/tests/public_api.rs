@@ -844,7 +844,9 @@ fn the_record_store_reaches_files_and_nothing_else() {
         assert!(!store.contains(name), "the record store names {name}");
     }
     // And `obdkit-local`'s writing functions are called from the store and from no
-    // other file of the driver.
+    // other file of the driver. The program `obdkit-adapter`, a crate of its own on the
+    // driver's public interface, keeps the record of the first vehicle procedure
+    // through `obdkit_local::procedure` and names nothing else of `obdkit-local`.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (name, text) in source_files(&root) {
         let calls = [
@@ -858,6 +860,15 @@ fn the_record_store_reaches_files_and_nothing_else() {
         .count();
         if name == "write/store.rs" {
             assert_eq!(calls, 4, "{name}");
+        } else if name == "bin/obdkit-adapter.rs" {
+            assert_eq!(calls, 1, "{name}");
+            let named = text.matches("obdkit_local::").count();
+            assert!(named > 0, "{name}");
+            assert_eq!(
+                text.matches("obdkit_local::procedure::").count(),
+                named,
+                "{name} names more of obdkit-local than its procedure module"
+            );
         } else {
             assert_eq!(calls, 0, "{name} writes files through obdkit-local");
         }

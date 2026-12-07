@@ -16,7 +16,9 @@ Nothing of it has been sent to a vehicle or to a real adapter.
 `docs/first-vehicle.md`, step by step and in order: the adapter alone, then the one
 request that proves the framing, then the reads of this tool. The driver enforces that
 proof, and the tool makes the proving read where a command needs it ("The proving
-read"). See "Status" below.
+read"). The tool holds every command that uses a bus against a record of the steps
+shown on the vehicle, and refuses one that comes before its step ("The record of the
+procedure"). See "Status" below.
 
 ```sh
 cargo run --bin obdkit -- adapter
@@ -40,6 +42,8 @@ cargo run --bin obdkit -- obd-pids --protocol hs-can-500
 | `write OPERATION` | Without `--execute`, a dry run: the vehicle, one control unit, and what the operation would change, read twice and saved ("Writing") | A listen that sends nothing. UDS 22 and 19 to the one control unit, OBD 09 and 01 over the functional address. With `--execute --plan DIGEST`, after all of that and a typed confirmation, the one request of the operation, once: UDS 14 for `clear-stored-trouble-codes` |
 | `resolve RECORD` | What a control unit holds, for an execute whose outcome was not recorded. It runs on the protocol of the record: `--protocol` is not needed, and another one than the record's is refused | The same listen and reads. Nothing that changes the vehicle |
 | `watch` | Nothing from an adapter: it serves the operator page, which shows the session log ("The operator page") | None. It does not open the adapter |
+| `procedure` | Nothing from an adapter: the record of `docs/first-vehicle.md`, where the adapter is, the steps shown on the vehicle and what may come next ("The record of the procedure") | None. It does not open the adapter |
+| `procedure-reset` | Nothing: for a person at a terminal, it starts the record of the adapter and of its vehicle again from step 1 | None. It does not open the adapter |
 
 PIDs are two hex digits, data identifiers four. Naming one twice is refused.
 
@@ -598,7 +602,10 @@ into an exit status. It builds no request.
 **None of it has been sent to a vehicle or to a real adapter**, and as the tool is
 built it writes to no control unit: the operation's list of unit types is empty
 (`docs/write-gate.md`, G4.3). A write is not part of the first connection to a
-vehicle. It comes after the whole of `docs/first-vehicle.md` on that vehicle.
+vehicle. It comes after the whole of `docs/first-vehicle.md` on that vehicle, and the
+tool refuses a dry run and an execute until steps 1 to 3 and 4a are in the record of
+the procedure for it, with the adapter that is plugged in ("The record of the
+procedure"). `resolve` is never held up by that record.
 
 ```sh
 cargo run --bin obdkit -- write clear-stored-trouble-codes --request 7E0 --response 7E8 --protocol hs-can-500
@@ -808,6 +815,93 @@ vehicles:
 The tool reads the block style shown here: mappings and lists by indentation, one
 value per line, comments. Anything else YAML allows is refused with its line number.
 
+## The record of the procedure
+
+`docs/first-vehicle.md`, "The record of the steps", says what the record is for, what
+each step records and what each command needs on record first. This is how the tool
+keeps it.
+
+```sh
+cargo run --bin obdkit -- procedure
+cargo run --bin obdkit -- procedure --json
+```
+
+**Before a command is opened.** Every command that uses a bus, but `adapter` and
+`resolve`, is held against the record after its arguments, its definitions file or
+its sanctions file have been read and before anything is made or opened (the capture
+of a listen included). A refusal is the error `refused: ...`, with which step is
+missing, `Nothing was opened and nothing was sent`, exit code 1 (10 for `write`) and
+no `stop:` line. With the adapter on a vehicle, the start of the command is put on
+record, and the command holds a lock on a file of its own (`running/`) until it ends:
+while it does, the record shows it as running, and another command is refused as
+"another command is running" (no stop). A start whose lock nothing holds any more is
+a command that was killed, which is a stop. With the adapter on no vehicle, a reading
+older than 10 minutes refuses every command until `adapter` reads again. Standard
+error says, in a line that starts `procedure:`, which step the command is, or that
+the adapter is on no vehicle and nothing is recorded.
+
+**At its end**, the tool puts on record how it ended and says it in a `procedure:`
+line: the step shown, the step not shown and why, or a stop. A stop is a failure with
+a `stop:` line, the procedure's or a write's. With the adapter on no vehicle nothing
+is recorded, unless a bus answered the command (an answer to a request, a frame heard,
+a raw session entered, a vehicle identified by the write gate), which is a stop.
+`adapter` puts what it read on record: under 1.0 V, nothing on the plug; 12.0 V to
+15.0 V with the firmware `STN2232 v5.13.1 [2026.07.08]`, a vehicle; another firmware on
+the plug, a refusal that leaves the place not known; any other voltage on the plug, or
+an error with the adapter on a vehicle, a stop. What is put on record comes from what the command read in any case:
+the record asks the adapter nothing, and a command sends the same with it as without
+it. A record that cannot be written is said and does not change the command's exit
+code; its start is then on record without an end, which blocks.
+
+**`procedure`** prints where the adapter is, since when, its firmware, the vehicle by
+the last six characters of its identification number, the steps shown with this
+adapter and firmware with their times and commands, the steps that may come next, and
+a stop, or the command running. With `--json`: `record`, `place` (`unknown`, `no
+vehicle`, `no vehicle, expired`, `vehicle`), `since`, `firmware`, `vehicle_ends_in`,
+`shown` (each `step`, `time`, `command`), `next` (each `step`, `command`), `blocked`
+and `running`. It takes `--json` and the options of
+the session log and nothing else, and `--show-identifiers` does not apply.
+
+**`procedure-reset`** is for a person at a terminal, as an execute is: it refuses
+unless standard input and standard error are a terminal, has the operating system
+authenticate the person with the same calls of `/usr/bin/sudo` ("Writing"), and then
+asks for `reset` and the last six characters of the identification number of the
+vehicle the adapter is on, or `reset` alone when it is on none. Anything else typed
+resets nothing (exit 1, `refused:`). It takes no option but those of the session log.
+It starts a new log for the adapter and one for the vehicle, each with a `reset`
+line, and leaves the old ones as they were.
+
+**The files**, under `procedure` in the `local/` of the main checkout of the repository
+the tool was built from, which has no option. For a build in a worktree that is the
+checkout whose git directory it shares (git's common directory), so that one record
+holds for every worktree of a clone; if git cannot name it, every command that uses a
+bus is refused. The write store and the vehicles file stay in the `local/` of the
+checkout the tool was built from (#168).
+
+- `record.lock`, held while the record is read and written.
+- `running/<id>.lock`, held by a command on a vehicle while it runs.
+- `adapter/log-NNNN.jsonl`: the adapter's log. One JSON object per line, made durable
+  before the command goes on: `reading` (where the adapter is, a SHA-256 of its serial
+  number and its firmware, the time in milliseconds), `started` (with the id of its
+  lock) and `ended` of a command on a vehicle, `bound` (the vehicle's directory, once
+  `obd-info` has read its number), `stop` (a bus that answered on no vehicle) and
+  `reset`.
+- `index.json`: each vehicle identification number with its directory, `vehicle-` and
+  sixteen random hex digits. No path derives from the number.
+- `vehicle-<id>/log-NNNN.jsonl`: `step` lines (the step, `shown` or `failed`, the time,
+  the command, the adapter's digest, the firmware and the tool's commit) and `reset`.
+
+Every line carries `n`, its number from 0, and `prev`, the SHA-256 of the line before
+it (empty for the first), as the lines of the write store do. Only the newest log of
+each is read. A record that git would track, a link anywhere in it, and a record with
+a vehicle's directory and no index are refused, and so then is every command that uses
+a bus. A line that is not one the tool writes, a line out of number or without the
+digest of the line before (one added, changed or taken out by hand), and a last line
+that was never finished are a stop until a reset, which starts a new log beside it.
+Lines taken off the end, a log deleted, and a chain computed anew are not seen. The
+directories are made for their owner only (0700), the files too (0600). The tool never
+changes or deletes a line.
+
 ## Being told to stop
 
 A signal ends a process where it stands. In the middle of a raw session that would
@@ -828,13 +922,16 @@ before the adapter is opened:
   request of `--prove-read-path` included. Told to stop before the listen, it does
   not start one.
 - An interrupted command has not shown what its step must show. It has no `stop:`
-  line unless something failed as well: the adapter was left in order.
+  line unless something failed as well: the adapter was left in order. The record of
+  the procedure has the step as not shown.
 
 What this does not cover: SIGKILL, a crash of the tool, a terminal or a computer that
 goes away with the process, and a cable that is pulled. After any of those during a
 `listen` or a `raw-read`, and whenever one of the two ended without its last lines:
 **pull the adapter out of the diagnostic connector, plug it in again, and run `obdkit
-adapter` before anything else.** Unplugged, the adapter has no bus and loses its
+adapter` before anything else.** A command that was killed left its start in the
+record of the procedure without an end: everything that uses a bus is refused until a
+person has looked and reset the record. Unplugged, the adapter has no bus and loses its
 power, and the next command initialises it from a reset. A `raw-read` that was killed
 after its first frame otherwise leaves the adapter acknowledging frames on the
 vehicle's bus until it loses power, and both leave a raw preset stored (#97, #120).
@@ -1035,6 +1132,7 @@ operator page shows it live, and it is the record of a session afterwards.
 | `raw-session` | A raw session was entered, was not entered, or was left | `stage` (`entered`, `not-entered`, `closed`), `text`, and for `closed` `confirmed` |
 | `raw-exchange` | One read of a raw session has ended | `to`, `frame`, `answers_from`, `in_form`, `read_whole` (in the framing's form, joined into one message and decoded), `text` (the lines of the report for this read, with what was decoded, masked as the log masks) |
 | `report` | The report is ready | `text` and `json` (the report as standard output has it without and with `--json`), `reads`, `failed_reads` |
+| `procedure` | The record of the procedure was read or written | `stage` (`refused`, `not-recorded`, `started`, `recorded`, `not-written`, `shown`, `reset-asked`, `reset`), `text` (the `procedure:` line or the refusal), and the record as `procedure --json` has it, or `error` |
 | `command-finished` | The command ends | `exit_code`, and after a failure `error` (as standard error has it) and `kind`. `stop` |
 
 Every event also has `v` (the format, 1), `run` (one value per invocation), `seq` (0,
@@ -1122,11 +1220,12 @@ The page shows:
   `docs/first-vehicle.md` (12.0 V and 15.0 V).
 - The protocol of the latest command, and whether the driver held the framing proof
   after that command's latest request.
-- What the log shows of the steps of `docs/first-vehicle.md`: that `adapter`
-  answered, that the framing was proven in some command, and how each read of step 3
-  last ended. It does not say that a step is done. The log does not know whether a
-  vehicle was connected, and `obdkit-adapter`, which runs step 2 and the scenarios of
-  steps 4 and 5, writes no log (#127).
+- The record of `docs/first-vehicle.md` as the latest command in the log read it:
+  where the adapter is, the vehicle by the end of its number, the steps shown, what
+  may come next, and a stop with the command that resets it. `obdkit-adapter`, which
+  runs steps 2, 3-unit, 4a and 5a, writes to the record and not to the session log
+  (#132): after one of its steps, `obdkit procedure` puts the record in the log. The
+  page has nothing that changes or resets the record.
 - Every command, newest first, with its requests and answers, refusals and their
   reasons, the lines about the proving read, a listen and each step of a raw session
   as the log has them, the report as text, and how it ended. For each read of a raw
@@ -1229,6 +1328,7 @@ error when it has masked or withheld something, also when the command fails:
 | A reason for `Not joined:` or `Not decoded:` in `raw-read` | Printed. It holds counts, places and the first byte of a frame, and no data of the answer |
 | The session log | What standard output and standard error hold under the same options, masked by the rows above: the adapter's serial number, a `--port` path among the arguments, every answer as a message, every error. In full only with `--show-identifiers` |
 | The operator page (`watch`) | What the session log holds, and nothing else. It is served on the loopback address only |
+| The record of the procedure (`local/procedure`) | The vehicle identification number in full in its index, the adapter by a SHA-256 of its serial number. What `procedure`, the `procedure:` lines and the session log show of it: the last six characters of the number, and the firmware |
 
 A message is masked by its first bytes wherever it is printed: as a record, among the
 messages set aside, or quoted in an error. The world manufacturer identifier of a VIN is
@@ -1301,6 +1401,9 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 | 0 | Everything asked for was read, or is not supported, or is a kind of trouble code that was not named and not answered (below). |
 | 1 | Something failed. Standard error says what. |
 | 2 | The arguments do not make a command. Nothing was opened. |
+
+A command that the record of the procedure refuses ends with exit code 1, `refused:`
+and no `stop:` line, and a `write` with 10 ("The record of the procedure").
 | 10, 11, 12, 13, 14 | A write command that was refused, rejected by the control unit, confirmed with another value read back, whose outcome is not known, or whose record could not be kept ("Writing"). |
 
 - A failure of the adapter or the bus ends the command with nothing on standard output,
@@ -1383,6 +1486,11 @@ answered, it is reported and the exit code is not changed by it. When nobody ans
 kind, the command fails with nothing on standard output.
 
 ## Status
+
+The record of the procedure has run only in tests: against a directory on disk, with
+the scripted adapter here and with the scripted lines of `obdkit-adapter`. No reading
+of a real adapter has opened a connection in it, and no step has been recorded on a
+vehicle (#165).
 
 Nothing in this tool has run against a vehicle, a control unit or a real bus. `write`
 and `resolve` have not run against a real adapter either: they have run against a
@@ -1530,6 +1638,21 @@ without an outcome that blocks the vehicle until `resolve` has read it back, a
 build for the bench, and the gate's events in the session log and on the operator
 page. The gate's own sequence is tested in the
 driver (`docs/driver.md`, "Tests").
+
+The record of the procedure is tested on disk in `obdkit-local` (every step in its
+order, what comes after the procedure, the connection carried to the vehicle when its
+number is read, another adapter and another firmware, a stop, a finding, a command
+with no end, a reset, a torn last line of each log, a line the tool did not write, a
+missing index with a vehicle's directory, links in place of each directory and log,
+the modes, and a place git tracks) and here against the scripted adapter: what
+`adapter` puts on record for nothing on the plug, a vehicle's supply, another
+firmware, a low and a high supply and an error, the refusal of every command before
+its step with nothing opened, each step of `obdkit` recorded as shown, the reads that
+come after the procedure, a stop that blocks every command and a reset that needs an
+authenticated person at a terminal and the line typed, a finding, a raw read under an
+entry of another vehicle, a write held against the vehicle and the adapter of the
+connection, the session log's events, and that every command sends, asks the adapter
+and prints the same with the record as without it.
 
 The session log is tested against the scripted adapter: every kind of event and its
 order, that the report in the log is standard output to the letter, masking with and

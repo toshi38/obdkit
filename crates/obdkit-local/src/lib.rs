@@ -1,8 +1,12 @@
 //! Files that hold data of a vehicle: the session log, a capture, the record store of
-//! the write gate. Each is made only where git does not track it, under `local/` or
-//! outside any work tree, and the store's files are on disk before a step goes on.
+//! the write gate, the record of the first vehicle procedure ([`procedure`]). Each is
+//! made only where git does not track it, under `local/` or outside any work tree, and
+//! the store's and the record's files are on disk before a step goes on.
 //!
 //! Everything here works on files and directories. Nothing here knows of an adapter.
+
+pub mod procedure;
+pub mod sha256;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -136,6 +140,44 @@ pub fn locked(directory: &Path, name: &str) -> io::Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Whether another open file holds the lock of the file at `path` now. A file that is
+/// not there holds none. A link is not followed. Nothing is made and nothing waits.
+pub fn locked_elsewhere(path: &Path) -> io::Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    try_lock_exclusive(&file).map(|taken| !taken)
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &std::fs::File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    match nix::fcntl::flock(
+        file.as_raw_fd(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    ) {
+        Ok(()) => Ok(true),
+        Err(nix::errno::Errno::EWOULDBLOCK) => Ok(false),
+        Err(error) => Err(io::Error::other(error.to_string())),
+    }
+}
+
+#[cfg(not(unix))]
+fn try_lock_exclusive(_: &std::fs::File) -> io::Result<bool> {
+    Err(io::Error::other(
+        "a file cannot be locked on this operating system",
+    ))
+}
+
 #[cfg(unix)]
 fn lock_exclusive(file: &std::fs::File) -> Result<(), String> {
     use std::os::fd::AsRawFd;
@@ -252,6 +294,42 @@ pub fn ignored_by_git(file: &Path) -> Result<(), String> {
             file.display()
         )),
         _ => Err(cannot_say(&ignored.stderr)),
+    }
+}
+
+/// The `local/` directory of the main checkout of the repository that `checkout`
+/// belongs to. For a worktree that is the checkout whose git directory it shares (git's
+/// common directory), so that every worktree of a clone keeps one `local/`. Fails if git
+/// cannot say, or the repository has no checkout of its own.
+pub fn main_local(checkout: &Path) -> Result<std::path::PathBuf, String> {
+    let mut command = Command::new("git");
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ] {
+        command.env_remove(variable);
+    }
+    let output = command
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .map_err(|error| format!("cannot run git to find the main checkout: {error}"))?;
+    let common = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let found = std::path::PathBuf::from(&common);
+    match (output.status.success(), found.file_name(), found.parent()) {
+        (true, Some(name), Some(main)) if name == ".git" => Ok(main.join("local")),
+        _ => Err(format!(
+            "git does not name the main checkout of {}: {}",
+            checkout.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
     }
 }
 
@@ -452,6 +530,39 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(open(&directory, "pipe", Opening::Append).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn every_worktree_of_a_clone_has_the_local_directory_of_its_main_checkout() {
+        let directory = scratch("main-local").canonicalize().unwrap();
+        let git = |at: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}");
+        };
+        let main = directory.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&main, &["worktree", "add", "-q", "../tree", "-b", "tree"]);
+        assert_eq!(main_local(&main).unwrap(), main.join("local"));
+        assert_eq!(
+            main_local(&directory.join("tree")).unwrap(),
+            main.join("local")
+        );
+        // Outside any repository git cannot say.
+        assert!(main_local(&std::env::temp_dir()).is_err());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

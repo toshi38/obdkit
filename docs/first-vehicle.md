@@ -22,8 +22,13 @@ What software enforces, and what only this procedure does:
   been held against that entry (`docs/cli.md`, "Raw reads"). `obdkit listen` listens on
   another bus than the one of `--protocol` only when told that its bit rate is not
   proven.
-- The order of the steps, and stopping, are the operator's. No tool knows which steps
-  have been done on a vehicle (#127).
+- The order of the steps, and a stop, are held by a record that the tools keep under
+  `local/procedure` ("The record of the steps", below). A command that comes before
+  its step on the vehicle is refused before the adapter is opened, a failure that
+  stops the procedure blocks every command that uses a bus until a person resets the
+  record, and a write is refused until steps 1 to 4a are on record for the vehicle.
+  What the record cannot see, it says below. Going on after a step, and whether a
+  finding is a reason to stop, stay the operator's.
 
 **The procedure is only for a vehicle whose legislated OBD is ISO 15765-4 CAN at
 500 kbit/s with 11-bit identifiers** on pins 6 and 14 of the diagnostic connector: the
@@ -58,6 +63,152 @@ with a request to `7DF`, and the commands of steps 4 and 5b are given
   how many bytes), never a frame's data, a vehicle identification number, a serial
   number or a part number. Issues are public.
 
+## The record of the steps
+
+`obdkit` and `obdkit-adapter` keep a record of which steps of this document have been
+shown on which vehicle, and hold every command that uses a bus against it before the
+adapter is opened. The tools write it themselves, when a command ends as its step must:
+nobody writes it by hand, and an agent that runs the commands for the operator reads it
+with `obdkit procedure` and never changes it. It is under `local/procedure` of the
+main checkout of the repository the tools were built from, which git ignores: a build
+in a worktree uses the `local/` of the checkout whose git directory it shares, so that
+a stop recorded from one worktree is seen from every other (`docs/cli.md`, "The record
+of the procedure", has its files).
+
+**Where the adapter is.** Only `obdkit adapter` reads that, and the record knows the
+adapter by a digest of its serial number and by its firmware:
+
+- *Not known*: nothing on record, or a reading that said nothing. Every command that
+  uses a bus is refused until `obdkit adapter` has read the adapter.
+- *On no vehicle*: the latest reading was under 1.0 V, nothing on the plug. Every
+  command runs as it would without the record, nothing is recorded, and each says so
+  on standard error. That is the bench. Two things keep it from standing for a vehicle
+  plugged in afterwards: the reading stands for 10 minutes, after which every command
+  that uses a bus is refused until `obdkit adapter` reads again; and a command that a
+  bus answers in that place (a control unit answered a request, a listen heard a
+  frame, a raw session heard the bus, the write gate identified a vehicle) is a stop.
+  What remains: a vehicle plugged in within the 10 minutes and given only commands
+  that nothing answers (#162).
+- *On a vehicle*: a reading within the limits of step 1 (12.0 V to 15.0 V) with the
+  firmware of `docs/driver.md`, "Status", directly after a reading with nothing on the
+  plug of the same adapter with the same firmware. That starts a **connection**, and
+  is step 1. A reading on the plug without one with nothing on it first is not step 1,
+  and leaves the place not known. So does a reading on the plug with another firmware:
+  nothing was sent, so it is a refusal of step 1 and not a stop.
+
+**Steps 1 and 2 come before the vehicle is known.** No identification number is read
+before step 3, so steps 1 and 2 and `obd-pids` are kept with the connection. When
+`obd-info` reads a vehicle identification number, the same from every control unit
+that gives one, the connection is tied to that vehicle and what it has shown is carried
+into the vehicle's record with the times it was shown. That is the strict reading of
+"a later step is permitted on a vehicle once the one before has been shown on it":
+nothing is taken as shown on a vehicle before the vehicle is known, and every
+connection shows steps 1, 2 and the first two reads of step 3 again, which are the
+most passive steps there are. A vehicle that offers no number over OBD service 09 is
+never identified, and gets no further than step 3 (#139).
+
+**What each step records**, as shown, when the command ends as its step must:
+
+| Step | The command | Recorded as shown when |
+| ---- | ----------- | ---------------------- |
+| 1 | `obdkit adapter`, plugged in | It read 12.0 V to 15.0 V and the firmware of `docs/driver.md`, "Status", right after a reading with nothing on the plug |
+| 2 | `obdkit-adapter probe --record` | Every call ended without an error, and the request ended in `framing proven` |
+| 3-pids | `obdkit obd-pids --protocol hs-can-500` | It printed its report and did not stop (failures in their places included) |
+| 3-info | `obdkit obd-info --protocol hs-can-500` | The same, and a vehicle identification number was read, the same from every control unit that lists one. This ties the connection to the vehicle |
+| 3-codes | `obdkit obd-codes --protocol hs-can-500`, all three kinds | It printed its report and did not stop |
+| 3-data | `obdkit obd-data PID... --protocol hs-can-500` | The same |
+| 3-unit | `obdkit-adapter run unit --record` | Every call ended without an error, and the request ended in `framing proven` |
+| 4a | `obdkit-adapter run listen --record` | The listen `ended by the frame limit` or `by the time limit`, and the request after it ended in `framing proven` |
+| 4b | `obdkit listen` for named identifiers, `--protocol hs-can-500`, `--prove-read-path` | Exit code 0: the listen ended, the capture was written, and the last line ends in `framing proven` |
+| 5a | `obdkit-adapter run raw-session --record` | `the bus was heard, and nothing was sent`, and the request after it ended in `framing proven` |
+| 5b | `obdkit raw-read` of one read, `--protocol hs-can-500`, `--prove-read-path` | Exit code 0 |
+
+**What each command needs on record first**, with this adapter and this firmware on
+this vehicle:
+
+- A step: every step above it in the table, but 4b, which step 5 does not need.
+- `uds-data`, `uds-dtcs`, `values`, `obd-codes` with only some kinds, and an `obd-`
+  command on `hs-can-500-29bit`: the whole of step 3.
+- A listen that is not step 4b (`--everything`, or without `--prove-read-path`): 4b.
+- A raw read that is not the one of 5b (more reads, no request afterwards), and the
+  listen on a bus whose bit rate no request has proven ("Last", below): 5b.
+- `obdkit write`, a dry run or an execute: steps 1 to 3 and 4a. Step 4b and step 5 are
+  not required: the procedure ends with step 4 for a vehicle whose units speak no
+  framing on raw CAN, and the one operation there is a clear on ISO 15765. The write
+  is also held against the connection: the vehicle the gate identifies has to have the
+  identification number the connection is tied to, and the adapter the gate reads has
+  to be the one of the connection, with its firmware.
+- `obdkit resolve` needs nothing and is never refused by the record: a write without
+  an outcome on record is read back whatever else happened.
+- With the adapter on a vehicle, a command on another bus than the one of this
+  procedure (`--protocol` other than `hs-can-500` and `hs-can-500-29bit`), and a
+  scenario of `obdkit-adapter` that is no step (or a step's scenario without
+  `--record`), is refused. On no vehicle they run.
+- `obdkit raw-read` is refused unless its entry carries the identification number the
+  connection is tied to: an entry with `offers_no_vin` cannot be held against the
+  record.
+
+A refusal ends the command with exit code 1 (10 for a write), a line that starts
+`refused:`, nothing opened and nothing sent, and no `stop:` line.
+
+**A stop.** A command on a vehicle that fails in a way that stops the procedure (it
+ends with the `stop:` line, or for `obdkit-adapter` exit 1) is recorded as a failure
+of its step on the vehicle, and from then on every command that uses a bus is refused,
+the step that failed and every step before it as well, until a person resets the
+record. A write that ends with its own `stop:` line (an outcome that is not known, a
+record that could not be kept) is recorded as a stop in the same way, and `obdkit
+resolve` still runs. So are a reading of `obdkit adapter` outside the voltage limits
+of step 1, a failure of `obdkit adapter` with the adapter on a vehicle, a bus that
+answered while the record had the adapter on no vehicle, a
+vehicle identification number from `obd-info` that is not the one the connection is
+tied to, a command that started on a vehicle and has no end on record (it was killed,
+or its end could not be written), a last line of the record that was never finished,
+and a log whose chain is broken.
+
+**A command that runs** holds a lock on a file of its own under `local/procedure`
+while it runs. Its start without an end counts as a command that was killed only once
+nothing holds that lock: while it runs, `obdkit procedure`, the session log and the
+operator page show it as running, and another command is refused as "another command
+is running", which is no stop. Ctrl-C on `obdkit-adapter` during one of its steps with
+`--record` ends it where it stands, without its end on record: that blocks until a
+reset, as a command that was killed does. A finding, a refusal of the sanctions file and an interruption record the
+step as not shown, and stop nothing.
+
+**What makes a step no longer count.** Another adapter, or the same adapter with
+another firmware: the vehicle's steps are kept with the adapter and the firmware they
+were shown with, and count only for those. A reset: every step and every stop of the
+adapter's log and of the vehicle it is tied to is left behind, and the vehicle starts
+again from step 1. A later failure of a step is a stop, and so blocks until the reset
+that clears the steps before it as well. A new connection to the same vehicle with the
+same adapter and firmware keeps the vehicle's steps once `obd-info` has read its
+number again.
+
+**The reset** is `obdkit procedure-reset`, for a person at a terminal: the operating
+system authenticates the person (as for the execute of a write, `docs/cli.md`,
+"Writing"), and then they type `reset` and the last six characters of the vehicle's
+identification number. No option, no environment variable and no file stands in for
+any of it, and the skill forbids an agent to run it. It starts new logs and leaves the
+old ones as they were.
+
+**The chain.** Each line of a log carries its number and the SHA-256 of the line
+before it, as the write store's records do. A line added by hand (`echo >>`), a line
+changed (`sed`) and a line taken out of the middle, a stop among them, break the
+chain, and a broken chain is a stop until a reset. Lines taken off the end of a log,
+a log deleted whole, and a log written anew with a chain computed for it are not
+seen. It is for after a person has looked at what stopped, and it
+does not make a stopped step one to try again with other settings.
+
+**What the record cannot see.** The adapter moved to another vehicle between two
+commands: no command but `obdkit adapter` reads where the adapter is, and the record
+asks the adapter nothing, so every command sends what it sends without the record.
+Unplugging the adapter therefore means running `obdkit adapter` with nothing on its plug
+and again plugged in, as step 1 says. A later `obd-info`, `raw-read` or write that reads
+another vehicle's number than the connection's is caught; a command that reads no
+number is not, within the limits said under "On no vehicle" (#162). Nor does the
+record stop someone who removes the last lines of a log, deletes it, or computes a
+chain of their own. `obdkit-adapter` records `unknown` as the commit it was built from
+(#164). The record has run only in tests (#165).
+
 ## Step 0. Before plugging in
 
 - The vehicle is stationary, parking brake on, in a place where it can stay.
@@ -70,9 +221,11 @@ with a request to `7DF`, and the commands of steps 4 and 5b are given
   down, and control units misbehave on a low supply. The voltages here and in step 1
   are chosen on the careful side and have no measurement behind them, and the accuracy
   of the adapter's own reading is not known (#117).
-- With nothing on the adapter's plug, run `obdkit-adapter probe` once. It ends in a CAN
-  error, and it leaves the 500 kbit/s 11-bit preset stored in the adapter, which is the
-  preset a restarted adapter comes back on (#97).
+- With nothing on the adapter's plug, run `obdkit adapter` and then `obdkit-adapter
+  probe` once. The first puts on record that the adapter is on no vehicle, without
+  which the second is refused. The probe ends in a CAN error, and it leaves the
+  500 kbit/s 11-bit preset stored in the adapter, which is the preset a restarted
+  adapter comes back on (#97).
 - How to stop, at any moment: pull the adapter out of the diagnostic connector. The
   adapter then has no bus. Stopping the program alone leaves the adapter as it was.
 
@@ -101,21 +254,26 @@ cargo run --bin obdkit-adapter -- info
 cargo run --bin obdkit -- adapter
 ```
 
-- Either command is the step: both make the same calls. `obdkit-adapter info` prints
-  the adapter's serial number in full. `obdkit adapter` masks it unless
-  `--show-identifiers` is given, puts the reading in the session log and on the
-  operator page, and is the one to use when somebody or something else runs the
-  commands for the operator (#133).
+- Both make the same calls, and only `obdkit adapter` is the step in the record of the
+  steps: it puts the reading on record, masks the serial number unless
+  `--show-identifiers` is given, and puts the reading in the session log and on the
+  operator page. `obdkit-adapter info` prints the serial number in full and records
+  nothing (#133).
 - First with nothing on the plug: the identity, `0.0 V` (`obdkit adapter` prints
   `0 V`, and `0.0` with `--json`), the selected protocol.
-- Then plugged into the vehicle: the same identity and the battery's voltage.
+- Then plugged into the vehicle: the same identity and the battery's voltage. That
+  reading, right after the one with nothing on the plug, starts the connection in the
+  record and is step 1 shown.
 - What is written: the initialisation (`docs/driver.md`, "Initialisation"), then
   `STDI`, `STIX`, `STSN`, `ATRV` and `STPRS`.
 - Proves: the adapter is the one the driver knows, it is powered from the vehicle, and
   its voltage reading is plausible.
 - Stops the procedure: any error, a voltage under 12.0 V or over 15.0 V, a firmware
   other than the one in `docs/driver.md`, "Status" (the measurements there are for that
-  firmware; another one starts again from the adapter with no bus).
+  firmware; another one starts again from the adapter with no bus). The record holds
+  the firmware as the adapter names it, `STN2232 v5.13.1 [2026.07.08]`. It records an
+  error and a voltage outside the limits as a stop, and another firmware as a refusal
+  of step 1 that leaves the place not known: nothing was sent.
 - Kept under `local/`: the output. That of `obdkit-adapter info` holds the adapter's
   serial number.
 - Reported: to #76, that the adapter identified itself on a vehicle's supply, and the
@@ -164,7 +322,9 @@ cargo run --bin obdkit-adapter -- probe --record local/captures/first-vehicle-2.
     address (with `7F 00` and a code). Stop and report it to #99 in the same way.
   - Any other error, among them `bad response framing` (the frame line is not what the
     driver reads, #65).
-- Kept under `local/captures/`: the recording.
+- Kept under `local/captures/`: the recording. In the record of the steps: step 2, on
+  the connection. Without `--record` the probe is no step, and is refused with the
+  adapter on a vehicle.
 - Reported: to #99, that `01 00` was answered positively and by how many units, or how
   it failed. To #65, the shape of a frame line (digits of the identifier, the length
   digit, the number of bytes printed), not its data. To #3, that a single frame answer
@@ -193,7 +353,9 @@ cargo run --bin obdkit-adapter -- run unit --record local/captures/first-vehicle
 
 In this order: the supported PIDs, then the vehicle information (the first answer of
 several frames, for which the adapter sends a flow control frame), then the trouble
-codes, then a few values, then one request to one control unit at `7E0`.
+codes, then a few values, then one request to one control unit at `7E0`. The record
+holds the order: each is refused until the one before it is shown, and `obd-info` is
+the read that ties the connection to the vehicle.
 
 - What is sent: `01 00` and the further masks (`01 20` and so on, as announced),
   `09 00` and the information types a unit lists, `03`, `07` and `0A`, `01` with the
@@ -299,7 +461,8 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
   and nothing shows that leaving gave the read path back.
 - Do not stop the command from outside. Told to stop (Ctrl-C), it lets the listen run
   to its limit, puts the adapter back and sends nothing more, and the step is then not
-  shown. If the tool was killed, crashed, or lost its terminal while it listened:
+  shown. A command that is killed leaves its start on record without an end, which
+  blocks until the reset. If the tool was killed, crashed, or lost its terminal while it listened:
   pull the adapter out of the diagnostic connector, plug it in again, and run
   `obdkit adapter` before anything else (`docs/cli.md`, "Being told to stop").
 - What is written: as in 4a, with the preset, the filters and the count that were
@@ -319,7 +482,8 @@ cargo run --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-h
   lost). A listen is not run again with wider or narrower filters to see whether it
   works then.
 - Not on a vehicle before a narrower listen has shown what the bus carries:
-  `--everything`, which passes every identifier of one length. On a busy bus it is
+  `--everything`, which passes every identifier of one length. The record refuses it
+  until 4b is shown. On a busy bus it is
   more than the adapter can deliver, and on a bus with identifiers of both lengths it
   cannot return a capture (#113).
 - Kept under `local/captures/`: the capture file the tool names, with every frame in
@@ -545,6 +709,9 @@ a bit rate no answer has proven.
 cargo run --bin obdkit -- listen 01200021 --raw-protocol raw-ms-125-29bit --protocol hs-can-500 --frames 50 --duration 1000 --unproven-bit-rate --prove-read-path
 ```
 
+- The record refuses this listen until step 5b is shown on the vehicle: it comes last
+  of everything. On a vehicle without a framing on raw CAN, which has no step 5, it is
+  therefore never made with the record (#163).
 - `--unproven-bit-rate` is the operator's statement that the bit rate is from a public
   source. Without it the tool refuses every listen on a medium speed preset, whatever
   `--protocol` is, before the adapter is opened: `refused:`, exit code 1. That is a
@@ -587,18 +754,24 @@ It is still the only way to see what this section lists.
 ## After the procedure
 
 - A step that has been shown on a vehicle may be repeated on that vehicle. A later step
-  is permitted on it once the one before has been shown on it.
+  is permitted on it once the one before has been shown on it. The record of the steps
+  holds both, and `obdkit procedure` shows what is on record and what may come next.
 - Another vehicle starts at step 0.
 - Move what was confirmed from the simulator-only lists to the confirmed lists in the
   Status sections of `docs/driver.md`, `docs/cli.md` and `docs/diagnostics.md`, in the
   pull request that reports it. Say which firmware and, by platform only, which kind of
   vehicle.
 - **A write is not part of the first connection.** No step of this procedure sends
-  anything that changes a control unit, and `obdkit write` is not run on a vehicle
-  before every step here has been shown on it. Writing has its own gate
-  (`docs/write-gate.md`), which starts from a vehicle on which this procedure is
-  complete, and its own order: first a dry run, which only listens and reads and
-  whose record is the evidence for the control unit's type; then a reviewed change
+  anything that changes a control unit, and `obdkit write` waits for steps 1 to 4a on
+  the vehicle, which the tool holds against the record: a dry run and an execute are
+  refused until they are on record. Steps 1 to 3 prove the adapter, the framing and
+  the reads the gate makes, and 4a the listen that the gate's check for a second tester
+  is (`docs/write-gate.md`, D11). Step 4b and step 5 are not among them: the one
+  operation is a clear on ISO 15765, which no raw session and no listen for named
+  identifiers bears on, and a vehicle without a framing on raw CAN has no step 5.
+  Writing has its own gate (`docs/write-gate.md`) and its own order: first a dry run,
+  which only listens and reads and whose record is the evidence for the control unit's
+  type; then a reviewed change
   that lists that type; and only then an execute, typed by a person
   (`docs/cli.md`, "Writing"). Nothing of the gate has run on a vehicle or on a real
   adapter.

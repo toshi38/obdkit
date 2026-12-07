@@ -13,6 +13,19 @@ mod tests {
     use super::sha256_hex;
 
     #[test]
+    fn the_record_of_the_procedure_chains_its_lines_with_the_same_digest() {
+        // `obdkit-local` sits below the driver and has its own SHA-256.
+        for length in 0..300 {
+            let bytes: Vec<u8> = (0..length).map(|at| (at * 7 + 3) as u8).collect();
+            assert_eq!(
+                obdkit_local::sha256::sha256_hex(&bytes),
+                sha256_hex(&bytes),
+                "{length}"
+            );
+        }
+    }
+
+    #[test]
     fn the_digest_is_the_one_of_the_standards_examples() {
         // FIPS 180-4, the examples for SHA-256, and the empty message.
         assert_eq!(

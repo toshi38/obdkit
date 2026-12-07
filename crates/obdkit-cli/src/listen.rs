@@ -68,6 +68,8 @@ pub struct ListenPlan {
     capture_dir: Option<String>,
     prove_read_path: bool,
     unproven_bit_rate: bool,
+    /// `--everything`: every identifier of the preset's length.
+    everything: bool,
 }
 
 impl ListenPlan {
@@ -133,7 +135,20 @@ impl ListenPlan {
             capture_dir: choices.capture_dir,
             prove_read_path: choices.prove_read_path,
             unproven_bit_rate: choices.unproven_bit_rate,
+            everything: choices.everything,
         })
+    }
+
+    /// Whether the listen is the one of step 4b of `docs/first-vehicle.md`: for named
+    /// identifiers, with `--prove-read-path`, on a bus whose bit rate a request proves.
+    /// What it is held against in the record of the procedure (`crate::procedure`).
+    pub(crate) fn is_the_step(&self) -> bool {
+        self.prove_read_path && !self.unproven_bit_rate && !self.everything
+    }
+
+    /// Whether the command line said that no request proves the bit rate of the bus.
+    pub(crate) fn unproven_bit_rate(&self) -> bool {
+        self.unproven_bit_rate
     }
 
     /// Holds the listen against the bus of `protocol`.

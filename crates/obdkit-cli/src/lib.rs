@@ -19,6 +19,8 @@
 //! - [`session`]: the session log, which every command appends to.
 //! - [`watch`]: the operator page, which shows the session log as it is written.
 //! - [`writes`]: the write commands, around the driver's write gate.
+//! - [`procedure`]: the record of the first vehicle procedure, which every command that
+//!   uses a bus is held against before the adapter is opened.
 //! - [`store`]: the record store of the write gate, on disk, which is the driver's.
 //! - [`vehicles`]: the list of vehicles that may be written to.
 //!
@@ -44,6 +46,7 @@ mod digest;
 pub mod failure;
 pub mod listen;
 pub mod privacy;
+pub mod procedure;
 mod rawanswer;
 pub mod rawread;
 pub mod reader;
@@ -158,23 +161,26 @@ fn attempt<D: Device>(
     say_log_problem(&session, stderr);
     session.command_started(invocation.command.name(), &args);
     let mut printed = false;
+    let mut keeper = procedure::Keeper::new(&invocation, env);
     let outcome = execute(
         &invocation,
         env,
         open,
         &privacy,
         &session,
+        &mut keeper,
         stdout,
         stderr,
         &mut printed,
     );
     let outcome = notes(&privacy, printed, stderr).and(outcome);
+    if let Err(failure) = &outcome {
+        *stop = failure.stops_the_procedure(session.proving_read_unproven());
+    }
+    keeper.finish(&outcome, *stop, &session, stderr);
     match &outcome {
         Ok(()) => session.finished(0, None, false),
-        Err(failure) => {
-            *stop = failure.stops_the_procedure(session.proving_read_unproven());
-            session.finished(failure.exit_code(), Some(failure), *stop);
-        }
+        Err(failure) => session.finished(failure.exit_code(), Some(failure), *stop),
     }
     say_log_problem(&session, stderr);
     outcome
@@ -227,10 +233,20 @@ fn execute<D: Device>(
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     privacy: &Privacy,
     session: &Session,
+    keeper: &mut procedure::Keeper,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     printed: &mut bool,
 ) -> Result<(), Failure> {
+    match &invocation.command {
+        Command::Procedure => {
+            procedure::show(invocation, env, session, stdout)?;
+            *printed = true;
+            return Ok(());
+        }
+        Command::ProcedureReset => return procedure::reset(env, session, stdout, stderr),
+        _ => {}
+    }
     let definitions = match &invocation.command {
         Command::Values { file, .. } => Some(load(file)?),
         _ => None,
@@ -241,6 +257,8 @@ fn execute<D: Device>(
         definitions.as_ref(),
         env,
     )?;
+    // Held against the record of the procedure before anything is made or opened.
+    keeper.begin(&mut job, session, stderr)?;
     // The capture of a listen is made before the adapter is opened: a listen whose
     // frames cannot be kept is not started.
     job.open_files()?;
@@ -315,6 +333,7 @@ fn execute<D: Device>(
         report.text(privacy)
     };
     session.report(&report);
+    keeper.saw(&report);
     stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.flush())

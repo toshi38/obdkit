@@ -38,7 +38,7 @@ fn heard(frames: &[(u32, &[u8])], ended: Ended) -> Capture {
 
 /// The words of a listen for one identifier and one range on the 29-bit preset at
 /// 500 kbit/s, keeping the capture in `directory`.
-fn listen_words(directory: &TempDir) -> Vec<String> {
+pub(super) fn listen_words(directory: &TempDir) -> Vec<String> {
     [
         "listen",
         "01200021",
@@ -83,7 +83,7 @@ fn capture_text(directory: &TempDir) -> String {
     std::fs::read_to_string(&files[0]).unwrap()
 }
 
-fn some_traffic() -> Capture {
+pub(super) fn some_traffic() -> Capture {
     heard(
         &[
             (0x0120_0021, &TEXT),

@@ -76,6 +76,11 @@ impl<'d> Job<'d> {
             Command::Watch { .. } => {
                 return Err(Failure::usage("watch serves a page and reads nothing"))
             }
+            Command::Procedure | Command::ProcedureReset => {
+                return Err(Failure::usage(
+                    "the record of the procedure opens no adapter",
+                ))
+            }
             Command::ObdPids => Job::ObdPids,
             Command::ObdData(pids) => Job::ObdData(pids.clone()),
             Command::ObdCodes { kinds, named } => Job::ObdCodes {

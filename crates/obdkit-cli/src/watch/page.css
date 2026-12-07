@@ -132,3 +132,5 @@ p { margin: 0.25rem 0; }
   .events .what { grid-column: 1 / -1; }
 }
 footer { margin-top: 2rem; border-top: 1px solid var(--line); padding-top: 0.5rem; }
+.steps li.error { color: var(--bad); font-weight: 700; }
+.steps li.passed { color: var(--good); }

@@ -12,6 +12,7 @@ standard error as text. PIDs are two hex digits, data identifiers four.
 
 ```sh
 cargo run -q --bin obdkit -- adapter --json
+cargo run -q --bin obdkit -- procedure --json
 cargo run -q --bin obdkit -- obd-pids --protocol hs-can-500 --json
 cargo run -q --bin obdkit -- obd-info --protocol hs-can-500 --json
 cargo run -q --bin obdkit -- obd-codes --protocol hs-can-500 --json
@@ -33,6 +34,7 @@ cargo run -q --bin obdkit -- write clear-stored-trouble-codes --request 7E0 --re
 | Command | Sends | In the report |
 | ------- | ----- | ------------- |
 | `adapter` | Nothing to a vehicle | `device`, `firmware`, `serial` (masked), `voltage`, `adapter_protocol` |
+| `procedure` | Nothing: it opens no adapter | `place`, `vehicle_ends_in`, `firmware`, `shown` (each `step`, `time`, `command`), `next`, `blocked` |
 | `obd-pids` | OBD 01, PID 00 and the further lists | `results`: per control unit, the supported PIDs |
 | `obd-info` | OBD 09 | `vin` (masked), `calibration_ids`, `calibration_verification_numbers`, `ecu_names`, and `not_supported` |
 | `obd-codes [stored\|pending\|permanent]` | OBD 03, 07, 0A | `codes`: per kind, `answered` and per control unit `result`, `error` or `not_supported` |
@@ -126,6 +128,18 @@ What a raw read prints of an answer in the framing's form:
   stop condition like any other. So is a first frame that does not start the answer:
   one that continues or ends a message, or counts fewer bytes than the answer needs.
 
+The record of the procedure (`docs/first-vehicle.md`, "The record of the steps"):
+`adapter` puts on record where the adapter is, every other command that uses a bus is
+held against it before anything is opened, and the tools put each step on record when
+it ends as it must. A line that starts `procedure:` on standard error says what the
+record made of a command. `error: refused: ...` with `Nothing was opened and nothing
+was sent` is the record refusing: report which step it names as missing, and run
+nothing to get past it. `blocked` that is not `null` is a stop on record: nothing that
+uses a bus runs until the operator has looked and run `procedure-reset` themselves at
+their terminal. You never run it and never touch `local/procedure`. `another command is
+running` is not a stop: wait for that command. A reading with nothing on the plug
+stands for 10 minutes; after that `obdkit adapter` reads again before anything else.
+
 The proving read: `obd-data`, and `obd-codes` for stored and pending codes, first
 send `01 00` and say `framing check passed` or `framing check failed` on standard
 error. `framing check failed` is a stop condition, and the `stop:` line follows it.
@@ -163,8 +177,10 @@ standard output and standard error hold, masked the same way.
 Prints text, one line per call with how it ended. Exit 1 when any call failed or ended
 in a way that stops the procedure (`refused: ...`, `no answer; framing not proven`,
 `framing NOT proven`), with that line on standard error as well. It writes no session
-log, so the operator page does not show it: tell the operator what
-it printed.
+log, so the operator page does not show it: tell the operator what it printed, and
+run `obdkit procedure --json` afterwards, which puts the record on the page. With the
+adapter on a vehicle the record lets only the four lines below run, each after the
+steps before it, and puts the step or the stop on record.
 
 ```sh
 cargo run -q --bin obdkit-adapter -- probe
