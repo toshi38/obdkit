@@ -1297,7 +1297,7 @@ scripted gate in this crate and, in the driver, against the simulated adapter. T
 confirmation's check for a terminal, the reading of the computer's power state
 (`pmset` on macOS, `/sys/class/power_supply` on Linux) and the two programs that keep
 a computer awake (`caffeinate`, `systemd-inhibit`) have not run in a test at all:
-their parsing has. The first
+their parsing has (#150). The first
 connection to a vehicle follows `docs/first-vehicle.md` in order. This tool is its
 step 3, after the adapter alone and the proving request, the listen for named
 identifiers of step 4 (`listen`) and the one raw read of step 5b (`raw-read`).

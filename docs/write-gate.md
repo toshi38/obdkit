@@ -777,7 +777,7 @@ of the clear is empty.
 - The read-only evidence of G8.2 for the unit type: a dry run of the operation on the
   vehicle, and the reviewed change that puts the type on the operation's list.
 - The gate's own lines on the real adapter with no bus: the write line with its
-  timeout, and the reply a restarted adapter gives it.
+  timeout, and the reply a restarted adapter gives it (#150).
 
 ### Stage 1: clear stored trouble codes on one control unit
 
@@ -798,8 +798,8 @@ clears ("stored" codes, next to a read `AE 11` that is not on the list), so neit
 the value before nor the value expected after is defined; one source says a unit
 refuses a clear unless a read of trouble codes came first, for the K-line form with
 `AE 01`, and which read satisfies a unit on CAN is not stated; and the identity of
-a unit of the framing is not decoded by the driver. The issue for it says what
-would have to be found.
+a unit of the framing is not decoded by the driver. #149 says what would have to
+be found.
 
 - Why first: it needs no session change and no security access, carries no data to
   get wrong (F2, F5, F12 do not apply) and fits a single frame. A unit that receives it
@@ -1129,16 +1129,17 @@ unlock.
   gate in the command-line tool. That covers the gate, not any control unit (G8.1).
 - **The tool as built writes to no control unit.** The operation's list of unit types
   is empty. A dry run on a vehicle makes the evidence a reviewed change needs to
-  list a type (G4.3, G8.4).
+  list a type (G4.3, G8.4). #151 has the path to a first clear, and the requirements
+  a real unit may not meet.
 - **Simulator only, and to be confirmed:** the write line with `t:` on an ISO 15765
   preset and what the adapter waits after a frame of the answer (#32, #91), what a
   restarted adapter does with that line on a bus (#99), the listen on a vehicle's bus
   (#111), the host's power state as `pmset` and `/sys/class/power_supply` give it and
-  the two programs that keep a computer awake.
+  the two programs that keep a computer awake (#150).
 - **Not built:** a write on a framing on raw CAN (section 6 says why the P1 clear is
-  not admitted), stages 2 and 3, `restore`, sessions and tester present, G3.4, and
-  reading every unit that discovery knows after a broadcast (the gate reads the
-  units that answer on the functional address).
+  not admitted, and #149), stages 2 and 3, `restore`, sessions and tester present,
+  G3.4, and reading every unit that discovery knows after a broadcast (the gate
+  reads the units that answer on the functional address, #152).
 - Session, timing and negative response behaviour is taken from ISO 14229-1 and
   ISO 15765. Individual control units deviate, which is what G4.3, G7 and G8 are for.
 - G6 rests on the driver's terminated-line rule, which is built and measured on a real
