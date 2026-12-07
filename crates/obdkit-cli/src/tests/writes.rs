@@ -888,6 +888,10 @@ fn the_sources_of_the_tool_take_the_confirmation_from_standard_input_only() {
         ),
         ("vehicles.rs", include_str!("../vehicles.rs")),
         ("args.rs", include_str!("../args.rs")),
+        (
+            "obdkit-local",
+            include_str!("../../../obdkit-local/src/lib.rs"),
+        ),
     ] {
         assert!(!source.contains("env::var"), "{name}");
     }

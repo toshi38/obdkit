@@ -757,11 +757,10 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/write/run.rs")),
         ["dry_run", "execute", "resolve"]
     );
-    // The record store on disk. It reads and writes files and reaches no adapter: it
-    // names no adapter, no gate, no link and no channel, and has no request of its own.
-    let store = include_str!("../src/write/store.rs");
+    // The record store on disk: none of these reaches an adapter. What it can reach
+    // is checked in `the_record_store_reaches_files_and_nothing_else`.
     assert_eq!(
-        public_functions(store),
+        public_functions(include_str!("../src/write/store.rs")),
         [
             "real",
             "read_log",
@@ -777,6 +776,27 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "has_outcome"
         ]
     );
+}
+
+#[test]
+fn the_record_store_reaches_files_and_nothing_else() {
+    // The store is inside the crate, where Rust privacy does not stop it from naming
+    // the link, the channel or the gate's sealed types. This reads its source for what
+    // it names. It is a check of the text, and review carries the rest.
+    let store = include_str!("../src/write/store.rs");
+    // What it takes from the crate is in its `use` lines, and nothing else: the
+    // record types of the gate and the identifier type.
+    let paths: Vec<&str> = store
+        .lines()
+        .filter(|line| line.contains("crate::") || line.contains("super::"))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "use super::{Digest, Field, Previewed, ReadBack, Record, Records, Report, Tool};",
+            "use crate::adapter::CanId;",
+        ]
+    );
     for name in [
         "Adapter",
         "Connected",
@@ -787,10 +807,42 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         "ReadRequest",
         "WriteRequest",
         "send_write",
+        "write_once",
         "can_request",
         "raw_session",
+        "transmit",
+        "sealed",
+        "Prechecked",
+        "ConfirmedPlan",
+        "gate::",
+        "run::",
+        // Files are written through `obdkit-local` alone, and no program is run.
+        ".write_all(",
+        "fs::write",
+        "File::create",
+        "OpenOptions",
+        "std::process",
     ] {
         assert!(!store.contains(name), "the record store names {name}");
+    }
+    // And `obdkit-local`'s writing functions are called from the store and from no
+    // other file of the driver.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (name, text) in source_files(&root) {
+        let calls = [
+            "obdkit_local",
+            "append_durably(",
+            "write_new(",
+            "new_directory(",
+        ]
+        .iter()
+        .filter(|call| text.contains(*call))
+        .count();
+        if name == "write/store.rs" {
+            assert_eq!(calls, 4, "{name}");
+        } else {
+            assert_eq!(calls, 0, "{name} writes files through obdkit-local");
+        }
     }
 }
 

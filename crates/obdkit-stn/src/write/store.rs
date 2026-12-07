@@ -6,9 +6,9 @@
 //! written through `obdkit-local`, by the rules the tool's session log uses.
 //!
 //! One location, which the command-line tool keeps as `writes` under the `local/` of
-//! the checkout it was built from, with a directory per vehicle and under it one directory per attempt:
-//! `<UTC time>-<operation>-<kind>`, where the kind is `dry-run`, `execute` or
-//! `resolve`. An attempt that ends before the vehicle is known is kept under
+//! the checkout it was built from, with a directory per vehicle and under it one
+//! directory per attempt: `<UTC time>-<operation>-<kind>`, where the kind is
+//! `dry-run`, `execute` or `resolve`. An attempt that ends before the vehicle is known is kept under
 //! `unidentified`.
 //!
 //! - `index.json` names each vehicle's directory: `vehicle-` and sixteen random hex
@@ -46,7 +46,8 @@
 use super::{Digest, Field, Previewed, ReadBack, Record, Records, Report, Tool};
 use crate::adapter::CanId;
 use obdkit_local::{
-    append_durably, ignored_by_git, locked, open, sync_directory, timestamp, write_new, Opening,
+    append_durably, ignored_by_git, locked, new_directory, open, sync_directory, timestamp,
+    write_new, Opening,
 };
 use serde_json::{json, Map, Value as Json};
 use std::io::{self, Read};
@@ -503,14 +504,16 @@ impl Store {
         let mut vehicles = self.index().map_err(io_error)?;
         let random = self.nonce()?;
         let name = format!("{VEHICLE_PREFIX}{}", hex(&random[..8]).to_lowercase());
+        // The directory first, its name on disk in the store, and only then the entry
+        // of the index that names it.
+        let directory = new_directory(&self.root, &name)?;
         vehicles.insert(vin.to_owned(), json!(name));
         let text = format!("{}\n", json!({ "vehicles": vehicles }));
         // A new file under another name, whole on disk, then put in place under the
         // index's name: a run that reads the index without the lock sees it as it
         // was or as it is, never in part.
-        let name_of_temporary = format!("{INDEX}.{}", std::process::id());
+        let name_of_temporary = format!("{INDEX}.{}", hex(&random[8..]).to_lowercase());
         let (temporary, index) = (self.root.join(&name_of_temporary), self.root.join(INDEX));
-        let _ = std::fs::remove_file(&temporary);
         write_new(&self.root, &name_of_temporary, text.as_bytes())?;
         if std::fs::symlink_metadata(&index).is_err() {
             // The first index: a link under the name fails if one is there by now,
@@ -526,7 +529,7 @@ impl Store {
             return Err(error);
         }
         sync_directory(&self.root)?;
-        Ok(self.root.join(name))
+        Ok(directory)
     }
 
     /// Makes the directory of this attempt under `parent` and opens its log.
@@ -609,7 +612,7 @@ impl Store {
     /// [`started`] read, as a line of this attempt's own record under the chain of its
     /// log. Returns whether it is an outcome of that write, which lifts the block on
     /// the vehicle (`has_outcome`): a value that was read, and not one that could not
-    /// be.
+    /// be, and a line that is on disk.
     pub fn resolution(&mut self, of: &Path, started: &Started, found: &ReadBack) -> bool {
         let (word, read) = match found {
             ReadBack::Unreadable(_) => ("unreadable", false),
@@ -620,7 +623,7 @@ impl Store {
             ReadBack::Other(_) => ("other", true),
         };
         let text = |text: &str| Field::Text(text.to_owned());
-        let _ = self.append(&Record {
+        let appended = self.append(&Record {
             kind: "resolution",
             fields: vec![
                 ("digest", text(&started.digest.to_string())),
@@ -629,7 +632,7 @@ impl Store {
                 ("resolved", Field::Flag(read)),
             ],
         });
-        read
+        read && appended.is_ok()
     }
 
     /// Adds what was shown to the person to the record.
@@ -983,8 +986,15 @@ impl Records for Store {
                 in_mirror.display()
             ));
         }
-        let copy = in_mirror.join(name);
         let failed = |what: &str, why: String| format!("the mirror copy: {what}: {why}");
+        // The vehicle's directory and the record's, each name on disk before what is
+        // put in it.
+        let (Some(vehicle), Some(name)) = (vehicle.to_str(), name.to_str()) else {
+            return Err("the record of the dry run has a name that is not text".into());
+        };
+        let copy = new_directory(&mirror, vehicle)
+            .and_then(|in_mirror| new_directory(&in_mirror, name))
+            .map_err(|error| failed("could not be made", error.to_string()))?;
         for file in [LOG, BEFORE, BEFORE_FACTS, REPORT] {
             let original = read(&directory.join(file))?;
             let target = copy.join(file);

@@ -3,10 +3,12 @@
 //! system's temporary directory, and each attempt a store of its own, as the
 //! command-line tool makes one per command.
 //!
-//! What the tool adds around the gate is done here with the store's own functions, in
-//! the tool's order: the adapter's line first, and for `resolve` the record read with
+//! The lines the tool adds around the gate are made here with the store's own
+//! functions: the adapter's line first, and for `resolve` the record read with
 //! [`started`], the saved value looked up, and what was found kept with
-//! [`Store::resolution`]. The person and the host are the stand-ins of `gate_tests.rs`.
+//! [`Store::resolution`]. This `resolve` does not build the unit from the record or
+//! hold the protocol against it, as the tool's does first: the command line's tests
+//! cover those. The person and the host are the stand-ins of `gate_tests.rs`.
 
 use super::gate_tests::{
     clear, engine, gearbox, writes_on_the_bus, Computer, Person, CLEAR_FRAME, COMMIT, NUMBER,
@@ -339,6 +341,12 @@ impl Desk {
     }
 }
 
+/// The permissions of `path`.
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 /// The kinds of the lines of the log in `record`, after its chain was checked.
 fn kinds(record: &Path, end: End) -> Vec<String> {
     read_log(&record.join("log.jsonl"), end)
@@ -381,6 +389,15 @@ fn a_dry_run_is_kept_on_disk_and_read_back_by_the_store_as_it_was_planned() {
     assert!(name.starts_with("vehicle-") && !name.contains(&vin()));
     let index = std::fs::read_to_string(desk.root.join("index.json")).unwrap();
     assert!(index.contains(&vin()) && index.contains(&name));
+    // Made for this user alone, and no temporary name of the index is left.
+    assert_eq!(mode(&vehicle), 0o700);
+    assert_eq!(mode(&record), 0o700);
+    let names: Vec<String> = std::fs::read_dir(&desk.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|entry| entry.starts_with("index.json"))
+        .collect();
+    assert_eq!(names, ["index.json"]);
     // The log holds together, in the gate's order, after the tool's own first line.
     let kinds = kinds(&record, End::Whole);
     assert_eq!(kinds[0], "adapter");
@@ -435,6 +452,8 @@ fn an_execute_is_confirmed_against_the_record_on_disk_and_leaves_an_outcome_ther
         .mirror
         .join(desk.vehicle().file_name().unwrap())
         .join(dry_run.file_name().unwrap());
+    assert_eq!(mode(copy.parent().unwrap()), 0o700);
+    assert_eq!(mode(&copy), 0o700);
     for file in ["log.jsonl", "before.bin", "before.json", "report.txt"] {
         assert_eq!(
             std::fs::read(copy.join(file)).unwrap(),
@@ -749,6 +768,25 @@ fn a_log_cut_back_or_torn_after_its_intent_blocks_the_vehicle_until_resolve() {
         assert_eq!(desk.unresolved(), None, "{case}");
         assert_eq!(writes_on_the_bus(&desk.link).len(), 1, "{case}");
     }
+}
+
+#[test]
+fn an_intent_whose_mark_was_removed_blocks_the_vehicle_by_itself() {
+    let mut desk = desk();
+    let (report, _) = desk.planned();
+    let ended = desk.execute(&report.digest);
+    assert_eq!(ended.end, Outcome::Verified);
+    // The log cut back to its intent, and the mark of the digest removed by hand: the
+    // intent alone is what is left of the write.
+    cut_after(&ended.record, "intent", "");
+    std::fs::remove_file(desk.vehicle().join("used").join(report.digest.to_string())).unwrap();
+    assert_eq!(desk.unresolved(), Some(ended.record.display().to_string()));
+    assert_eq!(dry_run_refused(&desk.dry_run()), Rule::Unresolved);
+    let (found, lifted) = desk.resolve(&ended.record);
+    assert_eq!(found, ReadBack::AsExpected);
+    assert!(lifted);
+    assert_eq!(desk.unresolved(), None);
+    assert_eq!(writes_on_the_bus(&desk.link).len(), 1);
 }
 
 #[test]

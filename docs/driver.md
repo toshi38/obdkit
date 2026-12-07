@@ -370,12 +370,13 @@ host never builds a first or consecutive frame.
   so no suppress-positive-response bit, and nothing follows the identifiers. A long
   request is accepted only as the service and 4 to 32 whole identifiers (an odd length
   from 9 to 65 bytes). Up to three identifiers fit one frame.
-- No other service on the list has a request above seven bytes. OBD services 01 to 0A take
-  at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
+- No other service on the list has a request above seven bytes. OBD services 01 to 0A
+  take at most six PIDs or type bytes. UDS 19 takes a sub-function (bit 7 suppresses the
   answer, the read is the same), then a mask, a trouble code or a record number, seven
   bytes at most. The KWP2000 services take a record number, a group, a code, a status,
-  an option or a local identifier; none is longer than five bytes. So every one of them is refused above seven bytes, whatever
-  follows the service, including sub-functions with bit 7 set.
+  an option or a local identifier; none is longer than five bytes. So every one of them
+  is refused above seven bytes, whatever follows the service, including sub-functions
+  with bit 7 set.
 - Service 22 is also KWP2000 read data by common identifier, which takes one identifier.
   The KWP2000 standard defines no form of it with several, and how a KWP2000 control unit
   treats a long one is not known.

@@ -85,6 +85,24 @@ pub fn open(directory: &Path, name: &str, opening: Opening) -> Result<std::fs::F
     Ok(file)
 }
 
+/// Makes the directory `name` in `parent`, readable by this user alone, and returns
+/// after its name is on disk in `parent`. A directory that is there is taken as it is.
+/// Refused where git would track what is put in it.
+pub fn new_directory(parent: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+    let directory = parent.join(name);
+    ignored_by_git(&directory.join(PROBE)).map_err(io::Error::other)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&directory)?;
+    sync_directory(parent)?;
+    Ok(directory)
+}
+
 /// Makes the names in `directory` durable: a file that was made there is on disk
 /// under its name only after this.
 pub fn sync_directory(directory: &Path) -> io::Result<()> {
@@ -376,6 +394,65 @@ mod tests {
         assert!(ignored_by_git(&tracked.join("obdkit-file")).is_err());
         assert!(write_new(&tracked, "obdkit-file", b"x").is_err());
         assert!(!tracked.join("obdkit-file").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_this_user_s_alone_and_so_is_a_directory_that_is_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch("modes");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        write_new(&directory.join("made"), "file", b"x").unwrap();
+        assert_eq!(mode(&directory.join("made")), 0o700);
+        assert_eq!(mode(&directory.join("made/file")), 0o600);
+        // A file that was left readable by others is closed when it is opened.
+        std::fs::write(directory.join("open"), b"").unwrap();
+        std::fs::set_permissions(
+            directory.join("open"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        open(&directory, "open", Opening::Append).unwrap();
+        assert_eq!(mode(&directory.join("open")), 0o600);
+        let made = new_directory(&directory, "vehicle").unwrap();
+        assert_eq!(made, directory.join("vehicle"));
+        assert_eq!(mode(&made), 0o700);
+        // One that is there is taken as it is.
+        assert_eq!(new_directory(&directory, "vehicle").unwrap(), made);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_whose_own_name_git_ignores_is_refused_in_a_place_git_tracks() {
+        // `*.raw.rec` is ignored wherever it lies, so asking about the name alone would
+        // let it be made among the tracked sources: the probe asks about the place.
+        let tracked = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(ignored_by_git(&tracked.join("x.raw.rec")).is_ok());
+        let refused = open(&tracked, "x.raw.rec", Opening::New).unwrap_err();
+        assert!(refused.contains("obdkit-file"), "{refused}");
+        assert!(!tracked.join("x.raw.rec").exists());
+        assert!(new_directory(&tracked, "made").is_err());
+        assert!(!tracked.join("made").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_not_a_regular_file_is_refused() {
+        let directory = scratch("irregular");
+        // A directory under the name.
+        std::fs::create_dir(directory.join("directory")).unwrap();
+        assert!(open(&directory, "directory", Opening::Append).is_err());
+        assert!(write_new(&directory, "directory", b"x").is_err());
+        // A pipe with no reader: refused at once, not waited on.
+        nix::unistd::mkfifo(
+            &directory.join("pipe"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(open(&directory, "pipe", Opening::Append).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[cfg(unix)]

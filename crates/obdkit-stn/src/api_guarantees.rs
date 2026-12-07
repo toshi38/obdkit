@@ -1835,37 +1835,65 @@ mod tests {
 
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
-        let outcome = session_outcome(0x0BD0_000A, 0, 250);
-        assert!(outcome.requests > 40, "only {} requests", outcome.requests);
+        // Eight sessions, summed, so that each count stands well clear of its
+        // threshold rather than resting on one seed.
+        let mut outcome = Outcome::default();
+        for seed in 1..=8 {
+            let one = session_outcome(0x0BD0_0000 + seed, 0, 250);
+            assert_eq!(one.lines_on_defaults, 0, "seed {seed}");
+            outcome.requests += one.requests;
+            outcome.refused_unproven += one.refused_unproven;
+            outcome.proofs += one.proofs;
+            outcome.needed_the_proof += one.needed_the_proof;
+            outcome.long_requests += one.long_requests;
+            outcome.long_answers += one.long_answers;
+            outcome.captures += one.captures;
+            outcome.heard += one.heard;
+            outcome.raw_sessions += one.raw_sessions;
+            outcome.raw_frames += one.raw_frames;
+            outcome.raw_answers += one.raw_answers;
+        }
+        // Each threshold is about half of what the eight sessions give, so that no
+        // count rests on a seed: 416 requests, 179 refused, 134 proofs, 46 that needed
+        // the proof, 63 long requests, 137 long answers, 141 captures, 187 frames
+        // heard, 101 raw sessions, 178 raw frames and 163 raw answers.
+        assert!(outcome.requests > 200, "only {} requests", outcome.requests);
         // The framing rule was met from both sides: requests refused for want of the
         // proof, answers that gave it, and requests that went out on the strength of it.
-        assert!(outcome.refused_unproven > 5, "{}", outcome.refused_unproven);
-        assert!(outcome.proofs > 5, "{}", outcome.proofs);
-        assert!(outcome.needed_the_proof > 5, "{}", outcome.needed_the_proof);
         assert!(
-            outcome.long_requests > 10,
+            outcome.refused_unproven > 90,
+            "{}",
+            outcome.refused_unproven
+        );
+        assert!(outcome.proofs > 65, "{}", outcome.proofs);
+        assert!(
+            outcome.needed_the_proof > 23,
+            "{}",
+            outcome.needed_the_proof
+        );
+        assert!(
+            outcome.long_requests > 30,
             "only {} requests were longer than one frame",
             outcome.long_requests
         );
         // The device's answers are read: its two-frame answer comes back whole.
         assert!(
-            outcome.long_answers > 10,
+            outcome.long_answers > 65,
             "only {} long answers were reassembled",
             outcome.long_answers
         );
-        assert_eq!(outcome.lines_on_defaults, 0);
-        // The session listened as well, and heard what the device printed.
-        assert!(outcome.captures > 8, "only {} captures", outcome.captures);
-        assert!(outcome.heard > 8, "only {} frames", outcome.heard);
-        // And it entered raw sessions, sent reads in them and read the answers.
+        // The sessions listened as well, and heard what the device printed.
+        assert!(outcome.captures > 70, "only {} captures", outcome.captures);
+        assert!(outcome.heard > 90, "only {} frames", outcome.heard);
+        // And they entered raw sessions, sent reads in them and read the answers.
         assert!(
-            outcome.raw_sessions > 4,
+            outcome.raw_sessions > 50,
             "{} raw sessions",
             outcome.raw_sessions
         );
-        assert!(outcome.raw_frames > 6, "{} raw frames", outcome.raw_frames);
+        assert!(outcome.raw_frames > 90, "{} raw frames", outcome.raw_frames);
         assert!(
-            outcome.raw_answers > 3,
+            outcome.raw_answers > 80,
             "{} raw answers",
             outcome.raw_answers
         );

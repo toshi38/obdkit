@@ -33,10 +33,11 @@ gate in this document like any other.
   `crates/obdkit-stn/src/request.rs`. That includes requests that carry no data but
   change state: clearing trouble codes, changing session, security access, reset,
   routines, input/output control. Tester present (3E) is not on the read-only list
-  either: it reads nothing and keeps a non-default session open. Inside a write
-  sequence that holds a session (stage 2 and later) it is sent by the gate, as a request
-  of the write module to the target's physical address, never as a `ReadRequest`. For a manufacturer framing on raw CAN, a write is any frame whose service
-  is not on that framing's read list (`docs/raw-can.md`, section 5).
+  either: it reads nothing and keeps a non-default session open. Inside a write sequence
+  that holds a session (stage 2 and later) it is sent by the gate, as a request of the
+  write module to the target's physical address, never as a `ReadRequest`. For a
+  manufacturer framing on raw CAN, a write is any frame whose service is not on that
+  framing's read list (`docs/raw-can.md`, section 5).
 - **Operation**: one reviewed, named thing the tool can do to one kind of control unit,
   for example "clear stored trouble codes". Operations are a list, not a general API.
 - **Plan**: an operation bound at run time to one vehicle, one control unit and the exact
@@ -614,9 +615,16 @@ Writing is part of the library, in the crates that read:
   non-read request as bytes.
 - The record store on disk is in `obdkit-stn` as well, in `src/write/store.rs`: the
   one implementation of `Records` that keeps records, next to the gate that writes
-  them, so that the gate's tests run with it (`src/write/store_tests.rs`). It reads
-  and writes files and names no adapter, and its files are made and written through
-  the crate `obdkit-local`, which also opens the tool's session log and captures.
+  them, so that the gate's tests run with it (`src/write/store_tests.rs`). Its files
+  are made and written through the crate `obdkit-local`, which also opens the tool's
+  session log and captures. That puts file and git code inside the crate's privacy
+  boundary, where Rust does not stop it from naming the link, the channel or the
+  sealed types. What guards it is a check of its text in `tests/public_api.rs` and
+  review: the only paths into the crate are its two `use` lines, which name the
+  gate's record types and `CanId`; it names no adapter, link, channel, request,
+  sealed type, gate or transmit code, calls no `.write_all`, `fs::write`,
+  `File::create` or `OpenOptions` and nothing of `std::process`; and no other file of
+  the driver calls `obdkit-local`.
 - The command-line tool `obdkit` (`crates/obdkit-cli`, `docs/cli.md`) gains the write
   commands (plan, execute, restore, resolve) next to its read commands, with the
   vehicles file and the terminal interaction, and uses the driver's record store.
@@ -939,10 +947,11 @@ of the clear is empty.
   interface on a bus (#116): no read can show it.
 - The read-only evidence of G8.2 for the unit type: a dry run of the operation on the
   vehicle, and the reviewed change that puts the type on the operation's list (#151).
-  Before that change, and done: the real gate run against the record store on disk in
-  one test (#154, `crates/obdkit-stn/src/write/store_tests.rs`). And what the real adapter does with an odd number of digits in `d:`,
-  shown with `STPX h:7E0, d:14FFFFF|ATSS` and no bus (G6, #150): one of its
-  readings turns a lost `1` into OBD service 04.
+  Before that change: the real gate run against the record store on disk in one
+  test, which is built (#154, `crates/obdkit-stn/src/write/store_tests.rs`), and what
+  the real adapter does with an odd number of digits in `d:`, shown with
+  `STPX h:7E0, d:14FFFFF|ATSS` and no bus (G6, #150): one of its readings turns a lost
+  `1` into OBD service 04.
 - The gate's own lines on the real adapter with no bus: the write line, and the
   reply a restarted adapter gives it (#150).
 
@@ -1323,8 +1332,9 @@ unlock.
   terminal).
 - **Nothing of it has been sent to a vehicle, to a bus or to a real adapter.** Every
   test runs against the simulated adapter and a simulated control unit with a fault
-  memory, both written from the manual and from ISO 14229-1, with the record store
-  in memory and on disk, and against a scripted gate in the command-line tool. That covers the gate, not any control unit (G8.1).
+  memory, both written from the manual and from ISO 14229-1, with the record store in
+  memory and on disk, and against a scripted gate in the command-line tool. That covers
+  the gate, not any control unit (G8.1).
 - **The tool as built writes to no control unit.** The operation's list of unit types
   is empty. A dry run on a vehicle makes the evidence a reviewed change needs to
   list a type (G4.3, G8.4). #151 has the path to a first clear, and the requirements
@@ -1344,10 +1354,12 @@ unlock.
   its mirror copy and its used digest, every outcome (verified, rejected, mismatch,
   unknown with each read back, and a unit still at work), the block a write without
   an outcome puts on the vehicle and `resolve` lifting it, a used digest refused, a
-  mark whose record was deleted, a log cut back or torn after its intent, a log
-  changed in its middle, and an index entry whose directory was never made. What
-  the tool does around the gate there (the adapter's line, and the resolution line
-  of `resolve`) is done with the store's own functions in the tool's order. A record
+  mark whose record was deleted, an intent left without its mark, a log cut back or
+  torn after its intent, a log changed in its middle, and an index entry whose
+  directory was never made. The adapter's line and the resolution line of `resolve`,
+  which the tool adds around the gate, are made with the store's own functions. The
+  test's `resolve` does not build the unit from the record or hold the protocol
+  against it, as the tool's does first: the command line's tests cover those. A record
   that cannot be written after the intent is tested in the halves only: with the
   store in memory in the driver, and with the scripted gate in the tool (#157).
 - **Not run in any test:** the calls of `sudo`, `pmset`, `caffeinate` and
