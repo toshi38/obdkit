@@ -747,6 +747,12 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/write/digest.rs")),
         ["of", "parse", "bytes"]
     );
+    // The gate's steps in their fixed order, each as one call. `execute` ends in the
+    // gate's `execute` and sends nothing itself.
+    assert_eq!(
+        public_functions(include_str!("../src/write/run.rs")),
+        ["dry_run", "execute", "resolve"]
+    );
 }
 
 /// Every `.rs` file under `directory`, with its path below it and its text.
@@ -1859,10 +1865,13 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
         .map(|(name, text)| (name.as_str(), text.matches("WriteRequest {").count()))
         .filter(|(_, count)| *count > 0)
         .collect();
-    // The definition, the `impl` and the one value, and in the tests of that file a
-    // helper that builds requests no plan would make, to show that the function
-    // which sends refuses them.
-    assert_eq!(literal, [("write/execute.rs", 4)]);
+    // The name stands before a brace in that one file. Outside its tests: the
+    // definition, the `impl` and the one value. Its tests have a helper that builds
+    // requests no plan would make, to show that the function which sends refuses
+    // them.
+    let named: Vec<&str> = literal.iter().map(|(name, _)| *name).collect();
+    assert_eq!(named, ["write/execute.rs"]);
+    assert_eq!(executor.matches("WriteRequest {").count(), 3);
     assert_eq!(
         executor.matches("pub(crate) struct WriteRequest {").count(),
         1
@@ -1947,6 +1956,7 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
         "write/mod.rs",
         "write/gate.rs",
         "write/execute.rs",
+        "write/run.rs",
         "write/operation.rs",
         "write/digest.rs",
     ] {
@@ -1963,7 +1973,19 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
             }
         }
     }
-    assert_eq!(taking_bytes, ["resolve", "of"]);
+    assert_eq!(taking_bytes, ["resolve", "resolve", "of"]);
+    // The calls that put the gate's steps in order reach the adapter through those
+    // steps only.
+    let run = code("write/run.rs");
+    for word in [
+        "send_write",
+        "WriteRequest",
+        "can_request",
+        "channel",
+        ".listen(",
+    ] {
+        assert!(!run.contains(word), "`{word}` in write/run.rs");
+    }
 }
 
 #[test]

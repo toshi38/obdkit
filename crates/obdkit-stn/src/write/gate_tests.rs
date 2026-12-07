@@ -137,17 +137,17 @@ impl Store {
 }
 
 impl Records for Store {
-    fn vehicle(&mut self, _: &Vehicle) -> io::Result<()> {
+    fn vehicle(&mut self, _: &str) -> io::Result<()> {
         self.note("vehicle");
         Ok(())
     }
 
-    fn approve(&mut self, _: &Vehicle, _: &ControlUnit) -> std::result::Result<(), String> {
+    fn approve(&mut self, _: &str, _: CanId, _: Option<&[u8]>) -> std::result::Result<(), String> {
         self.note("approve");
         self.approval.clone()
     }
 
-    fn unresolved(&mut self, _: &Vehicle) -> std::result::Result<Option<String>, String> {
+    fn unresolved(&mut self, _: &str) -> std::result::Result<Option<String>, String> {
         self.note("unresolved");
         Ok(self.unresolved.clone())
     }
@@ -169,7 +169,7 @@ impl Records for Store {
         Ok(())
     }
 
-    fn save(&mut self, _: &Vehicle, report: &Report) -> io::Result<()> {
+    fn save(&mut self, report: &Report) -> io::Result<()> {
         if self.fail_save {
             return Err(Store::failed());
         }
@@ -188,11 +188,7 @@ impl Records for Store {
         Ok(())
     }
 
-    fn previewed(
-        &mut self,
-        _: &Vehicle,
-        digest: &Digest,
-    ) -> std::result::Result<Previewed, String> {
+    fn previewed(&mut self, _: &str, digest: &Digest) -> std::result::Result<Previewed, String> {
         self.note("previewed");
         self.dry_runs
             .get(digest)
@@ -200,17 +196,17 @@ impl Records for Store {
             .ok_or_else(|| "no dry run record for this digest".to_owned())
     }
 
-    fn used(&mut self, _: &Vehicle, digest: &Digest) -> std::result::Result<bool, String> {
+    fn used(&mut self, _: &str, digest: &Digest) -> std::result::Result<bool, String> {
         self.note("used");
         Ok(self.used.contains(digest))
     }
 
-    fn mirror(&mut self, _: &Vehicle, _: &Digest) -> std::result::Result<(), String> {
+    fn mirror(&mut self, _: &str, _: &Digest) -> std::result::Result<(), String> {
         self.note("mirror");
         self.mirror.clone()
     }
 
-    fn intent(&mut self, _: &Vehicle, digest: &Digest, intent: &Record) -> io::Result<()> {
+    fn intent(&mut self, _: &str, digest: &Digest, intent: &Record) -> io::Result<()> {
         if self.fail_intent || !self.used.insert(*digest) {
             return Err(Store::failed());
         }
@@ -315,42 +311,36 @@ fn clear() -> &'static Operation {
 }
 
 impl Rig {
-    /// A dry run: identify, plan, keep the record. The digest it showed.
+    /// A dry run, as a caller makes one. The digest it showed, if the plan can be
+    /// executed.
     fn dry_run(&mut self) -> std::result::Result<Digest, Refusal> {
-        let mut unit = Connected::identify(&mut self.adapter, self.unit, &mut self.store)?;
-        let plan = unit.plan(
-            clear(),
-            Value::None,
-            &self.tool,
-            &mut self.host,
-            &mut self.store,
-        )?;
-        plan.save(&mut self.store)?;
-        plan.executable()?;
-        Ok(plan.digest())
+        let mut surroundings = Surroundings {
+            tool: &self.tool,
+            records: &mut self.store,
+            operator: &mut self.person,
+            host: &mut self.host,
+        };
+        match dry_run(&mut self.adapter, self.unit, clear(), &mut surroundings) {
+            DryRun::Refused(refusal) => Err(refusal),
+            DryRun::Planned { report, executable } => executable.map(|()| report.digest),
+        }
     }
 
-    /// An execute with the digest of a dry run: identify, plan, confirm, execute.
+    /// An execute with the digest of a dry run, as a caller makes one.
     fn execute(&mut self, digest: &Digest) -> Outcome {
-        let mut unit = match Connected::identify(&mut self.adapter, self.unit, &mut self.store) {
-            Ok(unit) => unit,
-            Err(refusal) => return Outcome::Refused(refusal),
+        let mut surroundings = Surroundings {
+            tool: &self.tool,
+            records: &mut self.store,
+            operator: &mut self.person,
+            host: &mut self.host,
         };
-        let plan = unit.plan(
+        execute(
+            &mut self.adapter,
+            self.unit,
             clear(),
-            Value::None,
-            &self.tool,
-            &mut self.host,
-            &mut self.store,
-        );
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(refusal) => return Outcome::Refused(refusal),
-        };
-        match plan.confirm(digest, &mut self.store, &mut self.person) {
-            Ok(confirmed) => unit.execute(confirmed, &mut self.store, &mut self.host),
-            Err(refusal) => Outcome::Refused(refusal),
-        }
+            digest,
+            &mut surroundings,
+        )
     }
 
     /// A dry run and then an execute with its digest.
@@ -1725,9 +1715,11 @@ fn resolve_reads_the_value_back_against_the_saved_one_and_sends_only_reads() {
     let mut rig = rig();
     let digest = rig.dry_run().unwrap();
     let saved = rig.store.dry_runs[&digest].saved.clone();
+    let vin = String::from_utf8(NUMBER.to_vec()).unwrap();
     let resolve = |rig: &mut Rig| {
-        let unit = Connected::identify(&mut rig.adapter, rig.unit, &mut rig.store).unwrap();
-        unit.resolve(&saved, &mut rig.store).found
+        resolve(&mut rig.adapter, rig.unit, &vin, &saved, &mut rig.store)
+            .unwrap()
+            .found
     };
     assert_eq!(resolve(&mut rig), ReadBack::Unchanged);
     rig.memory(0, |memory| memory.codes[0].1 = 0x50);
@@ -1749,6 +1741,11 @@ fn resolve_reads_the_value_back_against_the_saved_one_and_sends_only_reads() {
             0x59, 0x02, 0xFF, 0x01, 0x23, 0x45, 0x08, 0x0A, 0xBC, 0xDE, 0x50
         ])
     );
+    // The record of another vehicle is not resolved on this one.
+    let other = String::from_utf8(OTHER_NUMBER.to_vec()).unwrap();
+    let refused = super::resolve(&mut rig.adapter, rig.unit, &other, &saved, &mut rig.store);
+    assert_eq!(refused.unwrap_err().rule, Rule::Vehicle);
+    rig.assert_nothing_was_written("resolve");
 }
 
 // ---- any interleaving of faults

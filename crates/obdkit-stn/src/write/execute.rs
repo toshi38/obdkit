@@ -99,10 +99,10 @@ impl Plan {
     ) -> Result<ConfirmedPlan, Refusal> {
         self.executable()?;
         let dry_run = records
-            .previewed(&self.vehicle, previewed)
+            .previewed(self.vehicle.vin(), previewed)
             .map_err(|why| Refusal::new(Rule::NoDryRun, why))?;
         if records
-            .used(&self.vehicle, previewed)
+            .used(self.vehicle.vin(), previewed)
             .map_err(|why| Refusal::new(Rule::DigestUsed, why))?
         {
             return Err(Refusal::new(
@@ -152,7 +152,7 @@ impl Plan {
             ));
         };
         records
-            .mirror(&self.vehicle, previewed)
+            .mirror(self.vehicle.vin(), previewed)
             .map_err(|why| Refusal::new(Rule::Mirror, why))?;
         let confirmation = Confirmation {
             operation: self.operation.name(),
@@ -363,7 +363,7 @@ impl Connected<'_> {
             .text("to", plan.target.request_id().to_string())
             .bytes("request", &plan.request);
         records
-            .intent(&self.vehicle, &plan.digest(), &intent)
+            .intent(self.vehicle.vin(), &plan.digest(), &intent)
             .map_err(|error| {
                 Refusal::new(
                     Rule::Audit,

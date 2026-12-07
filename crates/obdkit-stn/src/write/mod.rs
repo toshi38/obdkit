@@ -123,6 +123,7 @@ mod digest;
 mod execute;
 mod gate;
 mod operation;
+mod run;
 
 #[cfg(test)]
 mod gate_tests;
@@ -132,6 +133,7 @@ pub use execute::ConfirmedPlan;
 pub(crate) use execute::WriteRequest;
 pub use gate::{Connected, Plan};
 pub use operation::{operation, operations, Operation, Source, Stage, UnitType};
+pub use run::{dry_run, execute, resolve, DryRun, Surroundings};
 
 use crate::adapter::{CanId, CanTarget, Responders};
 use crate::error::{Error, Result};
@@ -653,47 +655,49 @@ pub struct Previewed {
 /// The record store, as the gate uses it (`docs/write-gate.md`, G4.8, G5 and
 /// section 7). The command-line tool keeps it on disk under `local/`.
 ///
-/// Every function that returns an error refuses the step it stands before. A message
-/// is shown to the person, so it holds no identifier in full.
+/// A vehicle is named by its identification number in full, which the store keeps
+/// under `local/` and nowhere else. Every function that returns an error refuses the
+/// step it stands before. A message is shown to the person, so it holds no identifier
+/// in full.
 pub trait Records {
     /// The vehicle has been identified: from here on records belong to it.
-    fn vehicle(&mut self, vehicle: &Vehicle) -> io::Result<()>;
+    fn vehicle(&mut self, vin: &str) -> io::Result<()>;
 
-    /// G4.8 and G5.2: the vehicle is listed as one that may be written to, with this
-    /// unit's serial number where the entry names one, and the entry names this
-    /// store.
-    fn approve(&mut self, vehicle: &Vehicle, unit: &ControlUnit)
-        -> std::result::Result<(), String>;
+    /// G4.8 and G5.2: the vehicle is listed as one that may be written to, with the
+    /// serial number of the unit at `request_id` where the unit reports one, and the
+    /// entry names this store.
+    fn approve(
+        &mut self,
+        vin: &str,
+        request_id: CanId,
+        serial_number: Option<&[u8]>,
+    ) -> std::result::Result<(), String>;
 
     /// Section 8: the record of an earlier write to this vehicle that has an intent
     /// and no outcome, if there is one.
-    fn unresolved(&mut self, vehicle: &Vehicle) -> std::result::Result<Option<String>, String>;
+    fn unresolved(&mut self, vin: &str) -> std::result::Result<Option<String>, String>;
 
     /// Appends one record and returns only after it is on disk.
     fn append(&mut self, record: &Record) -> io::Result<()>;
 
     /// G2.2 and G5.2: keeps the record of a dry run, with its report and its saved
-    /// value, under its digest, and returns only after all of it is on disk.
-    fn save(&mut self, vehicle: &Vehicle, report: &Report) -> io::Result<()>;
+    /// value, and returns only after all of it is on disk.
+    fn save(&mut self, report: &Report) -> io::Result<()>;
 
     /// G5.2: the dry run record for `digest` in this vehicle's directory, after its
     /// chain of hashes and the SHA-256 of its saved value have been checked.
-    fn previewed(
-        &mut self,
-        vehicle: &Vehicle,
-        digest: &Digest,
-    ) -> std::result::Result<Previewed, String>;
+    fn previewed(&mut self, vin: &str, digest: &Digest) -> std::result::Result<Previewed, String>;
 
     /// G5.5: whether an execute has been started with `digest`.
-    fn used(&mut self, vehicle: &Vehicle, digest: &Digest) -> std::result::Result<bool, String>;
+    fn used(&mut self, vin: &str, digest: &Digest) -> std::result::Result<bool, String>;
 
     /// Section 7: copies the dry run record for `digest` to the mirror, reads the
     /// copy back and compares it.
-    fn mirror(&mut self, vehicle: &Vehicle, digest: &Digest) -> std::result::Result<(), String>;
+    fn mirror(&mut self, vin: &str, digest: &Digest) -> std::result::Result<(), String>;
 
     /// G5.5 and G9.2: marks `digest` used and appends the intent record, and returns
     /// only after both are on disk. An error if the digest was marked before.
-    fn intent(&mut self, vehicle: &Vehicle, digest: &Digest, intent: &Record) -> io::Result<()>;
+    fn intent(&mut self, vin: &str, digest: &Digest, intent: &Record) -> io::Result<()>;
 }
 
 /// What the gate asks a person to type (`docs/write-gate.md`, G5.6).

@@ -499,7 +499,7 @@ impl<'a> Connected<'a> {
             hardware_number,
             serial_number,
         };
-        records.vehicle(&vehicle).map_err(audit)?;
+        records.vehicle(vehicle.vin()).map_err(audit)?;
         let optional = |value: &Option<Vec<u8>>| match value {
             Some(bytes) => Field::Bytes(bytes.clone()),
             None => Field::Flag(false),
@@ -523,7 +523,11 @@ impl<'a> Connected<'a> {
             )
             .map_err(audit)?;
         records
-            .approve(&vehicle, &unit)
+            .approve(
+                vehicle.vin(),
+                unit.target.request_id(),
+                unit.serial_number.as_deref(),
+            )
             .map_err(|why| Refusal::new(Rule::NotApproved, why))?;
         Ok(Connected {
             adapter,
@@ -587,7 +591,7 @@ impl<'a> Connected<'a> {
         let Value::None = value;
         let Kind::ClearStoredCodes { .. } = operation.kind();
         if let Some(record) = records
-            .unresolved(&self.vehicle)
+            .unresolved(self.vehicle.vin())
             .map_err(|why| Refusal::new(Rule::Unresolved, why))?
         {
             return Err(Refusal::new(
@@ -759,7 +763,20 @@ impl<'a> Connected<'a> {
                     .text("digest", digest.to_string())
                     .text("saved_sha256", saved_sha256.to_string())
                     .text("tool", format!("{} {}", tool.version, tool.commit))
-                    .flag("unit_type_listed", listed.is_some()),
+                    .flag("unit_type_listed", listed.is_some())
+                    .list(
+                        "parts",
+                        report
+                            .parts
+                            .iter()
+                            .map(|(name, digest)| {
+                                Field::List(vec![
+                                    Field::Text((*name).to_owned()),
+                                    Field::Text(digest.to_string()),
+                                ])
+                            })
+                            .collect(),
+                    ),
             )
             .map_err(audit)?;
         Ok(Plan {
@@ -1207,7 +1224,7 @@ impl Plan {
     /// it is on disk (G2.2, G5.2).
     pub fn save(&self, records: &mut dyn Records) -> Result<(), Refusal> {
         let saved = records
-            .save(&self.vehicle, &self.report)
+            .save(&self.report)
             .and_then(|()| {
                 records.append(
                     &Record::new("saved")
