@@ -420,10 +420,13 @@ impl Store {
     }
 
     /// `index.lock`, locked for this run alone until what is returned is dropped. A
-    /// store that is not there yet has no lock to take, and nothing in it to read.
+    /// store that is not there yet has no lock to take, and nothing in it to read. A
+    /// root that cannot be looked at for any other reason is refused.
     fn index_lock(&self) -> Result<Option<std::fs::File>, String> {
-        if std::fs::symlink_metadata(&self.root).is_err() {
-            return Ok(None);
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", self.root.display())),
         }
         locked(&self.root, INDEX_LOCK)
             .map(Some)
