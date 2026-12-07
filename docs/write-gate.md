@@ -305,10 +305,13 @@ voltage reading (G3.3), and the request.
   it has the operating system authenticate the person at the terminal.
   - **What is built.** The tool refuses unless standard input and standard error
     are a terminal. It then runs `/usr/bin/sudo -k`, `/usr/bin/sudo -k -n -v` and,
-    with the terminal attached, `/usr/bin/sudo -v`, and `/usr/bin/sudo -k` again:
+    with the terminal attached, `/usr/bin/sudo -k -v`, and `/usr/bin/sudo -k` again:
     the system asks for the account's password, or what it has in its place.
-    Nothing is run as root, nothing sudo prints is read, and the authentication is
-    dropped again at once. An account that sudo lets through without asking, an
+    Nothing is run as root and nothing sudo prints is read. The asking call keeps
+    no authentication: with `-k`, sudo's manual says, an option that may need a
+    password ignores the cached credentials and does not update them. The last
+    `-k` is for a sudo that does not do as that manual says. The first `-k` ends the
+    person's own sudo session in that terminal. An account that sudo lets through without asking, an
     account that may not use sudo, and a system without sudo are refused. Then
     what was typed ahead is discarded, the question is written, and one line is
     read.
@@ -319,6 +322,11 @@ voltage reading (G3.3), and the request.
   - **What the authentication shows, and what it does not.** It shows that someone
     who can authenticate as the account was at the terminal. A program that an
     agent runs does not hold the account's password. One that does hold it passes.
+    Where sudo takes a fingerprint in place of the password (on macOS, `pam_tid`),
+    a program that gives the tool a pseudo-terminal needs no password: only a
+    person who touches the sensor when the system asks, on a prompt that person did
+    not start. Whether the probe `sudo -k -n -v` itself raises that prompt is open
+    (#150).
   - No argument, no environment variable and no file supplies the confirmation or
     the password. The operator page shows that the tool waits, and grants nothing
     (#135).

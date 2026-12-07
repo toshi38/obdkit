@@ -132,8 +132,8 @@
   hold a VIN or a serial number goes through `src/privacy.rs`; keep both.
   - `write` and `resolve` (`src/writes.rs`) run the driver's write gate and build no
     request. An execute needs a terminal, the operating system's authentication of
-    the person (`/usr/bin/sudo -v`, nothing run as root, the authentication dropped
-    again) and a typed line. No option, no environment variable and no file
+    the person (`/usr/bin/sudo -k -v`, nothing run as root, no authentication
+    kept) and a typed line. No option, no environment variable and no file
     supplies any of them, and nothing outside `#[cfg(test)]` stands in for the
     person. Never add one, and never write that this stops a program that makes a
     terminal and holds the password: it does not. The vehicles file and the record

@@ -656,13 +656,22 @@ far as it goes:
   a program that gives the tool a pseudo-terminal of its own.
 - **Authentication by the operating system.** The tool runs `/usr/bin/sudo -k`,
   then `/usr/bin/sudo -k -n -v` to find out that sudo would ask, then
-  `/usr/bin/sudo -v` with the terminal attached, which asks for the password of the
-  account (or what the system has in its place), and `/usr/bin/sudo -k` again.
-  Nothing is run as root, nothing sudo prints is read, and the authentication is
-  not kept. An account that sudo lets through unasked, one that may not use sudo
-  and a system without `/usr/bin/sudo` are refused, each with its reason. This
-  shows that someone who can authenticate as the account was at the terminal. It
-  does not stop a program that has the password.
+  `/usr/bin/sudo -k -v` with the terminal attached, which asks for the password of
+  the account (or what the system has in its place), and `/usr/bin/sudo -k` again.
+  Nothing is run as root and nothing sudo prints is read. With `-k`, sudo's manual
+  says, a call that may need a password ignores the cached credentials and does
+  not update them, so the asking call keeps no authentication; the last `-k` is for
+  a sudo that does not do as its manual says. The first `-k` ends the person's own
+  sudo session in that terminal: their next `sudo` there asks again. An account
+  that sudo lets through unasked, one that may not use sudo and a system without
+  `/usr/bin/sudo` are refused, each with its reason. This shows that someone who
+  can authenticate as the account was at the terminal. It does not stop a program
+  that has the password. Where sudo takes a fingerprint in place of the password
+  (on macOS, `pam_tid` in its configuration), a program that gives the tool a
+  pseudo-terminal needs no password at all, only a person who touches the sensor
+  when the system asks: a prompt that person did not start, and may take for
+  another one. Whether the probe `sudo -k -n -v` itself brings that prompt up is
+  to be seen on a machine set up so (#150).
 - **The typed line**: the operation name, a space and the last six characters of
   the vehicle identification number. What was typed before the question appeared
   is discarded first (`tcflush`, through the `nix` crate, which the serial port

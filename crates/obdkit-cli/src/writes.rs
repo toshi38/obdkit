@@ -349,17 +349,19 @@ fn typed_at(
     }
 }
 
-/// Discards what was typed at the terminal on standard input and not read yet
-/// (`tcflush` with `TCIFLUSH`, through the `nix` crate, which the serial port brings
-/// in already and which has a safe call for it).
+/// Discards what was typed at the terminal `terminal` and not read yet (`tcflush`
+/// with `TCIFLUSH`, through the `nix` crate, which the serial port brings in already
+/// and which has a safe call for it). The tool calls it on standard input.
+fn discard_typeahead(terminal: std::os::fd::RawFd) -> Result<(), String> {
+    nix::sys::termios::tcflush(terminal, nix::sys::termios::FlushArg::TCIFLUSH)
+        .map_err(|error| format!("what was typed ahead could not be discarded: {error}"))
+}
+
+/// [`discard_typeahead`] on standard input.
 #[cfg(not(test))]
-fn discard_typeahead() -> Result<(), String> {
+fn discard_typeahead_on_standard_input() -> Result<(), String> {
     use std::os::fd::AsRawFd;
-    nix::sys::termios::tcflush(
-        std::io::stdin().as_raw_fd(),
-        nix::sys::termios::FlushArg::TCIFLUSH,
-    )
-    .map_err(|error| format!("what was typed ahead could not be discarded: {error}"))
+    discard_typeahead(std::io::stdin().as_raw_fd())
 }
 
 /// One call of a program: whether it could be run, and whether it succeeded.
@@ -378,7 +380,9 @@ pub(crate) fn authenticate_with(call: Call<'_>) -> Result<(), String> {
              authenticate the person at the terminal"
         )
     };
-    // Forget an authentication that is still held from earlier.
+    // Forget an authentication that is still held from earlier. This ends the sudo
+    // session the person may have had in this terminal: after the command, their
+    // next `sudo` asks again.
     call(&["-k"], false).map_err(absent)?;
     // Would the system ask at all? Without a terminal and with nothing held, this
     // succeeds only for an account that sudo lets through unasked.
@@ -388,8 +392,15 @@ pub(crate) fn authenticate_with(call: Call<'_>) -> Result<(), String> {
              show that a person is present. A write is not executed from such an account"
         ));
     }
-    // Ask, with the terminal attached, and forget it again whatever the answer.
-    let passed = call(&["-v"], true);
+    // Ask, with the terminal attached, and keep nothing. sudo(8), on `-k`: "When
+    // used in conjunction with a command or an option that may require a password,
+    // this option will cause sudo to ignore the user's cached credentials. As a
+    // result, sudo will prompt for a password (if one is required by the security
+    // policy) and will not update the user's cached credentials." So `-k -v` asks
+    // and leaves no authentication behind. The `-k` after it is for a sudo that
+    // does not do as that manual says: with it, what such a sudo kept lasts until
+    // that call, a moment.
+    let passed = call(&["-k", "-v"], true);
     let forgotten = call(&["-k"], false);
     match (passed.map_err(absent)?, forgotten) {
         (true, Ok(true)) => Ok(()),
@@ -407,8 +418,8 @@ pub(crate) fn authenticate_with(call: Call<'_>) -> Result<(), String> {
 
 /// Has the operating system authenticate the person at the terminal, through
 /// `sudo`: it asks for the account's password, or what the system has in its place
-/// (a fingerprint, for example). Nothing is run as root: `-v` only has the person
-/// authenticate, and `-k` forgets it again.
+/// (a fingerprint, for example). Nothing is run as root: `-k -v` only has the person
+/// authenticate, and keeps nothing, and `-k` forgets whatever was kept all the same.
 ///
 /// What it shows: that someone who can authenticate as this account was at the
 /// terminal. What it does not: a program that holds the password passes it too.
@@ -468,7 +479,7 @@ impl Operator for Terminal<'_> {
                  to show that a person is here. Nothing is run with it."
             )
             .and_then(|()| self.notes.flush());
-            discard_typeahead().and_then(|()| sudo_authenticates())
+            discard_typeahead_on_standard_input().and_then(|()| sudo_authenticates())
         };
         authenticated
     }
@@ -511,7 +522,7 @@ impl Operator for Terminal<'_> {
             let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
             typed_at(
                 terminal,
-                &mut discard_typeahead,
+                &mut discard_typeahead_on_standard_input,
                 &mut stdin.lock(),
                 self.notes,
                 confirmation,
@@ -1592,8 +1603,9 @@ mod tests {
             (result, calls)
         };
         let call = |arguments: &str, terminal: bool| (arguments.to_owned(), terminal);
-        // The way through: forget, find that sudo would ask, ask at the terminal,
-        // forget again. Only the asking has the terminal.
+        // The way through: forget, find that sudo would ask, ask at the terminal
+        // with `-k`, which keeps no authentication, and forget again. Only the asking
+        // has the terminal.
         let (result, calls) = run(vec![Ok(true), Ok(false), Ok(true), Ok(true)]);
         assert_eq!(result, Ok(()));
         assert_eq!(
@@ -1601,7 +1613,7 @@ mod tests {
             [
                 call("-k", false),
                 call("-k -n -v", false),
-                call("-v", true),
+                call("-k -v", true),
                 call("-k", false)
             ]
         );
@@ -1636,7 +1648,6 @@ mod tests {
     #[test]
     fn what_was_typed_ahead_at_a_terminal_is_discarded() {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
-        use nix::sys::termios::{tcflush, FlushArg};
         use nix::unistd::{close, read, write};
         // A pseudo-terminal: what is written to its first end is what was typed at the
         // second.
@@ -1663,11 +1674,11 @@ mod tests {
             pending(terminal).as_deref(),
             Some("clear-stored-trouble-codes FAKEZZ\n")
         );
-        // Typed ahead and discarded, as the tool does before it asks: nothing is left
-        // to answer the question.
+        // Typed ahead and discarded by the tool's own function, as it does before it
+        // asks: nothing is left to answer the question.
         write(keyboard, b"clear-stored-trouble-codes FAKEZZ\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        tcflush(terminal, FlushArg::TCIFLUSH).unwrap();
+        discard_typeahead(terminal).unwrap();
         assert_eq!(pending(terminal), None);
         // And what is typed after that is read.
         write(keyboard, b"yes\n").unwrap();
