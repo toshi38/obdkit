@@ -1084,9 +1084,11 @@ Every attempt leaves a record, including dry runs and refusals.
     outcome that says what the unit holds, or a line of a `resolve`, and a mark
     without one blocks every write to the vehicle. A log cut back to before its
     outcome, a deleted record and a file that says "resolved" each leave the
-    vehicle blocked.
-  - **What nothing here stops.** Someone who removes the mark as well, or writes a
-    log with a chain of their own. The store is evidence against accidents, and
+    vehicle blocked. So does a deleted index: a store with a vehicle's directory
+    and no index is refused, and the index is written under a lock and made as a
+    new file, so that a vehicle never gets a second directory beside its first.
+  - **What nothing here stops.** Someone who removes the mark as well, rewrites the
+    index, or writes a log with a chain of their own. The store is evidence against accidents, and
     the mirror is the copy that such a person would have to change too.
   - A last line with no line feed, in the record of an execute, is a line that was
     being written when the tool or the computer stopped. It is taken as not

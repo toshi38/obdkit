@@ -9,7 +9,11 @@
 //!
 //! - `index.json` names each vehicle's directory: `vehicle-` and sixteen random hex
 //!   digits, drawn when the vehicle is first seen. No path derives from a vehicle
-//!   identification number. It is the one file that is written again.
+//!   identification number. It is the one file that is written again, and only while
+//!   `index.lock` is locked, so that two first runs do not drop each other's entry.
+//!   It is made as a new file, and a store that has a vehicle's directory and no
+//!   index is refused: without the index nothing says whose a directory is, and a
+//!   vehicle would get a second one, free of the block of the first.
 //! - `log.jsonl`: one record per line, each made durable before the step it
 //!   describes goes on. Each line carries the SHA-256 of the line before it.
 //! - A dry run also has `before.bin` (the saved value), `before.json` (what it is
@@ -24,8 +28,11 @@
 //! neither does a record that was deleted whole. So the block on a vehicle does not
 //! rest on the logs alone: every `used` mark needs an execute record with an intent
 //! and an outcome that says what the unit holds, or a line of a `resolve`, and a
-//! mark without one blocks. Someone who removes a mark by hand, or writes a log with
-//! a chain of their own, is not stopped by anything here.
+//! mark without one blocks. A deleted index does not lift it either: the store is
+//! refused while it has a vehicle's directory and no index. Someone who removes a
+//! mark by hand, rewrites the index, or writes a log with a chain of their own, is
+//! not stopped by anything here. A vehicle's directory that is a link is refused, in
+//! the store and in the mirror.
 //!
 //! Everything here holds identifiers in full and bytes read from a vehicle. It is
 //! written only where git does not track it, by the rule the session log uses. No
@@ -42,6 +49,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const INDEX: &str = "index.json";
+const INDEX_LOCK: &str = "index.lock";
+const VEHICLE_PREFIX: &str = "vehicle-";
 const LOG: &str = "log.jsonl";
 const BEFORE: &str = "before.bin";
 const BEFORE_FACTS: &str = "before.json";
@@ -390,10 +399,22 @@ impl Store {
         result
     }
 
-    /// The names of the vehicles' directories, by identification number.
+    /// The names of the vehicles' directories, by identification number. A store
+    /// with no index has none, unless it has a vehicle's directory: then the index
+    /// was lost, and the store is refused.
     fn index(&self) -> Result<Map<String, Json>, String> {
         let path = self.root.join(INDEX);
-        if !path.exists() {
+        if std::fs::symlink_metadata(&path).is_err() {
+            if let Some(directory) = self.a_vehicle_directory()? {
+                return Err(format!(
+                    "{}: the store has no index and has the directory {} of a vehicle. \
+                     The index says whose each directory is, and without it the block \
+                     on a vehicle cannot be read: nothing is done with the store until \
+                     its index is back (from the mirror or a backup)",
+                    path.display(),
+                    directory.display()
+                ));
+            }
             return Ok(Map::new());
         }
         let damaged = || format!("{}: not the index this tool wrote", path.display());
@@ -404,7 +425,29 @@ impl Store {
         }
     }
 
+    /// A directory of a vehicle in the store, or a link in its place, if there is one.
+    fn a_vehicle_directory(&self) -> Result<Option<PathBuf>, String> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", self.root.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("{}: {error}", self.root.display()))?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(VEHICLE_PREFIX)
+            {
+                return Ok(Some(entry.path()));
+            }
+        }
+        Ok(None)
+    }
+
     /// The directory of the vehicle with this identification number, if it has one.
+    /// One that is a link is refused: the records of a vehicle are read where the
+    /// store keeps them.
     pub fn vehicle_directory(&self, vin: &str) -> Result<Option<PathBuf>, String> {
         let name = match self.index()?.get(vin) {
             None => return Ok(None),
@@ -412,33 +455,64 @@ impl Store {
             Some(_) => return Err(format!("{}: damaged", self.root.join(INDEX).display())),
         };
         let fits = name
-            .strip_prefix("vehicle-")
+            .strip_prefix(VEHICLE_PREFIX)
             .is_some_and(|id| id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
         if !fits {
             return Err(format!("{}: damaged", self.root.join(INDEX).display()));
         }
-        Ok(Some(self.root.join(name)))
+        let directory = self.root.join(name);
+        if std::fs::symlink_metadata(&directory)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{}: a link, and a record is not read through one",
+                directory.display()
+            ));
+        }
+        Ok(Some(directory))
     }
 
     /// The directory of the vehicle, made with a random name and put in the index
-    /// if the vehicle has none.
+    /// if the vehicle has none. The index is read and written while `index.lock` is
+    /// locked, so that two runs that each see a vehicle first both keep their entry.
     fn vehicle_directory_made(&mut self, vin: &str) -> io::Result<PathBuf> {
         if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
             return Ok(directory);
         }
-        let random = self.nonce()?;
-        let name = format!("vehicle-{}", hex(&random[..8]).to_lowercase());
+        let _lock = self.index_locked()?;
+        // Another run may have put the vehicle in while this one waited.
+        if let Some(directory) = self.vehicle_directory(vin).map_err(io_error)? {
+            return Ok(directory);
+        }
         let mut vehicles = self.index().map_err(io_error)?;
+        let random = self.nonce()?;
+        let name = format!("{VEHICLE_PREFIX}{}", hex(&random[..8]).to_lowercase());
         vehicles.insert(vin.to_owned(), json!(name));
-        // A new file under another name, then the name changed over: a reader sees
-        // the index as it was or as it is.
-        let temporary = format!("{INDEX}.{}", std::process::id());
-        let _ = std::fs::remove_file(self.root.join(&temporary));
         let text = format!("{}\n", json!({ "vehicles": vehicles }));
-        write_new(&self.root, &temporary, text.as_bytes())?;
-        std::fs::rename(self.root.join(&temporary), self.root.join(INDEX))?;
-        sync_directory(&self.root)?;
+        if std::fs::symlink_metadata(self.root.join(INDEX)).is_err() {
+            // The first index is a new file: one that is there by now is not
+            // written over.
+            write_new(&self.root, INDEX, text.as_bytes())?;
+        } else {
+            // A new file under another name, then the name changed over: a reader
+            // sees the index as it was or as it is.
+            let temporary = format!("{INDEX}.{}", std::process::id());
+            let _ = std::fs::remove_file(self.root.join(&temporary));
+            write_new(&self.root, &temporary, text.as_bytes())?;
+            std::fs::rename(self.root.join(&temporary), self.root.join(INDEX))?;
+            sync_directory(&self.root)?;
+        }
         Ok(self.root.join(name))
+    }
+
+    /// `index.lock` in the store, locked for as long as what is returned is held.
+    fn index_locked(&self) -> io::Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        let lock = open(&self.root, INDEX_LOCK, Opening::Append).map_err(io_error)?;
+        nix::fcntl::flock(lock.as_raw_fd(), nix::fcntl::FlockArg::LockExclusive).map_err(
+            |error| io_error(format!("{}: {error}", self.root.join(INDEX_LOCK).display())),
+        )?;
+        Ok(lock)
     }
 
     /// Makes the directory of this attempt under `parent` and opens its log.
@@ -835,7 +909,16 @@ impl Records for Store {
         let (Some(vehicle), Some(name)) = (vehicle, directory.file_name()) else {
             return Err("the record of the dry run has no place in the store".into());
         };
-        let copy = mirror.join(vehicle).join(name);
+        let in_mirror = mirror.join(vehicle);
+        if std::fs::symlink_metadata(&in_mirror)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(format!(
+                "the mirror copy: {}: a link, and a copy is not written or read through one",
+                in_mirror.display()
+            ));
+        }
+        let copy = in_mirror.join(name);
         let failed = |what: &str, why: String| format!("the mirror copy: {what}: {why}");
         for file in [LOG, BEFORE, BEFORE_FACTS, REPORT] {
             let original = read(&directory.join(file))?;

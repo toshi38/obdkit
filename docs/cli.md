@@ -739,11 +739,18 @@ What the store holds against, and what it does not:
   `resolve`, and blocks without one.
 - A last line that was never finished is taken as not there, so a write that was
   interrupted is one `resolve` can read.
-- A record is not read through a link, and the mirror is compared with the store
+- A deleted `index.json` does not lift it either: a store that has a vehicle's
+  directory and no index is refused, whatever the command, so a vehicle cannot get
+  a second directory free of the block of its first. The index is made as a new
+  file and written while `index.lock` is locked, so two first runs at once both
+  keep their entry.
+- A record is not read through a link, a vehicle's directory that is a link is
+  refused in the store and in the mirror, and the mirror is compared with the store
   after every link in both paths has been followed.
-- Someone who removes a mark as well, or writes a whole log with a chain of their
-  own, is not stopped by anything here. Neither is someone who builds the tool
-  from another checkout, which has another `local/`.
+- Someone who removes a mark as well, rewrites the index so that a vehicle points
+  at another directory, or writes a whole log with a chain of their own, is not
+  stopped by anything here. Neither is someone who builds the tool from another
+  checkout, which has another `local/`.
 
 The store holds identifiers in full and bytes read from a vehicle. It is made only
 where git does not track it, by the rule the session log uses, with files only this

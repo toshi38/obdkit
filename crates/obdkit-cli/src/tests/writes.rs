@@ -1463,6 +1463,133 @@ fn a_shortened_log_a_deleted_record_and_a_made_up_marker_do_not_lift_the_block()
 }
 
 #[test]
+fn a_deleted_index_does_not_lift_the_block_and_gives_the_vehicle_no_second_directory() {
+    if obdkit_stn::BENCH {
+        return;
+    }
+    let (scratch, _) = blocked("index-gone");
+    let vehicle = scratch.vehicle();
+    std::fs::remove_file(scratch.store().join("index.json")).unwrap();
+    let ran = scratch.dry_run(gate(Outcome::Verified));
+    assert_ne!(ran.code, 0, "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains("the store has no index"),
+        "{}",
+        ran.stdout
+    );
+    let typed = confirmation();
+    let again = scratch.execute(&digest(), gate(Outcome::Verified), &env(Some(&typed)));
+    assert_ne!(again.code, 0, "{}", again.stdout);
+    assert!(
+        again.stdout.contains("the store has no index"),
+        "{}",
+        again.stdout
+    );
+    // Neither made an index or another directory for the vehicle.
+    assert!(!scratch.store().join("index.json").exists());
+    let vehicles: Vec<PathBuf> = std::fs::read_dir(scratch.store())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("vehicle-")
+        })
+        .collect();
+    assert_eq!(vehicles, [vehicle]);
+}
+
+#[test]
+fn runs_that_each_see_a_vehicle_first_keep_every_entry_of_the_index() {
+    use crate::store::{Attempt, Store};
+    use obdkit_stn::write::Records;
+    let scratch = Scratch::new("index-lock");
+    let vehicles = crate::vehicles::Vehicles::load(
+        &scratch.local().join("vehicles.yaml").display().to_string(),
+    )
+    .unwrap();
+    // Made up at run time: seventeen characters that end in letters and a number.
+    let numbers: Vec<String> = (0..12).map(|n| format!("ZZZFAKEFAKEFAKE{n:02}")).collect();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(numbers.len()));
+    let runs: Vec<_> = numbers
+        .iter()
+        .cloned()
+        .map(|number| {
+            let (root, local, vehicles) = (scratch.store(), scratch.local(), vehicles.clone());
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut store = Store::new(
+                    &root,
+                    &local,
+                    vehicles,
+                    Attempt::DryRun,
+                    OPERATION,
+                    crate::writes::plan_text,
+                )
+                .unwrap();
+                barrier.wait();
+                store.vehicle(&number).unwrap();
+            })
+        })
+        .collect();
+    for run in runs {
+        run.join().unwrap();
+    }
+    let index = std::fs::read(scratch.store().join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    let entries = index["vehicles"].as_object().unwrap();
+    assert_eq!(entries.len(), numbers.len(), "{index}");
+    for number in &numbers {
+        let name = entries[number].as_str().unwrap();
+        assert!(scratch.store().join(name).is_dir(), "{name}");
+    }
+}
+
+#[test]
+fn a_vehicle_directory_that_is_a_link_is_refused_in_the_store_and_in_the_mirror() {
+    if obdkit_stn::BENCH {
+        return;
+    }
+    let typed = confirmation();
+    // In the store.
+    let scratch = Scratch::new("vehicle-link");
+    assert_eq!(scratch.dry_run(gate(Outcome::Verified)).code, 0);
+    let vehicle = scratch.vehicle();
+    let aside = scratch.root.join("moved-vehicle");
+    std::fs::rename(&vehicle, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &vehicle).unwrap();
+    let ran = scratch.dry_run(gate(Outcome::Verified));
+    assert_ne!(ran.code, 0);
+    assert!(
+        ran.stdout
+            .contains("a link, and a record is not read through one"),
+        "{}",
+        ran.stdout
+    );
+    let ran = scratch.execute(&digest(), gate(Outcome::Verified), &env(Some(&typed)));
+    assert_ne!(ran.code, 0);
+    assert!(!aside.join("used").exists());
+    // In the mirror.
+    let scratch = Scratch::new("mirror-vehicle-link");
+    assert_eq!(scratch.dry_run(gate(Outcome::Verified)).code, 0);
+    let elsewhere = scratch.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(scratch.mirror()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, scratch.mirror().join(scratch.vehicle_name())).unwrap();
+    let ran = scratch.execute(&digest(), gate(Outcome::Verified), &env(Some(&typed)));
+    assert_eq!(ran.code, 10, "{}", ran.stdout);
+    assert!(
+        ran.stdout
+            .contains("a link, and a copy is not written or read through one"),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(!scratch.vehicle().join("used").exists());
+}
+
+#[test]
 fn a_last_line_that_was_never_finished_is_an_intent_without_an_outcome_that_resolve_handles() {
     if obdkit_stn::BENCH {
         return;
