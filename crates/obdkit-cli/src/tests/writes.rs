@@ -1056,6 +1056,10 @@ fn each_outcome_has_its_own_exit_status_and_its_words() {
         let last = ran.stderr.lines().last();
         if code == 13 {
             assert_eq!(last, Some(crate::WRITE_STOP), "{name}");
+            // It holds whether the read back was an outcome or not: it does not say
+            // that what the unit holds is unknown, which the report may contradict.
+            assert!(!crate::WRITE_STOP.contains("not known"), "{name}");
+            assert!(crate::WRITE_STOP.contains("if the report says"), "{name}");
         } else {
             assert!(!ran.stderr.contains("stop:"), "{name}: {}", ran.stderr);
         }
@@ -1581,6 +1585,13 @@ fn runs_that_each_see_a_vehicle_first_keep_every_entry_of_the_index() {
         let name = entries[number].as_str().unwrap();
         assert!(scratch.store().join(name).is_dir(), "{name}");
     }
+    // No file the index was written through is left behind.
+    let left: Vec<String> = std::fs::read_dir(scratch.store())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("index.json."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

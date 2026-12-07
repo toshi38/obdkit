@@ -1353,7 +1353,7 @@ stop: on a vehicle this stops the procedure of docs/first-vehicle.md. Nothing af
   13 or 14 ends with a `stop:` line that names the write:
 
   ```text
-  stop: what the control unit holds after this write, or the record of it, is not known. Nothing more is sent to the vehicle and no write is run again until a person has read the record, and a write without an outcome has been read back with `obdkit resolve`.
+  stop: the answer to this write, or its record, is not whole. Nothing more is sent to the vehicle and no write is run again until a person has read the report and the record, and, if the report says the write has no outcome, `obdkit resolve` has read the control unit back.
   ```
 
 What is not supported is printed as such and is not a failed read:

@@ -124,13 +124,15 @@ pub const STOP: &str = "stop: on a vehicle this stops the procedure of \
     docs/first-vehicle.md. Nothing after it is tried, and the command is not run \
     again, with these settings or others.";
 
-/// The last line of standard error when a write ended with what a control unit holds,
-/// or the record of what was done, not known (exit 13 and 14). A write is not a step
-/// of the procedure of `docs/first-vehicle.md`: this line names the write.
-pub const WRITE_STOP: &str = "stop: what the control unit holds after this write, or \
-    the record of it, is not known. Nothing more is sent to the vehicle and no write \
-    is run again until a person has read the record, and a write without an outcome \
-    has been read back with `obdkit resolve`.";
+/// The last line of standard error when the answer to a write did not say what
+/// happened, or the record of what was done could not be kept (exit 13 and 14). The
+/// read back may still have said what the unit holds, and the line holds for both. A
+/// write is not a step of the procedure of `docs/first-vehicle.md`: this line names
+/// the write.
+pub const WRITE_STOP: &str = "stop: the answer to this write, or its record, is not \
+    whole. Nothing more is sent to the vehicle and no write is run again until a \
+    person has read the report and the record, and, if the report says the write has \
+    no outcome, `obdkit resolve` has read the control unit back.";
 
 /// Runs the tool up to its error message. `stop` is set when the command failed in a
 /// way that stops the procedure of `docs/first-vehicle.md`.
