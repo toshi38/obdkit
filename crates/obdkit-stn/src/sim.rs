@@ -32,6 +32,11 @@
 //! time, except that each byte of an endless stream takes as long as a byte at 115200
 //! baud. So what a test sees does not depend on how fast it runs.
 //!
+//! A test can pull the cable at a moment of that clock: from then on every read and
+//! every write fails, as an operating system reports a USB serial device that has gone
+//! away, after what had arrived before has been read. The error is the simulator's
+//! choice.
+//!
 //! Requests longer than one frame follow the manual's `STPX` and `STCSEGT`: the message is
 //! split into a first frame and consecutive frames with the protocol control bytes
 //! inserted, the consecutive frames are sent at the separation time the control unit gives
@@ -770,6 +775,12 @@ pub struct Sim {
     pub voltages: VecDeque<String>,
     /// The next write to the adapter fails, as when the cable is pulled.
     pub fail_next_write: bool,
+    /// From this moment the cable is pulled: every read and every write fails, and a
+    /// read that would wait past it fails at it. What the adapter printed before it can
+    /// still be read, as the serial port of the host has it. This is what an operating
+    /// system reports for a USB serial device that goes away; the error is the
+    /// simulator's choice.
+    pub cable_pulled_at: Option<Instant>,
     /// How long the adapter is deaf after it restarts of its own accord.
     pub deaf_for: Duration,
     /// The adapter restarts, printing nothing, when the byte at this place reaches it,
@@ -963,6 +974,7 @@ impl Sim {
             raw_answers: RawAnswers::AsOnTheBus,
             voltages: VecDeque::new(),
             fail_next_write: false,
+            cable_pulled_at: None,
             deaf_for: Duration::ZERO,
             restart_at: None,
             lose_from_line: None,
@@ -1086,6 +1098,12 @@ impl Sim {
         self.echo_pending = None;
         self.last_command = None;
         self.deaf_until = Some(self.clock + self.deaf_for);
+    }
+
+    /// Whether the cable has been pulled by now.
+    fn cable_is_pulled(&self) -> bool {
+        self.cable_pulled_at
+            .is_some_and(|pulled| self.clock >= pulled)
     }
 
     /// The time on the simulated adapter's clock.
@@ -2845,7 +2863,7 @@ pub const STREAM_BYTE_TIME: Duration = Duration::from_micros(87);
 impl Link for SimLink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut sim = self.0.borrow_mut();
-        if std::mem::take(&mut sim.fail_next_write) {
+        if std::mem::take(&mut sim.fail_next_write) || sim.cable_is_pulled() {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
         }
         sim.written.extend_from_slice(bytes);
@@ -2858,6 +2876,9 @@ impl Link for SimLink {
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         let mut sim = self.0.borrow_mut();
+        if sim.cable_is_pulled() && sim.out.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+        }
         if let Some(text) = sim.babble_text.clone() {
             buf[0] = text[sim.babble_at % text.len()];
             sim.babble_at += 1;
@@ -2880,7 +2901,16 @@ impl Link for SimLink {
         // within the timeout, or by the whole timeout if there is none.
         let give_up = sim.clock + timeout;
         while sim.out.is_empty() {
+            let pulled = sim.cable_pulled_at.filter(|pulled| *pulled <= give_up);
             match sim.next_output() {
+                Some(at) if pulled.is_some_and(|pulled| pulled <= at) => {
+                    sim.clock = sim.clock.max(pulled.unwrap());
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+                }
+                None if pulled.is_some() => {
+                    sim.clock = sim.clock.max(pulled.unwrap());
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+                }
                 Some(at) if at <= give_up => {
                     sim.clock = sim.clock.max(at);
                     sim.advance();
@@ -4144,6 +4174,36 @@ mod tests {
         assert_eq!(heard.matches('\r').count(), 4, "{heard:?}");
         link.write_all(b" ").unwrap();
         assert_eq!(read_raw(&mut link), "STOPPED\r\r|OK\r\r>");
+    }
+
+    #[test]
+    fn a_pulled_cable_fails_every_read_and_write_from_its_moment_on() {
+        let mut link = monitor();
+        link.0.borrow_mut().traffic = vec![
+            Traffic::extended(10, HEARD, &[1]),
+            Traffic::extended(20, HEARD, &[2]),
+            Traffic::extended(60, HEARD, &[3]),
+        ];
+        let pulled = link.now() + ms(40);
+        link.0.borrow_mut().cable_pulled_at = Some(pulled);
+        link.write_all(b"STM|ATSS\r").unwrap();
+        // What was printed before the pull is read, in the reads it arrives in.
+        assert_eq!(within(&mut link, 15), "01200021101\r");
+        let mut chunk = [0u8; 512];
+        let count = link.read(&mut chunk, ms(10)).unwrap();
+        assert_eq!(&chunk[..count], b"01200021102\r");
+        // A read that would wait past the pull fails at its moment, and so does every
+        // read and write after it.
+        let error = link.read(&mut chunk, ms(1000)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(link.now(), pulled);
+        assert!(link.read(&mut chunk, ms(1)).is_err());
+        assert!(link.write_all(b" ").is_err());
+        assert_eq!(link.0.borrow().interrupted, 0);
+        // A read that ends before the pull is a read like any other.
+        let mut link = monitor();
+        link.0.borrow_mut().cable_pulled_at = Some(link.now() + ms(500));
+        assert_eq!(link.read(&mut chunk, ms(100)).unwrap(), 0);
     }
 
     #[test]

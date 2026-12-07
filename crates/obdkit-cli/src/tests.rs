@@ -73,8 +73,9 @@ impl Device for Shared {
         &mut self,
         listen: &Listen,
         limits: ListenLimits,
-    ) -> obdkit_stn::error::Result<Capture> {
-        self.0.borrow_mut().listen(listen, limits)
+        receiver: &mut dyn obdkit_stn::Receiver,
+    ) -> Result<obdkit_stn::Ended, obdkit_stn::Unconfirmed> {
+        self.0.borrow_mut().listen(listen, limits, receiver)
     }
 
     fn raw_session(
@@ -1656,10 +1657,16 @@ impl Device for Recorder {
         true
     }
 
-    fn listen(&mut self, _: &Listen, _: ListenLimits) -> obdkit_stn::error::Result<Capture> {
-        Err(obdkit_stn::Error::RequestRefused(
-            "the recorder does not listen".into(),
-        ))
+    fn listen(
+        &mut self,
+        _: &Listen,
+        _: ListenLimits,
+        _: &mut dyn obdkit_stn::Receiver,
+    ) -> Result<obdkit_stn::Ended, obdkit_stn::Unconfirmed> {
+        Err(obdkit_stn::Unconfirmed {
+            why: obdkit_stn::WhyUnconfirmed::NotStarted,
+            error: obdkit_stn::Error::RequestRefused("the recorder does not listen".into()),
+        })
     }
 
     fn raw_session(

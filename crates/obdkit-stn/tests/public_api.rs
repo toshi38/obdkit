@@ -8,7 +8,8 @@ use obdkit_stn::FramingRead;
 use obdkit_stn::{
     Adapter, AnswerStart, CanFrame, CanId, CanTarget, Capture, Detail, Ended, Error, Fault,
     Framing, FramingMessage, IdBits, IdFilter, JoinError, Listen, ListenLimits, Message, Protocol,
-    RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest, Responders, UnitReads,
+    RawFrame, RawProtocol, RawSanction, RawSession, ReadRequest, Receiver, Responders, Unconfirmed,
+    UnitReads,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -606,6 +607,7 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "can_request",
             "framing_proven_for",
             "listen",
+            "listen_with",
             "raw_session",
         ]
     );
@@ -1465,8 +1467,29 @@ fn listening_adds_no_way_to_send_bytes_or_commands() {
     let library = include_str!("../src/lib.rs");
     assert!(library.contains("\npub mod raw;\n"));
     assert!(library.contains(
-        "pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};"
+        "pub use raw::{\n    Capture, Ended, Flow, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol, Receiver,\n    Unconfirmed, WhyUnconfirmed,\n};"
     ));
+    // Listening that hands frames over takes the same two values and something to hand
+    // them to, which gets frames and says whether to go on, and nothing else.
+    let _: fn(
+        &mut Adapter,
+        &Listen,
+        ListenLimits,
+        &mut dyn Receiver,
+    ) -> Result<Ended, Unconfirmed> = Adapter::listen_with;
+    let receiver = raw.find("pub trait Receiver").expect("the trait");
+    let receiver = &raw[receiver..raw[receiver..].find("\n}\n").unwrap() + receiver];
+    let methods: Vec<&str> = receiver
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("fn "))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "frame(&mut self, frame: RawFrame) -> Flow;",
+            "pause(&mut self) -> Flow {"
+        ]
+    );
 }
 
 // ---- raw transmit

@@ -9,8 +9,8 @@ use obdkit_stn::write::{
     Resolution, Rule, Surroundings,
 };
 use obdkit_stn::{
-    CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol, RawFrame,
-    RawSanction, ReadRequest,
+    CanId, CanTarget, Capture, Ended, Fault, Flow, Identity, Listen, ListenLimits, Message,
+    Protocol, RawFrame, RawSanction, ReadRequest, Receiver, Unconfirmed, WhyUnconfirmed,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -148,12 +148,35 @@ impl RawExchange for ScriptedSession<'_> {
     }
 }
 
+/// How a scripted listen goes: the frames handed over, in order, and how it ends.
+struct Listened {
+    frames: Vec<RawFrame>,
+    end: Result<Ended, Unconfirmed>,
+}
+
+/// Why a listen that failed with `error` and handed nothing over is not confirmed, as
+/// the driver says it.
+fn why_of(error: &obdkit_stn::Error) -> WhyUnconfirmed {
+    match error {
+        obdkit_stn::Error::AdapterReset => WhyUnconfirmed::Restart,
+        obdkit_stn::Error::Fault {
+            fault: Fault::BufferFull,
+            ..
+        } => WhyUnconfirmed::BufferFull,
+        obdkit_stn::Error::Fault { .. } => WhyUnconfirmed::AdapterFault,
+        obdkit_stn::Error::Reassembly(_) => WhyUnconfirmed::MalformedLine,
+        obdkit_stn::Error::UnexpectedReply { .. } => WhyUnconfirmed::NotAsked,
+        obdkit_stn::Error::RequestRefused(_) => WhyUnconfirmed::NotStarted,
+        _ => WhyUnconfirmed::EndNotConfirmed,
+    }
+}
+
 /// An adapter that expects an exact sequence of requests and plays back the answers
 /// written for each. Any other request fails the test. Listens and raw sessions are
 /// scripted the same way, each in its own queue.
 pub(crate) struct Fake {
     steps: VecDeque<Step>,
-    listens: VecDeque<obdkit_stn::error::Result<Capture>>,
+    listens: VecDeque<Listened>,
     raw_sessions: VecDeque<RawScript>,
     /// The frames sent in raw sessions, with the identifier each went to.
     pub(crate) raw_sent: Vec<(CanId, Vec<u8>)>,
@@ -161,8 +184,12 @@ pub(crate) struct Fake {
     pub(crate) sanctions: Vec<String>,
     /// The jobs of the write gate, each played by what a test wrote for it.
     gates: VecDeque<Gate>,
-    /// Raised while the adapter listens, as a signal that arrives during a listen is.
-    pub(crate) interrupted_while_listening: Option<Interrupt>,
+    /// Raised while the adapter listens, as a signal that arrives during a listen is:
+    /// after this many frames have been handed over.
+    pub(crate) interrupted_while_listening: Option<(usize, Interrupt)>,
+    /// The tool crashes while the adapter listens, after this many frames have been
+    /// handed over: the listen panics.
+    pub(crate) crash_after_frames: Option<usize>,
     /// Raised when this many raw frames have been sent in a session.
     pub(crate) interrupted_after_frames: Option<(usize, Interrupt)>,
     /// How long after that frame it is raised: nothing, or a time that falls into the
@@ -190,6 +217,7 @@ impl Fake {
             raw_sent: Vec::new(),
             sanctions: Vec::new(),
             interrupted_while_listening: None,
+            crash_after_frames: None,
             interrupted_after_frames: None,
             interrupt_delay: Duration::ZERO,
             log: Log::default(),
@@ -242,9 +270,37 @@ impl Fake {
         self
     }
 
-    /// The next listen ends with `outcome`.
+    /// The next listen hands over the frames of a capture and is confirmed, or hands
+    /// over nothing and ends with the error.
     pub(crate) fn hears(mut self, outcome: obdkit_stn::error::Result<Capture>) -> Fake {
-        self.listens.push_back(outcome);
+        self.listens.push_back(match outcome {
+            Ok(capture) => Listened {
+                frames: capture.frames,
+                end: Ok(capture.ended),
+            },
+            Err(error) => Listened {
+                frames: Vec::new(),
+                end: Err(Unconfirmed {
+                    why: why_of(&error),
+                    error,
+                }),
+            },
+        });
+        self
+    }
+
+    /// The next listen hands over `frames` and then ends, not confirmed, with `why` and
+    /// `error`.
+    pub(crate) fn hears_unconfirmed(
+        mut self,
+        frames: Vec<RawFrame>,
+        why: WhyUnconfirmed,
+        error: obdkit_stn::Error,
+    ) -> Fake {
+        self.listens.push_back(Listened {
+            frames,
+            end: Err(Unconfirmed { why, error }),
+        });
         self
     }
 
@@ -348,21 +404,55 @@ impl Device for Fake {
         self.framing_proven
     }
 
+    /// Hands the scripted frames over one at a time, asking the receiver between them as
+    /// the driver does. A receiver that asks to stop gets no further frame, and a
+    /// confirmed listen then ends as the caller's, unless every frame had been handed
+    /// over and the frame limit ended it.
     fn listen(
         &mut self,
         listen: &Listen,
         limits: ListenLimits,
-    ) -> obdkit_stn::error::Result<Capture> {
+        receiver: &mut dyn Receiver,
+    ) -> Result<Ended, Unconfirmed> {
         self.note(format!("listen {listen:?} {limits:?}"));
         // A listen makes the driver forget the proof (`docs/driver.md`, "The framing
         // proof").
         self.framing_proven = false;
-        if let Some(interrupt) = &self.interrupted_while_listening {
-            interrupt.raise();
-        }
-        self.listens
+        let Listened { frames, end } = self
+            .listens
             .pop_front()
-            .unwrap_or_else(|| panic!("unexpected listen"))
+            .unwrap_or_else(|| panic!("unexpected listen"));
+        let total = frames.len();
+        let mut handed = 0;
+        let mut stopped = false;
+        let mut frames = frames.into_iter();
+        loop {
+            if self.crash_after_frames == Some(handed) {
+                panic!("a crash of the tool while the adapter listens");
+            }
+            if let Some((after, interrupt)) = &self.interrupted_while_listening {
+                if *after == handed {
+                    interrupt.raise();
+                }
+            }
+            if receiver.pause() == Flow::Stop {
+                stopped = true;
+                break;
+            }
+            let Some(frame) = frames.next() else {
+                break;
+            };
+            handed += 1;
+            if receiver.frame(frame) == Flow::Stop {
+                stopped = true;
+                break;
+            }
+        }
+        match end {
+            Ok(Ended::FrameLimit) if handed == total => Ok(Ended::FrameLimit),
+            Ok(_) if stopped => Ok(Ended::Caller),
+            other => other,
+        }
     }
 
     fn raw_session(

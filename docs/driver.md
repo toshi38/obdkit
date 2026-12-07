@@ -50,6 +50,23 @@ let listen = Listen::new(RawProtocol::HsCan500Kbps29Bit, &[unit])?;
 let capture = adapter.listen(&listen, ListenLimits::new(2000, Duration::from_secs(5))?)?;
 ```
 
+Or each frame as it arrives, with a way to end the listen early, and at the end whether
+the frames handed over are confirmed as the whole capture:
+
+```rust
+use obdkit_stn::{Flow, RawFrame};
+
+let limits = ListenLimits::new(2000, Duration::from_secs(5))?;
+let mut keep = |frame: RawFrame| {
+    println!("{} {:02X?}", frame.id, frame.data);
+    Flow::Continue
+};
+match adapter.listen_with(&listen, limits, &mut keep) {
+    Ok(ended) => println!("confirmed, ended by {ended:?}"),
+    Err(unconfirmed) => println!("not confirmed ({:?}): {unconfirmed}", unconfirmed.why),
+}
+```
+
 A raw session takes a sanction: which preset, which framing on which identifier, what
 may be read from which unit, and where answers come from. On a vehicle it is step 5 of
 `docs/first-vehicle.md`, after the steps before it:
@@ -195,7 +212,9 @@ does not widen:
   "The stored preset" under "Listening on a raw preset".
 - Every line it writes has the terminator, like every other line. The one thing it
   writes that is not a line is the single space that stops the adapter, which is the
-  same space that starts a resynchronisation.
+  same space that starts a resynchronisation. `Adapter::listen_with`, which hands
+  frames over as they arrive and can be ended early by its caller, writes the same
+  lines and the same space: ending early only writes that space sooner.
 - The adapter does not acknowledge frames while it monitors in the mode the driver
   sets (`STCMM 0`). That is the manual's statement. On a bus it has not been seen
   (#111), and the manual does not say whether an adapter in this mode can put an error
@@ -938,13 +957,15 @@ one the filters of the call have, and the only one a returned frame can have.
 - Without a protocol selected (`set_protocol`) the call is refused with
   `Error::RequestRefused` and none of these lines is written.
 
-*Stopping.* The call ends in one of three ways:
+*Stopping.* The call ends in one of four ways:
 
 1. The adapter has counted the frames asked for. It leaves monitoring by itself and
    nothing is written.
 2. The time is up first, counted from the moment the monitoring line was written. The
    host writes exactly one space and waits at most two seconds for the prompt.
-3. A fault message or a restart (below).
+3. The caller of `Adapter::listen_with` asks to stop (below). The time is then up at
+   that moment, and the host stops the adapter as in 2.
+4. A fault message, a line that fails the checks of the host, or a restart (below).
 
 Why a space, and never a carriage return:
 
@@ -1023,7 +1044,10 @@ returned: a capture with a hole in an unknown place is not evidence of what was 
 bus. `<RX ERROR` is `Fault::RxError`, the sign of a bus at another bit rate, and
 `OUT OF MEMORY` in answer to a filter is `Fault::OutOfMemory`. After a fault message
 the host does not go on listening for the rest of the time: if the adapter has not
-ended by itself 200 ms later, it is stopped.
+ended by itself 200 ms later, it is stopped. `Adapter::listen_with` hands over the
+frames printed before a fault message and none after it, and its result says that they
+are not confirmed (`WhyUnconfirmed::BufferFull`, `WhyUnconfirmed::AdapterFault`):
+`docs/raw-can.md`, decision R1.
 
 *Leaving.* After the monitoring line has ended, however it ended, unless the adapter
 restarted:
@@ -1038,6 +1062,8 @@ restarted:
 - The frames are returned only after every one of these lines has been answered `OK`
   with the `OK` of the terminator after it, and without a resynchronisation between
   them. That is the proof that the adapter did not restart while it monitored.
+  `Adapter::listen_with` has handed them over before; its result is where this proof
+  is given or withheld.
 - The target setup of the read path is forgotten, so the next `can_request` sets its
   target up afresh, filters included, and behaves as it does on an adapter that has
   never listened.
@@ -1067,6 +1093,43 @@ What is left:
 - The same holds after a listen whose leaving was not confirmed, and after a program
   that died while the adapter listened.
 
+*Frames as they arrive.* `Adapter::listen` keeps the frames until the end and returns
+them only with the proof. `Adapter::listen_with` writes the same lines and hands each
+frame to a `Receiver` as soon as its line has been read and has passed the checks of
+the host, in the order the adapter printed them. That way a caller can keep a capture
+as it is heard, and loses nothing it was handed if it, the adapter or the cable fails
+before the end.
+
+- *A frame handed over is provisional.* The proof that the adapter did not restart
+  comes at the end: the reply to the monitoring line ends as it must, and every line
+  of leaving is confirmed. A restart can only be seen after the fact: from its banner,
+  an echo, or a line of leaving answered as only a restarted adapter answers, and a
+  restarting adapter can print a line that reads as a frame before its banner. So the
+  result is `Ok(Ended)` when every frame the adapter printed was handed over and all
+  of the proof was seen, and otherwise `Err(Unconfirmed)`, with why
+  (`WhyUnconfirmed`) and the error `Adapter::listen` returns in that case. The frames
+  handed over before are the caller's, marked by that result as not confirmed.
+- *Why not confirmed.* `Restart` (at any point, leaving included), `BufferFull` and
+  `AdapterFault` (frames before the message are handed over, none after it),
+  `MalformedLine` and `NotAsked` (a line that is not a whole frame; a frame no filter
+  accepts, of the other identifier length, or one more than the frame limit: the line
+  is not handed over, nor anything after it, and the adapter is stopped at once, since
+  the call has failed), `EndNotConfirmed` (no `STOPPED` or no `OK` where they must be,
+  no prompt, a serial link that failed, as when the cable is pulled, or a line of
+  leaving not confirmed), and `NotStarted` (refused, or failed before the monitoring
+  line: nothing was handed over).
+- *Ending early.* The receiver answers each frame with a `Flow`, and is also asked
+  after every read of the adapter (`Receiver::pause`, at least every 50 ms), so that
+  a caller can end a listen on a quiet bus. `Flow::Stop` brings the time limit forward
+  to that moment, and everything else is as at the time limit: the space is written
+  under the same rule (after a read that returned nothing, or one short read more),
+  frames printed before `STOPPED` are still handed over, and leaving is the same. A
+  confirmed listen that ended so is `Ended::Caller`. If the count is reached as the
+  stop is asked for, the adapter has ended by itself and it is `Ended::FrameLimit`.
+  Nothing is written that a listen to its limits does not write.
+- The receiver runs while the adapter monitors. One that takes long holds up the
+  reading of the serial line, and on a busy bus that ends in `BUFFER FULL`.
+
 *A program that dies while the adapter monitors* leaves it monitoring until it has
 counted its frames, with the raw preset stored. The next `Adapter::open` finds it so
 and stops it with the space of its first resynchronisation, on a quiet bus and on a
@@ -1077,10 +1140,17 @@ adapter only.
 *The tests.* `src/listen_tests.rs` runs the driver against the simulated adapter: every
 way of ending, every refusal and fault, a restart between any two lines, while the
 adapter monitors and as it is stopped, and after each of them a request that has to
-behave as on an adapter that never listened. The session of the restart sweep
+behave as on an adapter that never listened. For `listen_with` it has frames handed
+over in order as they arrive, an early stop by the caller on a busy and on a quiet
+bus, a restart mid-listen and between any two lines of a listen the caller ends, a
+cable pulled mid-listen (the simulated adapter's serial link fails from a set moment),
+`BUFFER FULL`, a fault message, every line that fails the checks, an end that is not
+confirmed and a listen that never monitored, each with the frames kept and the reason. The session of the restart sweep
 (`src/driver_tests.rs`) listens too, so a restart is placed at every byte of every line
 of listening, and the tour and the random sessions of `src/api_guarantees.rs` check
-every end of every one of those lines against the model of a restarted adapter. The
+every end of every one of those lines against the model of a restarted adapter. Half
+the listens of the random sessions hand their frames over and are ended by the caller
+at a random frame or pause. The
 simulated adapter's side of monitoring has tests of its own in `src/sim.rs`, written
 from the manual and the measurements.
 
@@ -1813,6 +1883,10 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
     choice: open on an ISO 15765 preset, closed on an ISO 11898 one.
   - A carriage return that arrives when the count has just been reached. The driver
     never writes one to stop the adapter.
+  - Frames handed over as they arrive (`Adapter::listen_with`), a listen ended early
+    by its caller, and a cable pulled while the adapter monitors: the simulated
+    adapter only. With nothing on the plug a listen ended early is the same space as
+    at the time limit, written sooner; it has not been typed on the real adapter.
 - Replies that carry no message: a reply with nothing before the prompt, `NO DATA` next
   to other lines, and flow control frames from a control unit are errors. Whether a real
   adapter ever prints any of these has not been seen.

@@ -6,7 +6,7 @@ use super::*;
 use crate::args::{self, Command};
 use crate::failure::Kind;
 use crate::listen::{CAPTURE_HEADER, CAPTURE_SUFFIX};
-use obdkit_stn::{Ended, IdBits, IdFilter, RawFrame, RawProtocol};
+use obdkit_stn::{Ended, IdBits, IdFilter, RawFrame, RawProtocol, WhyUnconfirmed};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -500,6 +500,8 @@ fn a_listen_prints_counts_and_identifiers_and_no_data() {
          identifiers, preset 32\n\
          Filters: 01200021, 18DAF100/1FFFFF00\n\
          4 frames, ended by the time limit (1000 ms; the frame limit was 100)\n\
+         Confirmed: these are all the frames the adapter printed, and it left monitoring in \
+         order\n\
          Identifiers heard\n\
          \x20 01200021: 2 frames of 8 bytes\n\
          \x20 18DAF110: 2 frames of 0 to 3 bytes\n\
@@ -535,12 +537,15 @@ fn a_listen_prints_counts_and_identifiers_and_no_data() {
             "time_limit_ms": 1000,
             "frames": 4,
             "ended": "time-limit",
+            "confirmed": true,
+            "not_confirmed_because": null,
             "identifiers": [
                 { "identifier": "01200021", "frames": 2, "shortest_bytes": 8, "longest_bytes": 8 },
                 { "identifier": "18DAF110", "frames": 2, "shortest_bytes": 0, "longest_bytes": 3 },
             ],
             "capture": file.display().to_string(),
             "capture_written": true,
+            "frames_in_capture": 4,
             "read_path_check": { "made": false },
             "strays": [],
             "identifiers_masked": true,
@@ -613,7 +618,7 @@ fn a_listen_says_how_it_ended_and_a_quiet_bus_is_a_result() {
         outcome.stdout
     );
     assert!(outcome.stdout.contains("  01200021: 2 frames of 1 byte\n"));
-    assert!(capture_text(&directory).ends_with("ended frame-limit\n"));
+    assert!(capture_text(&directory).ends_with("\nconfirmed frame-limit 2\n"));
 
     let directory = TempDir::new("listen-quiet");
     let outcome = run_words(
@@ -635,7 +640,7 @@ fn a_listen_says_how_it_ended_and_a_quiet_bus_is_a_result() {
     );
     let text = capture_text(&directory);
     assert!(
-        text.ends_with("ended time-limit\n") && !text.contains("\nframe "),
+        text.ends_with("\nconfirmed time-limit 0\n") && !text.contains("\nframe "),
         "{text}"
     );
     let directory = TempDir::new("listen-one");
@@ -671,7 +676,13 @@ fn the_capture_holds_every_frame_in_full_and_says_that_it_is_raw() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], CAPTURE_HEADER);
     assert_eq!(
-        lines[2..7],
+        lines[2],
+        "# Each frame is written as it arrives. The frames are confirmed as the whole \
+         capture only if the last line starts with `confirmed`. Any other last line, or \
+         none, means they are not."
+    );
+    assert_eq!(
+        lines[3..8],
         [
             "raw-protocol raw-hs-500-29bit",
             "restores hs-can-500",
@@ -680,19 +691,19 @@ fn the_capture_holds_every_frame_in_full_and_says_that_it_is_raw() {
             "frame-limit 100",
         ]
     );
-    assert_eq!(lines[7], "time-limit-ms 1000");
+    assert_eq!(lines[8], "time-limit-ms 1000");
     assert!(
-        lines[8].starts_with("started 2") && lines[8].ends_with('Z'),
+        lines[9].starts_with("started 2") && lines[9].ends_with('Z'),
         "{text}"
     );
     assert_eq!(
-        lines[9..],
+        lines[10..],
         [
             "frame 0 01200021 8 5A5A5A46414B4546",
             "frame 10 18DAF110 3 03E87F",
             "frame 20 01200021 8 5A5A5A46414B4546",
             "frame 30 18DAF110 0 ",
-            "ended time-limit",
+            "confirmed time-limit 4",
         ]
     );
     // The script that keeps raw recordings out of the tracked tree knows this first
@@ -891,7 +902,7 @@ fn a_read_path_that_is_not_shown_to_be_back_stops_the_procedure() {
         );
         assert_eq!(
             capture_text(&directory).lines().last().unwrap(),
-            "ended time-limit"
+            "confirmed time-limit 4"
         );
         let events = directory.events();
         let finished = events.last().unwrap();
@@ -1026,7 +1037,7 @@ fn every_failure_of_a_listen_stops_the_procedure_and_keeps_no_frame() {
         let text = capture_text(&directory);
         let last = text.lines().last().unwrap();
         assert!(
-            last.starts_with("failed ") && !text.contains("\nframe "),
+            last.starts_with("unconfirmed ") && !text.contains("\nframe "),
             "{name}: {text}"
         );
         no_frame_data_in(&text);
@@ -1394,15 +1405,44 @@ fn a_listen_says_and_does_the_same_with_and_without_the_session_log() {
 
 // ---- a capture that cannot be kept, and one that is never filled
 
-/// A sink that takes nothing.
-struct Full;
+/// A sink that takes `room` bytes and then nothing.
+struct Full {
+    taken: Rc<RefCell<Vec<u8>>>,
+    room: usize,
+}
+
+impl Full {
+    fn new(room: usize) -> (Full, Rc<RefCell<Vec<u8>>>) {
+        let taken = Rc::new(RefCell::new(Vec::new()));
+        (
+            Full {
+                taken: taken.clone(),
+                room,
+            },
+            taken,
+        )
+    }
+}
 
 impl Write for Full {
-    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("no space left on device"))
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut taken = self.taken.borrow_mut();
+        let left = self.room - taken.len();
+        if left == 0 {
+            return Err(std::io::Error::other("no space left on device"));
+        }
+        let count = left.min(bytes.len());
+        taken.extend_from_slice(&bytes[..count]);
+        Ok(count)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::listen::CaptureSink for Full {
+    fn make_durable(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -1424,7 +1464,7 @@ fn plan(prove_read_path: bool) -> crate::listen::ListenPlan {
 }
 
 #[test]
-fn frames_that_cannot_be_written_are_said_to_be_lost_and_stop_the_procedure() {
+fn frames_that_cannot_be_written_end_the_listen_and_stop_the_procedure() {
     let privacy = Privacy::new(false);
     let session = crate::session::Session::off();
     let interrupt = crate::session::Interrupt::default();
@@ -1433,7 +1473,10 @@ fn frames_that_cannot_be_written_are_said_to_be_lost_and_stop_the_procedure() {
         &[0x01, 0x00],
         &[(0x7E8, SUPPORTED)],
     );
-    let file = crate::listen::CaptureFile::to_sink(Box::new(Full), "local/captures/x.raw.rec");
+    // Room for the first frame line and part of the second.
+    let first = "frame 0 01200021 8 5A5A5A46414B4546\n";
+    let (full, taken) = Full::new(first.len() + 5);
+    let file = crate::listen::CaptureFile::to_sink(Box::new(full), "local/captures/x.raw.rec");
     let (heard, failure) = crate::listen::run(
         &plan(true),
         file,
@@ -1445,25 +1488,33 @@ fn frames_that_cannot_be_written_are_said_to_be_lost_and_stop_the_procedure() {
     )
     .unwrap();
     fake.finish();
-    let failure = failure.expect("the frames are lost");
+    let failure = failure.expect("the capture is not whole");
     assert_eq!(failure.kind, Kind::CaptureLost);
     assert!(failure.stops_the_procedure(false));
     assert_eq!(
         failure.message,
-        "the capture could not be written, so the 4 frames that were heard are lost: \
-         local/captures/x.raw.rec: no space left on device. On a vehicle this stops the \
-         procedure of docs/first-vehicle.md: the listen is not made again to get them."
+        "the capture could not be written whole: it holds 1 of the 2 frames that were \
+         heard, and no end line, so it reads as not confirmed: local/captures/x.raw.rec: no \
+         space left on device. On a vehicle this stops the procedure of \
+         docs/first-vehicle.md: the listen is not made again to get them."
     );
+    // The listen was ended at the frame that could not be written, and nothing was
+    // written after the failure: no end line.
+    let taken = String::from_utf8(taken.borrow().clone()).unwrap();
+    assert_eq!(taken, format!("{first}frame"));
     // The request afterwards is made all the same: whether the read path is back
     // does not depend on the file.
     assert_eq!(fake.sent.len(), 1);
     let mut text = String::new();
     heard.write_text(&mut text, &privacy).unwrap();
-    assert!(text.contains("4 frames, ended by the time limit"), "{text}");
+    assert!(
+        text.contains("2 frames, ended early, before its limits"),
+        "{text}"
+    );
     assert!(
         text.contains(
-            "Capture: NOT written, and the frames are lost: local/captures/x.raw.rec: no \
-             space left on device\n"
+            "Capture: NOT written whole: it holds 1 of the frames and no end line: \
+             local/captures/x.raw.rec: no space left on device\n"
         ),
         "{text}"
     );
@@ -1472,13 +1523,14 @@ fn frames_that_cannot_be_written_are_said_to_be_lost_and_stop_the_procedure() {
     let mut object = serde_json::Map::new();
     heard.json(&mut object, &privacy);
     assert_eq!(object["capture_written"], false);
+    assert_eq!(object["frames_in_capture"], 1);
 
     // Both failures are said when the request fails as well, and the first decides
     // the kind.
     let mut fake = Fake::new()
         .hears(Ok(some_traffic()))
         .on(functional(), &[0x01, 0x00], &[]);
-    let file = crate::listen::CaptureFile::to_sink(Box::new(Full), "x.raw.rec");
+    let file = crate::listen::CaptureFile::to_sink(Box::new(Full::new(0).0), "x.raw.rec");
     let (_, failure) = crate::listen::run(
         &plan(true),
         file,
@@ -1491,7 +1543,7 @@ fn frames_that_cannot_be_written_are_said_to_be_lost_and_stop_the_procedure() {
     .unwrap();
     let failure = failure.unwrap();
     assert_eq!(failure.kind, Kind::CaptureLost);
-    assert!(failure.message.contains("are lost"));
+    assert!(failure.message.contains("it holds 0 of the 1 frame that"));
     assert!(failure.message.contains("no answer; framing not proven"));
 }
 
@@ -1546,9 +1598,10 @@ fn a_listen_that_is_told_to_stop_leaves_in_order_and_sends_nothing_more() {
     let directory = TempDir::new("listen-interrupted");
     let (env, interrupt) = interrupted_env();
     let mut fake = Fake::new().hears(Ok(some_traffic()));
-    // The signal arrives while the adapter listens. The request afterwards is asked
-    // for and is not scripted: sending it would fail the test.
-    fake.interrupted_while_listening = Some(interrupt.clone());
+    // The signal arrives while the adapter listens, after two of the four frames. The
+    // request afterwards is asked for and is not scripted: sending it would fail the
+    // test.
+    fake.interrupted_while_listening = Some((2, interrupt.clone()));
     let mut words = listen_words(&directory);
     words.push("--prove-read-path".into());
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -1556,19 +1609,25 @@ fn a_listen_that_is_told_to_stop_leaves_in_order_and_sends_nothing_more() {
     assert!(interrupt.raised());
     assert_eq!(outcome.code, 1);
     assert!(outcome.sent.is_empty());
-    // What was heard is kept and reported.
-    assert!(outcome.stdout.contains("4 frames, ended by the time limit"));
+    // The listen was ended there, without waiting for its limits. What was heard is
+    // kept, confirmed, and reported.
+    assert!(
+        outcome
+            .stdout
+            .contains("2 frames, ended early, before its limits (100 frames, 1000 ms)\nConfirmed:"),
+        "{}",
+        outcome.stdout
+    );
     assert!(outcome.stdout.ends_with(
         "Read path check: not made: the command was interrupted, and sends nothing more\n"
     ));
-    assert_eq!(
-        capture_text(&directory).lines().last().unwrap(),
-        "ended time-limit"
-    );
+    let text = capture_text(&directory);
+    assert_eq!(text.matches("\nframe ").count(), 2, "{text}");
+    assert_eq!(text.lines().last().unwrap(), "confirmed stopped-early 2");
     assert!(
         outcome.stderr.contains(
-            "error: interrupted: the listen had ended and the adapter is back on hs-can-500. \
-             Nothing more was sent."
+            "error: interrupted: the listen was ended early, its frames are kept, and the \
+             adapter is back on hs-can-500. Nothing more was sent."
         ),
         "{}",
         outcome.stderr
@@ -1617,4 +1676,303 @@ fn the_signals_that_end_a_process_are_remembered_instead_once_armed() {
     // A clone is the same flag, and another one is not.
     assert_eq!(interrupt, interrupt.clone());
     assert_ne!(interrupt, crate::session::Interrupt::default());
+}
+
+// ---- frames kept as they arrive, and what is confirmed
+
+/// The frames of `some_traffic`, the first `count` of them.
+fn first_frames(count: usize) -> Vec<RawFrame> {
+    some_traffic().frames.into_iter().take(count).collect()
+}
+
+/// A sink that keeps what is written, and what of it was made durable each time.
+struct Disk {
+    written: Rc<RefCell<Vec<u8>>>,
+    durable: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Write for Disk {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.written.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::listen::CaptureSink for Disk {
+    fn make_durable(&mut self) -> std::io::Result<()> {
+        let length = self.written.borrow().len();
+        self.durable.borrow_mut().push(length);
+        Ok(())
+    }
+}
+
+#[test]
+fn each_frame_is_written_as_it_arrives_and_made_durable_once_a_second() {
+    let written = Rc::new(RefCell::new(Vec::new()));
+    let durable = Rc::new(RefCell::new(Vec::new()));
+    let disk = Disk {
+        written: written.clone(),
+        durable: durable.clone(),
+    };
+    let mut file = crate::listen::CaptureFile::to_sink(Box::new(disk), "x.raw.rec");
+    let start = std::time::Instant::now();
+    let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+    let frames = first_frames(4);
+    let line = |index: usize| {
+        let frame: &RawFrame = &frames[index];
+        let data: String = frame
+            .data
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        format!(
+            "frame {} {} {} {data}\n",
+            frame.at.as_millis(),
+            frame.id,
+            frame.data.len()
+        )
+    };
+    // The first frame is written at once, before the next one arrives.
+    assert!(file.frame(&frames[0], at(1100)));
+    assert_eq!(
+        String::from_utf8(written.borrow().clone()).unwrap(),
+        line(0)
+    );
+    // A second has passed since the file was made: it is made durable with it.
+    assert_eq!(*durable.borrow(), [line(0).len()]);
+    // Within the second after that, frames are written and not synchronised.
+    assert!(file.frame(&frames[1], at(1500)));
+    file.pause(at(1900));
+    assert_eq!(durable.borrow().len(), 1);
+    // A pause a second later makes them durable, even with no frame arriving.
+    file.pause(at(2100));
+    let two = line(0).len() + line(1).len();
+    assert_eq!(*durable.borrow(), [line(0).len(), two]);
+    // With nothing written since, a pause does nothing.
+    file.pause(at(4000));
+    assert_eq!(durable.borrow().len(), 2);
+    assert!(file.frame(&frames[2], at(4100)));
+    assert_eq!(durable.borrow().len(), 3);
+    assert_eq!(
+        String::from_utf8(written.borrow().clone()).unwrap(),
+        format!("{}{}{}", line(0), line(1), line(2))
+    );
+}
+
+#[test]
+fn a_listen_that_is_not_confirmed_keeps_its_frames_and_says_why() {
+    let stm = "STM 100";
+    let cases: Vec<(&str, WhyUnconfirmed, obdkit_stn::Error, &str, &str)> = vec![
+        (
+            "buffer",
+            WhyUnconfirmed::BufferFull,
+            obdkit_stn::Error::Fault {
+                command: stm.into(),
+                fault: Fault::BufferFull,
+            },
+            "buffer-full",
+            "the adapter's buffer was full, so frames were lost at a place nothing tells",
+        ),
+        (
+            "restart",
+            WhyUnconfirmed::Restart,
+            obdkit_stn::Error::AdapterReset,
+            "restart",
+            "the adapter restarted",
+        ),
+        (
+            "cable",
+            WhyUnconfirmed::EndNotConfirmed,
+            obdkit_stn::Error::Io(std::io::Error::other("unplugged")),
+            "end-not-confirmed",
+            "the end of the listen was not confirmed",
+        ),
+        (
+            "line",
+            WhyUnconfirmed::MalformedLine,
+            obdkit_stn::Error::Reassembly(
+                obdkit_stn::Detail::quote("012000212ZZZFAKEF")
+                    .and(obdkit_stn::Detail::words(": not a CAN frame")),
+            ),
+            "malformed-line",
+            "a line the adapter printed was not a whole frame",
+        ),
+        (
+            "outside",
+            WhyUnconfirmed::NotAsked,
+            obdkit_stn::Error::UnexpectedReply {
+                command: stm.into(),
+                reply: obdkit_stn::Detail::words(
+                    "a frame from 01200022, which no filter of the call accepts",
+                ),
+            },
+            "frame-not-asked-for",
+            "the adapter printed a frame the listen did not ask for",
+        ),
+    ];
+    for (name, why, error, word, words) in cases {
+        let directory = TempDir::new(&format!("listen-unconfirmed-{name}"));
+        let mut words_of_command = listen_words(&directory);
+        // The request afterwards is asked for, and is not made: the adapter is not
+        // known to be as the driver believes.
+        words_of_command.push("--prove-read-path".into());
+        let command: Vec<&str> = words_of_command.iter().map(String::as_str).collect();
+        let fake = Fake::new().hears_unconfirmed(first_frames(3), why, error);
+        let outcome = obdkit_in(&command, fake, &directory.env());
+        assert_eq!(outcome.code, 1, "{name}");
+        assert!(outcome.sent.is_empty(), "{name}");
+        // The report says how many frames were kept, and that they are not confirmed.
+        assert!(
+            outcome
+                .stdout
+                .contains(&format!("3 frames kept, NOT confirmed: {words}")),
+            "{name}: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains(
+                "The frames kept are what the adapter printed before that. They are not \
+                 confirmed as a whole record of the bus\n"
+            ),
+            "{name}"
+        );
+        assert!(outcome.stdout.ends_with(
+            "Read path check: not made: the listen was not confirmed, so the adapter is not \
+             known to be as the driver believes\n"
+        ));
+        no_frame_data_in(&outcome.stdout);
+        assert_eq!(
+            outcome.stderr.lines().last().unwrap(),
+            crate::STOP,
+            "{name}"
+        );
+        // The capture holds the frames and ends with why they are not confirmed.
+        let text = capture_text(&directory);
+        assert_eq!(text.matches("\nframe ").count(), 3, "{name}: {text}");
+        let last = text.lines().last().unwrap();
+        assert!(
+            last.starts_with(&format!("unconfirmed {word} 3 ")),
+            "{name}: {last}"
+        );
+        assert!(!crate::listen::is_confirmed(&text), "{name}");
+        let events = directory.events();
+        let listen = events
+            .iter()
+            .find(|event| event["event"] == "listen")
+            .unwrap();
+        assert_eq!(listen["frames"], 3, "{name}");
+        assert_eq!(listen["confirmed"], false, "{name}");
+        assert_eq!(listen["not_confirmed_because"], word, "{name}");
+        assert_eq!(events.last().unwrap()["stop"], true, "{name}");
+        // The same in JSON.
+        let directory = TempDir::new(&format!("listen-unconfirmed-json-{name}"));
+        let mut words_of_command = listen_words(&directory);
+        words_of_command.push("--json".into());
+        let command: Vec<&str> = words_of_command.iter().map(String::as_str).collect();
+        let fake =
+            Fake::new().hears_unconfirmed(first_frames(3), why, obdkit_stn::Error::AdapterReset);
+        let outcome = obdkit_in(&command, fake, &directory.env());
+        let json = outcome.json();
+        assert_eq!(json["frames"], 3, "{name}");
+        assert_eq!(json["confirmed"], false, "{name}");
+        assert_eq!(json["ended"], Json::Null, "{name}");
+        assert_eq!(json["not_confirmed_because"], word, "{name}");
+        assert_eq!(json["frames_in_capture"], 3, "{name}");
+    }
+}
+
+#[test]
+fn a_capture_is_confirmed_only_by_its_last_line() {
+    let directory = TempDir::new("listen-confirmed");
+    let outcome = run_words(
+        &listen_words(&directory),
+        &[],
+        Fake::new().hears(Ok(some_traffic())),
+    );
+    assert_eq!(outcome.code, 0);
+    let text = capture_text(&directory);
+    assert!(crate::listen::is_confirmed(&text));
+    // Without its end line, or with a part of it, it is not.
+    let body = text.trim_end_matches('\n');
+    let without = &body[..body.rfind('\n').unwrap() + 1];
+    assert!(!crate::listen::is_confirmed(without));
+    assert!(!crate::listen::is_confirmed(&text[..text.len() - 1]));
+    assert!(!crate::listen::is_confirmed(""));
+    assert!(!crate::listen::is_confirmed(&format!("{text}frame 9")));
+}
+
+#[test]
+fn a_crash_while_listening_leaves_the_frames_heard_and_no_end_line() {
+    let directory = TempDir::new("listen-crash");
+    let plan = crate::listen::ListenPlan::new(
+        RawProtocol::HsCan500Kbps29Bit,
+        &["01200021".to_string(), "18DAF100/1FFFFF00".to_string()],
+        crate::listen::ListenChoices {
+            everything: false,
+            frames: 100,
+            duration_ms: 1000,
+            capture_dir: Some(directory.path().join("captures").display().to_string()),
+            prove_read_path: false,
+            unproven_bit_rate: false,
+        },
+    )
+    .unwrap();
+    let file = plan.open_capture(Protocol::HsCan500Kbps).unwrap();
+    let mut fake = Fake::new().hears(Ok(some_traffic()));
+    fake.crash_after_frames = Some(2);
+    let session = crate::session::Session::off();
+    let interrupt = crate::session::Interrupt::default();
+    let privacy = Privacy::new(false);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::listen::run(
+            &plan,
+            file,
+            &mut fake,
+            Protocol::HsCan500Kbps,
+            &privacy,
+            &session,
+            &interrupt,
+        )
+    }));
+    assert!(crashed.is_err());
+    // The two frames handed over before the crash are in the file, whole, and nothing
+    // after them: whatever reads it sees that it is not confirmed.
+    let text = capture_text(&directory);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "frame 0 01200021 8 5A5A5A46414B4546",
+            "frame 10 18DAF110 3 03E87F"
+        ],
+        "{text}"
+    );
+    assert!(!crate::listen::is_confirmed(&text));
+}
+
+#[test]
+fn told_to_stop_on_a_quiet_bus_a_listen_ends_at_once() {
+    let directory = TempDir::new("listen-interrupted-quiet");
+    let (env, interrupt) = interrupted_env();
+    let mut fake = Fake::new().hears(Ok(heard(&[], Ended::TimeLimit)));
+    fake.interrupted_while_listening = Some((0, interrupt.clone()));
+    let words = listen_words(&directory);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let outcome = obdkit_in(&words, fake, &env);
+    assert_eq!(outcome.code, 1);
+    assert!(outcome
+        .stdout
+        .contains("0 frames, ended early, before its limits"));
+    assert_eq!(
+        capture_text(&directory).lines().last().unwrap(),
+        "confirmed stopped-early 0"
+    );
+    assert!(outcome
+        .stderr
+        .contains("error: interrupted: the listen was ended early"));
+    assert!(!outcome.stderr.contains("stop:"));
 }

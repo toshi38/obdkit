@@ -266,6 +266,7 @@ fn hear(adapter: &mut Adapter) -> Result<String, Error> {
         match capture.ended {
             Ended::FrameLimit => "frame limit",
             Ended::TimeLimit => "time limit",
+            Ended::Caller => "caller",
         }
     ))
 }

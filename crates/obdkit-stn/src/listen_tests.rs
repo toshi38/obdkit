@@ -3,8 +3,9 @@
 use crate::link::Link;
 use crate::sim::{Ecu, Sim, SimLink, Traffic};
 use crate::{
-    Adapter, CanId, CanTarget, Capture, Ended, Error, Fault, IdBits, IdFilter, Listen,
-    ListenLimits, Message, Protocol, RawFrame, RawProtocol, ReadRequest,
+    Adapter, CanId, CanTarget, Capture, Ended, Error, Fault, Flow, IdBits, IdFilter, Listen,
+    ListenLimits, Message, Protocol, RawFrame, RawProtocol, ReadRequest, Receiver, Unconfirmed,
+    WhyUnconfirmed,
 };
 use std::time::Duration;
 
@@ -1239,4 +1240,534 @@ fn a_capture_holds_the_frames_as_values_a_caller_can_compare() {
     assert_eq!((id, data), frame(HEARD, &[0xAB]));
     assert!(at >= ms(5) && at < ms(50));
     assert!(heard() == heard() && limits(1, 100) == limits(1, 100));
+}
+
+// ---- frames handed over as they arrive
+
+/// A receiver that notes each frame with the time on the simulated adapter's clock at
+/// which it was handed over, and asks to stop when told to.
+struct Kept {
+    link: SimLink,
+    started: std::time::Instant,
+    frames: Vec<(Duration, RawFrame)>,
+    pauses: usize,
+    /// Answer `Stop` to the frame with this number, counted from 1, and to every one
+    /// after it.
+    stop_at_frame: Option<usize>,
+    /// Answer `Stop` to every pause from this time on, counted from the start.
+    stop_at: Option<Duration>,
+    /// Pull the cable a millisecond after the frame with this number is handed over.
+    pull_cable_at_frame: Option<usize>,
+}
+
+impl Kept {
+    fn new(link: &SimLink) -> Kept {
+        Kept {
+            link: link.clone(),
+            started: link.now(),
+            frames: Vec::new(),
+            pauses: 0,
+            stop_at_frame: None,
+            stop_at: None,
+            pull_cable_at_frame: None,
+        }
+    }
+
+    fn data(&self) -> Vec<Vec<u8>> {
+        self.frames
+            .iter()
+            .map(|(_, frame)| frame.data.clone())
+            .collect()
+    }
+
+    fn handed_at(&self) -> Vec<Duration> {
+        self.frames.iter().map(|(at, _)| *at).collect()
+    }
+}
+
+impl Receiver for Kept {
+    fn frame(&mut self, frame: RawFrame) -> Flow {
+        self.frames.push((self.link.now() - self.started, frame));
+        if self.pull_cable_at_frame == Some(self.frames.len()) {
+            let pulled = self.link.now() + ms(1);
+            self.link.0.borrow_mut().cable_pulled_at = Some(pulled);
+        }
+        match self.stop_at_frame {
+            Some(at) if self.frames.len() >= at => Flow::Stop,
+            _ => Flow::Continue,
+        }
+    }
+
+    fn pause(&mut self) -> Flow {
+        self.pauses += 1;
+        match self.stop_at {
+            Some(at) if self.link.now() - self.started >= at => Flow::Stop,
+            _ => Flow::Continue,
+        }
+    }
+}
+
+/// Listens for `heard()` with `limits(frames, milliseconds)`, handing frames to a `Kept`
+/// that `arrange` sets up.
+fn streamed(
+    link: &SimLink,
+    adapter: &mut Adapter,
+    frames: u16,
+    milliseconds: u64,
+    arrange: impl FnOnce(&mut Kept),
+) -> (Kept, Result<Ended, Unconfirmed>) {
+    let mut kept = Kept::new(link);
+    arrange(&mut kept);
+    let result = adapter.listen_with(&heard(), limits(frames, milliseconds), &mut kept);
+    (kept, result)
+}
+
+fn why(result: &Result<Ended, Unconfirmed>) -> WhyUnconfirmed {
+    match result {
+        Err(unconfirmed) => unconfirmed.why,
+        Ok(ended) => panic!("confirmed, ended by {ended:?}"),
+    }
+}
+
+#[test]
+fn each_frame_is_handed_over_as_its_line_is_read_and_in_order() {
+    let traffic = vec![
+        Traffic::extended(10, HEARD, &[1]),
+        Traffic::extended(15, 0x0120_0022, &[0xEE]),
+        Traffic::extended(200, HEARD, &[2]),
+        Traffic::extended(400, HEARD, &[3]),
+        Traffic::extended(401, HEARD, &[4]),
+    ];
+    let (link, mut adapter) = hearing(traffic.clone());
+    let bytes = written(&link);
+    let (kept, result) = streamed(&link, &mut adapter, 100, 600, |_| {});
+    assert_eq!(result.unwrap(), Ended::TimeLimit);
+    assert_eq!(kept.data(), [[1], [2], [3], [4]]);
+    // Each frame was in the receiver's hands within a few milliseconds of being on the
+    // bus, long before the listen ended: the times it was handed over are as far apart
+    // as the frames were on the bus, and the time the driver gives each is when it was
+    // read.
+    let at = kept.handed_at();
+    let monitoring = at[0] - kept.frames[0].1.at;
+    for ((handed, (_, frame)), on_the_bus) in at.iter().zip(&kept.frames).zip([10, 200, 400, 401]) {
+        assert_eq!(*handed - monitoring, frame.at, "{at:?}");
+        assert!(
+            frame.at >= ms(on_the_bus) && frame.at < ms(on_the_bus + 5),
+            "{at:?}"
+        );
+    }
+    assert!(link.now() - kept.started - at[3] > ms(150), "{at:?}");
+    // The receiver was asked between reads all along, at least every 50 ms.
+    assert!(kept.pauses >= 600 / 50, "{}", kept.pauses);
+    // The same lines and the same space as a listen that keeps everything to the end.
+    let streamed_bytes = written_since(&link, bytes);
+    let (link, mut adapter) = hearing(traffic);
+    let bytes = written(&link);
+    let capture = adapter.listen(&heard(), limits(100, 600)).unwrap();
+    assert_eq!(written_since(&link, bytes), streamed_bytes);
+    assert_eq!(
+        capture.frames,
+        kept.frames
+            .iter()
+            .map(|(_, frame)| frame.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_reads_as_before(&link, &mut adapter, "after a listen that kept everything");
+}
+
+#[test]
+fn a_frame_limit_reached_is_confirmed_with_every_frame_handed_over() {
+    let (link, mut adapter) = hearing(vec![
+        Traffic::extended(10, HEARD, &[1]),
+        Traffic::extended(20, HEARD, &[2]),
+        Traffic::extended(30, HEARD, &[3]),
+    ]);
+    let (kept, result) = streamed(&link, &mut adapter, 2, 1000, |_| {});
+    assert_eq!(result.unwrap(), Ended::FrameLimit);
+    assert_eq!(kept.data(), [[1], [2]]);
+    assert_eq!(link.0.borrow().interrupted, 0);
+    assert_reads_as_before(&link, &mut adapter, "after a frame limit");
+}
+
+#[test]
+fn the_caller_ends_a_listen_early_with_the_one_space_and_leaves_as_always() {
+    let (link, mut adapter) = hearing(vec![
+        Traffic::extended(10, HEARD, &[1]),
+        Traffic::extended(20, HEARD, &[2]),
+        Traffic::extended(5000, HEARD, &[3]),
+    ]);
+    let from = mark(&link);
+    let bytes = written(&link);
+    let started = link.now();
+    let (kept, result) = streamed(&link, &mut adapter, 100, 60_000, |kept| {
+        kept.stop_at_frame = Some(2)
+    });
+    assert_eq!(result.unwrap(), Ended::Caller);
+    assert_eq!(kept.data(), [[1], [2]]);
+    // Stopped within a read or two of the second frame, not at the minute.
+    let took = link.now() - started;
+    assert!(took < ms(100), "{took:?}");
+    // Nothing was written that a listen to its time limit does not write: the lines,
+    // and one space after the monitoring line.
+    assert_eq!(sent(&link, from), lines(&[&ENTER, &["STM 100"], &LEAVE]));
+    let expected: String = lines(&[&ENTER, &["STM 100"], &LEAVE])
+        .iter()
+        .map(|line| format!("{line}|ATSS\r"))
+        .collect::<String>()
+        .replace("STM 100|ATSS\r", "STM 100|ATSS\r ");
+    assert_eq!(written_since(&link, bytes), expected);
+    assert_eq!(link.0.borrow().interrupted, 1);
+    assert!(link.0.borrow().transmitted.is_empty());
+    assert_eq!(link.0.borrow().acknowledged, 0);
+    assert_reads_as_before(&link, &mut adapter, "after a listen the caller ended");
+}
+
+#[test]
+fn frames_the_adapter_prints_before_it_has_stopped_are_still_handed_over() {
+    // Short 11-bit frames, closer together than the serial line carries them away: when
+    // the caller asks to stop, the next line is already on its way, and the host reads
+    // it before it writes its space.
+    let traffic: Vec<Traffic> = (0..200)
+        .map(|index| Traffic {
+            at: Duration::from_micros(10_000 + index * 300),
+            ..Traffic::standard(0, 0x7E8, &[index as u8])
+        })
+        .collect();
+    let (link, mut adapter) = hearing(traffic);
+    let short = Listen::new(
+        RawProtocol::HsCan500Kbps11Bit,
+        &[IdFilter::exactly(standard(0x7E8))],
+    )
+    .unwrap();
+    let mut kept = Kept::new(&link);
+    kept.stop_at_frame = Some(5);
+    let result = adapter.listen_with(&short, limits(1000, 60_000), &mut kept);
+    assert_eq!(result.unwrap(), Ended::Caller);
+    let data = kept.data();
+    assert!(data.len() > 5 && data.len() < 200, "{}", data.len());
+    // Every frame up to `STOPPED`, in order, none lost and none twice.
+    let expected: Vec<Vec<u8>> = (0..data.len()).map(|index| vec![index as u8]).collect();
+    assert_eq!(data, expected);
+    assert_eq!(link.0.borrow().interrupted, 1);
+    assert_reads_as_before(&link, &mut adapter, "after a stop on a busy bus");
+}
+
+#[test]
+fn the_caller_can_end_a_listen_on_a_quiet_bus_between_reads() {
+    for (case, arrange) in [
+        ("no bus", (|sim: &mut Sim| sim.bus = None) as fn(&mut Sim)),
+        ("nothing passes", |sim: &mut Sim| {
+            sim.traffic = (0..100)
+                .map(|index| Traffic::extended(index * 5, 0x0120_0022, &[1]))
+                .collect()
+        }),
+    ] {
+        let (link, mut adapter) = on_a_bus(arrange);
+        let from = mark(&link);
+        let started = link.now();
+        let (kept, result) = streamed(&link, &mut adapter, 100, 600_000, |kept| {
+            kept.stop_at = Some(ms(300))
+        });
+        assert_eq!(result.unwrap(), Ended::Caller, "{case}");
+        assert!(kept.frames.is_empty(), "{case}");
+        let took = link.now() - started;
+        assert!(took >= ms(300) && took < ms(400), "{case}: {took:?}");
+        assert_eq!(link.0.borrow().interrupted, 1, "{case}");
+        assert_eq!(
+            sent(&link, from),
+            lines(&[&ENTER, &["STM 100"], &LEAVE]),
+            "{case}"
+        );
+        if case == "nothing passes" {
+            assert_reads_as_before(&link, &mut adapter, case);
+        }
+    }
+}
+
+#[test]
+fn a_stop_asked_for_as_the_count_is_reached_stops_nothing_and_is_the_frame_limit() {
+    let (link, mut adapter) = hearing(vec![
+        Traffic::extended(10, HEARD, &[1]),
+        Traffic::extended(20, HEARD, &[2]),
+    ]);
+    let (kept, result) = streamed(&link, &mut adapter, 2, 1000, |kept| {
+        kept.stop_at_frame = Some(2)
+    });
+    assert_eq!(result.unwrap(), Ended::FrameLimit);
+    assert_eq!(kept.data(), [[1], [2]]);
+    assert_eq!(link.0.borrow().interrupted, 0);
+    assert_reads_as_before(&link, &mut adapter, "after a stop at the count");
+}
+
+#[test]
+fn a_restart_mid_listen_keeps_the_frames_handed_over_and_confirms_nothing() {
+    for after in [25, 60, 100] {
+        let case = format!("a restart {after} ms into the monitoring");
+        let (link, mut adapter) = on_a_bus(|sim| {
+            sim.traffic = vec![
+                Traffic::extended(10, HEARD, &[1]),
+                Traffic::extended(20, HEARD, &[2]),
+            ];
+            sim.restart_in_request = Some(ms(after));
+        });
+        let bytes = written(&link);
+        let (kept, result) = streamed(&link, &mut adapter, 10, 100, |_| {});
+        assert_eq!(why(&result), WhyUnconfirmed::Restart, "{case}");
+        assert!(
+            matches!(result.unwrap_err().error, Error::AdapterReset),
+            "{case}"
+        );
+        // The frames before the restart were handed over as they came.
+        assert_eq!(kept.data(), [[1], [2]], "{case}");
+        // Nothing after the monitoring line.
+        assert!(
+            written_since(&link, bytes).ends_with("STM 10|ATSS\r"),
+            "{case}"
+        );
+        assert_stopped_until_reinitialised(&link, &mut adapter, &case);
+    }
+    // The caller's stop does not reach an adapter seen to restart: the stop is asked for
+    // after the banner and nothing is written.
+    let (link, mut adapter) = on_a_bus(|sim| {
+        sim.traffic = vec![Traffic::extended(10, HEARD, &[1])];
+        sim.restart_in_request = Some(ms(30));
+    });
+    let bytes = written(&link);
+    let (_, result) = streamed(&link, &mut adapter, 10, 60_000, |kept| {
+        kept.stop_at = Some(ms(30))
+    });
+    assert_eq!(why(&result), WhyUnconfirmed::Restart);
+    assert!(written_since(&link, bytes).ends_with("STM 10|ATSS\r"));
+    assert_stopped_until_reinitialised(&link, &mut adapter, "a stop asked for at a restart");
+}
+
+#[test]
+fn a_restart_between_any_two_lines_of_a_listen_the_caller_ends_confirms_nothing() {
+    let (link, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[1])]);
+    let from = mark(&link);
+    let (_, result) = streamed(&link, &mut adapter, 10, 60_000, |kept| {
+        kept.stop_at_frame = Some(1)
+    });
+    assert_eq!(result.unwrap(), Ended::Caller);
+    let count = sent(&link, from).len();
+    assert_eq!(count, ENTER.len() + 1 + LEAVE.len());
+    for answered in 1..count {
+        let case = format!("a restart after {answered} lines");
+        let (link, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[1])]);
+        link.0.borrow_mut().silent_restart_in = Some(answered);
+        let (kept, result) = streamed(&link, &mut adapter, 10, 60_000, |kept| {
+            kept.stop_at_frame = Some(1)
+        });
+        assert_eq!(why(&result), WhyUnconfirmed::Restart, "{case}");
+        // A restart before the monitoring line leaves nothing handed over.
+        assert_eq!(
+            kept.frames.len(),
+            usize::from(answered > ENTER.len()),
+            "{case}"
+        );
+        assert!(link.0.borrow().transmitted.is_empty(), "{case}");
+        assert_stopped_until_reinitialised(&link, &mut adapter, &case);
+    }
+}
+
+#[test]
+fn a_cable_pulled_mid_listen_keeps_the_frames_handed_over_and_confirms_nothing() {
+    let (link, mut adapter) = hearing(vec![
+        Traffic::extended(10, HEARD, &[1]),
+        Traffic::extended(20, HEARD, &[2]),
+        Traffic::extended(80, HEARD, &[3]),
+    ]);
+    let bytes = written(&link);
+    let (kept, result) = streamed(&link, &mut adapter, 100, 60_000, |kept| {
+        kept.pull_cable_at_frame = Some(2)
+    });
+    assert_eq!(why(&result), WhyUnconfirmed::EndNotConfirmed);
+    assert!(
+        matches!(result.unwrap_err().error, Error::Io(_)),
+        "a pulled cable is an error of the serial link"
+    );
+    assert_eq!(kept.data(), [[1], [2]]);
+    let pulled = link.0.borrow().cable_pulled_at.unwrap();
+    assert_eq!(link.now(), pulled);
+    // Nothing reached the adapter after the monitoring line, and the driver writes
+    // nothing more until it is initialised again.
+    assert!(written_since(&link, bytes).ends_with("STM 100|ATSS\r"));
+    let before = written(&link);
+    assert!(matches!(adapter.voltage(), Err(Error::AdapterReset)));
+    assert!(matches!(
+        adapter.listen(&heard(), limits(1, 100)),
+        Err(Error::AdapterReset)
+    ));
+    assert_eq!(written(&link), before);
+}
+
+#[test]
+fn a_full_buffer_keeps_the_frames_before_it_and_confirms_nothing() {
+    type Arrange = fn(&mut Sim);
+    let cases: [(&str, Arrange); 3] = [
+        ("the adapter ends its line", |_| {}),
+        ("the adapter goes on with its line", |sim| {
+            sim.errors_end_a_batch = false
+        }),
+        ("the adapter goes on monitoring", |sim| {
+            sim.buffer_full_ends_monitoring = false
+        }),
+    ];
+    for (case, arrange) in cases {
+        let (link, mut adapter) = on_a_bus(|sim| {
+            sim.traffic = burst();
+            sim.monitor_buffer = 200;
+            arrange(sim);
+        });
+        let from = mark(&link);
+        let (kept, result) = streamed(&link, &mut adapter, 5000, 60_000, |_| {});
+        assert_eq!(why(&result), WhyUnconfirmed::BufferFull, "{case}");
+        assert!(
+            is_fault(&result.unwrap_err().error, Fault::BufferFull),
+            "{case}"
+        );
+        // The frames printed before `BUFFER FULL` were handed over, in order, and none
+        // after it.
+        let data = kept.data();
+        assert!(!data.is_empty(), "{case}");
+        let expected: Vec<Vec<u8>> = (0..data.len()).map(|index| vec![index as u8; 8]).collect();
+        assert_eq!(data, expected, "{case}");
+        assert!(data.len() < 200, "{case}");
+        assert_eq!(
+            sent(&link, from),
+            lines(&[&ENTER, &["STM 5000"], &LEAVE]),
+            "{case}"
+        );
+        assert_reads_as_before(&link, &mut adapter, case);
+    }
+}
+
+#[test]
+fn frames_after_a_fault_message_are_not_handed_over() {
+    let (link, mut adapter) = hearing(vec![
+        Traffic::extended(10, HEARD, &[1]),
+        Traffic {
+            damaged: true,
+            ..Traffic::extended(20, HEARD, &[2])
+        },
+        Traffic::extended(30, HEARD, &[3]),
+    ]);
+    let (kept, result) = streamed(&link, &mut adapter, 100, 60_000, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::AdapterFault);
+    assert!(is_fault(&result.unwrap_err().error, Fault::RxError));
+    assert_eq!(kept.data(), [[1]]);
+    assert_reads_as_before(&link, &mut adapter, "after a receive error");
+}
+
+#[test]
+fn a_line_that_fails_the_checks_fails_the_listen_and_stops_the_adapter_at_once() {
+    // Lines that are not whole frames.
+    for bad in ["012000212AA", "0120002X2AABB", "OK"] {
+        let (link, mut adapter) = on_a_bus(printing(&["012000212AABB", bad, "012000210"]));
+        let (kept, result) = streamed(&link, &mut adapter, 3, 100, |_| {});
+        assert_eq!(why(&result), WhyUnconfirmed::MalformedLine, "{bad}");
+        assert!(
+            matches!(result.unwrap_err().error, Error::Reassembly(_)),
+            "{bad}"
+        );
+        // The frame before it is the caller's, the one after it is not handed over.
+        assert_eq!(kept.data(), [vec![0xAA, 0xBB]], "{bad}");
+        assert_reads_as_before(&link, &mut adapter, bad);
+    }
+    // A frame no filter accepts, on a minute's listen: the adapter is stopped at once.
+    let (link, mut adapter) = on_a_bus(|sim| {
+        sim.ignore_filters = true;
+        sim.traffic = vec![
+            Traffic::extended(5, HEARD, &[1]),
+            Traffic::extended(6, 0x0120_0022, &[2]),
+            Traffic::extended(7, HEARD, &[3]),
+        ];
+    });
+    let started = link.now();
+    let (kept, result) = streamed(&link, &mut adapter, 100, 60_000, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::NotAsked);
+    assert_eq!(kept.data(), [[1]]);
+    assert!(link.now() - started < ms(100), "{:?}", link.now() - started);
+    assert_eq!(link.0.borrow().interrupted, 1);
+    assert_reads_as_before(&link, &mut adapter, "after a frame outside the filters");
+    // A frame of the other identifier length.
+    let (link, mut adapter) = hearing(vec![
+        Traffic::extended(5, HEARD, &[1]),
+        Traffic::standard(6, 0x120, &[0x00, 0x21, 0xFF]),
+    ]);
+    let (kept, result) = streamed(&link, &mut adapter, 5, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::NotAsked);
+    assert_eq!(kept.data(), [[1]]);
+    assert_reads_as_before(&link, &mut adapter, "after a frame of the other length");
+    // One frame more than the limit is not handed over.
+    let four = ["012000210"; 4];
+    let (link, mut adapter) = on_a_bus(printing(&four));
+    let (kept, result) = streamed(&link, &mut adapter, 3, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::NotAsked);
+    assert_eq!(kept.frames.len(), 3);
+    assert_reads_as_before(&link, &mut adapter, "too many frames");
+}
+
+#[test]
+fn an_end_that_is_not_confirmed_keeps_the_frames_and_says_so() {
+    // `STOPPED` without the `OK` of the terminator.
+    let (link, mut adapter) = on_a_bus(|sim| {
+        sim.traffic = vec![Traffic::extended(5, HEARD, &[1])];
+        sim.stop_reply = Some(b"STOPPED\r\r>".to_vec());
+    });
+    let (kept, result) = streamed(&link, &mut adapter, 10, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::EndNotConfirmed);
+    assert_eq!(kept.data(), [[1]]);
+    assert_reads_as_before(&link, &mut adapter, "no OK after the stop");
+    // The adapter ends by itself before the count.
+    let (link, mut adapter) = on_a_bus(printing(&["012000212AABB"]));
+    let (kept, result) = streamed(&link, &mut adapter, 3, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::EndNotConfirmed);
+    assert_eq!(kept.frames.len(), 1);
+    assert_reads_as_before(&link, &mut adapter, "ended early");
+    // A whole capture whose leaving is not confirmed.
+    let (link, mut adapter) = hearing(vec![Traffic::extended(5, HEARD, &[1])]);
+    link.0
+        .borrow_mut()
+        .overrides
+        .push(("ATCRA".to_string(), vec!["?".to_string()]));
+    let (kept, result) = streamed(&link, &mut adapter, 1, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::EndNotConfirmed);
+    assert!(is_fault(&result.unwrap_err().error, Fault::UnknownCommand));
+    assert_eq!(kept.data(), [[1]]);
+    link.0.borrow_mut().overrides.clear();
+    assert_stopped_until_reinitialised(&link, &mut adapter, "leaving not confirmed");
+}
+
+#[test]
+fn a_listen_that_never_monitored_hands_nothing_over_and_says_so() {
+    // No protocol selected: refused, nothing written.
+    let link = SimLink::new(Sim::new());
+    let mut adapter = Adapter::with_link(Box::new(link.clone())).unwrap();
+    let before = written(&link);
+    let (kept, result) = streamed(&link, &mut adapter, 1, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::NotStarted);
+    assert!(matches!(
+        result.unwrap_err().error,
+        Error::RequestRefused(_)
+    ));
+    assert!(kept.frames.is_empty() && kept.pauses == 0);
+    assert_eq!(written(&link), before);
+    // A line of the setup refused.
+    let (link, mut adapter) = on_a_bus(|sim| {
+        sim.overrides.push(("STCMM0".into(), vec!["?".into()]));
+    });
+    let (kept, result) = streamed(&link, &mut adapter, 1, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::NotStarted);
+    assert!(kept.frames.is_empty() && kept.pauses == 0);
+    link.0.borrow_mut().overrides.clear();
+    assert_reads_as_before(&link, &mut adapter, "a setup line refused");
+    // An adapter that restarted before the call.
+    let (link, mut adapter) = on_a_bus(|_| {});
+    link.0
+        .borrow_mut()
+        .reboot(b"\r\rLV RESET\r\rELM327 v1.4b\r\r>");
+    let (kept, result) = streamed(&link, &mut adapter, 1, 100, |_| {});
+    assert_eq!(why(&result), WhyUnconfirmed::Restart);
+    assert!(kept.frames.is_empty());
 }

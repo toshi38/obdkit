@@ -335,7 +335,9 @@ fn the_skill_and_the_procedure_name_the_same_outcomes_and_limits() {
         "Answered by the addressed unit in the framing's form: yes",
         "Session closed",
         "framing proven",
-        "ended by the {ended}",
+        "ended by the frame limit",
+        "ended by the time limit",
+        "Confirmed: these are all the frames",
     ] {
         assert!(printed.contains(words), "{words}");
     }

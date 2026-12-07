@@ -114,8 +114,15 @@ overflow, the stored preset, and its tests. In short, as built:
 - One to eight filters, 1 to 32767 frames, 100 ms to 10 minutes.
 - A frame that no filter of the call accepts, or one with an identifier of the other
   length, fails the whole call (#113 is open on whether to drop such frames).
-- A fault message (`BUFFER FULL`, `<RX ERROR`, `OUT OF MEMORY`) is an error with no
-  frames, and the adapter is stopped 200 ms after it if it has not ended by itself.
+- A fault message (`BUFFER FULL`, `<RX ERROR`, `OUT OF MEMORY`) is an error, and the
+  adapter is stopped 200 ms after it if it has not ended by itself. `listen` returns
+  no frames with it. `listen_with` has handed over the frames before it, and says that
+  they are not confirmed (decision R1).
+- `Adapter::listen_with` hands each frame to the caller as soon as its line has been
+  read and checked, and lets the caller end the listen early with the same space the
+  time limit uses. Its result says whether the frames handed over are confirmed as the
+  whole capture, and if not, why. A frame handed over is provisional until then: the
+  proof that the adapter did not restart comes only at the end.
 - The reply to the monitoring line must end with the `OK` of the terminator, after
   `STOPPED` as well. That the adapter prints it there is known for firmware 5.13.1.
 - An unconfirmed leave makes the driver refuse everything until `reinitialise`.
@@ -939,10 +946,27 @@ preset stored. They are taken to be refused the same way.
 
 ## 8. Decisions
 
-**R1. A capture that overflowed is an error with no frames.** `BUFFER FULL` returns
-nothing. The crate returns nothing partial anywhere else, and a trace with a hole in an
-unknown place is the wrong thing to build an operation's evidence on. The error is how
-the caller learns to narrow the filters.
+**R1. A capture is kept as it is heard, and is confirmed whole or not at all.**
+`Adapter::listen_with` hands every frame over as soon as its line has been read and
+checked, and its result says whether the frames handed over are the whole capture:
+every frame the adapter printed, with the end the call must have had and every line of
+leaving confirmed. Anything else is not confirmed, with the reason: a restart, `BUFFER
+FULL` or another fault message, a line that fails the checks of the host, or an end
+that was not confirmed (a stop not answered as it must be, a pulled cable, a leave not
+confirmed). The frames handed over before are kept by the caller and marked not
+confirmed. `obdkit listen` writes each to its capture as it arrives and ends the file
+with a line that says which of the two it is, so a capture without that line, as one
+whose command crashed, reads as not confirmed.
+
+So `BUFFER FULL` keeps the frames before it, marked not confirmed, and is still an
+error: the listen fails, and on a vehicle the procedure stops. Nothing after the
+message is handed over. A capture with a hole in an unknown place is the wrong thing to
+build an operation's evidence on, and the mark says so; what it rules out is losing
+frames that were heard, which a crash, a pulled cable or an overflow at the end of a
+long listen would otherwise cost in full. `Adapter::listen` returns nothing partial
+anywhere, as the rest of the crate: it keeps the frames to the end and returns them
+only when they are confirmed, and the error otherwise. The error is how the caller
+learns to narrow the filters.
 
 **A frame outside the filters, or of the other identifier length, fails the call.**
 That is how `listen` is built: a caller cannot mistake a filtered capture for
@@ -1044,6 +1068,8 @@ bytes a meaning stays out of the tracked tree (D7 of `docs/write-gate.md`).
 
 - Raw receive is built and has its status in `docs/driver.md`: every line of it has
   been sent to a real adapter with no bus, and no frame has been received (#111).
+  Handing frames over as they arrive, ending a listen early and a cable pulled while
+  the adapter monitors have run against the simulated adapter only.
 - Raw transmit is built for single frames (`docs/driver.md`, "Raw sessions", and its
   Status section). Every part of it has run against the simulated adapter.
 - On a real adapter with no bus: every line of entering, sending and leaving has been

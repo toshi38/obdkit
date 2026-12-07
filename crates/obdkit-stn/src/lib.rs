@@ -19,8 +19,10 @@
 //!
 //! An [`Adapter`] can also listen: [`Adapter::listen`] puts the adapter in its
 //! receive-only monitoring mode on a raw CAN preset and returns the frames whose
-//! identifiers the caller asked for. It sends nothing on the bus and takes nothing that
-//! could be sent. A protocol has to be selected first: listening selects it again when
+//! identifiers the caller asked for. [`Adapter::listen_with`] hands each frame over as it
+//! arrives, lets the caller end the listen early, and says at the end whether the frames
+//! handed over are confirmed as the whole capture. Neither sends anything on the bus or
+//! takes anything that could be sent. A protocol has to be selected first: listening selects it again when
 //! it is done, so the preset the adapter has stored is a raw one only while it listens.
 //!
 //! So the crate sends three things. A request can only be a read-only service. A raw
@@ -130,7 +132,10 @@ pub use answer::{AnswerStart, FramingMessage, JoinError};
 pub use error::{Detail, Error, Fault};
 pub use framing::{Framing, FramingRead, UnitReads};
 pub use isotp::{CanFrame, IdBits, Message};
-pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};
+pub use raw::{
+    Capture, Ended, Flow, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol, Receiver,
+    Unconfirmed, WhyUnconfirmed,
+};
 pub use request::ReadRequest;
 pub use transmit::{RawSanction, RawSession};
 

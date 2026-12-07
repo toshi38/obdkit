@@ -113,8 +113,10 @@
     adapter alone, the proving request, ordinary reads, listening at a proven bit
     rate, then one raw read of one unit. A later step is permitted on a vehicle once
     the one before it has been shown on that vehicle. Nothing has run on one yet.
-  - It can also listen (`Adapter::listen`, `src/raw.rs`), which sends nothing: it takes
-    no identifier to send to and no data.
+  - It can also listen (`Adapter::listen`, and `Adapter::listen_with`, which hands
+    frames over as they arrive and can be ended early; `src/raw.rs`), which sends
+    nothing: it takes no identifier to send to and no data, and ending early writes
+    only the space the time limit writes.
   - The record store of the write gate on disk (`src/write/store.rs`) is here, next to
     the gate, so that the gate's tests run with the store the tool uses
     (`src/write/store_tests.rs`). That puts file and git code inside the crate's
@@ -159,9 +161,10 @@
     and keep `docs/cli.md`, "Writing", true.
   - `listen` (`src/listen.rs`) sends nothing unless `--prove-read-path` asks for the one
     `01 00` afterwards. It prints counts, identifiers and lengths, and a frame's data only
-    with `--show-identifiers`. Every frame goes to the capture file, which is made before
-    the adapter is opened and never where git would track it. A raw preset on another bus
-    than the one of `--protocol`, and every medium speed preset, needs
+    with `--show-identifiers`. Every frame goes to the capture file as it arrives. The
+    file is made before the adapter is opened and never where git would track it, and
+    ends with a line that says whether the frames are confirmed whole. A raw preset on
+    another bus than the one of `--protocol`, and every medium speed preset, needs
     `--unproven-bit-rate`, and nothing is sent on the medium speed bus. Keep all of it.
   - `raw-read` (`src/rawread.rs`) is the one place that asks the driver for a raw
     session, and the one place a `RawSanction` is built: from an entry of the sanctions
