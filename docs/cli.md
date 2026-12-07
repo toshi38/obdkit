@@ -4,9 +4,13 @@
 UDS records and trouble codes from one control unit, and the values a definitions file
 describes. It can listen on a CAN bus without transmitting, and it can read from control
 units that speak a manufacturer framing on raw CAN, in a raw session whose sanction
-comes from a file. It only reads. It has no command that clears codes, changes a session
-or writes anything, and it is built on layers that cannot send such a request
-(`docs/driver.md`, `docs/diagnostics.md`).
+comes from a file. Every one of those commands only reads, on layers that cannot send
+anything else (`docs/driver.md`, `docs/diagnostics.md`).
+
+One command can change a control unit: `write` with `--execute`, which runs the write
+gate of the driver (`docs/write-gate.md`) for a listed operation. There is one
+operation, a clear of the stored trouble codes of one control unit. See "Writing".
+Nothing of it has been sent to a vehicle or to a real adapter.
 
 **Nothing in it has run on a vehicle.** The first connection to one follows
 `docs/first-vehicle.md`, step by step and in order: the adapter alone, then the one
@@ -33,6 +37,8 @@ cargo run --bin obdkit -- obd-pids --protocol hs-can-500
 | `values FILE [ID...]` | Values described by a definitions file (`docs/definitions.md`) | The request of each definition: service 01, 09, 1A, 21 or 22 |
 | `listen [FILTER...]` | The frames on a raw CAN preset whose identifiers the filters name, into a capture file ("Listening") | None while listening. With `--prove-read-path`, OBD 01 PID 00 afterwards |
 | `raw-read ENTRY READ...` | Blocks, identifiers and trouble codes of control units behind a manufacturer framing, as far as an entry of the sanctions file names them. Each answer is joined into one message and decoded as far as a public description gives its layout ("Raw reads") | OBD 09 (00, and 02 if a control unit lists it), then one raw frame for each read |
+| `write OPERATION` | Without `--execute`, a dry run: the vehicle, one control unit, and what the operation would change, read twice and saved ("Writing") | A listen that sends nothing. UDS 22 and 19 to the one control unit, OBD 09 and 01 over the functional address. With `--execute --plan DIGEST`, after all of that and a typed confirmation, the one request of the operation, once: UDS 14 for `clear-stored-trouble-codes` |
+| `resolve RECORD` | What a control unit holds, for an execute whose outcome was not recorded | The same listen and reads. Nothing that changes the vehicle |
 | `watch` | Nothing from an adapter: it serves the operator page, which shows the session log ("The operator page") | None. It does not open the adapter |
 
 PIDs are two hex digits, data identifiers four. Naming one twice is refused.
@@ -58,6 +64,10 @@ PIDs are two hex digits, data identifiers four. Naming one twice is refused.
 | `--unproven-bit-rate` | For `listen`: no request of the tool proves the bit rate of the raw preset's bus (a medium speed preset, or a preset on another bus than `--protocol`). It is known from a public source. |
 | `--sanctions FILE` | For `raw-read`: the sanctions file. Default `local/sanctions.json`. |
 | `--session-limit S` | For `raw-read`: how long the raw session may last, 1 to 600 seconds. Default 5. |
+| `--execute` | For `write`: send the request of the plan. Needs `--plan`, and a person at a terminal for the confirmation. |
+| `--plan DIGEST` | For `write --execute`: the digest a dry run printed, 64 hex digits. |
+| `--vehicles FILE` | For `write` and `resolve`: the vehicles file ("The vehicles file"). Default `local/vehicles.yaml`. |
+| `--write-store DIR` | For `write` and `resolve`: the record store. Default `local/writes`. It has to be the one the vehicle's entry names. |
 | `--session-log DIR` | The directory of the session log ("The session log"). Default `local/sessions`, or the environment variable `OBDKIT_SESSION_LOG`. |
 | `--no-session-log` | Keep no session log. `OBDKIT_SESSION_LOG=off` does the same. |
 | `--listen ADDRESS` | For `watch`: `127.0.0.1` and a port. Default `127.0.0.1:7837`. No other address is accepted. |
@@ -579,6 +589,150 @@ This is what `UnitReads` of the driver holds, unit by unit, and nothing more:
   error about the file names a field or an entry and never quotes a value.
 - The tool reads the file and never writes it.
 
+## Writing
+
+`write` and `resolve` are the write gate of `docs/write-gate.md` on the command
+line. The gate itself, with every check and the one function that sends, is in the
+driver (`obdkit_stn::write`). The tool gives it a record store, the person at the
+terminal and the computer's power state, prints what it found and turns its outcome
+into an exit status. It builds no request.
+
+**None of it has been sent to a vehicle or to a real adapter**, and as the tool is
+built it writes to no control unit: the operation's list of unit types is empty
+(`docs/write-gate.md`, G4.3). A write is not part of the first connection to a
+vehicle. It comes after the whole of `docs/first-vehicle.md` on that vehicle.
+
+```sh
+cargo run --bin obdkit -- write clear-stored-trouble-codes --request 7E0 --response 7E8 --protocol hs-can-500
+```
+
+**A dry run** (no `--execute`) listens for a second tester, identifies the vehicle
+and the one control unit, reads what the operation would erase, twice, and saves it,
+checks the adapter's voltage (five readings over five seconds), the voltage and the
+speed that control units report, the unit's session and this computer's power, and
+prints the plan. It sends nothing that changes the vehicle. The report has:
+
+- the vehicle, by the last six characters of its identification number, and where
+  the number was read from;
+- the control unit: its identifiers, its part, software and hardware numbers, that
+  it reports a serial number (never the number), and whether its type is on the
+  operation's list;
+- the bytes that would be sent, in full, and to which identifier;
+- what was read: every trouble code with its status in words, how many records were
+  saved with them, and the length and SHA-256 of the saved value. Bytes read from the
+  vehicle are in the record, not on the terminal;
+- what is expected after, the voltages, the speed, the computer's power;
+- what the operation costs, what a dry run cannot show, and where each byte and rule
+  comes from;
+- the tool's version and commit, the record's directory and the plan digest;
+- the command that executes the plan, for a person to type, or why the plan cannot
+  be executed.
+
+**An execute** takes the digest of a dry run:
+
+```
+obdkit write clear-stored-trouble-codes --request 7E0 --response 7E8 --protocol hs-can-500 --execute --plan DIGEST
+```
+
+It does everything a dry run does again, and goes on only if the digest of what it
+read equals the one given, the record of that dry run is in the vehicle's directory
+of the store with its chain of hashes whole, the digest has not been used, and the
+record has been copied to the mirror and compared. Then it asks for the
+confirmation. After that the driver checks the session, the speed and the value once
+more, records its intent, reads the voltage, sends the request once, reads the value
+back and says what happened.
+
+**The confirmation is typed by a person at a terminal, and has no other way in.** The
+tool writes its question to standard error and reads one line from standard input,
+and only when both are a terminal. The line is the operation name, a space and the
+last six characters of the vehicle identification number. There is no option, no
+environment variable and no file that supplies it or stands in for `--execute`, and
+the question does not hold the line in one piece. So a program that runs the tool,
+an agent among them, gets `standard input is not a terminal` and exit 10. The
+operator page shows that the tool waits and has nothing that confirms (#135).
+
+How a write command ends:
+
+| Exit code | Outcome | Meaning |
+| --------- | ------- | ------- |
+| 0 | a completed dry run, `VERIFIED`, `RESOLVED` | The plan can be executed. The write was confirmed and read back as expected. `resolve` read the value. |
+| 10 | `REFUSED` | Nothing was sent that changes the vehicle. The reason is printed and recorded. Also a dry run whose plan cannot be executed: a unit type that is not on the operation's list, or a tool that was not built from a commit with unchanged sources. |
+| 11 | `REJECTED` | The control unit answered the write with a negative response. The read back says what it holds. |
+| 12 | `MISMATCH` | The control unit confirmed the write and the value read back is not the expected one: it holds what it held, or codes are stored again. |
+| 13 | `UNKNOWN` | The request may have been sent and the answer does not say what happened. The read back says what the unit holds, if it could be read. Also a `resolve` that could not read the value. |
+
+Nothing is sent a second time after any of them, and a digest is used up by the
+first execute that records its intent. Another attempt starts with another dry run.
+
+**`resolve RECORD`** is for an execute whose outcome is not known and could not be
+read back, or that never recorded one (a crash, a power loss). Until it has run,
+every write command for that vehicle is refused, a dry run included. `RECORD` is
+the directory of that execute, which its report names. `resolve` listens,
+identifies the vehicle and the unit, reads the value back, records what it found
+next to the record, and never repeats or completes the write.
+
+Told to stop (Ctrl-C, a termination, a hang-up), a write command runs to its end,
+so that a write that was started has its outcome read back and recorded.
+
+### The record store
+
+One place, `local/writes` unless `--write-store` names another, with a directory per
+vehicle (`vehicle-` and sixteen hex digits of the SHA-256 of its identification
+number, so that no path holds the number) and under it one directory per attempt,
+`<UTC time>-<operation>-<kind>`:
+
+- `log.jsonl`: one record per line, written and flushed to disk before the step it
+  describes goes on. Each line holds the SHA-256 of the line before it. The log has
+  every request and answer of the sequence with its bytes, the identification in
+  full, every voltage reading, the plan and its digest, the intent, the outcome and
+  the text that was shown.
+- For a dry run also `before.bin`, the saved value; `before.json`, what it is, its
+  length and its SHA-256; and `report.txt`. The log line that reports the save holds
+  that SHA-256.
+- `used/<digest>` in the vehicle's directory marks a digest that an execute was
+  started with. `resolved.json` in an execute's directory is what `resolve` found.
+- An attempt that ended before the vehicle was known is under `unidentified`.
+
+The store holds identifiers in full and bytes read from a vehicle. It is made only
+where git does not track it, by the rule the session log uses, with files only this
+user can read. The tool never deletes or changes a record. The mirror is a second
+directory, named in the vehicle's entry, outside the store: before an execute sends
+anything, the dry run's record is copied there, read back and compared.
+
+### The vehicles file
+
+`local/vehicles.yaml` is the list of vehicles a checkout is used with. A vehicle may
+be written to only when its entry says so, by its full identification number
+(`docs/write-gate.md`, G4.8). The entry is written by hand, and the file is read
+only where git does not track it:
+
+```yaml
+vehicles:
+  - make: Example
+    vin: ZZZEXAMPLEZZZZZZZ
+    writes:
+      store: local/writes
+      mirror: /Volumes/backup/obdkit-writes
+      units:
+        - request: 7E0
+          serial: ABC123
+```
+
+- `writes` lists the vehicle as one that may be written to. Without it, every write
+  command for the vehicle is refused.
+- `store` is where its records are kept. A tool that is configured with another
+  place is refused, so that a used digest or a write without an outcome cannot be
+  hidden by pointing the tool elsewhere.
+- `mirror` is the second place. Without it nothing is executed.
+- `units` names, for a control unit that reports a serial number, that number
+  (`serial` as text, or `serial_hex` as hex digits). A unit that reports one and is
+  not named with it is refused, so that a unit moved from another vehicle is
+  noticed. There is no way to say "any unit".
+
+The tool reads the block style shown here: mappings and lists by indentation, one
+value per line, comments. Anything else YAML allows is refused with its line number,
+and so is a key under `writes` that the tool does not know.
+
 ## Being told to stop
 
 A signal ends a process where it stands. In the middle of a raw session that would
@@ -957,9 +1111,11 @@ as the command line masks it, and the operator watches on the page. A test holds
 every command line and option in the skill against the argument parsers of `obdkit`
 and `obdkit-adapter`.
 
-Nothing in the tool asks for a confirmation today. One that must come from a person
-(#20) is not something a command run by an agent can give, and the page has no way to
-give one (#135). A server that holds the adapter open across commands is a later
+The skill has a hard rule for writes: an agent may run the dry run of a write and
+show its report, and never the execute. It gives the operator the command the dry
+run printed, for them to type. The tool holds that rule itself: the confirmation of
+an execute is read from a terminal and from nothing else ("Writing"), so a command
+run by an agent is refused, and the page has no way to give one (#135). A server that holds the adapter open across commands is a later
 option (#136).
 
 ## Privacy
@@ -983,6 +1139,10 @@ error when it has masked or withheld something, also when the command fails:
 | The capture file of `listen` | Every frame in full, always. It is raw: it is made only where git does not track it, and stays under `local/captures` |
 | A frame of an answer in `raw-read` | Its data is not printed. Per identifier: how many frames and the length of each, and whether the first frame carries what the framing's form asks for. With `--show-identifiers` every frame with its data |
 | The message joined from an answer in `raw-read` | Its length. With `--show-identifiers` its bytes |
+| The vehicle identification number in `write` and `resolve` | Its last six characters, in the report, on standard error and in the session log. `--show-identifiers` does not apply to these commands |
+| A control unit's serial number in `write` and `resolve` | That the unit reports one. Never the number |
+| What `write` and `resolve` read from a vehicle | Decoded: trouble codes with their status, counts, a length and a SHA-256. Part, software and hardware numbers are printed. The bytes are in the record |
+| The record store of `write` | Everything in full, always: it is made only where git does not track it, and no path in it holds a vehicle identification number |
 | A part number in `raw-read` (identification block, software part number block) | `*` for each digit and each revision character. The four bytes behind a software part number are not printed. In full with `--show-identifiers` |
 | The identity block in `raw-read` | Its length, and nothing of it: the public descriptions put a vehicle identification number in it |
 | The configuration block in `raw-read` | Its length, whether its checksum fits, and that its length is not checked. The SHA-256 of its bytes only with `--show-identifiers`: it is the same on every read of an unchanged block, so it stands for one vehicle's configuration. It stays under `local/` and is never posted |
@@ -1054,6 +1214,7 @@ holds for a definitions file made from third-party data (`docs/definitions.md`).
 | 0 | Everything asked for was read, or is not supported, or is a kind of trouble code that was not named and not answered (below). |
 | 1 | Something failed. Standard error says what. |
 | 2 | The arguments do not make a command. Nothing was opened. |
+| 10, 11, 12, 13 | A write command that was refused, rejected by the control unit, confirmed with another value read back, or whose outcome is not known ("Writing"). |
 
 - A failure of the adapter or the bus ends the command with nothing on standard output,
   also when some requests had already been answered, except for `values`, which prints
@@ -1130,7 +1291,13 @@ kind, the command fails with nothing on standard output.
 
 ## Status
 
-Nothing in this tool has run against a vehicle, a control unit or a real bus. The first
+Nothing in this tool has run against a vehicle, a control unit or a real bus. `write`
+and `resolve` have not run against a real adapter either: they have run against a
+scripted gate in this crate and, in the driver, against the simulated adapter. The
+confirmation's check for a terminal, the reading of the computer's power state
+(`pmset` on macOS, `/sys/class/power_supply` on Linux) and the two programs that keep
+a computer awake (`caffeinate`, `systemd-inhibit`) have not run in a test at all:
+their parsing has. The first
 connection to a vehicle follows `docs/first-vehicle.md` in order. This tool is its
 step 3, after the adapter alone and the proving request, the listen for named
 identifiers of step 4 (`listen`) and the one raw read of step 5b (`raw-read`).
@@ -1248,6 +1415,21 @@ The proving read is tested with the scripted adapter refusing as the driver does
 read announced before it is sent, the request sent after it and the report unchanged,
 a read that proves nothing and one that fails, each ending the command with the request
 unsent, and no word about framing when the driver does not refuse.
+
+`write` and `resolve` are tested against a scripted gate, which plays the driver's
+part towards the record store, the person and the computer in the order
+`docs/write-gate.md` gives and shares no code with the driver's gate, and against the
+record store on disk: the command line (no option that supplies the confirmation or
+skips a check), a dry run's report and record with its chain of hashes, that no
+output and no session log holds an identification number or a serial number, the
+vehicles file with every entry that does not allow a write, a store git would
+track, an execute with its mirror copy and its used digest, a second execute with
+the same digest, an execute with nobody at a terminal and with every wrong line
+typed, a record that was changed or shortened, a missing and a misplaced mirror,
+each outcome with its exit status and its words, a write without an outcome that
+blocks the vehicle until `resolve` has read it back, and the gate's events in the
+session log and on the operator page. The gate's own sequence is tested in the
+driver (`docs/driver.md`, "Tests").
 
 The session log is tested against the scripted adapter: every kind of event and its
 order, that the report in the log is standard output to the letter, masking with and

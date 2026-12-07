@@ -1,10 +1,14 @@
 # Writing to a vehicle
 
-**Nothing in this repository can write to a vehicle, and this document does not change
-that.** It is the design of how a write is performed, for the code that will be built
-from it. No type, function or command described here exists. The Rust in this document
-is illustrative. `ReadRequest` is the only request type the driver accepts
-(`docs/driver.md`, "What it will and will not send").
+**Stage 1 of this document is built, and nothing of it has been sent to a vehicle or
+to a real adapter.** The driver has the write module (`crates/obdkit-stn/src/write`),
+and `obdkit` has `write` and `resolve` (`docs/cli.md`, "Writing"). All of it has run
+against the simulated adapter only. The one operation, a clear of the stored trouble
+codes of one control unit, has an empty list of unit types, so the tool as it is
+built writes to no control unit until a reviewed change lists one (G4.3, decision
+D8). Stages 2 and 3 are design and no code. Section 4 shows the shape of the types.
+Where what was built differs, "As built" in that section says how, and section 10
+says what has run where.
 
 Writing to a vehicle is in scope and is a first-class capability of the library: part of
 the same crates and the same command-line tool as reading, built to be used. A write is
@@ -81,10 +85,10 @@ shown, the exit status is non-zero.
 
 ### G1. Preview first, then an explicit execute step
 
-- G1.1 A write command without `--execute` is a dry run. It sends read-only requests
-  only: through `can_request` on ISO 15765, and on a raw framing as read frames of a raw
-  session under the plan's sanction (section 4), so a dry run there transmits raw frames
-  that the framing accepts as reads. This is how `tools/stnflash.py update` works: it
+- G1.1 A write command without `--execute` is a dry run. It listens, which sends
+  nothing, and sends read-only requests only: through `can_request` on ISO 15765, and
+  on a raw framing as read frames of a raw session under the plan's sanction (section
+  4), so a dry run there transmits raw frames that the framing accepts as reads. This is how `tools/stnflash.py update` works: it
   checks everything and writes nothing unless `--execute` is given, and `--execute` also
   needs the SHA-256 of the firmware file.
 - G1.2 A dry run performs every check that needs no state change: identity (G4), current
@@ -127,7 +131,12 @@ shown, the exit status is non-zero.
   the value the dry run saved under this digest (G5.2), not only with its own first
   read. A difference means something else changed the unit since the preview: refuse.
 - G2.5 After the write, the gate reads the value twice and compares it with the expected
-  post-value defined by the operation. Match: verified. Mismatch: section 8.
+  post-value defined by the operation. Match: verified. Mismatch: section 8. The
+  expected value need not be bytes. For a clear it is a rule on the status of every
+  code the unit lists (section 6, stage 1).
+- G2.7 A value that shows that the operation has nothing to do is a refusal: a clear
+  on a unit with no stored code would erase nothing and still start the readiness
+  monitors again.
 - G2.6 If the operation definition says the value takes effect after an ignition cycle,
   the tool asks for one and reads again before reporting success.
 
@@ -151,13 +160,16 @@ Requirements (decision D5 has the reasons for the numbers):
   shows that a supply is connected and not only a battery.
 - G3.2 If the operation definition names a control unit voltage reading, read it. Refuse
   if it is below 12.0 V or above 15.0 V, or differs from the adapter's reading by more
-  than 0.7 V (a difference that large means one of the two is wrong).
+  than 0.7 V (a difference that large means one of the two is wrong). Stage 1 reads
+  OBD service 01 PID 42 over the legislated address and holds every unit that
+  answers to these limits. Where none answers, the adapter's reading stands alone,
+  and the report says so.
 - G3.3 Repeat one adapter reading immediately before the write. Same limits.
 - G3.4 For any operation that holds a non-default session or sends more than one
   state-changing frame, the user confirms that a battery maintainer or power supply is
   connected, or that the engine is running where the operation definition allows that.
   The confirmation is recorded. This cannot be measured, which is why G3.1 also rejects
-  an unstable reading.
+  an unstable reading. A clear does neither, so stage 1 asks no such question.
 - G3.5 The host is a power source too. Refuse to start unless the host is on mains
   power or its battery is at 50 % or more. A power state that cannot be read is a
   refusal. Hold a sleep-prevention assertion for the length of the sequence: a host
@@ -180,9 +192,14 @@ say what is expected. The bus says what is there.
   manufacturer framing), plus the identification the unit reports: F187 (spare part
   number), F188 or F189 (software number and version), F191 (hardware number), or the
   manufacturer's equivalents named in the operation definition. At least a part number
-  and a software version are required.
+  and a software number or version are required. The serial number (F18C) is read
+  where the unit reports one.
 - G4.3 The operation definition lists the exact part and software numbers it has evidence
   for. A unit not on the list is refused. There is no wildcard and no "newer than".
+  The list is compiled in and starts empty. A dry run on a unit that is not on it
+  still makes every read and check and keeps its record, which is the read-only
+  evidence of G8.2 for that type, and ends as a refusal. The type goes on the list by
+  a reviewed change that cites that record.
 - G4.4 The target is a single control unit. A plan cannot be made for a functional
   address. This is a property of the plan type, not a check. Where a framing sends every
   request on one shared identifier and names the unit in the data (the P1 framing sends
@@ -190,7 +207,8 @@ say what is expected. The bus says what is there.
   and of every frame the gate builds.
 - G4.5 Where the protocol has sessions, the unit must report the default session
   (F186 = 01) before the gate starts. Any other session means another tester is, or just
-  was, talking to it (F10): refuse.
+  was, talking to it (F10): refuse. A unit that does not report F186 cannot be shown
+  to be in its default session and is refused as well.
 - G4.6 Identity is read again in the same adapter session as the write. A plan made
   before an adapter restart, a reconnect or a protocol change is void. The gate's own
   listen (G4.9) and its own entering of a raw session are not such a change: both come
@@ -203,16 +221,22 @@ say what is expected. The bus says what is there.
   moved between two cars is noticed. The entry is made by hand. It is the owner's
   statement that this car is theirs to change. A vehicle or unit that is not on the
   list is refused, with the last 6 characters of the VIN shown. The entry also records
-  where the vehicle's records are kept (G5.2).
+  where the vehicle's records are kept (G5.2). `docs/cli.md`, "The vehicles file",
+  has its form. It has no way to say "any unit".
 - G4.9 **No second tester.** Before anything else on the bus, the gate listens
   (`Adapter::listen`) for a short time on the target's request identifier and on the
   functional request identifier of the protocol (on a framing with one shared request
   identifier, that identifier). The gate sends nothing while it listens, so any frame
   heard there is another tester's: refuse. A listen that fails for any reason is a
-  refusal too. The dry run does the same.
+  refusal too. The dry run does the same. It listens for 2.5 seconds, longer than the
+  two seconds within which a tester that holds a session open sends again (G9.4).
+  The adapter listens on a raw preset, and has none at 250 kbit/s (#114): on those
+  protocols the gate refuses.
 - G4.10 **Standing still.** The gate reads the vehicle speed where the operation
   definition names a reading for it, and refuses unless it is zero. For a unit class
-  that should report a speed, a speed that cannot be read is a refusal.
+  that should report a speed, a speed that cannot be read is a refusal. Stage 1 names
+  OBD service 01 PID 0D over the legislated address for every unit: at least one
+  control unit has to report a speed, and every one that does has to report zero.
 
 The order at execute: listen (G4.9), then set up the target or enter the raw session,
 then identity (G4.1 to G4.8) and the prechecks (G3, G4.5, G4.10), then the re-read of
@@ -225,7 +249,9 @@ G2.4 as the last thing before the first state-changing request.
   (with the code of an unlock left out, G1.6), the saved current value, the expected
   post-value, and the tool's version and commit.
 - G5.2 **One store.** Records live in one configured location, by default
-  `local/writes/`, with one directory per vehicle. The vehicle's entry in
+  `local/writes/`, with one directory per vehicle. The directory is named by a digest
+  of the VIN, not by the VIN, so that the path of a record can be printed, logged and
+  typed. The VIN is in the records. The vehicle's entry in
   `local/vehicles.yaml` records that location, and the tool refuses when the location it
   is configured with differs from the entry: an intent with no outcome, a used digest or
   a failed unlock on record cannot be hidden by pointing the tool elsewhere. The dry run
@@ -246,7 +272,11 @@ G2.4 as the last thing before the first state-changing request.
   unit as it is by then.
 - G5.6 Execute asks for a typed confirmation on a terminal: the operation name and the
   last 6 characters of the VIN. It has no flag that supplies them, so a write is always
-  a person's act and never a script's.
+  a person's act and never a script's. The line is read from standard input, and only
+  when standard input and standard error are a terminal. Otherwise the execute is
+  refused, and says so. No argument, no environment variable and no file stands in
+  for it, so a program that runs the tool, an agent among them, cannot give it. The
+  operator page shows that the tool waits, and grants nothing (#135).
 
 ### G6. The adapter must be the one that was set up: the line terminator
 
@@ -261,8 +291,9 @@ write is sent under it:
   batched commands off and refuses a line with a `|` in it, and no end of such a line is
   hex digits.
 - G6.2 A write is never a line of hex digits. On ISO 15765 it is
-  `STPX h:<identifier>, d:<bytes>|ATSS`, so the identifier it goes to is in the same line
-  as its data and does not depend on an earlier command. A write on a raw framing is the
+  `STPX h:<identifier>, d:<bytes>, t:<milliseconds>|ATSS`, so the identifier it goes
+  to and the time the adapter waits for its answer are in the same line as its data
+  and do not depend on an earlier command. A write on a raw framing is the
   raw transmit line of `docs/raw-can.md`, which has the same shape.
 - G6.3 The reply to the write line must end with the `OK` of `ATSS`. Only an adapter
   with batched commands on, one that has not restarted since initialisation, prints it.
@@ -275,6 +306,9 @@ write is sent under it:
   nothing was transmitted. Every other reply without the `OK` is an unknown outcome
   (F13): an echo of part of the line, an echo that differs in any character, a timeout,
   a restart banner, anything unexpected. The write may have gone out. Section 8.
+  A reply that has the `OK` is still an unknown outcome when it is not a clean answer
+  of the unit: an error message of the adapter (`CAN ERROR` does not end a batch), a
+  frame from another identifier, frames that make no whole message.
 - G6.5 The line must be idle at the moment of sending (`command_if_idle`, as for reads).
   Any byte arriving unprompted before the write is a refusal.
 - G6.6 This is the channel's rule for every line, reads and writes alike. It is not an
@@ -363,7 +397,9 @@ is gathered there, in the order that changes least first.
   that type.
 - G8.4 The evidence is a record under `local/` naming the operation, the definition
   version, the unit's part and software numbers, the tool commit and the results of
-  G8.2, and after the first write those of G8.3. The gate requires the record of G8.2
+  G8.2, and after the first write those of G8.3. As built, it is the record of a
+  completed dry run, and the entry of the unit type in the operation's list cites it
+  by SHA-256 and a description. The gate requires the record of G8.2
   for the same operation, definition version and unit type before any execute, and
   the dry run report prints it. A changed definition needs the evidence again. A unit
   with another part or software number has no evidence and so no operation (decisions
@@ -419,7 +455,12 @@ is gathered there, in the order that changes least first.
   adapter's own timeout has to be long enough that the final answer is not lost
   (`docs/driver.md`, "Response pending"; unconfirmed on a bus, #32).
 - G9.6 **Adaptive timing** is switched off for the write exchange and a fixed timeout
-  used, so a fast earlier answer cannot shorten the wait.
+  used, so a fast earlier answer cannot shorten the wait. Stage 1: 5.1 seconds (the
+  default enhanced response time of a control unit, 5 s, and a margin), written with
+  the request and set as the adapter's response timeout as well, since the manual
+  does not say which of the two the adapter waits after a frame has arrived. The host
+  gives the whole exchange at most the operation's cap, 30 seconds for a clear. Both
+  are put back afterwards.
 - G9.7 **Leaving.** After the read-back the gate returns the unit to the default session
   (10 01) and confirms with F186. If that fails, the session expires by itself 5 s after
   the last request. The tool waits, re-reads F186 and reports the state it found.
@@ -447,18 +488,20 @@ Writing is part of the library, in the crates that read:
   It is compiled always. Rust privacy stops at the crate boundary, so the executor sits
   in the crate that owns the private `channel`: no public function anywhere accepts a
   non-read request as bytes.
-- The command-line tool `obdkit` (`crates/obdkit-cli`, `docs/cli.md`), which only reads
-  today, gains the write commands (plan, execute, restore, resolve) next to its read
-  commands, with the record store on disk and the terminal interaction.
+- The command-line tool `obdkit` (`crates/obdkit-cli`, `docs/cli.md`) gains the write
+  commands (plan, execute, restore, resolve) next to its read commands, with the
+  record store on disk and the terminal interaction. Built: `write OPERATION` (the
+  dry run, and with `--execute --plan <digest>` the execute) and `resolve RECORD`.
+  `restore` belongs to stage 2.
 
 What stays as it is: `link` and `channel` are private. `Adapter::can_request` keeps
 taking `ReadRequest` only, and the read-only list does not grow. The crate's guarantee
 gains a sentence: a request can only be a read-only service, a raw frame of a session
 can only be a read of a framing under a sanction (`docs/raw-can.md`, section 4), and a
 write can only come out of a plan built from a listed operation and run-time reads.
-`AGENTS.md`, `docs/driver.md` and the crate documentation state the first two today and
-gain the third in the pull request that builds the write module, together with the tests
-that pin it.
+`AGENTS.md`, `docs/driver.md` and the crate documentation state all three, and
+`tests/public_api.rs`, `src/api_guarantees.rs` and the documentation tests of the write
+module pin the third.
 
 ### Types
 
@@ -561,6 +604,39 @@ What the shapes buy:
 - **One sender.** The private `WriteRequest` and the single `execute` give a reviewer one
   function to read to know every write that can reach the bus.
 
+### As built
+
+The types of stage 1 are the ones above, with these differences. The code is the
+reference.
+
+- **`UnitTarget`** is not an enum with public variants. It has two constructors,
+  `iso15765`, which refuses a functional target, and `raw`, so that no value of it is
+  a functional address.
+- **`WriteRequest`** is visible inside the crate and not outside it, because the
+  channel and the adapter take it, as they take `Admitted` for a raw frame. Its
+  fields are private to `src/write/execute.rs`, and the one place that writes it out
+  as a value is `Connected::execute`. `Adapter::send_write` and
+  `Channel::write_once` take nothing else. A test reads the sources for exactly
+  that.
+- **`AuditLog`** is the trait `Records`: appending a record, and what G4.8, G5.2,
+  G5.5 and section 7 ask of the store. The person is the trait `Operator` and the
+  computer the trait `Host`. The command-line tool implements all three.
+- **`Plan::confirm`** takes the store and the operator: it looks the digest up,
+  refuses a used one, has the mirror made and compared, and has the confirmation
+  typed.
+- **`Outcome`**: `Rejected`, `Mismatch` and `Unknown` each carry what the read back
+  showed (`ReadBack`), and `Unknown` carries what the units on the functional address
+  hold where an adapter may have sent the request there.
+- **`dry_run`, `execute` and `resolve`** are the gate's steps in their fixed order,
+  each as one call. The command-line tool calls these and has no order of its own.
+- **`Tool`**: a plan made by a tool that was not built from a commit with unchanged
+  sources can be previewed and not executed. A change to the write module is
+  reviewed (decision D9), and a build with local changes is not what was reviewed.
+- **Not built**, because stage 1 has no session: the states `InSession`, `Unlocked`
+  and `Closed` of the state machine, tester present, and G3.4. A write on a framing
+  on raw CAN is not built either: the gate refuses such a target, because no
+  operation is listed for one (section 6).
+
 ### On a raw framing
 
 For a unit that is reached through a framing on raw CAN (`docs/raw-can.md`), the gate
@@ -605,7 +681,18 @@ every request is recorded before it is written, and a stop is reported with what
 sent. `Sent` is the point of no return for the value: from there the only exits are the
 outcomes that describe what the unit may now contain. Dry run stops at `Planned`.
 
+As built for stage 1, which has no session: `Prechecked`, then the intent record, which
+marks the digest used, then the voltage of G3.3, then `Sent`, `Answered`, `ReadBack`
+and the outcome.
+
 ### Tests and review required before any of this merges
+
+Where they are: `crates/obdkit-stn/src/write/gate_tests.rs` (one refusal per rule,
+every outcome, the restart at each byte of the write line, lost characters, and the
+faults combined at random), the tests of `src/write/execute.rs` (the function that
+sends, and the reply of the write line), `tests/public_api.rs` and
+`src/api_guarantees.rs` (the seal), and `crates/obdkit-cli/src/tests/writes.rs` (the
+commands, the store, the confirmation).
 
 - **Negative tests, one per rule.** G4.9 and G4.10 among them: a frame heard on a
   listened identifier, a failed listen, a speed that is not zero and a speed that cannot
@@ -660,10 +747,12 @@ built it is part of the tool.
 ### Today
 
 The driver sends read-only services, can listen on a raw preset without transmitting
-(`Adapter::listen`), and can send reads of a framing in a raw session
-(`Adapter::raw_session`). None of it has run on a vehicle. Nothing writes.
+(`Adapter::listen`), can send reads of a framing in a raw session
+(`Adapter::raw_session`), and has stage 1 of the gate. None of it has run on a
+vehicle, and the gate has not run on a real adapter either. The list of unit types
+of the clear is empty.
 
-### Needed before the first stage
+### Needed before the first write on a vehicle
 
 - The procedure of `docs/first-vehicle.md` complete on the vehicle, in order. Its step
   2 is the proof that a request of one frame gets its length byte, which the driver
@@ -685,12 +774,32 @@ The driver sends read-only services, can listen on a raw preset without transmit
   driver's rules (which have only run on frames written by hand: #145). A write of
   several frames also needs the adapter's cut of a long raw message shown by a second
   interface on a bus (#116): no read can show it.
-- The read-only evidence of G8.2 for the unit type.
+- The read-only evidence of G8.2 for the unit type: a dry run of the operation on the
+  vehicle, and the reviewed change that puts the type on the operation's list.
+- The gate's own lines on the real adapter with no bus: the write line with its
+  timeout, and the reply a restarted adapter gives it.
 
 ### Stage 1: clear stored trouble codes on one control unit
 
 UDS service 14 with group FFFFFF, sent to one unit's physical address. On a manufacturer
 framing, that framing's clear service addressed to one unit.
+
+Built: the UDS clear, as the operation `clear-stored-trouble-codes`. The request is
+`14 FF FF FF` (ISO 14229-1: the service and a group of three bytes, with no
+sub-function), the positive answer is `54`, a negative one `7F 14` and a code.
+
+Not built: a clear on the Volvo P1 framing. Public sources state its request frame
+for the CAN form (`AF 11` behind the unit address, answered `EF 11`), and it is not
+admitted, because the gate's other requirements cannot be met from what the sources
+state: the status of a code and its freeze frame cannot be read with a read that is
+on the read list, so the record of what a clear erases (G2.3) cannot be made; no
+source ties the read that is on the list (`AE 1B`, "active codes") to what `AF 11`
+clears ("stored" codes, next to a read `AE 11` that is not on the list), so neither
+the value before nor the value expected after is defined; one source says a unit
+refuses a clear unless a read of trouble codes came first, for the K-line form with
+`AE 01`, and which read satisfies a unit on CAN is not stated; and the identity of
+a unit of the framing is not decoded by the driver. The issue for it says what
+would have to be found.
 
 - Why first: it needs no session change and no security access, carries no data to
   get wrong (F2, F5, F12 do not apply) and fits a single frame. A unit that receives it
@@ -699,9 +808,22 @@ framing, that framing's clear service addressed to one unit.
   also reset learned values. It is not reversible, so the gate reads and records every
   code with its status and snapshot data first (G2.3), and that record is the only copy.
   The dry run report says all of this in plain words.
+- What is read first and saved (G2.3): `19 02 FF`, every code the unit lists with its
+  status, and for every code with a stored status bit `19 04` (its snapshot records)
+  and `19 06` (its extended data records), each read twice. A unit that answers one
+  of those two with "sub-function not supported" or "request out of range" has no
+  such record, and that answer is what is saved.
 - The read-back (service 19, or the framing's code read) is expected to show no stored
   codes. A code that returns at once is a fault that is still present: reported, not
-  treated as a failed write.
+  treated as a failed write. "No stored codes" is a rule on the status byte, not an
+  empty list: a clear puts the two "test not completed" bits to 1 and every other
+  bit to 0 (ISO 14229-1), so a unit lists a code with status `50` after it. The
+  expected value is that no record has any of the bits `AF`. Where a record has one
+  after a confirmed clear, the outcome is `Mismatch` and the exit status is not 0:
+  the text says that the unit confirmed the clear and that a code stored again at
+  once is a fault still present. Nothing is sent again.
+- A unit can keep codes elsewhere (permanent codes, a mirror memory). They are not
+  read and not expected to change.
 - Never OBD service 04: on the functional address it clears every emissions unit at
   once and conflicts with G4.4 (decision D10). Not the airbag unit, whatever the service
   (see "Never").
@@ -816,7 +938,9 @@ operation contains any of these services, in the style of
 Every attempt leaves a record, including dry runs and refusals.
 
 - **Where**: one configured location, by default `local/writes/`, with a directory per
-  vehicle and under it one per attempt: `<UTC time>-<operation>/`. Git-ignored, and the
+  vehicle and under it one per attempt: `<UTC time>-<operation>-<kind>/`, the kind
+  being `dry-run`, `execute` or `resolve`. An attempt that ended before the vehicle
+  was known is kept under `unidentified/`. Git-ignored, and the
   pre-commit hook already refuses staged files under `local/`. The dry run record, the
   used-digest marks and the unlock attempts of a vehicle are in its directory (G5.2).
 - **Mirror**: a second directory, configured by the owner, on another disk or a synced
@@ -839,8 +963,8 @@ Every attempt leaves a record, including dry runs and refusals.
   bytes. The log records that SHA-256 in the line that reports the save, so the chain of
   hashes covers the saved value. Written once and never modified. For a code clear: every
   code with status and its freeze frame or snapshot data.
-- **Restore** is an operation like any other, and it restores from the tool's own
-  record only: a record directory in the store or in the mirror. `restore <record>`
+- **Restore** (stage 2, not built) is an operation like any other, and it restores
+  from the tool's own record only: a record directory in the store or in the mirror. `restore <record>`
   first verifies the record's chain of hashes from its first line to its last, and that
   `before.bin` has the SHA-256 that `before.json` and the log give for it, then builds
   a plan whose value is that record's `before.bin`,
@@ -852,7 +976,9 @@ Every attempt leaves a record, including dry runs and refusals.
   record, is not accepted.
 - **Resolve** reads only. `resolve <record>` is for an intent with no outcome: it reads
   the value back, records what it found and lifts the block on the vehicle. It never
-  completes a write that stopped half way and never repeats one.
+  completes a write that stopped half way and never repeats one. An outcome whose
+  read back failed counts as no outcome. What resolve found is written next to the
+  record of the execute (`resolved.json`), which itself is not changed.
 - **No restore exists** for operations marked irreversible. The tool says so in the dry
   run and again at execute.
 - Records are never deleted by the tool.
@@ -877,7 +1003,7 @@ retry, never guess, never report success that was not read back.
 | Write | Negative response other than 0x78 | Stop. Read the value back twice. Leave the session. | Should be unchanged. The read-back decides. | "The control unit refused the write" (NRC in words: 0x22 conditions not correct, 0x31 out of range, 0x33 security access denied, 0x7F not in this session, 0x93 voltage too low), then "value confirmed unchanged" or the mismatch text below. |
 | Write | 0x78 response pending | Wait P2* after each, up to the cap. Keep the line otherwise silent. | Writing. | Progress only. |
 | Write | No answer, or patience exhausted after 0x78 | Outcome unknown. Do not resend. Wait the cap, then read the value back twice. | Old value, new value, or mid-write. | If read-back = new: "No confirmation arrived, but the value reads back as written." If = old: "The write did not take effect. Nothing was changed." If neither or unreadable: mismatch text. |
-| Write | Any other reply without the terminator's `OK`: an echo of part of the line or one that differs from it, a restart banner, a timeout, anything unexpected | Outcome `Unknown`. Reinitialise, then read the value from the target. If the echo shows that the adapter read a line of hex digits on an ISO 15765 preset, also read the value from every unit discovery knows of that answers on that identifier, with read-only requests and nothing else. This does not apply on a raw preset, which has no functional address: there the digits went out as one frame on the adapter's header. | Old value, new value or mid-write in the target. In the hex digit case, any unit that accepts the request on the functional address may have changed. | As "no answer". In the hex digit case: "The adapter restarted and may have sent the request to every control unit." with the list of units read and what each holds. |
+| Write | Any other reply without the terminator's `OK`: an echo of part of the line or one that differs from it, a restart banner, a timeout, anything unexpected | Outcome `Unknown`. Reinitialise, then read the value from the target. If the echo shows that the adapter read a line of hex digits on an ISO 15765 preset, also read the value from every unit discovery knows of that answers on that identifier, with read-only requests and nothing else. As built: one read of the trouble codes (`19 02 FF`) over the functional address, which reaches the units that answer there, and the report says that others are not covered. This does not apply on a raw preset, which has no functional address: there the digits went out as one frame on the adapter's header. | Old value, new value or mid-write in the target. In the hex digit case, any unit that accepts the request on the functional address may have changed. | As "no answer". In the hex digit case: "The adapter restarted and may have sent the request to every control unit." with the list of units read and what each holds. |
 | Write of several frames | Any fault after the first frame and before the last | Stop sending frames. Wait out the unit's timeout for an incomplete request. Read the block back twice. | Old block (a unit discards an incomplete request), or mid-write. | What the read-back shows, in the words of the rows above. |
 | Read-back | Differs from expected and equals the old value | Report. No retry. | Unchanged. | "The control unit confirmed the write but still holds the old value. It may need an ignition cycle." Then G2.6. |
 | Read-back | Differs from both old and expected | Outcome `Mismatch`. No automatic restore. Leave the session. | Holds an unexpected value. | "The control unit holds a value that is neither the old nor the intended one." Both values and the saved file are shown, with the exact `restore` command. Restoring is the user's decision and goes through the gate. |
@@ -890,7 +1016,9 @@ result (voltage, a second tester, a wrong layout) are still present, and a resto
 more write under them. The tool puts the facts and the command in front of the user.
 
 Exit status: 0 only for `Verified` and for a completed dry run. Every other outcome has
-its own non-zero status, so a script cannot mistake `Unknown` for success.
+its own non-zero status, so a script cannot mistake `Unknown` for success: 10
+refused (also a dry run whose plan cannot be executed), 11 rejected, 12 mismatch,
+13 unknown (also a `resolve` that could not read the value).
 
 ## 9. Decisions
 
@@ -992,8 +1120,25 @@ unlock.
 
 ## 10. Status
 
-- Nothing in this document is implemented. No part of it has run against a simulator, a
-  bench or a vehicle.
+- **Built: stage 1 for ISO 15765**, the gate and the UDS clear, in
+  `crates/obdkit-stn/src/write` and `crates/obdkit-cli` (`write`, `resolve`, the
+  record store, the vehicles file, the confirmation at a terminal).
+- **Nothing of it has been sent to a vehicle, to a bus or to a real adapter.** Every
+  test runs against the simulated adapter and a simulated control unit with a fault
+  memory, both written from the manual and from ISO 14229-1, and against a scripted
+  gate in the command-line tool. That covers the gate, not any control unit (G8.1).
+- **The tool as built writes to no control unit.** The operation's list of unit types
+  is empty. A dry run on a vehicle makes the evidence a reviewed change needs to
+  list a type (G4.3, G8.4).
+- **Simulator only, and to be confirmed:** the write line with `t:` on an ISO 15765
+  preset and what the adapter waits after a frame of the answer (#32, #91), what a
+  restarted adapter does with that line on a bus (#99), the listen on a vehicle's bus
+  (#111), the host's power state as `pmset` and `/sys/class/power_supply` give it and
+  the two programs that keep a computer awake.
+- **Not built:** a write on a framing on raw CAN (section 6 says why the P1 clear is
+  not admitted), stages 2 and 3, `restore`, sessions and tester present, G3.4, and
+  reading every unit that discovery knows after a broadcast (the gate reads the
+  units that answer on the functional address).
 - Session, timing and negative response behaviour is taken from ISO 14229-1 and
   ISO 15765. Individual control units deviate, which is what G4.3, G7 and G8 are for.
 - G6 rests on the driver's terminated-line rule, which is built and measured on a real
@@ -1009,4 +1154,4 @@ unlock.
   that the configuration block carries an 8-bit additive checksum over its option
   bytes, and that the module accepts a configuration write only after security access
   with a per-car code. No trace of the write itself is known.
-- The thresholds and durations in G3 and G9 have no measurement behind them.
+- The thresholds and durations in G3, G4.9 and G9 have no measurement behind them.

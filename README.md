@@ -13,7 +13,10 @@ OBDLink ST command set at 115200 baud by default.
   and it can send raw CAN frames in a session that the caller has sanctioned, limited to
   frames a known framing admits as reads and the sanction names. Until an answer has
   shown that the adapter frames requests as ISO 15765-2 requires, it sends only
-  requests that would do nothing unframed. See `docs/driver.md`.
+  requests that would do nothing unframed. It also has the write gate: the one way
+  a request that changes a control unit is sent, for a listed operation (one, a
+  clear of the stored trouble codes of one control unit), from a plan that a person
+  confirmed. See `docs/driver.md`.
 - `crates/obdkit-diag`: Rust library of read-only diagnostic services on top of the driver:
   OBD-II, UDS and KWP2000 requests with decoded answers, and discovery of the control units
   on a bus. See `docs/diagnostics.md`.
@@ -29,16 +32,24 @@ OBDLink ST command set at 115200 baud by default.
   layout. Every
   command appends what it does to a session log under `local/sessions/`, and
   `obdkit watch` shows that log live on a page served on the loopback address, for the
-  person at the vehicle. See `docs/cli.md`.
+  person at the vehicle. `obdkit write` is the write gate on the command line: a dry
+  run that reads, checks and prints a plan, and an execute by the plan's digest that
+  asks for a confirmation typed at a terminal, with its records under
+  `local/writes/`. See `docs/cli.md`.
 - `.claude/skills/obdkit/`: a skill for an agent that runs `obdkit` for an operator: the
   commands, how to read their reports, the order and the stop conditions of
-  `docs/first-vehicle.md`, and what is never done.
+  `docs/first-vehicle.md`, and what is never done. An agent makes the dry run of a
+  write and never the execute.
 - `docs/first-vehicle.md`: the procedure for the first connection to a vehicle, ordered
   from the most passive step to the least, each step proving what the next relies on.
   Nothing in this repository has run on a vehicle, and the first time follows it in
   order.
 - `docs/write-gate.md`: the design for writing to a vehicle: how a write is typed,
-  previewed, checked, sent and read back. Nothing in the repository writes.
+  previewed, checked, sent and read back. Its first stage is built: a clear of the
+  stored trouble codes of one control unit, with UDS service 14. Nothing of it has
+  been sent to a vehicle or to a real adapter, and as built it writes to no control
+  unit: the operation lists no unit type until a reviewed change adds one with its
+  evidence.
 - `docs/raw-can.md`: raw CAN. Listening (`Adapter::listen`) and transmitting single
   frames in a sanctioned session (`Adapter::raw_session`) are built and described in
   `docs/driver.md`. This document has the reasons, what is still a design (messages of
@@ -47,8 +58,8 @@ OBDLink ST command set at 115200 baud by default.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
 - `local/`: everything personal or not ours to share (which vehicles and adapter are in use,
-  VINs, captures, session logs, the sanctions file, downloaded firmware, factory-derived
-  data). Ignored by git.
+  VINs, captures, session logs, the sanctions file, the records of the write gate,
+  downloaded firmware, factory-derived data). Ignored by git.
 - `tests/`: tests for the firmware updater, including a simulated bootloader.
 
 ## Requirements

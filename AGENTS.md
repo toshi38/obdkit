@@ -57,7 +57,7 @@
 
 ## Layout and checks
 
-- `crates/obdkit-stn`: the Rust adapter driver. Its public API can send two things and
+- `crates/obdkit-stn`: the Rust adapter driver. Its public API can send three things and
   nothing else; keep it that way, and keep the `link` and `channel` modules private.
   - A request: only read-only diagnostic services, to diagnostic identifiers (11-bit
     and 29-bit), on an ISO 15765 protocol (`src/request.rs`, `CanTarget`). Until an
@@ -84,8 +84,24 @@
     `Framing::answer_start`, by the same rule: keep the two in one place. Whole-frame patterns (`unclassified`) and the override for a
     silent bus (`on_a_quiet_bus`) exist only with the cargo feature `bench`, which no
     build used on a vehicle has. `docs/raw-can.md` is the design of record.
-  - Nothing in the crate writes to a vehicle: no write service, no session change, no
-    security access. `docs/write-gate.md` designs that, and nothing of it is built.
+  - A write, through the gate of `src/write` and in no other way: the one request of
+    an operation on the list in `src/write/operation.rs`, to one control unit, from a
+    plan that was made of reads at run time and confirmed
+    (`Connected::identify`, `plan`, `Plan::confirm`, `Connected::execute`). The list
+    has one operation, a UDS clear of stored trouble codes (stage 1), and it lists no
+    unit type, so the crate as built writes to no control unit. Keep all of this:
+    `WriteRequest` is made in one place, inside `Connected::execute`, and
+    `Adapter::send_write` and `Channel::write_once` take nothing else and are called
+    from nowhere else; a `Plan` and a `ConfirmedPlan` cannot be made or copied outside
+    the gate; a `UnitTarget` is never a functional address; no public function takes
+    bytes and sends them as anything but a `ReadRequest`; a write is written once and
+    never again, and `Refused` is only the whole line echoed and answered `?`. An
+    operation, and a unit type on an operation's list, is added only by a reviewed
+    change with its evidence (`docs/write-gate.md`, G4.3, G7, G8, decisions D7 to
+    D9). No session change, no security access, no write of data, no routine and no
+    transfer is built, and OBD service 04 never is. `docs/write-gate.md` is the
+    design of record, and its section 10 says what has run where: nothing of the
+    gate has been sent to a vehicle or to a real adapter.
   - The first connection to a vehicle follows `docs/first-vehicle.md` in order: the
     adapter alone, the proving request, ordinary reads, listening at a proven bit
     rate, then one raw read of one unit. A later step is permitted on a vehicle once
@@ -106,8 +122,20 @@
   fixtures are written by hand.
 - `crates/obdkit-cli`: the `obdkit` command-line tool, on the public APIs of the three
   crates above. All logic is in its library and tested against the scripted adapter in
-  `src/fake.rs`. Every command reads, and output that can hold a VIN or a serial number goes
-  through `src/privacy.rs`; keep both.
+  `src/fake.rs`. Every command reads, but `write` with `--execute`, and output that can
+  hold a VIN or a serial number goes through `src/privacy.rs`; keep both.
+  - `write` and `resolve` (`src/writes.rs`) run the driver's write gate and build no
+    request. The typed confirmation of an execute is read from standard input, only
+    when that is a terminal, and from nothing else: no option, no environment
+    variable, no file, and nothing outside `#[cfg(test)]` that stands in for the
+    person. Never add one. They print a vehicle identification number by its last
+    six characters and never a serial number, and `--show-identifiers` does not
+    apply to them. The record store (`src/store.rs`) and the vehicles file
+    (`src/vehicles.rs`) hold identifiers in full and are written and read only
+    where git does not track them; no path of the store holds an identification
+    number; a record is never deleted or changed; and the vehicles file has no way
+    to say "any vehicle" or "any unit". Keep all of it, and keep `docs/cli.md`,
+    "Writing", true.
   - `listen` (`src/listen.rs`) sends nothing unless `--prove-read-path` asks for the one
     `01 00` afterwards. It prints counts, identifiers and lengths, and a frame's data only
     with `--show-identifiers`. Every frame goes to the capture file, which is made before
@@ -150,6 +178,9 @@
     answers `GET` on four fixed paths under a loopback `Host`, and the page's script
     puts log text on the page only as text. Keep it that strict.
 - `.claude/skills/obdkit/`: the skill an agent follows to run `obdkit` for an operator.
+  Its hard rule for writes: an agent runs the dry run and never the execute, which
+  the operator types. Keep that rule, and keep the execute out of every command line
+  of the skill (a test holds it).
   Tests in `crates/obdkit-cli` and in `obdkit-adapter` parse every command line in it,
   so a change to a command or an option changes the skill in the same pull request.
   It restates the stop conditions of `docs/first-vehicle.md`; keep the two in step.

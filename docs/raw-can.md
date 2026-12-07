@@ -688,8 +688,10 @@ How a non-read is kept out of the session:
   adapter does not (the identifier length, 1 to 8 bytes) and hands the frame to the one
   function of the channel that composes a raw transmit line. A frame that is not a read
   never reaches that function from the session.
-- The write gate's executor will call the same private function, with frames that an
-  operation built, and be its only other caller. No executor exists.
+- The write gate's executor for a framing will call the same private function, with
+  frames that an operation built, and be its only other caller. No such executor
+  exists: the gate that is built (`src/write`, `docs/write-gate.md`) writes on
+  ISO 15765 only, through a line of its own, and refuses a unit of a framing.
 - Tests: the exhaustive read list test above; a session that is offered every service
   byte and transmits three frames; a test that reads every source file of the crate and
   finds the transmit line composed once and the private function called from
