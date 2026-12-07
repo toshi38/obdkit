@@ -1146,7 +1146,8 @@ pub(super) fn read_back_record(kind: &'static str, read_back: &ReadBack) -> Reco
             .text(
                 "why",
                 "the control unit may still have been at work on the write: its last \
-                 answer was response pending, or the adapter gave no prompt",
+                 answer was response pending, or the adapter stopped listening in a way \
+                 of its own",
             )
             .flag("resolved", false),
         ReadBack::AsExpected => record.text("found", "as expected").flag("resolved", true),

@@ -2080,6 +2080,28 @@ fn a_unit_still_at_work_when_the_host_gives_up_is_not_recorded_as_unchanged() {
     assert_eq!(found, ReadBack::AsExpected);
     assert_eq!(rig.memory(0, |memory| memory.cleared), 1);
     assert_eq!(writes_on_the_bus(&rig.link).len(), 1);
+    // The same unit, and an adapter that restarts 10 s into the write, after the
+    // unit has said "response pending": what the adapter does is no sign that the
+    // unit is done, and an unchanged value is no outcome either.
+    let mut rig = self::rig();
+    let digest = rig.dry_run().unwrap();
+    rig.memory(0, |memory| {
+        memory.clear_pending_at = (1..=22).map(|n| Duration::from_secs(n * 4)).collect();
+        memory.clear_answers_after = Duration::from_secs(90);
+    });
+    rig.store.on("voltage", 15, |sim| {
+        sim.restart_in_request = Some(Duration::from_secs(10))
+    });
+    match rig.execute(&digest) {
+        Outcome::Unknown {
+            read_back: ReadBack::UnchangedTooSoon,
+            ..
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(rig.memory(0, |memory| memory.cleared), 0);
+    let last = rig.store.records.last().unwrap();
+    assert_eq!(last.field("resolved"), Some(&Field::Flag(false)));
 }
 
 #[test]
@@ -2211,20 +2233,13 @@ fn a_restart_at_any_byte_of_the_write_line_transmits_nothing_and_is_never_retrie
             }
             // It read a part, or nothing: not known from the reply, and the read back
             // through the adapter, initialised again, says the unit holds what it held.
-            // Where no prompt came, that is too soon to be an outcome.
+            // The adapter restarted, so that is too soon to be an outcome.
             Outcome::Unknown {
-                read_back: read_back @ (ReadBack::Unchanged | ReadBack::UnchangedTooSoon),
+                read_back: ReadBack::UnchangedTooSoon,
                 others: None,
-                what,
                 ..
             } => {
                 assert!(lost > 0, "{case}");
-                let unprompted = *what == "no prompt from the adapter in time";
-                assert_eq!(
-                    *read_back == ReadBack::UnchangedTooSoon,
-                    unprompted,
-                    "{case}"
-                );
                 "unknown, read back unchanged"
             }
             other => panic!("{case}: {other:?}"),
@@ -2248,9 +2263,11 @@ fn a_restart_banner_in_place_of_the_reply_is_an_unknown_outcome() {
         sim.restart_on = Some("STPXH:7E0,D:14FFFFFF".into());
     });
     let outcome = rig.execute(&digest);
+    // A restarted adapter is no sign that the unit is done: an unchanged value is no
+    // outcome yet.
     match outcome {
         Outcome::Unknown {
-            read_back: ReadBack::Unchanged,
+            read_back: ReadBack::UnchangedTooSoon,
             ..
         } => {}
         other => panic!("{other:?}"),

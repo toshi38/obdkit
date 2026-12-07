@@ -1151,7 +1151,8 @@ fn read_back_lines(read_back: &ReadBack, lines: &mut Vec<String>) {
         ReadBack::UnchangedTooSoon => lines.push(
             "The control unit reads back with the trouble codes it had, and it may still \
              have been at work on the write when it was read: its last answer asked for \
-             more time, or the adapter gave no prompt. That is not an outcome."
+             more time, or the adapter stopped listening in a way of its own (no prompt, \
+             a restart, a search, an error message). That is not an outcome."
                 .into(),
         ),
         ReadBack::AsExpected => lines.push(

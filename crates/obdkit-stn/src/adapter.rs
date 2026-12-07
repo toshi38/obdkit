@@ -406,8 +406,9 @@ pub(crate) enum WriteAnswer {
         /// What the adapter printed, for the record of the write only.
         reply: String,
         /// Whether the control unit may still have been at work on the request when
-        /// the reply ended: no prompt came, or the last line the adapter printed is
-        /// the unit's "response pending" to the request.
+        /// the reply ended: the adapter gave no prompt, restarted, searched or printed
+        /// an error message, or the last frame of the unit is its "response pending"
+        /// to the request.
         at_work: bool,
     },
 }
@@ -1540,24 +1541,24 @@ impl Adapter {
         self.configured = None;
         let service = request.bytes()[0];
         let bits = target.id_bits();
-        // The last line the adapter printed is the unit's "response pending" to the
-        // request: a single frame `7F`, the service, `78`.
+        // The last frame of the unit is its "response pending" to the request: a
+        // single frame `7F`, the service, `78`. The adapter's own lines and frames of
+        // other identifiers do not count.
         let pending_last = |lines: &[String]| {
             lines
                 .iter()
-                .rev()
-                .find(|line| !line.is_empty() && *line != "OK")
-                .and_then(|line| CanFrame::parse_line(line, bits).ok())
-                .is_some_and(|frame| {
-                    frame.id == response.raw()
-                        && frame.data.get(..4) == Some(&[0x03, 0x7F, service, 0x78][..])
-                })
+                .filter_map(|line| CanFrame::parse_line(line, bits).ok())
+                .rfind(|frame| frame.id == response.raw())
+                .is_some_and(|frame| frame.data.get(..4) == Some(&[0x03, 0x7F, service, 0x78][..]))
         };
-        let unknown = |what: &'static str, lines: &[String]| WriteAnswer::Unknown {
+        // `stopped`: the adapter stopped listening in a way of its own (it searched,
+        // restarted or printed an error message), so the unit may still be at work
+        // whatever it was heard to say.
+        let unknown = |what: &'static str, lines: &[String], stopped: bool| WriteAnswer::Unknown {
             hex_digits_echoed: false,
             what,
             reply: lines.join(" | "),
-            at_work: pending_last(lines),
+            at_work: stopped || pending_last(lines),
         };
         let lines = match written {
             WriteLine::Ran(lines) => lines,
@@ -1569,20 +1570,16 @@ impl Adapter {
                 hex_digits_echoed,
                 what,
                 reply,
-                prompted,
             } => {
                 // The adapter may have restarted, and is not used again before it has
-                // been initialised.
+                // been initialised. It stopped listening in a way of its own, or gave
+                // no prompt: the unit may still be at work.
                 self.ready = false;
-                let printed: Vec<String> = reply
-                    .split(['\r', '\n'])
-                    .map(|line| line.trim().to_owned())
-                    .collect();
                 return Ok(WriteAnswer::Unknown {
                     hex_digits_echoed,
                     what,
                     reply,
-                    at_work: !prompted || pending_last(&printed),
+                    at_work: true,
                 });
             }
         };
@@ -1591,6 +1588,7 @@ impl Adapter {
             return Ok(unknown(
                 "the adapter searched for a protocol, so it was not set up as it was left",
                 &lines,
+                true,
             ));
         }
         if lines
@@ -1598,7 +1596,11 @@ impl Adapter {
             .any(|line| fault_on(line) == Some(Fault::LowVoltageReset))
         {
             self.ready = false;
-            return Ok(unknown("the adapter reported a low voltage reset", &lines));
+            return Ok(unknown(
+                "the adapter reported a low voltage reset",
+                &lines,
+                true,
+            ));
         }
         if lines.len() == 1 && Fault::from_line(&lines[0]) == Some(Fault::NoData) {
             return Ok(WriteAnswer::NoAnswer);
@@ -1607,17 +1609,23 @@ impl Adapter {
             return Ok(unknown(
                 "the adapter printed an error message, or nothing, in answer to the write",
                 &lines,
+                true,
             ));
         }
         let mut frames = Vec::new();
         for line in &lines {
             let Ok(frame) = CanFrame::parse_line(line, target.id_bits()) else {
-                return Ok(unknown("a line of the answer is not a whole frame", &lines));
+                return Ok(unknown(
+                    "a line of the answer is not a whole frame",
+                    &lines,
+                    false,
+                ));
             };
             if frame.id != response.raw() {
                 return Ok(unknown(
                     "a frame from an identifier that is not the control unit's",
                     &lines,
+                    false,
                 ));
             }
             frames.push(frame);
@@ -1627,6 +1635,7 @@ impl Adapter {
             Err(_) => Ok(unknown(
                 "the frames of the answer do not make whole messages",
                 &lines,
+                false,
             )),
         }
     }

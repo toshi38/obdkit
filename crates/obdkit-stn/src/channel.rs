@@ -176,9 +176,6 @@ pub(crate) enum WriteLine {
         /// What the adapter printed, for the record of the write and for nothing that
         /// is shown. Without a prompt, what it had printed when the host gave up.
         reply: String,
-        /// Whether the reply came to the adapter's prompt. Without one the adapter
-        /// may still be listening, and the control unit still at work.
-        prompted: bool,
     },
 }
 
@@ -426,16 +423,9 @@ impl Channel {
             hex_digits_echoed: false,
             what,
             reply,
-            prompted: true,
-        };
-        let unprompted = |what: &'static str, reply: String| WriteLine::Unknown {
-            hex_digits_echoed: false,
-            what,
-            reply,
-            prompted: false,
         };
         if let Err(error) = self.write_line(&line) {
-            return Ok(unprompted(
+            return Ok(unknown(
                 "the line could not be handed to the serial link whole",
                 error.to_string(),
             ));
@@ -446,13 +436,13 @@ impl Channel {
             // What was printed before the host gave up is kept for the record: the
             // control unit's "response pending" among it.
             Err(Error::Timeout { .. }) => {
-                return Ok(unprompted(
+                return Ok(unknown(
                     "no prompt from the adapter in time",
                     printable(&raw),
                 ))
             }
             Err(error) => {
-                return Ok(unprompted(
+                return Ok(unknown(
                     "the reply could not be read to its prompt",
                     format!("{error}: {}", printable(&raw)),
                 ))
@@ -501,7 +491,6 @@ impl Channel {
             hex_digits_echoed,
             what: "a reply without the `OK` of the terminator",
             reply: text,
-            prompted: true,
         })
     }
 

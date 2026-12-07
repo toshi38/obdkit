@@ -547,8 +547,9 @@ mod tests {
                 } => {
                     assert!(what.contains(expected), "{reply:?}: {what}");
                     assert_eq!(hex_digits_echoed, digits, "{reply:?}");
-                    // Each came to a prompt, with no "response pending" last.
-                    assert!(!at_work, "{reply:?}");
+                    // Without the `OK` the adapter stopped in a way of its own: the
+                    // unit may still be at work, whatever it was heard to say.
+                    assert!(at_work, "{reply:?}");
                     // The words quote nothing. The reply is kept for the record.
                     assert!(!what.contains("7E8") && !what.contains("STPX"), "{what}");
                     assert!(!kept.is_empty(), "{reply:?}");
@@ -571,15 +572,31 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // A reply whose last line is the unit's "response pending", with or without
-        // the `OK`: the unit may still be at work. One with the pending answer before
-        // another line is not.
+        // With the `OK`: the unit may still be at work when its own last frame is its
+        // "response pending" to the write, whatever stands after it from another
+        // identifier, and whenever the adapter searched, restarted or printed an
+        // error message. Not when the unit's last frame is another, or it sent none.
         for (reply, at) in [
-            ("7E88037F1478AAAAAAAA\r\r>", true),
-            ("7E98037F1478AAAAAAAA\r\r>", false),
-            ("7E88037F2278AAAAAAAA\r\r>", false),
-            ("7E88037F1478AAAAAAAA\rCAN ERROR\r\r|OK\r\r>", false),
+            (
+                "7E88037F1478AAAAAAAA\r7E980154000000000000\r\r|OK\r\r>",
+                true,
+            ),
+            ("7E98037F1478AAAAAAAA\r\r|OK\r\r>", false),
+            ("7E980154000000000000\r\r|OK\r\r>", false),
+            (
+                "7E88037F1478AAAAAAAA\r7E880154AAAAAAAAAAAA\r7E980154000000000000\r\r|OK\r\r>",
+                false,
+            ),
+            (
+                "7E88037F2278AAAAAAAA\r7E980154000000000000\r\r|OK\r\r>",
+                false,
+            ),
+            ("7E8HELLO\r\r|OK\r\r>", false),
+            ("7E88037F1478AAAAAAAA\rCAN ERROR\r\r|OK\r\r>", true),
             ("CAN ERROR\r7E88037F1478AAAAAAAA\r\r|OK\r\r>", true),
+            ("CAN ERROR\r\r|OK\r\r>", true),
+            ("SEARCHING...\r7E8 01 54\r\r|OK\r\r>", true),
+            ("7E880154AAAAAAAAAAAA\rLV RESET\r\r|OK\r\r>", true),
         ] {
             match answer_to_reply(reply.as_bytes()).2 {
                 WriteAnswer::Unknown { at_work, .. } => assert_eq!(at_work, at, "{reply:?}"),

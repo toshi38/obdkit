@@ -588,8 +588,9 @@ pub enum ReadBack {
     /// Byte for byte the value saved before the write.
     Unchanged,
     /// Byte for byte the value saved before the write, read after a write that the
-    /// control unit may still have been at work on: the last it was heard to say was
-    /// "response pending", or the adapter gave no prompt. A unit may take longer than
+    /// control unit may still have been at work on: its own last frame was "response
+    /// pending", or the adapter stopped listening in a way of its own (no prompt, a
+    /// restart, a protocol search, an error message). A unit may take longer than
     /// the operation's limit, so this is not an outcome: the write stays without one,
     /// and the value is read again later with `resolve`.
     UnchangedTooSoon,
