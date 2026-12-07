@@ -17,6 +17,11 @@
   it. The scrubber refuses any recording with a frame from a bus in it (#81). The hook
   refuses a staged raw recording, CI runs the same check over the tracked tree
   (`tools/find-raw-recordings.sh`), and a test refuses a fixture the scrubber would change.
+- A capture of `obdkit listen` holds frames from a bus and is never tracked. It has the
+  same ending and stays in the same place, the tool makes it only in a directory git
+  ignores or outside a work tree, and the hook and CI refuse its first line like that of
+  a raw recording. The sanctions file of `obdkit raw-read` holds a VIN and is read only
+  where git does not track it.
 - `local/never-publish.txt` (git-ignored, never tracked) lists literal strings that must
   never be committed, one per line, such as an adapter's serial number. The hook refuses a
   commit whose staged files contain any of them. `tools/record-fixtures.sh` adds the
@@ -98,14 +103,35 @@
   crates above. All logic is in its library and tested against the scripted adapter in
   `src/fake.rs`. Every command reads, and output that can hold a VIN or a serial number goes
   through `src/privacy.rs`; keep both.
+  - `listen` (`src/listen.rs`) sends nothing unless `--prove-read-path` asks for the one
+    `01 00` afterwards. It prints counts, identifiers and lengths, and a frame's data only
+    with `--show-identifiers`. Every frame goes to the capture file, which is made before
+    the adapter is opened and never where git would track it. A raw preset on another bus
+    than the one of `--protocol`, and every medium speed preset, needs
+    `--unproven-bit-rate`, and nothing is sent on the medium speed bus. Keep all of it.
+  - `raw-read` (`src/rawread.rs`) is the one place that asks the driver for a raw
+    session, and the one place a `RawSanction` is built: from an entry of the sanctions
+    file, naming the reads of that command and nothing else. Whatever the file does not
+    name is refused before the adapter is opened, and the vehicle is held against the
+    entry (its VIN over OBD service 09) before the session. The file format has no way
+    to say whole frames or a silent bus, a field it does not have is refused, and the
+    crate neither has a cargo feature nor names `unclassified` or `on_a_quiet_bus`: a
+    test reads the sources for that. Keep all of it, and never add an option that skips
+    the check of the vehicle or of the bus.
+  - Both take the signals that end a process (`session::Interrupt`), so that a
+    session is left and a listen is ended in order, and send nothing once told to
+    stop. Keep it, and keep `docs/cli.md`, "Being told to stop", the procedure and
+    the skill saying what to do after what it cannot cover.
+  - A tool whose driver was built with the cargo feature `bench` says so first on
+    every run (`BENCH_NOTICE`, from the driver's `BENCH`). Keep it.
   - The session log (`src/session.rs`) holds what standard output and standard error
     hold, masked by a `Privacy` of its own, and nothing unmasked. It asks the adapter
     nothing, never fails a command, and is not written where git would track it. Keep
     all four.
   - A command that fails in a way that stops the procedure of `docs/first-vehicle.md`
     ends standard error with the `stop:` line and has `stop` in the log
-    (`Failure::stops_the_procedure`). Keep that rule, the procedure's step 3 and the
-    skill in step, and keep hints in error messages from saying what the procedure
+    (`Failure::stops_the_procedure`). Keep that rule, the procedure's steps 3, 4 and 5
+    and the skill in step, and keep hints in error messages from saying what the procedure
     forbids on a vehicle.
   - `obdkit watch` (`src/watch.rs`) serves the operator page on 127.0.0.1 only, reads
     the session log and nothing else, and never opens the adapter. Its responder
@@ -123,7 +149,9 @@
   `cargo test`, and `uv run --with pytest python -m pytest -q tests`. A change to
   `crates/obdkit-stn` also runs clippy and the tests with the cargo feature `bench`, in
   a target directory of its own (`cargo test -p obdkit-stn --features bench --target-dir
-  target/bench`, and clippy likewise), as the `rust` jobs in CI do. Never build with
+  target/bench`, and clippy likewise), as the `rust` jobs in CI do. A change to
+  `crates/obdkit-cli` runs its tests against that driver as well (`cargo test -p
+  obdkit-cli --features obdkit-stn/bench --target-dir target/bench`). Never build with
   that feature into `target/debug`: the tool built with it can transmit a raw frame.
 - Test doubles for hardware (`tests/test_stnflash.py`, `crates/obdkit-stn/src/sim.rs`) are
   written from the vendor documentation and share no code with what they test.

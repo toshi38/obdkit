@@ -13,6 +13,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RAW = "obdkit-stn recording 1 raw"
+CAPTURE = "obdkit capture 1 raw"
 
 
 def git(repo, *args):
@@ -91,6 +92,39 @@ def test_a_raw_recording_is_refused(repo, env, content):
 @pytest.mark.parametrize(
     "content",
     [
+        f"{CAPTURE}\nframe 0 01200021 2 AABB\nended time-limit\n",
+        f"{CAPTURE}\r\n",
+        f"  {CAPTURE}  \n",
+        f"{CAPTURE}",
+        "obdkit capture 12 raw\n",
+    ],
+    ids=["lf", "crlf-only", "spaces", "no-line-end", "two-digit-version"],
+)
+def test_a_capture_of_a_listen_is_refused(repo, env, content):
+    stage(repo, "docs/listen-example.raw.rec", content)
+    result = hook(repo, env)
+    assert result.returncode == 1
+    assert "docs/listen-example.raw.rec" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        'pub const CAPTURE_HEADER: &str = "obdkit capture 1 raw";\n',
+        "The first line of a capture is `obdkit capture 1 raw`.\n",
+        "obdkit capture 1 rawness\n",
+        "obdkit capture raw\n",
+    ],
+)
+def test_a_mention_of_a_capture_passes(repo, env, content):
+    stage(repo, "file.txt", content)
+    result = hook(repo, env)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
         "obdkit-stn recording 1 scrubbed\n",
         "//! obdkit-stn recording 1 raw\n",
         '"obdkit-stn recording 1 raw\\n"\n',
@@ -163,3 +197,12 @@ def test_the_check_over_the_whole_tracked_tree(repo, env):
     assert result.returncode == 1
     assert "a.rec" in result.stderr
     assert subprocess.run([*check, "--bad"], cwd=repo, env=env).returncode == 2
+
+
+def test_the_check_over_the_whole_tracked_tree_finds_a_capture(repo, env):
+    check = ["sh", "tools/find-raw-recordings.sh"]
+    stage(repo, "captures/listen.raw.rec", f"{CAPTURE}\nended time-limit\n")
+    git(repo, "commit", "-q", "-m", "x", "--no-verify")
+    result = subprocess.run(check, cwd=repo, env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "captures/listen.raw.rec" in result.stderr

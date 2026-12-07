@@ -5,6 +5,8 @@
 //! - [`args`]: the command line.
 //! - [`commands`]: each command, from its arguments to a [`report::Report`].
 //! - [`reader`]: reading the values a definitions file describes.
+//! - [`listen`]: listening on a raw CAN preset, and the capture file.
+//! - [`rawread`]: the sanctions file, and reads of a framing in a raw session.
 //! - [`report`]: printing, as text or JSON.
 //! - [`privacy`]: masking vehicle identification numbers and serial numbers.
 //! - [`device`]: what the tool needs from an adapter.
@@ -12,14 +14,20 @@
 //! - [`session`]: the session log, which every command appends to.
 //! - [`watch`]: the operator page, which shows the session log as it is written.
 //!
-//! The tool reaches a vehicle only through [`obdkit_diag::Transport`], which takes an
-//! [`obdkit_stn::ReadRequest`] and nothing else. It has no command that writes.
+//! The tool sends two things, both through the driver. A request goes through
+//! [`obdkit_diag::Transport`], which takes an [`obdkit_stn::ReadRequest`] and nothing
+//! else. A raw frame goes out in a raw session of `raw-read`, under a sanction made from
+//! an entry of the sanctions file, and the driver sends only a frame that its framing
+//! admits as a read and that sanction names. Listening sends nothing. The tool has no
+//! command that writes.
 
 pub mod args;
 pub mod commands;
 pub mod device;
 pub mod failure;
+pub mod listen;
 pub mod privacy;
+pub mod rawread;
 pub mod reader;
 pub mod report;
 pub mod session;
@@ -61,6 +69,10 @@ pub fn run<D: Device>(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if obdkit_stn::BENCH {
+        // Before anything else, on every run, as `obdkit-adapter` does.
+        let _ = writeln!(stderr, "{BENCH_NOTICE}");
+    }
     let mut stop = false;
     match attempt(args, env, open, stdout, stderr, &mut stop) {
         Ok(()) => 0,
@@ -75,6 +87,13 @@ pub fn run<D: Device>(
         }
     }
 }
+
+/// What the tool says first, on every run, when the driver it was built with has its
+/// cargo feature for the bench. The tool asks the driver for nothing that the feature
+/// adds, and a build with it is still not one for a vehicle.
+pub const BENCH_NOTICE: &str = "obdkit: THIS IS A BUILD FOR THE BENCH: the driver was built \
+    with its cargo feature `bench`. Never use it on a vehicle. Build the tool without \
+    that feature.";
 
 /// The last line of standard error when a command ended in a way that stops the
 /// procedure of `docs/first-vehicle.md` ([`Failure::stops_the_procedure`]). Whoever
@@ -109,6 +128,7 @@ fn attempt<D: Device>(
     let mut printed = false;
     let outcome = execute(
         &invocation,
+        env,
         open,
         &privacy,
         &session,
@@ -168,8 +188,10 @@ fn output(error: std::io::Error) -> Failure {
 }
 
 /// Runs the command of `invocation`. `printed` is set once the report is written.
+#[allow(clippy::too_many_arguments)]
 fn execute<D: Device>(
     invocation: &Invocation,
+    env: &Env,
     open: impl FnOnce(Option<&str>, u32, &Privacy) -> Result<D, Failure>,
     privacy: &Privacy,
     session: &Session,
@@ -181,11 +203,14 @@ fn execute<D: Device>(
         Command::Values { file, .. } => Some(load(file)?),
         _ => None,
     };
-    let job = Job::prepare(
+    let mut job = Job::prepare(
         &invocation.command,
         invocation.protocol,
         definitions.as_ref(),
     )?;
+    // The capture of a listen is made before the adapter is opened: a listen whose
+    // frames cannot be kept is not started.
+    job.open_files()?;
     let bus = invocation.protocol.map(|protocol| Bus {
         protocol,
         timeout_ms: invocation.timeout_ms,
@@ -200,21 +225,41 @@ fn execute<D: Device>(
             job.run_without_adapter(bus.protocol)?
         }
         _ => {
-            let mut device =
-                session.device(open(invocation.port.as_deref(), invocation.baud, privacy)?);
-            if let Some(bus) = bus {
-                let announcement = job.announcement(bus.protocol);
-                for line in &announcement {
-                    writeln!(stderr, "obdkit: {line}").map_err(output)?;
-                }
-                let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
-                device.set_protocol(bus.protocol).map_err(driver)?;
-                if let Some(timeout) = bus.timeout_ms {
-                    device.set_response_timeout(timeout).map_err(driver)?;
-                }
-                session.protocol_selected(bus.protocol, &announcement, bus.timeout_ms);
+            // A listen and a raw read take the signals of the process from here on, so
+            // that being told to stop does not end them where they stand.
+            if let (true, Some(note)) = (env.signals, job.interrupt_note()) {
+                env.interrupt.arm(note).map_err(|why| {
+                    Failure::input(format!(
+                        "the command cannot be told to stop in order (signals: {why}), so \
+                         it is not started. Nothing was opened."
+                    ))
+                })?;
             }
-            job.run(&mut device, bus, privacy, session, stderr)?
+            let ready = (|| {
+                let mut device =
+                    session.device(open(invocation.port.as_deref(), invocation.baud, privacy)?);
+                if let Some(bus) = bus {
+                    let announcement = job.announcement(bus.protocol);
+                    for line in &announcement {
+                        writeln!(stderr, "obdkit: {line}").map_err(output)?;
+                    }
+                    let driver = |error: obdkit_stn::Error| Failure::driver(&error, privacy);
+                    device.set_protocol(bus.protocol).map_err(driver)?;
+                    if let Some(timeout) = bus.timeout_ms {
+                        device.set_response_timeout(timeout).map_err(driver)?;
+                    }
+                    session.protocol_selected(bus.protocol, &announcement, bus.timeout_ms);
+                }
+                Ok(device)
+            })();
+            let mut device = match ready {
+                Ok(device) => device,
+                Err(failure) => {
+                    job.failed_before_running(&failure);
+                    return Err(failure);
+                }
+            };
+            job.run(&mut device, bus, privacy, session, &env.interrupt, stderr)?
         }
     };
 
@@ -268,7 +313,7 @@ fn load(file: &str) -> Result<Definitions, Failure> {
 /// Anything else is refused before it is opened: opening a serial device talks to what is
 /// plugged into it, opening a named pipe waits for a writer, and a device such as
 /// `/dev/zero` never ends.
-fn read_file(path: &Path, limit: u64) -> Result<String, String> {
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<String, String> {
     use std::io::Read;
     let regular = |metadata: std::fs::Metadata| {
         if !metadata.is_file() {
@@ -276,7 +321,7 @@ fn read_file(path: &Path, limit: u64) -> Result<String, String> {
         }
         if metadata.len() > limit {
             return Err(format!(
-                "{} bytes long, and a definitions file of more than {limit} bytes is not read",
+                "{} bytes long, and a file of more than {limit} bytes is not read",
                 metadata.len()
             ));
         }
@@ -291,9 +336,7 @@ fn read_file(path: &Path, limit: u64) -> Result<String, String> {
     // One byte more than the limit shows a file that grew after it was measured.
     let read = file.take(limit + 1).read_to_string(&mut text).map_err(io)?;
     if read as u64 > limit {
-        return Err(format!(
-            "a definitions file of more than {limit} bytes is not read"
-        ));
+        return Err(format!("a file of more than {limit} bytes is not read"));
     }
     Ok(text)
 }

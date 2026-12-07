@@ -4,6 +4,7 @@
 //! change to the read-only list, the identifier range or the public surface fails a test.
 
 use obdkit_stn::isotp::reassemble;
+use obdkit_stn::FramingRead;
 use obdkit_stn::{
     Adapter, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, Framing, IdBits, IdFilter,
     Listen, ListenLimits, Message, Protocol, RawFrame, RawProtocol, RawSanction, RawSession,
@@ -624,7 +625,10 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "close"
         ]
     );
-    // What a framing is defined on. Neither reaches an adapter.
+    // What a sanction names for a unit, the bytes of a read and of the start of its
+    // answer, and what a framing is defined on. None reaches an adapter: the three
+    // that make bytes return them to the caller, and a frame is sent by `exchange`
+    // alone, which checks it.
     assert_eq!(
         public_functions(include_str!("../src/framing.rs")),
         [
@@ -632,6 +636,9 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "identifiers",
             "block",
             "trouble_codes",
+            "read_request",
+            "positive_answer_start",
+            "read_service",
             "request_id",
             "is_defined_on"
         ]
@@ -1399,12 +1406,36 @@ fn the_read_list_of_the_p1_framing_is_the_one_written_out_here() {
         assert!(framing.contains(constant), "{constant}");
     }
     // No other service byte is named in the module: a service added to the list shows
-    // here as a constant that is not on this one.
+    // here as a constant that is not on this one. The one byte that is no part of a
+    // request is what a positive answer adds to the service.
+    assert!(framing.contains("const P1_POSITIVE_ANSWER: u8 = 0x40;"));
     let bytes: Vec<&str> = framing
         .lines()
         .filter(|line| line.starts_with("const ") && line.contains(": u8 = "))
         .collect();
-    assert_eq!(bytes.len(), 7, "{bytes:?}");
+    assert_eq!(bytes.len(), 8, "{bytes:?}");
+    // The frames the crate builds for a read are reads by the list written out here
+    // exactly when the block or the identifier is on it.
+    let p1 = Framing::VolvoP1;
+    for unit in [0x00, 0x50, 0xFF] {
+        for block in 0..=u8::MAX {
+            let frame = p1.read_request(unit, FramingRead::Block(block));
+            assert_eq!(
+                a_p1_read(&frame),
+                [0xF5, 0xFB, 0xFC].contains(&block),
+                "{frame:02X?}"
+            );
+        }
+        for identifier in 0..=u16::MAX {
+            let frame = p1.read_request(unit, FramingRead::Identifier(identifier));
+            assert_eq!(
+                a_p1_read(&frame),
+                !(0xA000..=0xBFFF).contains(&identifier),
+                "{frame:02X?}"
+            );
+        }
+        assert!(a_p1_read(&p1.read_request(unit, FramingRead::TroubleCodes)));
+    }
     assert!(a_p1_read(&[0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0]));
     assert!(a_p1_read(&[0xCD, 0x50, 0xA6, 0x00, 0x7E, 0x01, 0, 0]));
     assert!(a_p1_read(&[0xCB, 0x50, 0xAE, 0x1B, 0, 0, 0, 0]));
@@ -1654,7 +1685,7 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     let library = include_str!("../src/lib.rs");
     assert!(library.contains("\npub mod transmit;\n") && library.contains("\npub mod framing;\n"));
     assert!(library.contains("pub use transmit::{RawSanction, RawSession};"));
-    assert!(library.contains("pub use framing::{Framing, UnitReads};"));
+    assert!(library.contains("pub use framing::{Framing, FramingRead, UnitReads};"));
 }
 
 // ---- errors

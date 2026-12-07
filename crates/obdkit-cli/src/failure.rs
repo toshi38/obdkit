@@ -29,6 +29,19 @@ pub enum Kind {
     NoAnswer,
     /// Some of the reads failed. The report was printed and says which.
     Partial,
+    /// The sanctions file does not allow what was asked, or the vehicle is not the one
+    /// its entry names. Nothing was sent in a raw session.
+    Sanction,
+    /// A step did not show what `docs/first-vehicle.md` says it must: the request after
+    /// a listen was not answered as a proof of the framing, a raw read was not
+    /// answered by the addressed unit in the framing's form.
+    NotShown,
+    /// A listen heard frames and they could not be written to the capture file, so
+    /// they are lost.
+    CaptureLost,
+    /// The process was told to stop while it listened or was in a raw session. The
+    /// command sent nothing more and left as it always does.
+    Interrupted,
     /// The output could not be written.
     Output,
 }
@@ -69,14 +82,16 @@ impl Failure {
     /// Whether the failure ended the command in a way that stops the procedure of
     /// `docs/first-vehicle.md` on a vehicle (its step 3, "What stops the procedure"):
     /// the port, an adapter restart, a CAN error, a timeout of the adapter, a framing
-    /// that the proving read did not prove, any other error of the driver, and any
-    /// failure of a command whose `01 00` was not answered with a proof of the framing
-    /// (`proving_read_unproven`).
+    /// that the proving read did not prove, any other error of the driver (a fault
+    /// while listening and a raw session the driver refused among them), a step that
+    /// did not show what it must (steps 4 and 5), and any failure of a command whose
+    /// `01 00` was not answered with a proof of the framing (`proving_read_unproven`).
     ///
     /// Not among them, because the procedure calls them findings: a control unit that
     /// does not support a service or answers with an error, a request nobody answers
     /// once the framing is proven or that needs no proof, a report with failed reads
-    /// in it, a file that was refused, and output that could not be written.
+    /// in it, a file that was refused, a read the sanctions file does not allow, and
+    /// output that could not be written.
     pub fn stops_the_procedure(&self, proving_read_unproven: bool) -> bool {
         match self.kind {
             Kind::Port
@@ -84,9 +99,11 @@ impl Failure {
             | Kind::CanError
             | Kind::Timeout
             | Kind::FramingUnproven
-            | Kind::Driver => true,
+            | Kind::Driver
+            | Kind::NotShown
+            | Kind::CaptureLost => true,
             Kind::Answer | Kind::NoAnswer | Kind::Partial => proving_read_unproven,
-            Kind::Usage | Kind::Input | Kind::Output => false,
+            Kind::Usage | Kind::Input | Kind::Sanction | Kind::Interrupted | Kind::Output => false,
         }
     }
 

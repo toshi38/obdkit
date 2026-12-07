@@ -7,10 +7,10 @@ use crate::session::Session;
 use std::path::{Path, PathBuf};
 
 /// A directory for one test, removed when dropped.
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> TempDir {
+    pub(super) fn new(name: &str) -> TempDir {
         let path =
             std::env::temp_dir().join(format!("obdkit-cli-{}-log-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -18,15 +18,16 @@ impl TempDir {
         TempDir(path)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 
     /// Surroundings in which the session log is kept in `sessions` under this
     /// directory.
-    fn env(&self) -> Env {
+    pub(super) fn env(&self) -> Env {
         Env {
             session_log: Some(self.0.join("sessions").into()),
+            ..Env::default()
         }
     }
 
@@ -41,7 +42,7 @@ impl TempDir {
     }
 
     /// The events of the log, in the order they were written.
-    fn events(&self) -> Vec<Json> {
+    pub(super) fn events(&self) -> Vec<Json> {
         self.log_text()
             .expect("a log was written")
             .lines()
@@ -56,7 +57,7 @@ impl Drop for TempDir {
     }
 }
 
-fn kinds(events: &[Json]) -> Vec<&str> {
+pub(super) fn kinds(events: &[Json]) -> Vec<&str> {
     events
         .iter()
         .map(|event| event["event"].as_str().unwrap())
@@ -64,7 +65,7 @@ fn kinds(events: &[Json]) -> Vec<&str> {
 }
 
 /// Checks what every event of one run has.
-fn check_envelope(events: &[Json]) {
+pub(super) fn check_envelope(events: &[Json]) {
     let run = events[0]["run"].as_str().unwrap();
     assert!(!run.is_empty());
     for (at, event) in events.iter().enumerate() {
@@ -846,7 +847,7 @@ fn a_log_that_fails_part_way_is_given_up_and_said_once() {
     assert_eq!(written.lines().count(), 2, "{written}");
 }
 
-fn git(directory: &Path, args: &[&str]) {
+pub(super) fn git(directory: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(directory)
@@ -879,6 +880,7 @@ fn no_log_is_written_where_git_would_track_it() {
     std::fs::write(directory.path().join(".gitignore"), "/local/\n").unwrap();
     let env = Env {
         session_log: Some(directory.path().join("local/sessions").into()),
+        ..Env::default()
     };
     let outcome = obdkit_in(&["adapter"], Fake::new(), &env);
     assert_eq!(outcome.code, 0);

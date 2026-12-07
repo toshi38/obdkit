@@ -79,6 +79,10 @@ pub enum Body<'d> {
         list: DtcList,
     },
     Values(Vec<Reading<'d>>),
+    /// What a listen heard.
+    Listen(crate::listen::Heard),
+    /// What a raw session read.
+    RawRead(crate::rawread::RawReport),
 }
 
 /// The eight status bits of a UDS trouble code, lowest bit first.
@@ -113,7 +117,8 @@ impl Report<'_> {
                 .fold((0, 0), |(failed, total), (f, t)| (failed + f, total + t))
         };
         match &self.body {
-            Body::Adapter { .. } | Body::UdsDtcs { .. } => (0, 1),
+            Body::Adapter { .. } | Body::UdsDtcs { .. } | Body::Listen(_) => (0, 1),
+            Body::RawRead(read) => read.failures(),
             Body::Pids(units) => failures(units),
             Body::Data(data) => sum(data.iter().map(|(_, units)| failures(units)).collect()),
             Body::Codes { codes, named } => {
@@ -339,6 +344,8 @@ impl Report<'_> {
                     writeln!(out)?;
                 }
             }
+            Body::Listen(heard) => heard.write_text(out, privacy)?,
+            Body::RawRead(read) => read.write_text(out, privacy)?,
         }
         if !self.strays.is_empty() {
             writeln!(
@@ -506,6 +513,14 @@ impl Report<'_> {
                     .collect();
                 object.insert("values".into(), json!(values));
                 "values"
+            }
+            Body::Listen(heard) => {
+                heard.json(&mut object, privacy);
+                "listen"
+            }
+            Body::RawRead(read) => {
+                read.json(&mut object, privacy);
+                "raw-read"
             }
         };
         object.insert("command".into(), json!(command));

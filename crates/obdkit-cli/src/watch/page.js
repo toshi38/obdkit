@@ -205,6 +205,13 @@
             (answers.length ? answers.join("\n") : "  no answer"));
         }
         break;
+      case "listen":
+      case "raw-session":
+      case "raw-exchange":
+        row(target, event, visible(event.event), visible(event.text),
+          (typeof event.error === "string" || event.stage === "not-entered" ||
+           event.confirmed === false || event.in_form === false) ? "error" : "");
+        break;
       case "report":
         row(target, event, "report", visible(event.text).replace(/\n+$/, ""));
         break;
@@ -364,7 +371,8 @@
       var seen = model.step3[name];
       return name + (seen ? " " + seen.how + " at " + clock(seen.time) : " not seen");
     }).join("; ") + "."));
-    steps.appendChild(element("li", "", "Steps 4 and 5, listening and the raw read: run with `obdkit-adapter`, which writes no log."));
+    steps.appendChild(element("li", "", "Steps 4 and 5, listening and the raw read: `obdkit-adapter run listen` and `run raw-session` write no log. " +
+      "`obdkit listen` and `obdkit raw-read` are among the commands below."));
 
     byId("source").textContent = (model.file === null
       ? "No session log yet in " + model.directory + "."

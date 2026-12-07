@@ -1,12 +1,17 @@
 //! A scripted adapter for tests. It shares no code with the driver's simulated adapter or
 //! with the scripted transports of the diagnostic services layer.
 
-use crate::device::Device;
+use crate::device::{Device, RawEnd, RawExchange};
+use crate::session::Interrupt;
 use obdkit_diag::Transport;
-use obdkit_stn::{CanId, CanTarget, Identity, Message, Protocol, ReadRequest};
+use obdkit_stn::{
+    CanId, CanTarget, Capture, Identity, Listen, ListenLimits, Message, Protocol, RawFrame,
+    RawSanction, ReadRequest,
+};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 
 /// What happened, in order: lines written to standard error and everything the adapter
 /// was asked to do.
@@ -35,10 +40,128 @@ struct Step {
     outcome: obdkit_stn::error::Result<Vec<Message>>,
 }
 
+/// The frames heard in a response window, each an identifier and data, or the error of
+/// the exchange.
+pub(crate) type Heard = obdkit_stn::error::Result<Vec<(u32, Vec<u8>)>>;
+
+/// One raw session as a test writes it: whether the driver enters it, the frames it
+/// expects with what comes back for each, and what leaving says.
+pub(crate) struct RawScript {
+    pub(crate) entered: obdkit_stn::error::Result<()>,
+    /// The frame expected, and the frames heard in its response window (identifier
+    /// and data) or the error of the exchange.
+    pub(crate) exchanges: VecDeque<(Vec<u8>, Heard)>,
+    pub(crate) closed: obdkit_stn::error::Result<()>,
+}
+
+impl RawScript {
+    /// A session that is entered and left without trouble, with no exchange yet.
+    pub(crate) fn entered() -> RawScript {
+        RawScript {
+            entered: Ok(()),
+            exchanges: VecDeque::new(),
+            closed: Ok(()),
+        }
+    }
+
+    /// A session the driver does not enter.
+    pub(crate) fn not_entered(error: obdkit_stn::Error) -> RawScript {
+        RawScript {
+            entered: Err(error),
+            ..RawScript::entered()
+        }
+    }
+
+    /// Expects `frame` next and answers with `answers`, pairs of a 29-bit identifier
+    /// and data.
+    pub(crate) fn on(mut self, frame: &[u8], answers: &[(u32, &[u8])]) -> RawScript {
+        let answers = answers
+            .iter()
+            .map(|(id, data)| (*id, data.to_vec()))
+            .collect();
+        self.exchanges.push_back((frame.to_vec(), Ok(answers)));
+        self
+    }
+
+    /// Expects `frame` next and fails the exchange with `error`.
+    pub(crate) fn fails(mut self, frame: &[u8], error: obdkit_stn::Error) -> RawScript {
+        self.exchanges.push_back((frame.to_vec(), Err(error)));
+        self
+    }
+
+    /// Leaving the session ends in `error`.
+    pub(crate) fn closing_fails(mut self, error: obdkit_stn::Error) -> RawScript {
+        self.closed = Err(error);
+        self
+    }
+}
+
+/// The open session of a [`RawScript`].
+struct ScriptedSession<'f> {
+    exchanges: &'f mut VecDeque<(Vec<u8>, Heard)>,
+    log: Log,
+    sent: &'f mut Vec<(CanId, Vec<u8>)>,
+    interrupted_after_frames: Option<(usize, Interrupt)>,
+    interrupt_delay: Duration,
+    frames: usize,
+}
+
+impl RawExchange for ScriptedSession<'_> {
+    fn exchange(&mut self, id: CanId, data: &[u8]) -> obdkit_stn::error::Result<Vec<RawFrame>> {
+        self.log
+            .borrow_mut()
+            .push(format!("raw frame {id} {data:02X?}"));
+        self.sent.push((id, data.to_vec()));
+        self.frames += 1;
+        if let Some((after, interrupt)) = &self.interrupted_after_frames {
+            if self.frames == *after {
+                if self.interrupt_delay.is_zero() {
+                    interrupt.raise();
+                } else {
+                    let (interrupt, delay) = (interrupt.clone(), self.interrupt_delay);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        interrupt.raise();
+                    });
+                }
+            }
+        }
+        let (expected, outcome) = self
+            .exchanges
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected raw frame {data:02X?}"));
+        assert_eq!(data, expected, "raw frame bytes");
+        outcome.map(|frames| {
+            frames
+                .into_iter()
+                .map(|(id, data)| RawFrame {
+                    id: CanId::extended(id).expect("a 29-bit identifier"),
+                    data,
+                    at: Duration::from_millis(40),
+                })
+                .collect()
+        })
+    }
+}
+
 /// An adapter that expects an exact sequence of requests and plays back the answers
-/// written for each. Any other request fails the test.
+/// written for each. Any other request fails the test. Listens and raw sessions are
+/// scripted the same way, each in its own queue.
 pub(crate) struct Fake {
     steps: VecDeque<Step>,
+    listens: VecDeque<obdkit_stn::error::Result<Capture>>,
+    raw_sessions: VecDeque<RawScript>,
+    /// The frames sent in raw sessions, with the identifier each went to.
+    pub(crate) raw_sent: Vec<(CanId, Vec<u8>)>,
+    /// Every sanction a raw session was asked for, as the driver's `Debug` prints it.
+    pub(crate) sanctions: Vec<String>,
+    /// Raised while the adapter listens, as a signal that arrives during a listen is.
+    pub(crate) interrupted_while_listening: Option<Interrupt>,
+    /// Raised when this many raw frames have been sent in a session.
+    pub(crate) interrupted_after_frames: Option<(usize, Interrupt)>,
+    /// How long after that frame it is raised: nothing, or a time that falls into the
+    /// pause before the next frame.
+    pub(crate) interrupt_delay: Duration,
     pub(crate) log: Log,
     /// The requests made, as sent.
     pub(crate) sent: Vec<(CanTarget, Vec<u8>)>,
@@ -55,6 +178,13 @@ impl Fake {
     pub(crate) fn new() -> Fake {
         Fake {
             steps: VecDeque::new(),
+            listens: VecDeque::new(),
+            raw_sessions: VecDeque::new(),
+            raw_sent: Vec::new(),
+            sanctions: Vec::new(),
+            interrupted_while_listening: None,
+            interrupted_after_frames: None,
+            interrupt_delay: Duration::ZERO,
             log: Log::default(),
             sent: Vec::new(),
             identity: Ok(Identity {
@@ -105,10 +235,28 @@ impl Fake {
         self
     }
 
-    /// Fails the test if an expected request was never made.
+    /// The next listen ends with `outcome`.
+    pub(crate) fn hears(mut self, outcome: obdkit_stn::error::Result<Capture>) -> Fake {
+        self.listens.push_back(outcome);
+        self
+    }
+
+    /// The next raw session goes as `script` says.
+    pub(crate) fn raw(mut self, script: RawScript) -> Fake {
+        self.raw_sessions.push_back(script);
+        self
+    }
+
+    /// Fails the test if an expected request, listen or raw session was never made, or
+    /// a frame expected in a raw session was never sent.
     pub(crate) fn finish(&self) {
         let left: Vec<&Vec<u8>> = self.steps.iter().map(|step| &step.request).collect();
         assert!(left.is_empty(), "requests never made: {left:02X?}");
+        assert!(self.listens.is_empty(), "a listen was never made");
+        assert!(
+            self.raw_sessions.is_empty(),
+            "a raw session was never asked for"
+        );
     }
 
     fn note(&self, line: String) {
@@ -181,6 +329,57 @@ impl Device for Fake {
 
     fn framing_proven_for(&self, _: &ReadRequest) -> bool {
         self.framing_proven
+    }
+
+    fn listen(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+    ) -> obdkit_stn::error::Result<Capture> {
+        self.note(format!("listen {listen:?} {limits:?}"));
+        // A listen makes the driver forget the proof (`docs/driver.md`, "The framing
+        // proof").
+        self.framing_proven = false;
+        if let Some(interrupt) = &self.interrupted_while_listening {
+            interrupt.raise();
+        }
+        self.listens
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected listen"))
+    }
+
+    fn raw_session(
+        &mut self,
+        sanction: RawSanction,
+        limit: Duration,
+        during: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd {
+        let sanction = format!("{sanction:?}");
+        self.note(format!("raw session for {limit:?} under {sanction}"));
+        self.sanctions.push(sanction);
+        self.framing_proven = false;
+        let mut script = self
+            .raw_sessions
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected raw session"));
+        if let Err(error) = script.entered {
+            return RawEnd::NotEntered(error);
+        }
+        during(&mut ScriptedSession {
+            exchanges: &mut script.exchanges,
+            log: Rc::clone(&self.log),
+            sent: &mut self.raw_sent,
+            interrupted_after_frames: self.interrupted_after_frames.clone(),
+            interrupt_delay: self.interrupt_delay,
+            frames: 0,
+        });
+        assert!(
+            script.exchanges.is_empty(),
+            "raw frames never sent: {:02X?}",
+            script.exchanges
+        );
+        self.note("raw session closed".into());
+        RawEnd::Closed(script.closed)
     }
 }
 

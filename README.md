@@ -21,7 +21,10 @@ OBDLink ST command set at 115200 baud by default.
   scaling, trouble code text), each entry with its provenance, and an importer for OBDb
   signalsets. See `docs/definitions.md`.
 - `crates/obdkit-cli`: the `obdkit` command-line tool. It reads OBD-II and UDS data and the
-  values of a definitions file, and masks VINs and serial numbers in its output. Every
+  values of a definitions file, and masks VINs and serial numbers in its output. It
+  listens on a CAN bus without transmitting and keeps the frames in a capture file under
+  `local/captures/`, and it reads from control units behind a manufacturer framing in a
+  raw session, as far as a sanctions file under `local/` allows for that vehicle. Every
   command appends what it does to a session log under `local/sessions/`, and
   `obdkit watch` shows that log live on a page served on the loopback address, for the
   person at the vehicle. See `docs/cli.md`.
@@ -42,7 +45,8 @@ OBDLink ST command set at 115200 baud by default.
 - `docs/firmware-update.md`: how to update firmware, how to recover an interrupted update,
   and the bootloader protocol.
 - `local/`: everything personal or not ours to share (which vehicles and adapter are in use,
-  VINs, captures, session logs, downloaded firmware, factory-derived data). Ignored by git.
+  VINs, captures, session logs, the sanctions file, downloaded firmware, factory-derived
+  data). Ignored by git.
 - `tests/`: tests for the firmware updater, including a simulated bootloader.
 
 ## Requirements

@@ -19,11 +19,15 @@
 
 use crate::commands::responders;
 use crate::device::{describe_protocol, hex, protocol_name, Device, PROVING_REQUEST};
+use crate::device::{RawEnd, RawExchange};
 use crate::failure::{Failure, Kind};
 use crate::privacy::Privacy;
 use crate::report::{self, escaped, escaped_lines, Body, Report};
 use obdkit_diag::Transport;
-use obdkit_stn::{CanTarget, IdBits, Identity, Message, Protocol, ReadRequest};
+use obdkit_stn::{
+    CanTarget, Capture, IdBits, Identity, Listen, ListenLimits, Message, Protocol, RawSanction,
+    ReadRequest,
+};
 use serde_json::{json, Map, Value as Json};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -47,11 +51,80 @@ pub const SUFFIX: &str = ".jsonl";
 /// The format of the log, in every event as `v`.
 pub const FORMAT: u64 = 1;
 
+/// Whether the process has been told to stop (an interrupt from the keyboard, a
+/// termination, a hang-up) while a command that must leave the adapter in order runs.
+///
+/// A signal ends a process where it stands. In the middle of a raw session that
+/// leaves the adapter a node that acknowledges every frame on the bus, with a raw
+/// preset stored, and in the middle of a listen it leaves the adapter monitoring. So
+/// `listen` and `raw-read` take the signals themselves ([`Interrupt::arm`]): the
+/// signal is remembered here, the command sends nothing more, leaves as it always
+/// does, and says that it was interrupted.
+#[derive(Debug, Clone, Default)]
+pub struct Interrupt(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Interrupt {
+    /// Whether a signal has arrived, or [`Interrupt::raise`] was called.
+    pub fn raised(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Remembers that the command is to stop.
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// From here on SIGINT, SIGTERM and SIGHUP are remembered here instead of ending
+    /// the process. When one arrives, `note` is written to standard error at once, on
+    /// a path of its own, since the command holds standard error while it runs.
+    #[cfg(unix)]
+    pub fn arm(&self, note: String) -> Result<(), String> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])
+            .map_err(|error| error.to_string())?;
+        let interrupt = self.clone();
+        std::thread::Builder::new()
+            .name("obdkit-signals".into())
+            .spawn(move || {
+                for _ in signals.forever() {
+                    interrupt.raise();
+                    if let Ok(mut stderr) =
+                        std::fs::OpenOptions::new().write(true).open("/dev/stderr")
+                    {
+                        let _ = writeln!(stderr, "obdkit: {note}");
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Where the tool has no signals to take, a command runs as it would without this.
+    #[cfg(not(unix))]
+    pub fn arm(&self, _: String) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Two are the same only if they are one and the same.
+impl PartialEq for Interrupt {
+    fn eq(&self, other: &Interrupt) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Interrupt {}
+
 /// What the tool takes from its surroundings, apart from its arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
     /// The value of [`VARIABLE`], if it is set.
     pub session_log: Option<OsString>,
+    /// Set when the process is told to stop.
+    pub interrupt: Interrupt,
+    /// Whether `listen` and `raw-read` take the signals of the process. Not in tests,
+    /// where the process is the test runner's.
+    pub signals: bool,
 }
 
 impl Env {
@@ -59,6 +132,8 @@ impl Env {
     pub fn of_process() -> Env {
         Env {
             session_log: std::env::var_os(VARIABLE),
+            interrupt: Interrupt::default(),
+            signals: true,
         }
     }
 
@@ -66,6 +141,7 @@ impl Env {
     pub fn without_session_log() -> Env {
         Env {
             session_log: Some("off".into()),
+            ..Env::default()
         }
     }
 }
@@ -145,7 +221,11 @@ impl Session {
             return session;
         };
         let now = SystemTime::now();
-        match open(directory, &date(now)) {
+        match open(
+            directory,
+            &format!("{}{SUFFIX}", date(now)),
+            Opening::Append,
+        ) {
             Ok(file) => session.writer = RefCell::new(Some(Writer::new(Box::new(file), now))),
             Err(why) => session.problem = RefCell::new(Some(why)),
         }
@@ -296,6 +376,16 @@ impl Session {
                 "adapter_protocol": escaped(protocol),
             }),
         );
+    }
+
+    /// Something a command did that is not a request: a listen, entering or leaving a
+    /// raw session, one frame of a raw session. `fields` is given the log's own
+    /// [`Privacy`], so that what it holds of a vehicle is masked as the log masks it.
+    pub fn step(&self, event: &str, fields: impl FnOnce(&Privacy) -> Json) {
+        if self.writer.borrow().is_none() {
+            return;
+        }
+        self.emit(event, fields(&self.privacy));
     }
 
     /// The command ended with `code`, and with `failure` if it did not succeed. `stop`
@@ -469,6 +559,23 @@ impl<D: Device> Device for Logged<'_, D> {
     fn framing_proven_for(&self, request: &ReadRequest) -> bool {
         self.device.framing_proven_for(request)
     }
+
+    fn listen(
+        &mut self,
+        listen: &Listen,
+        limits: ListenLimits,
+    ) -> obdkit_stn::error::Result<Capture> {
+        self.device.listen(listen, limits)
+    }
+
+    fn raw_session(
+        &mut self,
+        sanction: RawSanction,
+        limit: std::time::Duration,
+        during: &mut dyn FnMut(&mut dyn RawExchange),
+    ) -> RawEnd {
+        self.device.raw_session(sanction, limit, during)
+    }
 }
 
 /// The name of a kind of failure in the log.
@@ -485,18 +592,42 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Answer => "answer",
         Kind::NoAnswer => "no-answer",
         Kind::Partial => "partial",
+        Kind::Sanction => "sanction",
+        Kind::NotShown => "not-shown",
+        Kind::CaptureLost => "capture-lost",
+        Kind::Interrupted => "interrupted",
         Kind::Output => "output",
     }
 }
 
-/// Opens the log file of `date` in `directory` for appending, making the directory if
-/// it is not there. Refuses a place inside a git work tree that git does not ignore,
-/// and a file that is not a regular file of this user.
-fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
+/// How a file that holds data of a vehicle is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// For appending, made if it is not there: the session log.
+    Append,
+    /// Made, and refused if a file of that name is there: a capture.
+    New,
+}
+
+/// Opens the file `name` in `directory` for writing, making the directory if it is not
+/// there. Refuses a directory inside a git work tree unless git ignores what is put
+/// there, and a file that is not a regular file of this user.
+///
+/// Whether git ignores the place is asked for `name`, and for an [`Opening::New`] file
+/// for [`PROBE`] as well: a capture's own name is one git ignores wherever it lies, so
+/// it says nothing about the directory.
+pub(crate) fn open(
+    directory: &Path,
+    name: &str,
+    opening: Opening,
+) -> Result<std::fs::File, String> {
     let directory = std::path::absolute(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
-    let path = directory.join(format!("{date}{SUFFIX}"));
+    let path = directory.join(name);
     ignored_by_git(&path)?;
+    if opening == Opening::New {
+        ignored_by_git(&directory.join(PROBE))?;
+    }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -510,7 +641,10 @@ fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let refused = |why: String| format!("{}: {why}", path.display());
     let mut options = std::fs::OpenOptions::new();
-    options.append(true).create(true);
+    match opening {
+        Opening::Append => options.append(true).create(true),
+        Opening::New => options.write(true).create_new(true),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -546,6 +680,10 @@ fn open(directory: &Path, date: &str) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
+/// A file name that no ignore rule is written for. Asking git about it in a directory
+/// says whether the directory itself is ignored.
+const PROBE: &str = "obdkit-file";
+
 /// What git said when asked whether a directory is inside a work tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkTree {
@@ -577,7 +715,7 @@ fn work_tree(succeeded: bool, stdout: &str, stderr: &str) -> WorkTree {
 /// Refuses `file`, which need not exist, if it is inside a git work tree and git does
 /// not ignore it there. A place outside any work tree is accepted. Fails if git cannot
 /// say.
-fn ignored_by_git(file: &Path) -> Result<(), String> {
+pub(crate) fn ignored_by_git(file: &Path) -> Result<(), String> {
     // git is run from the nearest directory that exists.
     let mut existing = file.parent();
     while let Some(directory) = existing {
@@ -641,8 +779,8 @@ fn ignored_by_git(file: &Path) -> Result<(), String> {
     match ignored.status.code() {
         Some(0) => Ok(()),
         Some(1) => Err(format!(
-            "{} is inside a git work tree and git does not ignore it. The log belongs \
-             under local/",
+            "{} is inside a git work tree and git does not ignore it. It belongs under \
+             local/",
             file.display()
         )),
         _ => Err(cannot_say(&ignored.stderr)),
@@ -699,6 +837,7 @@ mod tests {
     fn the_place_is_the_command_line_then_the_environment_then_the_default() {
         let env = |value: Option<&str>| Env {
             session_log: value.map(OsString::from),
+            ..Env::default()
         };
         let directory = |path: &str| Place::Directory(path.into());
         assert_eq!(
@@ -761,6 +900,10 @@ mod tests {
             (Kind::Answer, "answer", false, true),
             (Kind::NoAnswer, "no-answer", false, true),
             (Kind::Partial, "partial", false, true),
+            (Kind::Sanction, "sanction", false, false),
+            (Kind::NotShown, "not-shown", true, true),
+            (Kind::CaptureLost, "capture-lost", true, true),
+            (Kind::Interrupted, "interrupted", false, false),
             (Kind::Output, "output", false, false),
         ];
         for (kind, name, alone, unproven) in all {

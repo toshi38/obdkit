@@ -97,11 +97,17 @@ pub mod transmit;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
 pub use error::{Error, Fault};
-pub use framing::{Framing, UnitReads};
+pub use framing::{Framing, FramingRead, UnitReads};
 pub use isotp::{CanFrame, IdBits, Message};
 pub use raw::{Capture, Ended, IdFilter, Listen, ListenLimits, RawFrame, RawProtocol};
 pub use request::ReadRequest;
 pub use transmit::{RawSanction, RawSession};
+
+/// Whether this driver was built with the cargo feature `bench`: a raw session can then
+/// be given whole frames that belong to no framing and can start on a bus on which
+/// nothing is heard. A tool built on the driver says so on every run. No build that is
+/// used on a vehicle has it.
+pub const BENCH: bool = cfg!(feature = "bench");
 
 #[cfg(test)]
 mod driver_tests;
