@@ -184,6 +184,7 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
     assert_eq!(args::DEFAULT_WATCH_PORT, 7837);
     // The line the skill tells its reader to look for is the one the tool writes.
     assert!(crate::STOP.starts_with("stop: "));
+    assert!(crate::WRITE_STOP.starts_with("stop: "));
     // It never has its reader run the command that prints a serial number in full.
     for text in [SKILL, COMMANDS] {
         assert!(!text.contains("obdkit-adapter -- info"));

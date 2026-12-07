@@ -705,6 +705,12 @@ identifies the vehicle and the unit, reads the value back, records what it found
 in its own record, and never repeats or completes the write. It reads on the
 protocol the record names.
 
+Reports and errors of `write` and `resolve`, on standard output, on standard error
+and in the session log, name a path in the checkout from its root
+(`local/writes/...`), as the commands they print are run, and not as the system
+names it, which would show the home directory. A path outside the checkout, such as
+a mirror, is shown as the system names it.
+
 Told to stop (Ctrl-C, a termination, a hang-up), a write command runs to its end,
 so that a write that was started has its outcome read back and recorded.
 
@@ -1343,6 +1349,12 @@ stop: on a vehicle this stops the procedure of docs/first-vehicle.md. Nothing af
 - The hints in the messages for a restart and a timeout (run it again, check
   `--port` and `--baud`) are worded for an adapter with no vehicle on it and say that
   on a vehicle the procedure stops. The line is the same whatever the hint says.
+- A write is not a step of the procedure. A `write` or `resolve` that ends with exit
+  13 or 14 ends with a `stop:` line that names the write:
+
+  ```text
+  stop: what the control unit holds after this write, or the record of it, is not known. Nothing more is sent to the vehicle and no write is run again until a person has read the record, and a write without an outcome has been read back with `obdkit resolve`.
+  ```
 
 What is not supported is printed as such and is not a failed read:
 

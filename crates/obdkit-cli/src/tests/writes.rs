@@ -136,6 +136,14 @@ fn env(typed: Option<&str>) -> Env {
     }
 }
 
+/// How the tool shows a path in the made-up checkout: from its root.
+fn shown(scratch: &Scratch, path: &Path) -> String {
+    path.strip_prefix(&scratch.root)
+        .unwrap()
+        .display()
+        .to_string()
+}
+
 fn confirmation() -> String {
     format!("{OPERATION} {TAIL}")
 }
@@ -449,7 +457,12 @@ fn a_dry_run_prints_the_plan_keeps_its_record_and_shows_no_identifier_in_full() 
     let records = scratch.records("-dry-run");
     assert_eq!(records.len(), 1, "{records:?}");
     let record = &records[0];
-    assert!(text.contains(&record.display().to_string()));
+    // Named from the root of the checkout, and never as the system names it.
+    assert!(text.contains(&shown(&scratch, record)), "{text}");
+    assert!(
+        !text.contains(&scratch.root.display().to_string()),
+        "{text}"
+    );
     assert_eq!(
         std::fs::read(record.join("before.bin")).unwrap(),
         report(0x2F).saved
@@ -1039,6 +1052,13 @@ fn each_outcome_has_its_own_exit_status_and_its_words() {
         let typed = confirmation();
         let ran = scratch.execute(&digest(), gate(outcome), &env(Some(&typed)));
         assert_eq!(ran.code, code, "{name}: {}", ran.stderr);
+        // An unknown outcome stops, with the line that names the write.
+        let last = ran.stderr.lines().last();
+        if code == 13 {
+            assert_eq!(last, Some(crate::WRITE_STOP), "{name}");
+        } else {
+            assert!(!ran.stderr.contains("stop:"), "{name}: {}", ran.stderr);
+        }
         assert!(
             ran.stdout.starts_with(&format!("{OPERATION}: {name}\n")),
             "{}",
@@ -1085,11 +1105,22 @@ fn a_write_without_an_outcome_blocks_the_vehicle_until_resolve_has_read_it_back(
     let ran = scratch.execute(&digest(), gate(unreadable), &env(Some(&typed)));
     assert_eq!(ran.code, 13);
     let record = scratch.records("-execute")[0].clone();
-    let resolve = format!("cargo run -q --bin obdkit -- resolve {}", record.display());
+    // The command to run is printed as it is run from the root of the checkout, and
+    // nothing printed names the checkout where the system has it.
+    let resolve = format!(
+        "cargo run -q --bin obdkit -- resolve {}",
+        shown(&scratch, &record)
+    );
+    assert!(
+        resolve.contains(" resolve local/writes/vehicle-"),
+        "{resolve}"
+    );
     assert!(ran
         .stdout
         .contains("The write was sent and could not be verified."));
     assert!(ran.stdout.contains(&resolve), "{}", ran.stdout);
+    let root = scratch.root.display().to_string();
+    assert!(!ran.stdout.contains(&root) && !ran.stderr.contains(&root));
     assert!(ran.stdout.contains("Do not cycle the ignition"));
 
     // Every operation on the vehicle is refused now, a dry run included.
@@ -1277,8 +1308,14 @@ fn the_session_log_has_the_gates_events_and_no_identifier_in_full() {
         .unwrap()
         .path();
     let text = std::fs::read_to_string(file).unwrap();
-    // The log holds what the terminal held, masked the same way.
+    // The log holds what the terminal held, masked the same way, and paths from the
+    // root of the checkout: the record of the unknown outcome is named, and the
+    // checkouts are not, where the system has them.
     assert!(!text.contains(NUMBER) && !text.contains(SERIAL), "{text}");
+    assert!(text.contains("local/writes/vehicle-"), "{text}");
+    for root in [&scratch.root, &second.root] {
+        assert!(!text.contains(&root.display().to_string()), "{text}");
+    }
     let events: Vec<serde_json::Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -1627,7 +1664,7 @@ fn a_last_line_that_was_never_finished_is_an_intent_without_an_outcome_that_reso
     let ran = scratch.dry_run(gate(Outcome::Verified));
     assert_eq!(ran.code, 10);
     assert!(
-        ran.stdout.contains(&record.display().to_string()),
+        ran.stdout.contains(&shown(&scratch, &record)),
         "{}",
         ran.stdout
     );
@@ -1677,6 +1714,9 @@ fn a_record_that_cannot_be_kept_is_said_with_a_status_of_its_own_that_stops() {
     let typed = confirmation();
     let ran = scratch.execute(&digest(), spoiled, &env(Some(&typed)));
     assert_eq!(ran.code, 14, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stderr.lines().last(), Some(crate::WRITE_STOP));
+    // The document gives the line as the tool writes it.
+    assert!(include_str!("../../../../docs/cli.md").contains(crate::WRITE_STOP));
     // The gate refused, since its intent could not be recorded, and the command
     // says that the record is not whole and stops.
     assert!(ran.stdout.contains("REFUSED"), "{}", ran.stdout);

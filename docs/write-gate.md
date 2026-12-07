@@ -909,7 +909,10 @@ of the clear is empty.
   several frames also needs the adapter's cut of a long raw message shown by a second
   interface on a bus (#116): no read can show it.
 - The read-only evidence of G8.2 for the unit type: a dry run of the operation on the
-  vehicle, and the reviewed change that puts the type on the operation's list.
+  vehicle, and the reviewed change that puts the type on the operation's list (#151).
+  Before that change: the real gate run against the record store on disk in one test
+  (#154). The two are tested apart, and a type is not listed until they have run
+  together.
 - The gate's own lines on the real adapter with no bus: the write line, and the
   reply a restarted adapter gives it (#150).
 

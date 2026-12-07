@@ -134,6 +134,16 @@ impl Failure {
         }
     }
 
+    /// The `stop:` line of a failure that stops: the one that names the write for an
+    /// unknown outcome and a record that could not be kept, the one of the procedure
+    /// of `docs/first-vehicle.md` for every other.
+    pub fn stop_line(&self) -> &'static str {
+        match self.kind {
+            Kind::WriteUnknown | Kind::WriteRecord => crate::WRITE_STOP,
+            _ => crate::STOP,
+        }
+    }
+
     /// A failure of the driver. A restart, a CAN error and a timeout each have their own
     /// wording, because each calls for something different from the person at the keyboard.
     pub fn driver(error: &obdkit_stn::Error, privacy: &Privacy) -> Failure {

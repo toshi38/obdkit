@@ -153,4 +153,6 @@ After every command say what ran, how it ended, and what that confirms. Keep
   in `.raw.rec`. `obdkit listen` writes its capture there itself.
 - Issues are public. For the step at hand, draft what `docs/first-vehicle.md` says is
   reported (which step, how it ended, the shape of what was seen, never its data),
-  show the draft to the operator, and post it only when they say so.
+  show the draft to the operator, and post it only when they say so. Never post a
+  path but from the root of the checkout (`local/...`, as the tool prints it): a
+  path from `/` names the home directory and with it the operator.

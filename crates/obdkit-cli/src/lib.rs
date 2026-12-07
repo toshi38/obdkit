@@ -102,7 +102,7 @@ pub fn run<D: Device>(
             // can be done if standard error is gone too.
             let _ = writeln!(stderr, "error: {}", report::escaped_lines(&failure.message));
             if stop {
-                let _ = writeln!(stderr, "{STOP}");
+                let _ = writeln!(stderr, "{}", failure.stop_line());
             }
             failure.exit_code()
         }
@@ -123,6 +123,14 @@ pub const BENCH_NOTICE: &str = "obdkit: THIS IS A BUILD FOR THE BENCH: the drive
 pub const STOP: &str = "stop: on a vehicle this stops the procedure of \
     docs/first-vehicle.md. Nothing after it is tried, and the command is not run \
     again, with these settings or others.";
+
+/// The last line of standard error when a write ended with what a control unit holds,
+/// or the record of what was done, not known (exit 13 and 14). A write is not a step
+/// of the procedure of `docs/first-vehicle.md`: this line names the write.
+pub const WRITE_STOP: &str = "stop: what the control unit holds after this write, or \
+    the record of it, is not known. Nothing more is sent to the vehicle and no write \
+    is run again until a person has read the record, and a write without an outcome \
+    has been read back with `obdkit resolve`.";
 
 /// Runs the tool up to its error message. `stop` is set when the command failed in a
 /// way that stops the procedure of `docs/first-vehicle.md`.

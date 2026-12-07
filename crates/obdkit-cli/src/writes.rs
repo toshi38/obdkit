@@ -43,9 +43,9 @@ pub const NOT_A_TERMINAL: &str = "standard input is not a terminal. The confirma
 const VEHICLES_FILE: &str = "vehicles.yaml";
 const STORE: &str = "writes";
 
-/// The `local/` directory of the checkout this tool was built from: where the
-/// vehicles file and the record store are, whatever directory the tool is run in.
-fn local(env: &Env) -> Result<PathBuf, Failure> {
+/// The `local/` directory of the checkout this tool was built from, as it is named
+/// before any link in it is followed.
+fn local_named(env: &Env) -> PathBuf {
     #[cfg(test)]
     let built = env.local.clone();
     #[cfg(not(test))]
@@ -53,7 +53,46 @@ fn local(env: &Env) -> Result<PathBuf, Failure> {
         let _ = env;
         None
     };
-    let local = built.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local"));
+    built.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local"))
+}
+
+/// The root of the checkout this tool was built from, as the system names it: the
+/// directory `local/` is in.
+fn checkout(env: &Env) -> Option<PathBuf> {
+    let named = local_named(env);
+    let root = named.parent()?;
+    store::real(root).ok()
+}
+
+/// `text` with every path in it under the checkout `checkout` written from the root
+/// of the checkout, which is where the commands a report prints are run. Reports and
+/// errors of `write` and `resolve` go through this, so that standard output, standard
+/// error and the session log do not show where the checkout is, and with it the home
+/// directory. A path outside the checkout, such as a mirror, is shown as the system
+/// names it.
+pub(crate) fn from_checkout(text: &str, checkout: Option<&Path>) -> String {
+    match checkout {
+        Some(checkout) => text
+            .replace(&format!("{}/", checkout.display()), "")
+            .replace(&checkout.display().to_string(), "."),
+        None => text.to_owned(),
+    }
+}
+
+impl Failure {
+    /// The failure with its message [`from_checkout`].
+    fn shown_from_checkout(self, checkout: Option<&Path>) -> Failure {
+        Failure {
+            message: from_checkout(&self.message, checkout),
+            ..self
+        }
+    }
+}
+
+/// The `local/` directory of the checkout this tool was built from: where the
+/// vehicles file and the record store are, whatever directory the tool is run in.
+fn local(env: &Env) -> Result<PathBuf, Failure> {
+    let local = local_named(env);
     match store::real(&local) {
         Ok(local) if local.is_dir() => Ok(local),
         _ => Err(Failure::input(format!(
@@ -129,6 +168,16 @@ impl WritePlan {
     /// read here, and for `resolve` the record. No adapter is opened and nothing is
     /// sent.
     pub fn prepare(
+        command: &Command,
+        protocol: Option<Protocol>,
+        env: &Env,
+    ) -> Result<WritePlan, Failure> {
+        let checkout = checkout(env);
+        Self::prepared(command, protocol, env)
+            .map_err(|failure| failure.shown_from_checkout(checkout.as_deref()))
+    }
+
+    fn prepared(
         command: &Command,
         protocol: Option<Protocol>,
         env: &Env,
@@ -928,6 +977,38 @@ pub fn plan_text(report: &Report) -> String {
 }
 
 impl WriteReport {
+    /// The report with every path in its text [`from_checkout`].
+    fn shown_from_checkout(self, checkout: Option<&Path>) -> WriteReport {
+        let text = |text: &str| from_checkout(text, checkout);
+        let path = |record: Option<PathBuf>| {
+            record.map(|record| PathBuf::from(text(&record.display().to_string())))
+        };
+        match self {
+            WriteReport::DryRun {
+                report,
+                not_executable,
+                command,
+                record,
+            } => WriteReport::DryRun {
+                report,
+                not_executable: not_executable.map(|why| text(&why)),
+                command: text(&command),
+                record: path(record),
+            },
+            WriteReport::Ended {
+                outcome,
+                operation,
+                lines,
+                record,
+            } => WriteReport::Ended {
+                outcome,
+                operation,
+                lines: lines.iter().map(|line| text(line)).collect(),
+                record: path(record),
+            },
+        }
+    }
+
     /// Whether the command did what it was asked to: a completed dry run, a verified
     /// write, a resolved record.
     fn text_of(&self) -> String {
@@ -1228,8 +1309,22 @@ pub(crate) fn run<D: Device>(
     session: &Session,
     notes: &mut dyn Write,
 ) -> Result<Printed<'static>, Failure> {
+    let checkout = plan.local.parent().map(Path::to_path_buf);
+    run_plan(plan, device, bus, env, session, notes)
+        .map_err(|failure| failure.shown_from_checkout(checkout.as_deref()))
+}
+
+fn run_plan<D: Device>(
+    plan: WritePlan,
+    device: &mut D,
+    bus: Bus,
+    env: &Env,
+    session: &Session,
+    notes: &mut dyn Write,
+) -> Result<Printed<'static>, Failure> {
     #[cfg(not(test))]
     let _ = env;
+    let checkout = plan.local.parent().map(Path::to_path_buf);
     let attempt = match plan.mode {
         Mode::DryRun => Attempt::DryRun,
         Mode::Execute(_) => Attempt::Execute,
@@ -1423,6 +1518,8 @@ pub(crate) fn run<D: Device>(
             )
         }
     };
+    let report = report.shown_from_checkout(checkout.as_deref());
+    let failure = failure.map(|failure| failure.shown_from_checkout(checkout.as_deref()));
     let shown = report.text_of();
     store.shown(&shown);
     let outcome = match &report {
@@ -1465,6 +1562,7 @@ pub(crate) fn run<D: Device>(
         )),
         None => failure,
     };
+    let failure = failure.map(|failure| failure.shown_from_checkout(checkout.as_deref()));
     Ok(Printed {
         protocol: Some(bus.protocol),
         body: Body::Write(report),
