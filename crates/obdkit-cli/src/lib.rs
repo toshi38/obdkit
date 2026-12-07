@@ -7,6 +7,9 @@
 //! - [`reader`]: reading the values a definitions file describes.
 //! - [`listen`]: listening on a raw CAN preset, and the capture file.
 //! - [`rawread`]: the sanctions file, and reads of a framing in a raw session.
+//! - `rawanswer`: what the joined answer to such a read holds, by the layout public
+//!   descriptions give, and nothing beyond it.
+//! - `digest`: SHA-256, for the digest of a block that is printed with identifiers.
 //! - [`report`]: printing, as text or JSON.
 //! - [`privacy`]: masking vehicle identification numbers and serial numbers.
 //! - [`device`]: what the tool needs from an adapter.
@@ -24,9 +27,11 @@
 pub mod args;
 pub mod commands;
 pub mod device;
+mod digest;
 pub mod failure;
 pub mod listen;
 pub mod privacy;
+mod rawanswer;
 pub mod rawread;
 pub mod reader;
 pub mod report;

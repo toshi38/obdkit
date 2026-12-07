@@ -76,7 +76,12 @@
     rate. The functions that write the transmit line take an `Admitted`, which only
     the sanction's module can make; keep that seal. The read list of a framing is
     service plus identifier or block, written out in the code and pinned by tests that
-    walk every service. Whole-frame patterns (`unclassified`) and the override for a
+    walk every service. A read goes on the list only with a public source that states
+    it and none that contradicts it, cited in `docs/raw-can.md`, section 5. The frames
+    of an answer are put together by `Framing::join_answer` (`src/answer.rs`), which
+    reads frames, has no way to an adapter, and returns one whole message or an
+    error, never a part. Whether a first frame starts the answer to a read is
+    `Framing::answer_start`, by the same rule: keep the two in one place. Whole-frame patterns (`unclassified`) and the override for a
     silent bus (`on_a_quiet_bus`) exist only with the cargo feature `bench`, which no
     build used on a vehicle has. `docs/raw-can.md` is the design of record.
   - Nothing in the crate writes to a vehicle: no write service, no session change, no
@@ -117,7 +122,14 @@
     to say whole frames or a silent bus, a field it does not have is refused, and the
     crate neither has a cargo feature nor names `unclassified` or `on_a_quiet_bus`: a
     test reads the sources for that. Keep all of it, and never add an option that skips
-    the check of the vehicle or of the bus.
+    the check of the vehicle or of the bus. An answer is decoded only by a layout a
+    public source states (`src/rawanswer.rs`), and one that is not whole or does not
+    fit is reported as that. Without `--show-identifiers` no byte of an answer, no
+    part number and no digest of a block is printed: counts, trouble codes and
+    whether a check passed are. Where nothing in a layout tells a whole answer from
+    a shortened one, the report says so. No trouble code text and no meaning of a
+    configuration byte is tracked (`docs/write-gate.md`, decision D7): such data
+    belongs under `local/data/`.
   - Both take the signals that end a process (`session::Interrupt`), so that a
     session is left and a listen is ended in order, and send nothing once told to
     stop. Keep it, and keep `docs/cli.md`, "Being told to stop", the procedure and

@@ -24,7 +24,9 @@ OBDLink ST command set at 115200 baud by default.
   values of a definitions file, and masks VINs and serial numbers in its output. It
   listens on a CAN bus without transmitting and keeps the frames in a capture file under
   `local/captures/`, and it reads from control units behind a manufacturer framing in a
-  raw session, as far as a sanctions file under `local/` allows for that vehicle. Every
+  raw session, as far as a sanctions file under `local/` allows for that vehicle, and
+  puts each answer together and decodes it as far as a public description gives its
+  layout. Every
   command appends what it does to a session log under `local/sessions/`, and
   `obdkit watch` shows that log live on a page served on the loopback address, for the
   person at the vehicle. See `docs/cli.md`.

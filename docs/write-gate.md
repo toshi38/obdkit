@@ -681,7 +681,8 @@ The driver sends read-only services, can listen on a raw preset without transmit
   the second tester check (decision D11).
 - For a control unit that does not speak ISO 15765-2: a raw read answered in the
   framing by that unit (step 5, #116, `docs/raw-can.md`), the reads the operation
-  needs shown on the unit (#119) and long answers put together (#118). A write of
+  needs shown on the unit (#119) and long answers of that unit put together by the
+  driver's rules (which have only run on frames written by hand: #145). A write of
   several frames also needs the adapter's cut of a long raw message shown by a second
   interface on a bus (#116): no read can show it.
 - The read-only evidence of G8.2 for the unit type.

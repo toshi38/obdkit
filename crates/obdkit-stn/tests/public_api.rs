@@ -6,9 +6,9 @@
 use obdkit_stn::isotp::reassemble;
 use obdkit_stn::FramingRead;
 use obdkit_stn::{
-    Adapter, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, Framing, IdBits, IdFilter,
-    Listen, ListenLimits, Message, Protocol, RawFrame, RawProtocol, RawSanction, RawSession,
-    ReadRequest, Responders, UnitReads,
+    Adapter, AnswerStart, CanFrame, CanId, CanTarget, Capture, Ended, Error, Fault, Framing,
+    FramingMessage, IdBits, IdFilter, JoinError, Listen, ListenLimits, Message, Protocol, RawFrame,
+    RawProtocol, RawSanction, RawSession, ReadRequest, Responders, UnitReads,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -643,6 +643,12 @@ fn the_adapter_module_exposes_exactly_these_functions() {
             "is_defined_on"
         ]
     );
+    // A message put together from frames that were received. Nothing here takes an
+    // adapter, a session or a link: `join_answer` reads the frames it is given.
+    assert_eq!(
+        public_functions(include_str!("../src/answer.rs")),
+        ["unit", "data", "answer_start", "join_answer"]
+    );
     // The crate root declares modules and names, and no function of its own.
     assert_eq!(
         public_functions(include_str!("../src/lib.rs")),
@@ -816,6 +822,7 @@ fn the_link_and_the_channel_stay_private() {
         modules,
         [
             "pub mod adapter;",
+            "pub mod answer;",
             "mod api_guarantees;",
             "mod channel;",
             "pub mod error;",
@@ -1288,7 +1295,7 @@ fn listening_adds_no_way_to_send_bytes_or_commands() {
 /// `docs/raw-can.md` and the documentation of `Framing::VolvoP1`: eight bytes, byte 0 is
 /// C8 plus the number of bytes that count after it, then the unit address, the service
 /// and its parameters, then padding of 00. The reads are A6 with an identifier of two
-/// bytes and 01, AE 1B, and B9 with block F5, FB or FC.
+/// bytes and 01, AE 1B, and B9 with block F0, F5, FB or FC.
 fn a_p1_read(frame: &[u8]) -> bool {
     if frame.len() != 8 || !(0xCA..=0xCF).contains(&frame[0]) {
         return false;
@@ -1301,7 +1308,7 @@ fn a_p1_read(frame: &[u8]) -> bool {
         // An identifier whose first byte is a service of the framing is never read.
         (0xA6, [first, _, 0x01]) => !(0xA0..=0xBF).contains(first),
         (0xAE, [0x1B]) => true,
-        (0xB9, [0xF5 | 0xFB | 0xFC]) => true,
+        (0xB9, [0xF0 | 0xF5 | 0xFB | 0xFC]) => true,
         _ => false,
     }
 }
@@ -1401,7 +1408,7 @@ fn the_read_list_of_the_p1_framing_is_the_one_written_out_here() {
         "const P1_READ_TROUBLE_CODES: u8 = 0xAE;",
         "const P1_LIST_TROUBLE_CODES: u8 = 0x1B;",
         "const P1_READ_DATA_BLOCK: u8 = 0xB9;",
-        "const P1_READABLE_BLOCKS: [u8; 3] = [0xF5, 0xFB, 0xFC];",
+        "const P1_READABLE_BLOCKS: [u8; 4] = [0xF0, 0xF5, 0xFB, 0xFC];",
     ] {
         assert!(framing.contains(constant), "{constant}");
     }
@@ -1422,7 +1429,7 @@ fn the_read_list_of_the_p1_framing_is_the_one_written_out_here() {
             let frame = p1.read_request(unit, FramingRead::Block(block));
             assert_eq!(
                 a_p1_read(&frame),
-                [0xF5, 0xFB, 0xFC].contains(&block),
+                [0xF0, 0xF5, 0xFB, 0xFC].contains(&block),
                 "{frame:02X?}"
             );
         }
@@ -1439,6 +1446,14 @@ fn the_read_list_of_the_p1_framing_is_the_one_written_out_here() {
     assert!(a_p1_read(&[0xCB, 0x50, 0xB9, 0xFB, 0, 0, 0, 0]));
     assert!(a_p1_read(&[0xCD, 0x50, 0xA6, 0x00, 0x7E, 0x01, 0, 0]));
     assert!(a_p1_read(&[0xCB, 0x50, 0xAE, 0x1B, 0, 0, 0, 0]));
+    assert!(a_p1_read(&[0xCB, 0x50, 0xB9, 0xF0, 0, 0, 0, 0]));
+    // The serial number and the software block, other sub-functions of the trouble
+    // code service, and the list with a code behind its sub-function.
+    assert!(!a_p1_read(&[0xCB, 0x50, 0xB9, 0xF8, 0, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCB, 0x50, 0xB9, 0xF2, 0, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCB, 0x50, 0xAE, 0x31, 0, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCB, 0x50, 0xAE, 0x11, 0, 0, 0, 0]));
+    assert!(!a_p1_read(&[0xCD, 0x50, 0xAE, 0x1B, 0xE0, 0x03, 0, 0]));
     assert!(!a_p1_read(&[0xCC, 0x51, 0xB8, 0x0A, 0x01, 0, 0, 0]));
     assert!(!a_p1_read(&[0xCB, 0x50, 0xAF, 0x11, 0, 0, 0, 0]));
     assert!(!a_p1_read(&[0xCB, 0x50, 0xB9, 0x01, 0, 0, 0, 0]));
@@ -1686,6 +1701,120 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
     assert!(library.contains("\npub mod transmit;\n") && library.contains("\npub mod framing;\n"));
     assert!(library.contains("pub use transmit::{RawSanction, RawSession};"));
     assert!(library.contains("pub use framing::{Framing, FramingRead, UnitReads};"));
+}
+
+#[test]
+fn joining_an_answer_reads_frames_and_reaches_no_adapter() {
+    // The module that puts an answer together names three things of the crate: an
+    // identifier, the framing and a frame that was received. It has no way to an
+    // adapter, a session, the channel or the link, so nothing in it can send.
+    let answer = without_test_module(include_str!("../src/answer.rs"));
+    let uses: Vec<&str> = answer
+        .lines()
+        .filter(|line| line.starts_with("use "))
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            "use crate::adapter::CanId;",
+            "use crate::framing::{Framing, FramingRead};",
+            "use crate::raw::RawFrame;",
+            "use std::fmt;",
+        ]
+    );
+    let code: String = answer
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for never in [
+        "Adapter",
+        "RawSession",
+        "RawSanction",
+        "Admitted",
+        "transmit",
+        "channel",
+        "link",
+        "exchange",
+        "crate::",
+    ] {
+        let found = code
+            .lines()
+            .filter(|line| !line.starts_with("use "))
+            .any(|line| line.contains(never));
+        assert!(!found, "{never}");
+    }
+    // What a first byte means in an answer, written out here from `docs/raw-can.md`.
+    for constant in [
+        "const P1_KIND_BITS: u8 = 0xC0;",
+        "const P1_KIND_SINGLE: u8 = 0xC0;",
+        "const P1_KIND_FIRST: u8 = 0x80;",
+        "const P1_KIND_CONSECUTIVE: u8 = 0x00;",
+        "const P1_KIND_LAST: u8 = 0x40;",
+        "const P1_COUNT_BITS: u8 = 0x07;",
+        "const P1_FIRST_COUNTER: u8 = 1;",
+    ] {
+        assert!(answer.contains(constant), "{constant}");
+    }
+    // The signature: a unit, the identifier answers come from and frames in, a
+    // message or a reason out.
+    let _: fn(Framing, u8, CanId, &[RawFrame]) -> Result<FramingMessage, JoinError> =
+        Framing::join_answer;
+    // Whether a frame starts the answer to a read: bytes in, a verdict out.
+    let _: fn(Framing, u8, FramingRead, &[u8]) -> AnswerStart = Framing::answer_start;
+    assert_eq!(
+        Framing::VolvoP1.answer_start(
+            0x50,
+            FramingRead::Block(0xF0),
+            &[0x8F, 0x50, 0xF9, 0xF0, 0x01, 0x02, 0x03, 0x04]
+        ),
+        AnswerStart::Starts
+    );
+    // A frame that counts fewer bytes than the block number stands behind, and a
+    // frame that continues a message, start no answer.
+    assert_eq!(
+        Framing::VolvoP1.answer_start(
+            0x50,
+            FramingRead::Block(0xFC),
+            &[0xCA, 0x50, 0xF9, 0xFC, 0, 0, 0, 0]
+        ),
+        AnswerStart::TooShort
+    );
+    assert_eq!(
+        Framing::VolvoP1.answer_start(
+            0x50,
+            FramingRead::Block(0xF0),
+            &[0x09, 0x50, 0xF9, 0xF0, 0x08, 0x09, 0x0A, 0x0B]
+        ),
+        AnswerStart::NotAStart
+    );
+    let _: fn(&FramingMessage) -> u8 = FramingMessage::unit;
+    let _: for<'a> fn(&'a FramingMessage) -> &'a [u8] = FramingMessage::data;
+    let library = include_str!("../src/lib.rs");
+    assert!(library.contains("\npub mod answer;\n"));
+    assert!(library.contains("pub use answer::{AnswerStart, FramingMessage, JoinError};"));
+    // Frames as a public capture shows them, joined from outside the crate.
+    let from = CanId::extended(0x0120_0021).unwrap();
+    let frames: Vec<RawFrame> = [
+        [0x8F, 0x50, 0xF9, 0xF0, 0x01, 0x02, 0x03, 0x04],
+        [0x09, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B],
+        [0x4C, 0x0C, 0x0D, 0x0E, 0x0F, 0x00, 0x00, 0x00],
+    ]
+    .iter()
+    .map(|data| RawFrame {
+        id: from,
+        data: data.to_vec(),
+        at: std::time::Duration::ZERO,
+    })
+    .collect();
+    let message = Framing::VolvoP1.join_answer(0x50, from, &frames).unwrap();
+    assert_eq!(message.unit(), 0x50);
+    assert_eq!(message.data().len(), 17);
+    assert_eq!(message.data()[..2], [0xF9, 0xF0]);
+    assert!(matches!(
+        Framing::VolvoP1.join_answer(0x50, from, &frames[..2]),
+        Err(JoinError::Incomplete { frames: 2 })
+    ));
 }
 
 // ---- errors

@@ -21,6 +21,10 @@ cargo run -q --bin obdkit -- values local/data/example.obdkit.json PACK_VOLTAGE 
 cargo run -q --bin obdkit -- values local/data/example.obdkit.json --unit battery --model-year 2019 --protocol hs-can-500 --json
 cargo run -q --bin obdkit -- listen 01200021 18DAF100/1FFFFF00 --raw-protocol raw-hs-500-29bit --protocol hs-can-500 --frames 200 --duration 2000 --prove-read-path --json
 cargo run -q --bin obdkit -- raw-read example 50:block:FB --protocol hs-can-500 --prove-read-path --json
+cargo run -q --bin obdkit -- raw-read example 50:block:F0 --protocol hs-can-500 --prove-read-path --json
+cargo run -q --bin obdkit -- raw-read example 50:block:F5 --protocol hs-can-500 --prove-read-path --json
+cargo run -q --bin obdkit -- raw-read example 50:trouble-codes --protocol hs-can-500 --prove-read-path --json
+cargo run -q --bin obdkit -- raw-read example 50:block:FC --protocol hs-can-500 --prove-read-path --json
 ```
 
 | Command | Sends | In the report |
@@ -34,7 +38,7 @@ cargo run -q --bin obdkit -- raw-read example 50:block:FB --protocol hs-can-500 
 | `uds-dtcs` | UDS 19 02 to one control unit | `codes` with `status_bits` |
 | `values FILE ...` | What each definition names | `values`: each with its source and `verification`. `stopped` when the adapter failed part way |
 | `listen FILTER...` | Nothing while listening. With `--prove-read-path`, `01 00` afterwards | `frames`, `ended`, `identifiers` (counts and lengths, no data), `capture` (the file with every frame), `read_path_check` with `framing_proven` |
-| `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read. With `--prove-read-path`, `01 00` afterwards | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data) and `answered_in_form`, `session_closed`, and `read_path_check` with `framing_proven` |
+| `raw-read ENTRY READ` | OBD 09 to ask the vehicle for its VIN, then one raw frame for the read. With `--prove-read-path`, `01 00` afterwards | `vehicle`, `bus_heard`, `reads`: each with `answers` (counts and lengths, no data), `answered_in_form`, `message` (`joined`, and `bytes` or `not_joined`) and `decoded` or `not_decoded`, then `session_closed`, and `read_path_check` with `framing_proven` |
 
 Every report has `command`, `strays` (messages that answer nothing asked) and
 `identifiers_masked`. A result per control unit has `control_unit` and either `result`
@@ -61,8 +65,9 @@ Options:
   refusal, not a mistake in the arguments: report it, and add the flag only when the
   operator asks for the medium speed listen by name.
 - `raw-read`: `ENTRY` is an entry of the sanctions file, which the owner of the
-  vehicle wrote. A read is `UNIT:block:BB`, `UNIT:identifier:IIII` or
-  `UNIT:trouble-codes`. The procedure sends one, with `--prove-read-path`.
+  vehicle wrote. A read is `UNIT:block:BB` (blocks `F0`, `F5`, `FB`, `FC`),
+  `UNIT:identifier:IIII` or `UNIT:trouble-codes`. The procedure sends one, with
+  `--prove-read-path`.
   `--sanctions` and `--session-limit` stay at their defaults. What the entry does not name is refused before the adapter
   is opened, and a vehicle that does not give the entry's VIN gets no session: both
   end with exit 1 and no `stop:` line, and neither is worked around. A vehicle that
@@ -79,6 +84,37 @@ A raw read that worked prints, as text, `Bit rate check: the bus was heard`,
 last line that ends in `framing proven`. In JSON: `bus_heard`, `answered_in_form`,
 `session_closed.confirmed` and `read_path_check.framing_proven` are all true.
 `No frame was heard in the response window` and `form: NO` are stop conditions.
+
+After step 5b has been shown on the vehicle, further reads of the same unit are run
+only when the operator asks, one read in a command, each named by the owner in the
+entry (`docs/first-vehicle.md`, "What step 5b can read after the first read"). The
+stop rules of step 5b hold for each.
+
+What a raw read prints of an answer in the framing's form:
+
+- `Joined: one message of N bytes from M frames`, then what the message holds:
+  trouble codes as four hex digits, part numbers (masked), the length of the identity
+  block, the length of the configuration block and that its checksum fits (which
+  does not show that it is whole), the length of an identifier's data. In JSON: `message.joined` is true and `decoded` has a
+  `kind`.
+- The tool has no text for a trouble code and no meaning for a configuration byte.
+  Neither do you: say what was printed.
+- Where the report says that a length `is not checked against anything`
+  (`"length_checked": false`), or that a list of trouble codes has no end marker
+  (`"end_marker": false`), the answer may have lost frames without a sign. Say so
+  with the result.
+- One read of a block is not a backup of it. A backup is two reads with the same
+  bytes (`docs/write-gate.md`, G2.1), and the tool does not make one.
+- With `--show-identifiers` the configuration block also has a SHA-256. It stands for
+  that vehicle's configuration: it stays under `local/` and is never posted.
+- `Not joined:` (`message.joined` false, with `not_joined`) and `Not decoded:`
+  (`not_decoded`) end the command with exit 1 and no `stop:` line. The frame went out
+  as written and the answer could not be used: a finding. Report the reason as
+  printed. Do not run the read again to get a better answer, and never piece an
+  answer together from frames yourself.
+- A negative answer of the unit is named (`negative_answer`), is `form: NO`, and is a
+  stop condition like any other. So is a first frame that does not start the answer:
+  one that continues or ends a message, or counts fewer bytes than the answer needs.
 
 The proving read: `obd-data`, and `obd-codes` for stored and pending codes, first
 send `01 00` and say `framing check passed` or `framing check failed` on standard

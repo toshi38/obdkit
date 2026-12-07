@@ -9,6 +9,11 @@
 //! trouble codes. The command line names the entry and which of those reads to make
 //! now, and the session's sanction names those reads and nothing else of the entry.
 //!
+//! The frames of an answer are put together by the driver under the framing's rules
+//! (`Framing::join_answer`), and what the whole message holds is read by the layout in
+//! `rawanswer`. An answer that is not one whole message, or not laid out as described,
+//! is reported as that, and no part of it is used.
+//!
 //! What this module can ask the driver for is `RawSanction::new`, `reads` and
 //! `answers_from`. Whole frames that belong to no framing and a session on a bus where
 //! nothing is heard are not in the file format, not on the command line and not in this
@@ -22,12 +27,13 @@ use crate::device::{
 use crate::failure::{Failure, Kind};
 use crate::listen::{plural, prove_read_path, together, ReadPath};
 use crate::privacy::Privacy;
+use crate::rawanswer::{self, Decoded};
 use crate::report::{escaped, escaped_lines};
 use crate::session::{Interrupt, Session};
 use obdkit_diag::Obd;
 use obdkit_stn::{
-    CanId, Framing, FramingRead, IdBits, IdFilter, Protocol, RawFrame, RawProtocol, RawSanction,
-    ReadRequest, UnitReads,
+    AnswerStart, CanId, Framing, FramingMessage, FramingRead, IdBits, IdFilter, JoinError,
+    Protocol, RawFrame, RawProtocol, RawSanction, ReadRequest, UnitReads,
 };
 use serde_json::{json, Map, Value as Json};
 use std::fmt::Write as _;
@@ -45,6 +51,10 @@ pub const VERSION: u64 = 1;
 
 /// The largest sanctions file that is read, in bytes.
 const MAX_SANCTIONS_BYTES: u64 = 1024 * 1024;
+
+/// How long the request after a session waits when an answer of the session was not one
+/// whole message, so that frames of it that are still arriving are over.
+const LATE_ANSWER_WAIT: Duration = Duration::from_millis(500);
 
 /// The information type of OBD service 09 that holds the vehicle identification number.
 const INFO_VIN: u8 = 0x02;
@@ -129,8 +139,7 @@ impl Read {
 
     /// What the first frame of an answer must carry after its first byte for the answer
     /// to be the addressed unit's, in the framing's form: the unit address, the service
-    /// plus `40`, and the block or identifier that was asked for. The trouble code list
-    /// names neither, so only the first two are looked for.
+    /// plus `40`, and the block, the identifier or the sub-function that was asked for.
     fn expected(&self, framing: Framing) -> Vec<u8> {
         framing.positive_answer_start(self.unit, self.of_framing())
     }
@@ -146,7 +155,10 @@ impl Read {
         match self.what {
             What::Block(block) => format!("{head} and the block {block:02X}"),
             What::Identifier(identifier) => format!("{head} and the identifier {identifier:04X}"),
-            What::TroubleCodes => head,
+            What::TroubleCodes => format!(
+                "{head} and the sub-function {:02X}",
+                self.expected(framing)[2]
+            ),
         }
     }
 }
@@ -804,17 +816,42 @@ enum Form {
     Empty,
     /// A frame came from another identifier than the unit's.
     OtherIdentifier,
-    /// The first frame is too short to hold what the form asks for.
+    /// The first frame does not start a message of the framing: by its first byte it
+    /// continues or ends one.
+    NotAStart,
+    /// The first frame is too short, or counts too few bytes, to hold what the form
+    /// asks for.
     TooShort,
     /// The first frame does not hold it.
     OtherBytes,
+}
+
+/// What the frames of an answer hold as one message.
+#[derive(Debug)]
+enum Content {
+    /// The answer is not the addressed unit's in the framing's form, so nothing of it
+    /// is used. If its frames are one message that is the unit's negative answer to
+    /// the service that was asked, this is the code it carries.
+    NotUsed { negative: Option<u8> },
+    /// The frames are not one whole message of the framing.
+    NotJoined(JoinError),
+    /// The frames are one message, and this is what it holds, or why it is not laid
+    /// out as the public description has it.
+    Joined {
+        message: FramingMessage,
+        decoded: Result<Decoded, String>,
+    },
 }
 
 /// How one read went.
 #[derive(Debug)]
 enum Outcome {
     /// The frame was sent, and these frames were heard in its response window.
-    Answered { frames: Vec<RawFrame>, form: Form },
+    Answered {
+        frames: Vec<RawFrame>,
+        form: Form,
+        content: Content,
+    },
     /// The exchange failed. The frame may have been sent.
     Failed(obdkit_stn::Error),
     /// The frame was not sent, for this reason.
@@ -851,10 +888,10 @@ pub struct RawReport {
 }
 
 /// Holds the answer to `read` against the framing's form: every frame from the unit's
-/// answer identifier, and the first with the unit address, the service plus `40` and
-/// what was asked for after its first byte. The first byte is a marker and a count
-/// whose values for a long answer the public descriptions do not agree on (#118), so
-/// it is not looked at.
+/// answer identifier, and the first one a start of the answer by the driver's rule
+/// (`Framing::answer_start`): a message of one frame or the first frame of several,
+/// whose counted bytes carry the unit address, the service plus `40` and what was
+/// asked for.
 fn form(framing: Framing, read: &Read, answers_from: CanId, frames: &[RawFrame]) -> Form {
     let Some(first) = frames.first() else {
         return Form::Empty;
@@ -862,11 +899,43 @@ fn form(framing: Framing, read: &Read, answers_from: CanId, frames: &[RawFrame])
     if frames.iter().any(|frame| frame.id != answers_from) {
         return Form::OtherIdentifier;
     }
-    let expected = read.expected(framing);
-    match first.data.get(1..1 + expected.len()) {
-        None => Form::TooShort,
-        Some(bytes) if bytes == expected => Form::Shown,
-        Some(_) => Form::OtherBytes,
+    match framing.answer_start(read.unit, read.of_framing(), &first.data) {
+        AnswerStart::Starts => Form::Shown,
+        AnswerStart::NotAStart => Form::NotAStart,
+        AnswerStart::TooShort => Form::TooShort,
+        AnswerStart::OtherBytes => Form::OtherBytes,
+        // The driver's list of verdicts can grow. One this tool does not know is not
+        // taken for an answer in form.
+        _ => Form::OtherBytes,
+    }
+}
+
+/// Puts the frames of an answer together and reads what the message holds. The form
+/// check comes first and is not changed by this: an answer that is not in the framing's
+/// form is not used, and one that is has shown that the frame went out as written
+/// whatever joining and decoding then say.
+fn content(
+    framing: Framing,
+    read: &Read,
+    answers_from: CanId,
+    frames: &[RawFrame],
+    form: &Form,
+) -> Content {
+    let joined = framing.join_answer(read.unit, answers_from, frames);
+    if *form != Form::Shown {
+        let service = framing.read_service(read.of_framing());
+        return Content::NotUsed {
+            negative: joined
+                .ok()
+                .and_then(|message| rawanswer::negative(message.data(), service)),
+        };
+    }
+    match joined {
+        Err(error) => Content::NotJoined(error),
+        Ok(message) => {
+            let decoded = rawanswer::decode(read.what, message.data());
+            Content::Joined { message, decoded }
+        }
     }
 }
 
@@ -931,21 +1000,34 @@ pub fn run<D: Device>(
                 match raw.exchange(request_id, &read.frame(framing)) {
                     Ok(frames) => {
                         let form = form(framing, read, *answers_from, &frames);
-                        Outcome::Answered { frames, form }
+                        let content = content(framing, read, *answers_from, &frames, &form);
+                        Outcome::Answered {
+                            frames,
+                            form,
+                            content,
+                        }
                     }
                     Err(error) => Outcome::Failed(error),
                 }
             };
-            if stopped.is_none()
-                && !matches!(
-                    outcome,
+            if stopped.is_none() {
+                stopped = match &outcome {
+                    // The frames that were heard are not a whole message, so the rest
+                    // of the answer may still be on its way. A frame sent now would
+                    // have that rest in its response window.
                     Outcome::Answered {
                         form: Form::Shown,
+                        content: Content::NotJoined(_),
                         ..
-                    }
-                )
-            {
-                stopped = Some("an earlier read of the session stopped it");
+                    } => Some(
+                        "the answer to an earlier read of the session was not one whole \
+                         message, and nothing is sent behind it",
+                    ),
+                    Outcome::Answered {
+                        form: Form::Shown, ..
+                    } => None,
+                    _ => Some("an earlier read of the session stopped it"),
+                };
             }
             let exchange = Exchange {
                 framing,
@@ -961,6 +1043,7 @@ pub fn run<D: Device>(
                     "frame": crate::device::hex(&exchange.read.frame(framing)),
                     "answers_from": exchange.answers_from.to_string(),
                     "in_form": exchange.in_form(),
+                    "read_whole": exchange.read_whole(),
                     "text": text.trim_end(),
                 })
             });
@@ -1003,6 +1086,10 @@ pub fn run<D: Device>(
         })
     });
     let mut failures = report.failures_of_the_session(privacy);
+    // What the answers hold is looked at apart from how the session went: an answer
+    // that could not be put together or decoded is a finding about that answer. The
+    // frame went out as written, so the procedure has not stopped.
+    let findings = report.findings_about_the_answers();
     if plan.prove_read_path {
         // The request goes out only after a session that went as it must. After
         // anything else the procedure has stopped, and nothing more is sent.
@@ -1014,6 +1101,17 @@ pub fn run<D: Device>(
             report.read_path =
                 ReadPath::NotSent("the command was interrupted, and sends nothing more".into());
         } else {
+            // Frames of an answer that was not whole may still arrive. The request
+            // waits them out, so that none of them is taken for its answer.
+            if report.exchanges.iter().any(Exchange::not_joined) {
+                let _ = writeln!(
+                    notes,
+                    "obdkit: an answer was not one whole message. Waiting {} ms before the \
+                     request after the session, so that frames of it still arriving are over",
+                    LATE_ANSWER_WAIT.as_millis()
+                );
+                pause(LATE_ANSWER_WAIT, interrupt);
+            }
             let (read_path, failure) =
                 prove_read_path(device, protocol, privacy, "the raw session");
             report.read_path = read_path;
@@ -1034,6 +1132,8 @@ pub fn run<D: Device>(
             },
         ));
     }
+    // What stops the procedure is said first, and decides the kind of the failure.
+    failures.extend(findings);
     Ok((report, together(failures)))
 }
 
@@ -1210,6 +1310,73 @@ impl Exchange {
         )
     }
 
+    /// Whether the answer was in the framing's form and its frames were not one whole
+    /// message.
+    fn not_joined(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Answered {
+                form: Form::Shown,
+                content: Content::NotJoined(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether the answer was read whole: in the framing's form, one whole message, and
+    /// laid out as the public description has it.
+    fn read_whole(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Answered {
+                form: Form::Shown,
+                content: Content::Joined { decoded: Ok(_), .. },
+                ..
+            }
+        )
+    }
+
+    /// What is said of the message the frames make, as lines without indentation. The
+    /// bytes of the message are among them only when identifiers are shown.
+    fn content_lines(
+        &self,
+        frames: &[RawFrame],
+        content: &Content,
+        privacy: &Privacy,
+    ) -> Vec<String> {
+        let service = self.framing.read_service(self.read.of_framing());
+        match content {
+            Content::NotUsed { negative: None } => Vec::new(),
+            Content::NotUsed {
+                negative: Some(code),
+            } => vec![format!(
+                "The frames are one message: a negative answer of unit {:02X} (7F) to \
+                 service {service:02X}, with the code {code:02X}",
+                self.read.unit
+            )],
+            Content::NotJoined(error) => {
+                vec![format!("Not joined: {}", not_joined_reason(error))]
+            }
+            Content::Joined { message, decoded } => {
+                let length = message.data().len();
+                let mut lines = vec![format!(
+                    "Joined: one message of {length} {} from {} {}",
+                    plural(length, "byte"),
+                    frames.len(),
+                    plural(frames.len(), "frame")
+                )];
+                if privacy.shows_identifiers() {
+                    lines.push(format!("  {}", crate::device::hex(message.data())));
+                }
+                match decoded {
+                    Ok(decoded) => lines.extend(decoded.lines(privacy)),
+                    Err(why) => lines.push(format!("Not decoded: {why}")),
+                }
+                lines
+            }
+        }
+    }
+
     /// The identifiers the answer came from, each with the lengths of its frames.
     fn sources(frames: &[RawFrame]) -> Vec<(CanId, Vec<usize>)> {
         let mut sources: Vec<(CanId, Vec<usize>)> = Vec::new();
@@ -1240,9 +1407,13 @@ impl Exchange {
                  from another identifier than {}",
                 self.answers_from
             ),
+            Form::NotAStart => "Answered by the addressed unit in the framing's form: NO. \
+                The first frame does not start a message of the framing: by its first \
+                byte it continues or ends one"
+                .into(),
             Form::TooShort => format!(
                 "Answered by the addressed unit in the framing's form: NO. The first \
-                 frame is too short to carry {expected}"
+                 frame is too short, or counts too few bytes, to carry {expected}"
             ),
             Form::OtherBytes => format!(
                 "Answered by the addressed unit in the framing's form: NO. The first \
@@ -1272,7 +1443,11 @@ impl Exchange {
                 "  error: {}",
                 escaped_lines(&Failure::driver(error, privacy).message).replace('\n', "\n  ")
             ),
-            Outcome::Answered { frames, form } => {
+            Outcome::Answered {
+                frames,
+                form,
+                content,
+            } => {
                 for (id, lengths) in Exchange::sources(frames) {
                     let lengths: Vec<String> =
                         lengths.iter().map(|length| length.to_string()).collect();
@@ -1296,7 +1471,11 @@ impl Exchange {
                         )?;
                     }
                 }
-                writeln!(out, "  {}", self.form_words(form))
+                writeln!(out, "  {}", self.form_words(form))?;
+                for line in self.content_lines(frames, content, privacy) {
+                    writeln!(out, "  {line}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -1327,7 +1506,11 @@ impl Exchange {
                     json!(Failure::driver(error, privacy).message),
                 );
             }
-            Outcome::Answered { frames, form } => {
+            Outcome::Answered {
+                frames,
+                form,
+                content,
+            } => {
                 let answers: Vec<Json> = Exchange::sources(frames)
                     .into_iter()
                     .map(|(id, lengths)| {
@@ -1356,6 +1539,44 @@ impl Exchange {
                     json!(matches!(form, Form::Shown)),
                 );
                 object.insert("form".into(), json!(self.form_words(form)));
+                match content {
+                    Content::NotUsed { negative: None } => {}
+                    Content::NotUsed {
+                        negative: Some(code),
+                    } => {
+                        let service = self.framing.read_service(self.read.of_framing());
+                        object.insert(
+                            "negative_answer".into(),
+                            json!({
+                                "service": format!("{service:02X}"),
+                                "code": format!("{code:02X}"),
+                            }),
+                        );
+                    }
+                    Content::NotJoined(error) => {
+                        object.insert(
+                            "message".into(),
+                            json!({ "joined": false, "not_joined": not_joined_reason(error) }),
+                        );
+                    }
+                    Content::Joined { message, decoded } => {
+                        let mut joined = Map::new();
+                        joined.insert("joined".into(), json!(true));
+                        joined.insert("bytes".into(), json!(message.data().len()));
+                        if privacy.shows_identifiers() {
+                            joined.insert("data".into(), json!(crate::device::hex(message.data())));
+                        }
+                        object.insert("message".into(), Json::Object(joined));
+                        match decoded {
+                            Ok(decoded) => {
+                                object.insert("decoded".into(), decoded.json(privacy));
+                            }
+                            Err(why) => {
+                                object.insert("not_decoded".into(), json!(why));
+                            }
+                        }
+                    }
+                }
             }
         }
         Json::Object(object)
@@ -1363,13 +1584,13 @@ impl Exchange {
 }
 
 impl RawReport {
-    /// How many reads were not answered in the framing's form, and how many there
-    /// were.
+    /// How many reads were not read whole (answered in the framing's form, joined
+    /// into one message and decoded), and how many there were.
     pub(crate) fn failures(&self) -> (usize, usize) {
         let failed = self
             .exchanges
             .iter()
-            .filter(|exchange| !exchange.in_form())
+            .filter(|exchange| !exchange.read_whole())
             .count();
         (failed, self.exchanges.len())
     }
@@ -1451,6 +1672,42 @@ impl RawReport {
             ));
         }
         failures
+    }
+
+    /// What the answers hold that could not be used, one failure for each read: an
+    /// answer in the framing's form that is not one whole message, or that is not laid
+    /// out as the public description has it. Neither stops the procedure: the form
+    /// has shown that the frame went out as written.
+    fn findings_about_the_answers(&self) -> Vec<Failure> {
+        self.exchanges
+            .iter()
+            .filter_map(|exchange| match &exchange.outcome {
+                Outcome::Answered {
+                    form: Form::Shown,
+                    content: Content::NotJoined(error),
+                    ..
+                } => Some(format!(
+                    "the answer to the raw read of {} was not put together: {}. No part \
+                     of it is used, and the session sent nothing after it.",
+                    exchange.read.name(),
+                    not_joined_reason(error)
+                )),
+                Outcome::Answered {
+                    form: Form::Shown,
+                    content:
+                        Content::Joined {
+                            decoded: Err(why), ..
+                        },
+                    ..
+                } => Some(format!(
+                    "the answer to the raw read of {} is one whole message and was not \
+                     decoded: {why}.",
+                    exchange.read.name()
+                )),
+                _ => None,
+            })
+            .map(|message| Failure::new(Kind::Answer, message))
+            .collect()
     }
 
     fn identified_text(&self, privacy: &Privacy) -> String {
@@ -1552,6 +1809,21 @@ impl RawReport {
             },
         );
     }
+}
+
+/// Why the frames of an answer are not one whole message, in words. An answer whose
+/// last frame was not heard gets the caveat about the response window.
+fn not_joined_reason(error: &JoinError) -> String {
+    let more = match error {
+        JoinError::Incomplete { .. } => {
+            ". No last frame was heard in the response window. The window may have cut \
+             the answer off, the adapter may not have passed on every frame (neither is \
+             confirmed: #116), or the unit ends its answers in another way than the \
+             public descriptions say (#145)"
+        }
+        _ => "",
+    };
+    format!("the frames are not one whole message of the framing: {error}{more}")
 }
 
 /// The name a sanctions file and the reports give `framing`.

@@ -194,7 +194,10 @@ function play(steps) {
       return {
         title: header.children[0].textContent,
         badge: header.children[2].textContent,
-        text: article.children[1].textContent
+        text: article.children[1].textContent,
+        rows: article.children[1].children.map(function (item) {
+          return item.className || "";
+        })
       };
     }),
     sources: sources.length,

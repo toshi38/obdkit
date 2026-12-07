@@ -1020,9 +1020,11 @@ section 5), on presets 32 and 52:
   every frame that can be built against that check;
 - the reads: `A6` with an identifier of two bytes and then `01` (data by identifier),
   `AE 1B` (the list of a unit's active trouble codes), and `B9` with one of the blocks
-  `F5`, `FB` and `FC` (software part number, identity, configuration);
-- everything else is refused: every other service, every other block, and a listed
-  service with other parameters. #119 has the reads that were left off;
+  `F0`, `F5`, `FB` and `FC` (identification, software part number, identity,
+  configuration);
+- everything else is refused: every other service, every other block, every other
+  sub-function of `AE`, and a listed service with other parameters. #119 has the reads
+  that were left off, and `docs/raw-can.md`, section 5, which source says what;
 - what the list does not know: what an identifier of `A6` holds, and what a block
   number holds on a unit other than the ones the cited source describes. Whether a
   read by identifier can reach data that must not be read, an immobiliser code among
@@ -1107,8 +1109,19 @@ STPX h:000FFFFE, d:CB50B9FB00000000, t:200|ATSS
   from elsewhere or with an identifier of the other length is
   `Error::UnexpectedReply`, a line that is not a frame `Error::Reassembly`, and the
   adapter's own message its fault (`CAN ERROR` when nothing acknowledged the frame).
-- The frames are returned as they were printed, in order. A long answer is not put
-  together (#118).
+- The frames are returned as they were printed, in order. `Framing::answer_start`
+  (`src/answer.rs`) says whether the first of them starts the answer to a read: a
+  message of one frame or a first frame of several, whose counted bytes carry the
+  unit address, the service plus `40` and what was asked for. `Framing::join_answer`
+  (`src/answer.rs`) puts them together into the one message they are, for the unit
+  that was asked and the identifier it answers from, or says why they are not one: no
+  frame, a frame from another identifier, no start, a counter that is not the next
+  one, a second start, a frame too short for its place, frames behind the end, no
+  end, another unit. It returns no part of a message, reads frames that were
+  received, and has no way to an adapter. The rule and what it cannot see (frames
+  lost directly before the last one, eight consecutive frames lost in a row, two
+  frames with the same counter exchanged) are in `docs/raw-can.md`, section 5,
+  "Answers of the P1 framing".
 - After an exchange that failed once it had started to write, and after anything
   arrived unasked, the session sends nothing more: `exchange` is refused and the
   session is closed. A refusal by the sanction leaves the session usable.
@@ -1164,9 +1177,10 @@ target directory of their own (`--target-dir target/bench`, in CI, in
 never one of them.
 
 *What is not built.* Messages of several frames, which exist only as writes
-(`docs/raw-can.md`, "Messages of several frames", and `docs/write-gate.md`), anything
-that writes, and the joining of long answers (#118). The command-line side is
-`obdkit raw-read`, which builds its sanctions from a file (`docs/cli.md`, "Raw reads").
+(`docs/raw-can.md`, "Messages of several frames", and `docs/write-gate.md`), and
+anything that writes. The command-line side is `obdkit raw-read`, which builds its
+sanctions from a file and decodes what a joined answer holds (`docs/cli.md`, "Raw
+reads").
 
 *The tests.* `src/transmit_tests.rs` runs sessions against the simulated adapter: every
 refusal before a line is written, each row of entering and of leaving failing with the
@@ -1175,7 +1189,14 @@ of each identifier length, every service byte walked through a session, answers 
 are not what they must be, the time limit, dropping, a restart at every byte of every
 line of a session with the raw preset stored, and after each of them a request that has
 to behave as before. `src/framing.rs` and `src/transmit.rs` test the read list and the
-sanction on their own, and `src/api_guarantees.rs` puts sessions in its tour and its
+sanction on their own. `src/answer.rs` tests the joining against frames cut by the
+public description, written out there by hand: every first byte and length of a
+frame against the rule for what starts an answer, every length of message up to 200
+bytes, every first byte of a lone frame, every frame dropped, repeated or exchanged,
+frames too short, counts that cannot be, two messages mixed, another identifier and
+another unit, and what the rules cannot see, which it holds to what the documentation
+says. A session of the simulated adapter is joined as well, among it an answer the
+response window cut off. `src/api_guarantees.rs` puts sessions in its tour and its
 random sessions and checks every raw frame line against a read list written out there,
 and every end of every line against the model of a restarted adapter.
 
@@ -1604,6 +1625,14 @@ Run only against the simulated adapter, and still to be confirmed on a vehicle:
     with something else, something arriving unasked, a restart at every byte of every
     line and between any two lines, a dropped session, an expired one.
   - The Volvo P1 framing itself: nothing of it has been sent to a control unit (#119).
+  - Joining an answer of several frames (`Framing::join_answer`). The rule is from
+    public descriptions, and it has run on frames written by hand from them, in tests
+    and through a session of the simulated adapter, whose control unit sends what a
+    test gives it. No answer of a control unit has been joined (#145). With the
+    setting of the simulated adapter that ignores frames whose first byte is no ISO
+    15765 PCI byte, an answer comes back without its first frame, and joining refuses
+    what is left. Whether the real adapter passes on every frame of such an answer is
+    #116.
 
 - For 29-bit identifiers, everything beyond the adapter accepting the commands: the
   format of received 29-bit frame lines, which frames the filters let through, which
@@ -1792,8 +1821,8 @@ Not supported: 29-bit identifiers outside ISO 15765-4 normal fixed addressing wi
 tester at F1 (other tester addresses, mixed addressing, J1939), 29-bit identifiers on
 medium speed CAN, extended addressing, requests longer than one frame other than service
 22 with several identifiers, long requests to a functional address, raw messages of
-several frames and anything that writes (`docs/raw-can.md`, `docs/write-gate.md`), long
-answers to a raw frame put together (#118), listening at bit rates other than 500 kbps
+several frames and anything that writes (`docs/raw-can.md`, `docs/write-gate.md`),
+listening at bit rates other than 500 kbps
 on the high speed pins and 125 kbps on the medium speed pins, listening on single wire
 CAN, filters that reach into the data bytes and remote frames (#114), K-line and J1850
 protocols, and changing the adapter's baud rate.

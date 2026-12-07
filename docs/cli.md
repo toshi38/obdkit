@@ -32,7 +32,7 @@ cargo run --bin obdkit -- obd-pids --protocol hs-can-500
 | `uds-dtcs` | Trouble codes with their status from one control unit | UDS 19, sub-function 02 |
 | `values FILE [ID...]` | Values described by a definitions file (`docs/definitions.md`) | The request of each definition: service 01, 09, 1A, 21 or 22 |
 | `listen [FILTER...]` | The frames on a raw CAN preset whose identifiers the filters name, into a capture file ("Listening") | None while listening. With `--prove-read-path`, OBD 01 PID 00 afterwards |
-| `raw-read ENTRY READ...` | Blocks, identifiers and the trouble code list of control units behind a manufacturer framing, as far as an entry of the sanctions file names them ("Raw reads") | OBD 09 (00, and 02 if a control unit lists it), then one raw frame for each read |
+| `raw-read ENTRY READ...` | Blocks, identifiers and trouble codes of control units behind a manufacturer framing, as far as an entry of the sanctions file names them. Each answer is joined into one message and decoded as far as a public description gives its layout ("Raw reads") | OBD 09 (00, and 02 if a control unit lists it), then one raw frame for each read |
 | `watch` | Nothing from an adapter: it serves the operator page, which shows the session log ("The operator page") | None. It does not open the adapter |
 
 PIDs are two hex digits, data identifiers four. Naming one twice is refused.
@@ -271,6 +271,10 @@ A `READ` names one read of one unit, with the numbers in hex digits:
 | `UNIT:identifier:IIII` | The data of one identifier | `CD UNIT A6 II II 01 00 00` |
 | `UNIT:trouble-codes` | The list of the unit's trouble codes | `CB UNIT AE 1B 00 00 00 00` |
 
+The blocks the framing reads are `F0` (identification), `F5` (software part numbers),
+`FB` (identity) and `FC` (configuration). No other sub-function of the trouble code
+service can be named (`docs/raw-can.md`, section 5, and #119).
+
 One to sixteen reads, none twice. The frames are the framing's layout from the public
 descriptions cited in `docs/raw-can.md`, section 5. The driver builds them
 (`Framing::read_request`), next to the read list it checks them against, and a test
@@ -313,7 +317,9 @@ What the command does, in this order:
 4. **The reads**, one frame each, `--interval` apart, each with the frames heard in
    its response window. The first read that fails, or that is not answered by the
    addressed unit in the framing's form, is the last frame of the session: the reads
-   after it are `not sent`.
+   after it are `not sent`. So is a read whose frames are not one whole message: the
+   rest of that answer may still be on its way, and a frame sent now would have it in
+   its response window.
 5. **Leaving**, which selects `--protocol` again, and what the driver said about it.
 6. **The request afterwards**, with `--prove-read-path`: `01 00` to the OBD
    functional address, which has to be answered with a proof of the framing. It shows
@@ -333,30 +339,111 @@ What is checked about the vehicle, and what is not:
 - Not checked: that the units named in the entry are what the entry's author took
   them to be, and anything about a vehicle that offers no number. The design (R3)
   has such a vehicle give its number through the framing in the first exchange of the
-  session. The framing's read list has no read that is known to return it (#119), so
-  that is not built (#139), and `offers_no_vin` is the weaker form that is.
+  session. The public descriptions put the number in the identity block, and one of
+  them describes where. Reading it from there to hold a vehicle against an entry is
+  not built (#139): the tool reports that block as a length and decodes nothing of
+  it. `offers_no_vin` is the weaker form that is built.
 - A raw session is entered only on the high speed bus at 500 kbit/s, with a protocol
   on that bus: it is the one bus whose bit rate an answered request of the tool
   proves. No request and no session goes to the medium speed bus, so no entry for a
   medium speed preset can be used (#141).
 
 **The answer.** For each read the report has the identifiers the frames came from,
-how many frames, and the length of each. The frames are not joined into one answer
-(#118), and their data is printed only with `--show-identifiers`: a block can hold a
-serial number or a part number as text or as binary, and nothing says where. The
-report then says whether the read was **answered by the addressed unit in the
-framing's form**, which is what step 5b of `docs/first-vehicle.md` takes as its proof
-that the frame went out as written:
+how many frames, and the length of each. The data of the frames is printed only with
+`--show-identifiers`: a block can hold a serial number or a part number as text or as
+binary. The report then says whether the read was **answered by the addressed unit in
+the framing's form**, which is what step 5b of `docs/first-vehicle.md` takes as its
+proof that the frame went out as written. The driver decides it
+(`Framing::answer_start`), by the rule it joins by:
 
-- every frame came from the identifier the entry gives for the unit, and
-- the first frame carries, after its first byte, the unit address, the service plus
-  `40`, and the block or the identifier that was asked for (for the trouble code list,
-  which names neither, the unit address and the service plus `40`).
-- The first byte is not looked at. It is a marker and a count, and the public
-  descriptions do not agree on its values for an answer of several frames (#118).
+- every frame came from the identifier the entry gives for the unit;
+- the first frame starts a message: by its first byte it is a message of one frame or
+  the first frame of several, and a first frame of several has all eight bytes;
+- behind its first byte it carries the unit address, the service plus `40`, and the
+  block or the identifier that was asked for (for the trouble code list the
+  sub-function, `1B`: every answer the sources show carries it);
+- a message of one frame has every byte its first byte counts, and every one of the
+  bytes above is among them. A byte that stands in the padding is not looked at.
+
+A frame that continues or ends a message, a single frame that counts too few bytes
+and a first frame that is cut short are not in form, whatever stands in them, and
+stop the procedure like any answer that is not the one described.
+
+**Joining.** The frames of an answer in the framing's form are put together into one
+message by the driver, under the framing's rules (`Framing::join_answer`,
+`docs/raw-can.md`, section 5, "Answers of the P1 framing"): `Joined: one message of N
+bytes from M frames`. The driver returns one whole message or none. `Not joined:` with
+the reason is printed for a frame that is missing, repeated or out of order, a frame
+too short for its place, a second start before the end, frames behind the end, and an
+answer whose last frame was not heard. Of that last case the report says what it can
+be: the response window of 200 ms cut the answer off, the adapter did not pass on
+every frame (neither is confirmed: #116), or the unit ends its answers in another way
+than the public descriptions say (#145). Nothing of an answer that was not joined is
+used, and the session sends nothing behind it. The request of `--prove-read-path`
+then waits 500 ms, and says so on standard error, so that frames of that answer which
+are still arriving are over before it is sent.
+
+What joining cannot see is said in `docs/raw-can.md`: frames lost directly before the
+last one, eight consecutive frames lost in a row, and two frames with the same
+counter that changed places leave frames that fit the rules (#147). So the report
+says, for each answer, whether anything in its layout tells a whole answer from a
+shortened one:
+
+- The identification block has a fixed length and is held against it.
+- The configuration block is held against the checksum it is described to carry, and
+  a block that fails it, or has no byte for it to sum, is `Not decoded:`. That
+  catches a lost frame only if the bytes in it do not sum to nothing: a block that
+  ends in a run of zero bytes fits its checksum at every length down to its last
+  byte that is not zero. So the report says of a block whose checksum fits that this
+  does not show it is whole, that lost bytes that sum to nothing are not seen, and
+  that its length is not checked (`"length_checked": false`). The one source of the
+  checksum also contradicts itself on it (`docs/raw-can.md`, section 5): on a unit
+  where it does not hold, every read of the block is `Not decoded:`, a finding and
+  not a stop.
+- The identity block, the number of records of the software part number block and the
+  data of an identifier have nothing of the kind. The report line says that the
+  length `is not checked against anything: a frame lost from the answer shortens it
+  without a sign`, and `--json` has `"length_checked": false`.
+- A list of trouble codes that does not end with `00 00` is printed with the
+  statement that it has no end marker and is not shown to be complete (`"end_marker":
+  false`). An answer that holds no code and no end marker is `none`, with the
+  statement that this is what the public description shows for a unit with none.
+- One read of a block is therefore not a backup of it. A backup is two reads with the
+  same bytes (`docs/write-gate.md`, G2.1), which the tool does not make.
+
+**Decoding.** A joined message is read by the layout a public description gives for
+it, and by nothing else (`docs/raw-can.md`, section 5):
+
+| Read | What is printed |
+| ---- | --------------- |
+| `UNIT:trouble-codes` | `Trouble codes: none`, or each code as four hex digits. Whether the list has its end marker. If bytes follow the end of the list, how many |
+| `UNIT:block:F0` | The part number and the diagnostic part number, each as its digits and three revision characters. Masked unless `--show-identifiers` |
+| `UNIT:block:F5` | How many records, and of each the part number with its revision characters. Masked unless `--show-identifiers`, which also prints the four bytes behind each |
+| `UNIT:block:FB` | The length. None of it is decoded, with or without `--show-identifiers`: the public descriptions put a vehicle identification number in it |
+| `UNIT:block:FC` | The length, that its checksum fits its bytes (the second byte behind the block number is the sum of the bytes behind it, modulo 256, by one public source), and that this does not show the block to be whole. No meaning is given to any byte. With `--show-identifiers` the SHA-256 of the bytes behind the block number |
+| `UNIT:identifier:IIII` | How many bytes of data. The bytes only with `--show-identifiers` |
+
+- With `--show-identifiers` the bytes of every joined message are printed as well,
+  under the `Joined:` line, and the frames as they were heard above it.
+- `Not decoded:` with the reason is printed for a message that is not laid out as
+  described: an identification block of another length, a part number with a byte
+  that is not two decimal digits, a configuration block whose checksum does not fit,
+  a list of trouble codes with a byte left over, a message that does not start with
+  the answer to the read. Nothing is decoded from a part of it.
+- No texts for trouble codes and no meaning of a configuration byte are in the tool
+  (`docs/write-gate.md`, decision D7). Decoding from a file under `local/data/` is
+  not built (#146).
+- The digest of the configuration block is the same on every read of an unchanged
+  block. That makes it a fingerprint of one vehicle's configuration, so it is printed
+  only with `--show-identifiers`, stays under `local/` with the rest of such output,
+  and is never posted. The checksum is a sum: it does not see bytes that changed
+  places, lost bytes that sum to nothing, or a lost run of zero bytes.
+- A **negative answer** (`7F`, the service that was asked, one byte) is named as one,
+  with its code and no meaning for the code. It is not an answer in the framing's
+  form, and ends the command as one that is not.
 
 ```text
-$ obdkit raw-read example 50:block:FB --protocol hs-can-500
+$ obdkit raw-read example 50:block:FB 50:trouble-codes --protocol hs-can-500
 Raw read under entry `example` of local/sanctions.json
 Vehicle: its identification number over OBD service 09 is the one of the entry (ZZZ**************)
 Raw session on raw-hs-500-29bit: raw high speed CAN (pins 6 and 14), 500 kbps, 29-bit identifiers, preset 32, framing volvo-p1, for at most 5 s
@@ -365,6 +452,15 @@ Unit 50, block FB: `CB 50 B9 FB 00 00 00 00` to 000FFFFE
   3 frames from 01200021, of 8, 8, 4 bytes
   The data of the answer is not shown: it can hold identifiers
   Answered by the addressed unit in the framing's form: yes. The first frame carries the unit address 50, F9 (service B9 plus 40) and the block FB
+  Joined: one message of 15 bytes from 3 frames
+  Identity block: 13 bytes behind the block number. None of it is decoded: the public descriptions put a vehicle identification number in it. Its length is not checked against anything: a frame lost from the answer shortens it without a sign (#147)
+Unit 50, the trouble codes: `CB 50 AE 1B 00 00 00 00` to 000FFFFE
+  1 frame from 01200021, of 8 bytes
+  The data of the answer is not shown: it can hold identifiers
+  Answered by the addressed unit in the framing's form: yes. The first frame carries the unit address 50, EE (service AE plus 40)
+  Joined: one message of 2 bytes from 1 frame
+  Trouble codes: none
+  The answer holds no code and no end marker (00 00), which is what the public description shows for a unit with none
 Session closed: the adapter is back on hs-can-500
 Read path check: not made (--prove-read-path makes it)
 ```
@@ -376,17 +472,25 @@ Read path check: not made (--prove-read-path makes it)
 - With `--json` the report has `sanctions_file`, `entry`, `vehicle` (`identified_by`:
   `obd-vin` with the masked `vin`, or `null`), `raw_protocol`, `preset`, `framing`,
   `session_limit_s`, `bus_heard`, `reads`, `session_closed` (`confirmed`, and
-  `error`), `read_path_check` as for `listen`, and `interrupted`. Each read has `unit`, one of `block`, `identifier` and `trouble_codes`,
-  `to`, `frame`, `answers_from`, and then `answers` (per identifier `frames` and
-  `bytes`), `answered_in_form` and `form`, or `error`, or `"sent": false` with
-  `not_sent`, the reason. With
-  `--show-identifiers` a read also has `frame_data`.
+  `error`), `read_path_check` as for `listen`, and `interrupted`. Each read has
+  `unit`, one of `block`, `identifier` and `trouble_codes`, `to`, `frame`,
+  `answers_from`, and then `answers` (per
+  identifier `frames` and `bytes`), `answered_in_form` and `form`, or `error`, or
+  `"sent": false` with `not_sent`, the reason. An answer in the framing's form also
+  has `message` (`joined`, and `bytes` or `not_joined`, the reason), and a joined one
+  `decoded` (its `kind` and what the table above lists, masked the same way, with
+  `length_checked`, `end_marker` or `checksum_fits` as said above) or `not_decoded`,
+  the reason. A negative answer has `negative_answer` (`service`,
+  `code`). With `--show-identifiers` a read also has `frame_data`, `message` has
+  `data`, the data of an identifier is in `decoded` as `data`, and a configuration
+  block has `sha256`.
 
 How a raw read ends:
 
 | What happened | Exit code | `stop:` line |
 | ------------- | --------- | ------------ |
-| Every read was answered by the addressed unit in the framing's form, and leaving was confirmed | 0 | No |
+| Every read was answered by the addressed unit in the framing's form, joined and decoded, and leaving was confirmed. A length that nothing checks and a list without its end marker are said in the report and do not change this | 0 | No |
+| An answer in the framing's form was not one whole message (`Not joined:`), or was whole and not laid out as described (`Not decoded:`) | 1, after the report | No. The frame went out as written, and the request of `--prove-read-path` is still sent. It is a finding about the answer |
 | The file does not allow it, or the vehicle is not the entry's (steps 1 and 2) | 1 | No. Nothing was sent in a raw session |
 | Under an `offers_no_vin` entry no control unit answered: neither `09 00` nor the proving `01 00` | 1 | Yes. Nothing was sent in a raw session |
 | The adapter failed while the vehicle was asked (a CAN error, a restart, a timeout) | 1 | Yes |
@@ -418,9 +522,9 @@ and the addresses the public sources of `docs/raw-can.md` give as examples:
         {
           "address": "50",
           "answers_from": "01200021",
-          "blocks": ["FB"],
+          "blocks": ["F0", "FB", "F5", "FC"],
           "identifiers": [{ "from": "0100", "to": "01FF" }],
-          "trouble_codes": false
+          "trouble_codes": true
         }
       ]
     }
@@ -440,9 +544,13 @@ and the addresses the public sources of `docs/raw-can.md` give as examples:
 | `units` | The units that may be addressed. No address twice. |
 | `address` | The unit's address inside the framing, two hex digits. |
 | `answers_from` | The one identifier the unit answers from, as long as the preset's identifiers. A frame from any other identifier fails the exchange it arrives in. |
-| `blocks` | The blocks that may be read, two hex digits each. May be left out. |
+| `blocks` | The blocks that may be read, two hex digits each: of `F0`, `F5`, `FB` and `FC`, the ones the framing reads. May be left out. |
 | `identifiers` | The identifiers that may be read, as ranges `from` to `to`, four hex digits each. May be left out. |
 | `trouble_codes` | Whether the list of the unit's trouble codes may be read. May be left out, which is `false`. |
+
+The entry of step 5b of `docs/first-vehicle.md` names one block of one unit and
+nothing else. An entry like the one above, with more of a unit named, is for after
+that step has been shown on the vehicle.
 
 This is what `UnitReads` of the driver holds, unit by unit, and nothing more:
 
@@ -455,7 +563,8 @@ This is what `UnitReads` of the driver holds, unit by unit, and nothing more:
   names neither function.
 - **The driver decides what a sanction may name.** Each entry is given to the driver
   as a sanction when the file is read, and what the driver refuses there refuses the
-  file: a block that is not on the framing's read list, identifiers whose first byte
+  file: a block that is not on the framing's read list (the block the public
+  descriptions name a serial number among them), identifiers whose first byte
   is a service of the framing, a range that holds nothing, a unit with nothing to
   read, a unit named twice, a framing on a preset it is not defined on. So a file
   cannot grant more than the framing's read list, and the list is kept in one place.
@@ -695,7 +804,7 @@ operator page shows it live, and it is the record of a session afterwards.
 | `framing-check` | The tool says something about the proving read | `stage` (`needed`, `passed`, `failed`, `not-made`), `text` (the line on standard error) |
 | `listen` | A listen has ended | `raw_protocol`, `filters`, then `frames`, `ended`, `capture` and `capture_written`, or `error`. `text` |
 | `raw-session` | A raw session was entered, was not entered, or was left | `stage` (`entered`, `not-entered`, `closed`), `text`, and for `closed` `confirmed` |
-| `raw-exchange` | One read of a raw session has ended | `to`, `frame`, `answers_from`, `in_form`, `text` (the lines of the report for this read) |
+| `raw-exchange` | One read of a raw session has ended | `to`, `frame`, `answers_from`, `in_form`, `read_whole` (in the framing's form, joined into one message and decoded), `text` (the lines of the report for this read, with what was decoded, masked as the log masks) |
 | `report` | The report is ready | `text` and `json` (the report as standard output has it without and with `--json`), `reads`, `failed_reads` |
 | `command-finished` | The command ends | `exit_code`, and after a failure `error` (as standard error has it) and `kind`. `stop` |
 
@@ -791,7 +900,12 @@ The page shows:
   steps 4 and 5, writes no log (#127).
 - Every command, newest first, with its requests and answers, refusals and their
   reasons, the lines about the proving read, a listen and each step of a raw session
-  as the log has them, the report as text, and how it ended.
+  as the log has them, the report as text, and how it ended. For each read of a raw
+  session that is the text of the report: the frames as counts, whether the answer
+  was in the framing's form, the joined message as a length, and what was decoded,
+  masked as the log masks it (no digest, no part number and no byte of data unless
+  the command had `--show-identifiers`). A read whose answer was not joined or not decoded is
+  marked like an error.
 
 How it is served:
 
@@ -868,7 +982,13 @@ error when it has masked or withheld something, also when the command fails:
 | A frame heard by `listen` | Its data is not printed. Per identifier: how many frames, and the shortest and the longest. With `--show-identifiers` every frame with its data |
 | The capture file of `listen` | Every frame in full, always. It is raw: it is made only where git does not track it, and stays under `local/captures` |
 | A frame of an answer in `raw-read` | Its data is not printed. Per identifier: how many frames and the length of each, and whether the first frame carries what the framing's form asks for. With `--show-identifiers` every frame with its data |
-| The vehicle identification number in `raw-read` (the vehicle's, in the report and in a refusal) | Like any VIN: its first three characters. The number in the sanctions file is never printed, and an error about the file quotes no value |
+| The message joined from an answer in `raw-read` | Its length. With `--show-identifiers` its bytes |
+| A part number in `raw-read` (identification block, software part number block) | `*` for each digit and each revision character. The four bytes behind a software part number are not printed. In full with `--show-identifiers` |
+| The identity block in `raw-read` | Its length, and nothing of it: the public descriptions put a vehicle identification number in it |
+| The configuration block in `raw-read` | Its length, whether its checksum fits, and that its length is not checked. The SHA-256 of its bytes only with `--show-identifiers`: it is the same on every read of an unchanged block, so it stands for one vehicle's configuration. It stays under `local/` and is never posted |
+| A trouble code in `raw-read` | Printed. A code names a fault and no vehicle |
+| The data of an identifier in `raw-read` | How many bytes. No byte without `--show-identifiers`: no rule for text finds an identifier that is binary, split by a zero byte or a line end, shorter than eight characters, or two bytes to a character |
+| A reason for `Not joined:` or `Not decoded:` in `raw-read` | Printed. It holds counts, places and the first byte of a frame, and no data of the answer |
 | The session log | What standard output and standard error hold under the same options, masked by the rows above: the adapter's serial number, a `--port` path among the arguments, every answer as a message, every error. In full only with `--show-identifiers` |
 | The operator page (`watch`) | What the session log holds, and nothing else. It is served on the loopback address only |
 
@@ -894,9 +1014,11 @@ note: identifiers are masked (VINs, serial numbers, and text in records that may
 A frame from a raw bus is held to a stricter rule than a record: none of its data is
 printed, text or not. A record is the answer to a request for one thing, and the
 rule for runs of text is a guess about what that thing is. A frame heard by a listen
-is whatever a unit broadcasts, and an answer in a manufacturer framing is a block
-whose layout this project does not track: an identifier can stand in either as
-binary, split over frames, where no rule for text finds it. What says something
+is whatever a unit broadcasts, and the frames of an answer in a manufacturer framing
+carry a message in pieces: an identifier can stand in either as binary, split over
+frames, where no rule for text finds it. The same holds once the frames of an answer
+are joined: of the message, only its length and what a cited layout names are
+printed, with part numbers masked, and no byte of it otherwise. What says something
 about the bus without saying anything about the vehicle is printed: the identifiers,
 the counts and the lengths. A request frame of `raw-read` is printed in full: it
 holds an address and a block or identifier number from the sanctions file and nothing
@@ -979,7 +1101,9 @@ stop: on a vehicle this stops the procedure of docs/first-vehicle.md. Nothing af
   report with failed reads, a definitions file that was refused, arguments that do
   not parse, a capture file that cannot be made, a sanctions file that was refused,
   a read the sanctions file does not name, and a vehicle that is not the one of the
-  entry. Nothing is sent in a raw session in any of the last three. Nor is it written
+  entry. Nothing is sent in a raw session in any of the last three. Nor for an answer
+  of `raw-read` in the framing's form that could not be put together or decoded: the
+  first frame has shown that the request went out as written. Nor is it written
   for a `listen` that is `refused:` because no request proves the bit rate of its bus,
   where nothing was opened, or for a command that was told to stop and left the
   adapter in order.
@@ -1057,6 +1181,13 @@ these have run, each with the session log on and the operator page open:
   raw-session` (`docs/driver.md`, "Status"). A read the entry does not name and an
   entry that is not in the file were refused with nothing opened.
 - No frame has been heard by `listen`, and no raw frame has been sent by `raw-read`.
+- So no answer of a control unit has been joined or decoded by this tool. Joining
+  and every decoded layout (trouble codes, the identification and the software part
+  number block, the length of the identity block, the configuration block with its
+  checksum, the length of an identifier's data) have run only on answers written by
+  hand from the public descriptions of `docs/raw-can.md`, section 5. Whether a unit
+  lays its answers out that way, the checksum of the configuration block among it
+  (one source), is #145.
 
 Everything else has only run against the scripted adapter inside the crate
 (`src/fake.rs`), which plays back answers written by hand: every answer of a control
@@ -1102,9 +1233,10 @@ tests.
 Not supported: discovering control units, reading repeatedly, freeze frame
 data, the other sub-functions of UDS service 19, KWP2000 commands outside a definitions
 file, trouble code text from a definitions file, several identifiers in one request,
-joining the frames of a raw answer into one message (#118) and decoding it (#140), a
-raw session on another bus than the one of `--protocol` (#141), and anything that
-writes.
+decoding a raw answer with data from a file under `local/data/` (texts for a
+framing's trouble codes, the meaning of a configuration byte:
+#146), a raw session on another bus than the one of `--protocol` (#141), and anything
+that writes.
 
 ## Tests
 
@@ -1135,6 +1267,28 @@ git tracks (also when a rule ignores the file's name) or cannot speak for, the r
 after the listen answered, unanswered, answered by something else and failed, every
 kind of driver error with its `stop:` line and its kind in the log, and a raw preset
 on another bus with and without the statement about its bit rate.
+
+What `raw-read` makes of an answer is tested against the scripted adapter with
+answers cut into frames as the public description cuts them: the read-only sequence
+for a central module as text and as JSON, each decoded layout and each answer that
+does not fit it, every way frames are not one whole message (a frame missing,
+repeated, out of order, too short, a second start, frames behind the end, an answer
+with no last frame) with its exit code, the absence of the `stop:` line, the reads
+not sent behind it, the wait and the request afterwards, a first frame that does not
+start the answer (a single frame that counts too few bytes, a lone consecutive and a
+lone last frame, a first frame cut short) stopping the procedure with nothing sent
+behind it, frames of another unit and of another identifier stopping it, a negative
+answer, a configuration block that lost the frame before its last and fails its
+checksum, a list of trouble codes without its end marker, masking of part numbers,
+block contents and the digest on standard output, in JSON, on standard error and in
+the session log, with and without `--show-identifiers`, the data of an identifier
+that holds an identifier as binary, split, short or two bytes to a character on all
+three outputs, and six hundred sets of frames with any first bytes and lengths, of
+which no byte may be printed, none may be decoded unless the driver made one whole
+message of them that fits its layout, and each must stop exactly when the driver says
+its first frame starts no answer. The driver's own tests hold the joining against
+every length of message, every first byte, and every frame dropped, repeated or
+exchanged, and say which of those the rules cannot see.
 
 `raw-read` is tested the same way: the three kinds of read and their frames, the
 sanction of a session held against one built by hand (the reads of the command and

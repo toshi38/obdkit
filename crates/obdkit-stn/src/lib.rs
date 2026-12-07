@@ -33,7 +33,10 @@
 //! [`RawSession::exchange`] sends one frame at a time, and only a frame that the framing
 //! admits as a read: a frame of the framing's length, with a length marker that fits,
 //! with a service and an identifier or block on the framing's read list, to a unit the
-//! sanction names, for an identifier or block the sanction names for that unit. Whole-frame patterns for a bus with no framing, and starting on
+//! sanction names, for an identifier, a block or the trouble codes the sanction
+//! names for that unit. The frames it returns are put together into one message by
+//! [`Framing::join_answer`], which refuses what the framing's rules do not make whole.
+//! Whole-frame patterns for a bus with no framing, and starting on
 //! a bus where nothing is heard, exist only with the cargo feature `bench`, which a
 //! build that is used on a vehicle does not have. Nothing in the crate sends a frame
 //! that writes to a control unit. On a vehicle a raw session is step 5 of
@@ -55,6 +58,8 @@
 //! - [`transmit`]: the sanction for a raw CAN session, and the session.
 //! - [`framing`]: what the driver knows of a manufacturer's protocol on raw CAN: which
 //!   frames of it are reads.
+//! - [`answer`]: the frames of an answer in a framing put together into one message, or
+//!   refused. It reads frames that were received and sends nothing.
 //! - [`recording`]: recordings of the bytes exchanged with an adapter. Opening an adapter
 //!   can make one, the scrubber makes it fit to publish, and tests in this crate replay it.
 //!
@@ -83,6 +88,7 @@
 //! what has run on a real adapter.
 
 pub mod adapter;
+pub mod answer;
 mod api_guarantees;
 mod channel;
 pub mod error;
@@ -96,6 +102,7 @@ pub mod request;
 pub mod transmit;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
+pub use answer::{AnswerStart, FramingMessage, JoinError};
 pub use error::{Error, Fault};
 pub use framing::{Framing, FramingRead, UnitReads};
 pub use isotp::{CanFrame, IdBits, Message};
