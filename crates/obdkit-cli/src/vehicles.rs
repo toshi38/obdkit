@@ -24,8 +24,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// The vehicles file when `--vehicles` is not given.
-pub const DEFAULT_VEHICLES_FILE: &str = "local/vehicles.yaml";
 /// The largest vehicles file that is read, in bytes.
 const MAX_BYTES: u64 = 1024 * 1024;
 
