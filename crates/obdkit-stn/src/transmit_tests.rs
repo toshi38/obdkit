@@ -571,8 +571,10 @@ fn a_frame_the_sanction_does_not_cover_is_refused_and_nothing_is_written() {
         // Sub-functions of the trouble code service that are not on it, and the one
         // that is with a code behind it.
         [0xCB, UNIT, 0xAE, 0x01, 0, 0, 0, 0],
+        [0xCB, UNIT, 0xAE, 0x11, 0, 0, 0, 0],
+        [0xCB, UNIT, 0xAE, 0x31, 0, 0, 0, 0],
         [0xCD, UNIT, 0xAE, 0x70, 0xE0, 0x03, 0, 0],
-        [0xCD, UNIT, 0xAE, 0x31, 0xE0, 0x03, 0, 0],
+        [0xCD, UNIT, 0xAE, 0x1B, 0xE0, 0x03, 0, 0],
     ] {
         refused_with(&mut session, request_id(), &frame, "not on the read list");
     }
@@ -582,8 +584,6 @@ fn a_frame_the_sanction_does_not_cover_is_refused_and_nothing_is_written() {
         [0xCB, UNIT, 0xB9, 0xFC, 0, 0, 0, 0],
         [0xCB, UNIT, 0xB9, 0xF5, 0, 0, 0, 0],
         [0xCB, UNIT, 0xB9, 0xF0, 0, 0, 0, 0],
-        // The trouble codes with their status are not named by naming the list.
-        [0xCB, UNIT, 0xAE, 0x31, 0, 0, 0, 0],
         [0xCD, UNIT, 0xA6, 0x01, 0x00, 0x01, 0, 0],
         [0xCD, UNIT, 0xA6, 0xFF, 0xFF, 0x01, 0, 0],
     ] {
@@ -624,8 +624,7 @@ fn only_the_three_reading_services_ever_reach_the_adapter() {
         .block(0xFB)
         .block(0xFC)
         .identifiers(0x0000..=0x00FF)
-        .trouble_codes()
-        .trouble_codes_with_status();
+        .trouble_codes();
     let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
         .reads(request_id(), Framing::VolvoP1, &[everything])
         .unwrap()
@@ -645,7 +644,7 @@ fn only_the_three_reading_services_ever_reach_the_adapter() {
         ] {
             let reads = matches!(
                 (service, frame[0], frame[3]),
-                (0xA6, 0xCD, _) | (0xAE, 0xCB, 0x1B | 0x31) | (0xB9, 0xCB, 0xF0 | 0xFB)
+                (0xA6, 0xCD, _) | (0xAE, 0xCB, 0x1B) | (0xB9, 0xCB, 0xF0 | 0xFB)
             );
             match session.exchange(request_id(), &frame) {
                 Ok(answer) => {
@@ -657,9 +656,9 @@ fn only_the_three_reading_services_ever_reach_the_adapter() {
             }
         }
     }
-    assert_eq!(expected.len(), 5);
+    assert_eq!(expected.len(), 4);
     assert_eq!(transmitted(&link), expected);
-    assert_eq!(link.0.borrow().count("STPX"), 5);
+    assert_eq!(link.0.borrow().count("STPX"), 4);
     session.close().unwrap();
 }
 
@@ -673,8 +672,7 @@ fn every_sub_function_and_every_block_is_sent_only_when_it_is_on_the_read_list()
         .block(0xF5)
         .block(0xFB)
         .block(0xFC)
-        .trouble_codes()
-        .trouble_codes_with_status();
+        .trouble_codes();
     let sanction = RawSanction::new(RawProtocol::HsCan500Kbps29Bit)
         .reads(request_id(), Framing::VolvoP1, &[everything])
         .unwrap()
@@ -696,14 +694,13 @@ fn every_sub_function_and_every_block_is_sent_only_when_it_is_on_the_read_list()
         sent,
         [
             (0xAE, 0x1B),
-            (0xAE, 0x31),
             (0xB9, 0xF0),
             (0xB9, 0xF5),
             (0xB9, 0xFB),
             (0xB9, 0xFC)
         ]
     );
-    assert_eq!(link.0.borrow().count("STPX"), 6);
+    assert_eq!(link.0.borrow().count("STPX"), 5);
     session.close().unwrap();
 }
 

@@ -1005,25 +1005,23 @@ session. A sanction for an identifier alone does not exist.
 (`src/framing.rs`). It admits a frame only if the frame has the framing's length, its
 length marker agrees with the bytes after it and the rest is padding, the service with
 its parameters is on the framing's read list, the unit address is one the sanction
-names, and the sanction names that identifier, that block or that read of trouble
-codes for that unit. The read list is an outer limit and admits nothing by itself. The first one
+names, and the sanction names that identifier, that block or the trouble codes for
+that unit. The read list is an outer limit and admits nothing by itself. The first one
 is `Framing::VolvoP1`, from public descriptions (`docs/raw-can.md`,
 section 5), on presets 32 and 52:
 
 - a request is eight bytes on `000FFFFE`: byte 0 is `C8` plus the number of bytes that
   count after it, byte 1 the unit address, byte 2 the service, then its parameters, then
   `00` up to eight bytes. `Framing::read_request(unit, read)` builds that frame for a
-  block, an identifier, the trouble code list or the trouble codes with their status
-  (`FramingRead`), and
+  block, an identifier or the trouble code list (`FramingRead`), and
   `Framing::positive_answer_start` gives what the first frame of an answer carries
   after its first byte. Both only make bytes: a frame is sent by
   `RawSession::exchange` alone, which admits it or not as before, and a test holds
   every frame that can be built against that check;
 - the reads: `A6` with an identifier of two bytes and then `01` (data by identifier),
-  `AE 1B` (the list of a unit's active trouble codes), `AE 31` (a trouble code with
-  its status byte, from one source, and named in a sanction on its own), and `B9` with
-  one of the blocks `F0`, `F5`, `FB` and `FC` (identification, software part number,
-  identity, configuration);
+  `AE 1B` (the list of a unit's active trouble codes), and `B9` with one of the blocks
+  `F0`, `F5`, `FB` and `FC` (identification, software part number, identity,
+  configuration);
 - everything else is refused: every other service, every other block, every other
   sub-function of `AE`, and a listed service with other parameters. #119 has the reads
   that were left off, and `docs/raw-can.md`, section 5, which source says what;
@@ -1111,7 +1109,10 @@ STPX h:000FFFFE, d:CB50B9FB00000000, t:200|ATSS
   from elsewhere or with an identifier of the other length is
   `Error::UnexpectedReply`, a line that is not a frame `Error::Reassembly`, and the
   adapter's own message its fault (`CAN ERROR` when nothing acknowledged the frame).
-- The frames are returned as they were printed, in order. `Framing::join_answer`
+- The frames are returned as they were printed, in order. `Framing::answer_start`
+  (`src/answer.rs`) says whether the first of them starts the answer to a read: a
+  message of one frame or a first frame of several, whose counted bytes carry the
+  unit address, the service plus `40` and what was asked for. `Framing::join_answer`
   (`src/answer.rs`) puts them together into the one message they are, for the unit
   that was asked and the identifier it answers from, or says why they are not one: no
   frame, a frame from another identifier, no start, a counter that is not the next
@@ -1189,7 +1190,8 @@ are not what they must be, the time limit, dropping, a restart at every byte of 
 line of a session with the raw preset stored, and after each of them a request that has
 to behave as before. `src/framing.rs` and `src/transmit.rs` test the read list and the
 sanction on their own. `src/answer.rs` tests the joining against frames cut by the
-public description, written out there by hand: every length of message up to 200
+public description, written out there by hand: every first byte and length of a
+frame against the rule for what starts an answer, every length of message up to 200
 bytes, every first byte of a lone frame, every frame dropped, repeated or exchanged,
 frames too short, counts that cannot be, two messages mixed, another identifier and
 another unit, and what the rules cannot see, which it holds to what the documentation

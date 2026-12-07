@@ -12,7 +12,7 @@
 //! behind one request, with nothing from the tester in between.
 
 use crate::adapter::CanId;
-use crate::framing::Framing;
+use crate::framing::{Framing, FramingRead};
 use crate::raw::RawFrame;
 use std::fmt;
 
@@ -159,7 +159,48 @@ impl fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
+/// Whether a frame starts the answer of a unit to a read, in a framing's form
+/// ([`Framing::answer_start`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnswerStart {
+    /// The frame starts a message, and the bytes of it that count carry the unit
+    /// address, the service plus `40` and what the read named.
+    Starts,
+    /// The frame does not start a message: its first byte makes it a frame that
+    /// continues or ends one, or it has no byte at all.
+    NotAStart,
+    /// The frame starts a message and is too short to carry what the form asks for,
+    /// or its first byte counts fewer bytes than that.
+    TooShort,
+    /// The frame starts a message, and the bytes that count are not the ones the form
+    /// asks for.
+    OtherBytes,
+}
+
 impl Framing {
+    /// Whether `frame`, the first frame heard in a response window, starts the answer
+    /// of the unit at `unit` to `read` in this framing's form.
+    ///
+    /// It does only if all of this holds:
+    ///
+    /// - its first byte makes it a message of one frame or the first frame of several,
+    ///   by the rule [`Framing::join_answer`] joins by;
+    /// - a first frame of several has all eight bytes;
+    /// - the bytes [`Framing::positive_answer_start`] gives (the unit address, the
+    ///   service plus `40`, and the block or identifier that was asked for) stand
+    ///   behind the first byte, and in a message of one frame every one of them is
+    ///   among the bytes the first byte counts. A byte in the padding is not looked
+    ///   at.
+    ///
+    /// This reads `frame` and sends nothing.
+    pub fn answer_start(self, unit: u8, read: FramingRead, frame: &[u8]) -> AnswerStart {
+        let expected = self.positive_answer_start(unit, read);
+        match self {
+            Framing::VolvoP1 => p1_answer_start(&expected, frame),
+        }
+    }
+
     /// Puts the frames heard in one response window together into the one message
     /// they are, under this framing's rules: the answer of the unit at `unit`, from
     /// the identifier `from`.
@@ -205,6 +246,27 @@ impl Framing {
         match self {
             Framing::VolvoP1 => p1_join(unit, from, frames),
         }
+    }
+}
+
+fn p1_answer_start(expected: &[u8], frame: &[u8]) -> AnswerStart {
+    let Some(&marker) = frame.first() else {
+        return AnswerStart::NotAStart;
+    };
+    // How many bytes behind byte 0 belong to the message.
+    let counted = match marker & P1_KIND_BITS {
+        P1_KIND_SINGLE => usize::from(marker & P1_COUNT_BITS).min(frame.len() - 1),
+        P1_KIND_FIRST if frame.len() < P1_FULL_FRAME => return AnswerStart::TooShort,
+        P1_KIND_FIRST => P1_FULL_FRAME - 1,
+        _ => return AnswerStart::NotAStart,
+    };
+    if counted < expected.len() {
+        return AnswerStart::TooShort;
+    }
+    if frame[1..1 + expected.len()] == *expected {
+        AnswerStart::Starts
+    } else {
+        AnswerStart::OtherBytes
     }
 }
 
@@ -381,6 +443,114 @@ mod tests {
         message.extend((2..length).map(|at| (at * 7 + 3) as u8));
         message.truncate(length);
         message
+    }
+
+    #[test]
+    fn a_frame_starts_an_answer_only_as_a_start_whose_counted_bytes_carry_the_form() {
+        let block = FramingRead::Block(0xFC);
+        let codes = FramingRead::TroubleCodes;
+        let value = FramingRead::Identifier(0x007E);
+        let start = |read: FramingRead, frame: &[u8]| P1.answer_start(UNIT, read, frame);
+        // A message of one frame and a first frame of several, as the captures show
+        // them.
+        assert_eq!(
+            start(block, &[0x8F, 0x50, 0xF9, 0xFC, 1, 2, 3, 4]),
+            AnswerStart::Starts
+        );
+        assert_eq!(
+            start(block, &[0xCB, 0x50, 0xF9, 0xFC, 0, 0, 0, 0]),
+            AnswerStart::Starts
+        );
+        assert_eq!(
+            start(codes, &[0xCB, 0x50, 0xEE, 0x1B, 0, 0, 0, 0]),
+            AnswerStart::Starts
+        );
+        assert_eq!(
+            start(value, &[0xCE, 0x50, 0xE6, 0x00, 0x7E, 0x03, 0xF2, 0x00]),
+            AnswerStart::Starts
+        );
+        // A single frame whose count leaves the block number in the padding.
+        assert_eq!(
+            start(block, &[0xCA, 0x50, 0xF9, 0xFC, 0, 0, 0, 0]),
+            AnswerStart::TooShort
+        );
+        // Counts of one and of none.
+        assert_eq!(
+            start(block, &[0xC9, 0x50, 0xF9, 0xFC, 0, 0, 0, 0]),
+            AnswerStart::TooShort
+        );
+        assert_eq!(
+            start(block, &[0xD8, 0x50, 0xF9, 0xFC, 0, 0, 0, 0]),
+            AnswerStart::TooShort
+        );
+        // A lone consecutive frame and a lone last frame with the form's bytes in them.
+        assert_eq!(
+            start(block, &[0x09, 0x50, 0xF9, 0xFC, 1, 2, 3, 4]),
+            AnswerStart::NotAStart
+        );
+        assert_eq!(
+            start(block, &[0x4B, 0x50, 0xF9, 0xFC, 0, 0, 0, 0]),
+            AnswerStart::NotAStart
+        );
+        assert_eq!(
+            start(codes, &[0x00, 0x50, 0xEE, 0x1B, 0, 0, 0, 0]),
+            AnswerStart::NotAStart
+        );
+        // A first frame of four bytes.
+        assert_eq!(
+            start(block, &[0x8F, 0x50, 0xF9, 0xFC]),
+            AnswerStart::TooShort
+        );
+        // A single frame cut off before the bytes it counts.
+        assert_eq!(start(block, &[0xCB, 0x50, 0xF9]), AnswerStart::TooShort);
+        assert_eq!(start(block, &[]), AnswerStart::NotAStart);
+        // Other bytes: another unit, a negative answer, another block.
+        for frame in [
+            [0xCB, 0x51, 0xF9, 0xFC, 0, 0, 0, 0],
+            [0xCC, 0x50, 0x7F, 0xB9, 0x12, 0, 0, 0],
+            [0xCB, 0x50, 0xF9, 0xFB, 0, 0, 0, 0],
+            [0x8F, 0x50, 0xF9, 0xFB, 1, 2, 3, 4],
+        ] {
+            assert_eq!(
+                start(block, &frame),
+                AnswerStart::OtherBytes,
+                "{frame:02X?}"
+            );
+        }
+        // Every first byte and every length of a frame that carries the form's bytes:
+        // it starts the answer exactly when the rule written out here says so.
+        for marker in 0..=u8::MAX {
+            for length in 0..=8usize {
+                let mut frame = vec![marker, 0x50, 0xF9, 0xFC, 1, 2, 3, 4];
+                frame.truncate(length);
+                let counted = usize::from(marker & 0x07);
+                let expected = match marker & 0xC0 {
+                    _ if length == 0 => AnswerStart::NotAStart,
+                    0xC0 if counted >= 3 && length >= 4 => AnswerStart::Starts,
+                    0xC0 => AnswerStart::TooShort,
+                    0x80 if length == 8 => AnswerStart::Starts,
+                    0x80 => AnswerStart::TooShort,
+                    _ => AnswerStart::NotAStart,
+                };
+                assert_eq!(
+                    start(block, &frame),
+                    expected,
+                    "{marker:02X}, {length} bytes"
+                );
+                // What starts an answer is never refused by joining for having no
+                // start, and what does not start one is never joined.
+                let joined = join(&[frame.clone()]);
+                if expected == AnswerStart::Starts {
+                    assert!(
+                        !matches!(joined, Err(JoinError::NoStart { .. })),
+                        "{marker:02X}, {length} bytes"
+                    );
+                }
+                if expected == AnswerStart::NotAStart {
+                    assert!(joined.is_err(), "{marker:02X}, {length} bytes");
+                }
+            }
+        }
     }
 
     #[test]

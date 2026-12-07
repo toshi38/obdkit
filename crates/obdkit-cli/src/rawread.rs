@@ -32,8 +32,8 @@ use crate::report::{escaped, escaped_lines};
 use crate::session::{Interrupt, Session};
 use obdkit_diag::Obd;
 use obdkit_stn::{
-    CanId, Framing, FramingMessage, FramingRead, IdBits, IdFilter, JoinError, Protocol, RawFrame,
-    RawProtocol, RawSanction, ReadRequest, UnitReads,
+    AnswerStart, CanId, Framing, FramingMessage, FramingRead, IdBits, IdFilter, JoinError,
+    Protocol, RawFrame, RawProtocol, RawSanction, ReadRequest, UnitReads,
 };
 use serde_json::{json, Map, Value as Json};
 use std::fmt::Write as _;
@@ -51,6 +51,10 @@ pub const VERSION: u64 = 1;
 
 /// The largest sanctions file that is read, in bytes.
 const MAX_SANCTIONS_BYTES: u64 = 1024 * 1024;
+
+/// How long the request after a session waits when an answer of the session was not one
+/// whole message, so that frames of it that are still arriving are over.
+const LATE_ANSWER_WAIT: Duration = Duration::from_millis(500);
 
 /// The information type of OBD service 09 that holds the vehicle identification number.
 const INFO_VIN: u8 = 0x02;
@@ -81,8 +85,6 @@ pub enum What {
     Identifier(u16),
     /// The list of the unit's trouble codes.
     TroubleCodes,
-    /// The unit's trouble codes with their status byte.
-    TroubleCodesWithStatus,
 }
 
 /// One read of one unit, as the command line names it.
@@ -94,8 +96,8 @@ pub struct Read {
 }
 
 impl Read {
-    /// Reads `UNIT:block:BB`, `UNIT:identifier:IIII`, `UNIT:trouble-codes` or
-    /// `UNIT:trouble-codes-with-status`, with the numbers in hex digits.
+    /// Reads `UNIT:block:BB`, `UNIT:identifier:IIII` or `UNIT:trouble-codes`, with the
+    /// numbers in hex digits.
     pub fn parse(word: &str) -> Option<Read> {
         let mut parts = word.split(':');
         let unit = hex(parts.next()?, 2)? as u8;
@@ -103,7 +105,6 @@ impl Read {
             ("block", Some(block)) => What::Block(hex(block, 2)? as u8),
             ("identifier", Some(identifier)) => What::Identifier(hex(identifier, 4)? as u16),
             ("trouble-codes", None) => What::TroubleCodes,
-            ("trouble-codes-with-status", None) => What::TroubleCodesWithStatus,
             _ => return None,
         };
         parts.next().is_none().then_some(Read { unit, what })
@@ -117,12 +118,6 @@ impl Read {
                 format!("unit {:02X}, identifier {identifier:04X}", self.unit)
             }
             What::TroubleCodes => format!("unit {:02X}, the trouble codes", self.unit),
-            What::TroubleCodesWithStatus => {
-                format!(
-                    "unit {:02X}, the trouble codes with their status",
-                    self.unit
-                )
-            }
         }
     }
 
@@ -132,7 +127,6 @@ impl Read {
             What::Block(block) => FramingRead::Block(block),
             What::Identifier(identifier) => FramingRead::Identifier(identifier),
             What::TroubleCodes => FramingRead::TroubleCodes,
-            What::TroubleCodesWithStatus => FramingRead::TroubleCodesWithStatus,
         }
     }
 
@@ -162,7 +156,7 @@ impl Read {
         match self.what {
             What::Block(block) => format!("{head} and the block {block:02X}"),
             What::Identifier(identifier) => format!("{head} and the identifier {identifier:04X}"),
-            What::TroubleCodes | What::TroubleCodesWithStatus => head,
+            What::TroubleCodes => head,
         }
     }
 }
@@ -194,7 +188,6 @@ struct Unit {
     blocks: Vec<u8>,
     identifiers: Vec<(u16, u16)>,
     trouble_codes: bool,
-    trouble_codes_with_status: bool,
 }
 
 impl Unit {
@@ -206,7 +199,6 @@ impl Unit {
                 .iter()
                 .any(|(from, to)| (*from..=*to).contains(&identifier)),
             What::TroubleCodes => self.trouble_codes,
-            What::TroubleCodesWithStatus => self.trouble_codes_with_status,
         }
     }
 
@@ -221,9 +213,6 @@ impl Unit {
         }
         if self.trouble_codes {
             reads = reads.trouble_codes();
-        }
-        if self.trouble_codes_with_status {
-            reads = reads.trouble_codes_with_status();
         }
         reads
     }
@@ -492,7 +481,6 @@ impl Sanctions {
                         What::Block(block) => named.block(block),
                         What::Identifier(identifier) => named.identifiers(identifier..=identifier),
                         What::TroubleCodes => named.trouble_codes(),
-                        What::TroubleCodesWithStatus => named.trouble_codes_with_status(),
                     },
                 )
             })
@@ -729,13 +717,11 @@ fn unit(node: Node, place: &str, bits: IdBits) -> Result<Unit, String> {
         }
         Some(_) => return Err(format!("`identifiers` of {place} is not a list")),
     }
-    let mut allowed = |name: &str| match fields.take(name) {
-        None => Ok(false),
-        Some(Node::Bool(allowed)) => Ok(allowed),
-        Some(_) => Err(format!("`{name}` of {place} is not true or false")),
+    let trouble_codes = match fields.take("trouble_codes") {
+        None => false,
+        Some(Node::Bool(allowed)) => allowed,
+        Some(_) => return Err(format!("`trouble_codes` of {place} is not true or false")),
     };
-    let trouble_codes = allowed("trouble_codes")?;
-    let trouble_codes_with_status = allowed("trouble_codes_with_status")?;
     fields.done()?;
     Ok(Unit {
         address,
@@ -743,7 +729,6 @@ fn unit(node: Node, place: &str, bits: IdBits) -> Result<Unit, String> {
         blocks,
         identifiers,
         trouble_codes,
-        trouble_codes_with_status,
     })
 }
 
@@ -829,7 +814,11 @@ enum Form {
     Empty,
     /// A frame came from another identifier than the unit's.
     OtherIdentifier,
-    /// The first frame is too short to hold what the form asks for.
+    /// The first frame does not start a message of the framing: by its first byte it
+    /// continues or ends one.
+    NotAStart,
+    /// The first frame is too short, or counts too few bytes, to hold what the form
+    /// asks for.
     TooShort,
     /// The first frame does not hold it.
     OtherBytes,
@@ -897,9 +886,10 @@ pub struct RawReport {
 }
 
 /// Holds the answer to `read` against the framing's form: every frame from the unit's
-/// answer identifier, and the first with the unit address, the service plus `40` and
-/// what was asked for after its first byte. The first byte is a marker and a count,
-/// which this does not look at: joining does (`content`).
+/// answer identifier, and the first one a start of the answer by the driver's rule
+/// (`Framing::answer_start`): a message of one frame or the first frame of several,
+/// whose counted bytes carry the unit address, the service plus `40` and what was
+/// asked for.
 fn form(framing: Framing, read: &Read, answers_from: CanId, frames: &[RawFrame]) -> Form {
     let Some(first) = frames.first() else {
         return Form::Empty;
@@ -907,11 +897,14 @@ fn form(framing: Framing, read: &Read, answers_from: CanId, frames: &[RawFrame])
     if frames.iter().any(|frame| frame.id != answers_from) {
         return Form::OtherIdentifier;
     }
-    let expected = read.expected(framing);
-    match first.data.get(1..1 + expected.len()) {
-        None => Form::TooShort,
-        Some(bytes) if bytes == expected => Form::Shown,
-        Some(_) => Form::OtherBytes,
+    match framing.answer_start(read.unit, read.of_framing(), &first.data) {
+        AnswerStart::Starts => Form::Shown,
+        AnswerStart::NotAStart => Form::NotAStart,
+        AnswerStart::TooShort => Form::TooShort,
+        AnswerStart::OtherBytes => Form::OtherBytes,
+        // The driver's list of verdicts can grow. One this tool does not know is not
+        // taken for an answer in form.
+        _ => Form::OtherBytes,
     }
 }
 
@@ -1106,6 +1099,17 @@ pub fn run<D: Device>(
             report.read_path =
                 ReadPath::NotSent("the command was interrupted, and sends nothing more".into());
         } else {
+            // Frames of an answer that was not whole may still arrive. The request
+            // waits them out, so that none of them is taken for its answer.
+            if report.exchanges.iter().any(Exchange::not_joined) {
+                let _ = writeln!(
+                    notes,
+                    "obdkit: an answer was not one whole message. Waiting {} ms before the \
+                     request after the session, so that frames of it still arriving are over",
+                    LATE_ANSWER_WAIT.as_millis()
+                );
+                pause(LATE_ANSWER_WAIT, interrupt);
+            }
             let (read_path, failure) =
                 prove_read_path(device, protocol, privacy, "the raw session");
             report.read_path = read_path;
@@ -1304,6 +1308,19 @@ impl Exchange {
         )
     }
 
+    /// Whether the answer was in the framing's form and its frames were not one whole
+    /// message.
+    fn not_joined(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Answered {
+                form: Form::Shown,
+                content: Content::NotJoined(_),
+                ..
+            }
+        )
+    }
+
     /// Whether the answer was read whole: in the framing's form, one whole message, and
     /// laid out as the public description has it.
     fn read_whole(&self) -> bool {
@@ -1388,9 +1405,13 @@ impl Exchange {
                  from another identifier than {}",
                 self.answers_from
             ),
+            Form::NotAStart => "Answered by the addressed unit in the framing's form: NO. \
+                The first frame does not start a message of the framing: by its first \
+                byte it continues or ends one"
+                .into(),
             Form::TooShort => format!(
                 "Answered by the addressed unit in the framing's form: NO. The first \
-                 frame is too short to carry {expected}"
+                 frame is too short, or counts too few bytes, to carry {expected}"
             ),
             Form::OtherBytes => format!(
                 "Answered by the addressed unit in the framing's form: NO. The first \
@@ -1464,7 +1485,6 @@ impl Exchange {
             What::Block(block) => ("block", json!(format!("{block:02X}"))),
             What::Identifier(identifier) => ("identifier", json!(format!("{identifier:04X}"))),
             What::TroubleCodes => ("trouble_codes", json!(true)),
-            What::TroubleCodesWithStatus => ("trouble_codes_with_status", json!(true)),
         };
         object.insert(kind.into(), value);
         object.insert("to".into(), json!(to.to_string()));
@@ -1794,10 +1814,10 @@ impl RawReport {
 fn not_joined_reason(error: &JoinError) -> String {
     let more = match error {
         JoinError::Incomplete { .. } => {
-            ". The response window ended before the last frame of the answer was heard: \
-             the answer was cut off. Whether the window is long enough for this answer, \
-             and whether the adapter passes on every frame of an answer, is not \
-             confirmed (#116)"
+            ". No last frame was heard in the response window. The window may have cut \
+             the answer off, the adapter may not have passed on every frame (neither is \
+             confirmed: #116), or the unit ends its answers in another way than the \
+             public descriptions say (#145)"
         }
         _ => "",
     };

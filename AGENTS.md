@@ -71,7 +71,7 @@
   - A raw CAN frame, in a raw session (`Adapter::raw_session`, `src/transmit.rs`): only
     a frame that a framing admits as a read (`src/framing.rs`), on the identifier the
     caller's `RawSanction` names for that session, to a unit it names, and only an
-    identifier, a block or a read of trouble codes it names for that unit (nothing is
+    identifier, a block or the trouble codes it names for that unit (nothing is
     admitted that is not named), after the bus has been heard at the sanctioned bit
     rate. The functions that write the transmit line take an `Admitted`, which only
     the sanction's module can make; keep that seal. The read list of a framing is
@@ -80,7 +80,8 @@
     it and none that contradicts it, cited in `docs/raw-can.md`, section 5. The frames
     of an answer are put together by `Framing::join_answer` (`src/answer.rs`), which
     reads frames, has no way to an adapter, and returns one whole message or an
-    error, never a part. Whole-frame patterns (`unclassified`) and the override for a
+    error, never a part. Whether a first frame starts the answer to a read is
+    `Framing::answer_start`, by the same rule: keep the two in one place. Whole-frame patterns (`unclassified`) and the override for a
     silent bus (`on_a_quiet_bus`) exist only with the cargo feature `bench`, which no
     build used on a vehicle has. `docs/raw-can.md` is the design of record.
   - Nothing in the crate writes to a vehicle: no write service, no session change, no
@@ -123,9 +124,11 @@
     test reads the sources for that. Keep all of it, and never add an option that skips
     the check of the vehicle or of the bus. An answer is decoded only by a layout a
     public source states (`src/rawanswer.rs`), and one that is not whole or does not
-    fit is reported as that. Part numbers and what a block holds are masked like any
-    identifier. No trouble code text, no meaning of a configuration byte and no
-    meaning of a status bit is tracked (`docs/write-gate.md`, decision D7): such data
+    fit is reported as that. Without `--show-identifiers` no byte of an answer, no
+    part number and no digest of a block is printed: counts, trouble codes and
+    whether a check passed are. Where nothing in a layout tells a whole answer from
+    a shortened one, the report says so. No trouble code text and no meaning of a
+    configuration byte is tracked (`docs/write-gate.md`, decision D7): such data
     belongs under `local/data/`.
   - Both take the signals that end a process (`session::Interrupt`), so that a
     session is left and a listen is ended in order, and send nothing once told to

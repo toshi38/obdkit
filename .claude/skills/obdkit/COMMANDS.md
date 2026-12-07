@@ -24,7 +24,6 @@ cargo run -q --bin obdkit -- raw-read example 50:block:FB --protocol hs-can-500 
 cargo run -q --bin obdkit -- raw-read example 50:block:F0 --protocol hs-can-500 --prove-read-path --json
 cargo run -q --bin obdkit -- raw-read example 50:block:F5 --protocol hs-can-500 --prove-read-path --json
 cargo run -q --bin obdkit -- raw-read example 50:trouble-codes --protocol hs-can-500 --prove-read-path --json
-cargo run -q --bin obdkit -- raw-read example 50:trouble-codes-with-status --protocol hs-can-500 --prove-read-path --json
 cargo run -q --bin obdkit -- raw-read example 50:block:FC --protocol hs-can-500 --prove-read-path --json
 ```
 
@@ -67,8 +66,8 @@ Options:
   operator asks for the medium speed listen by name.
 - `raw-read`: `ENTRY` is an entry of the sanctions file, which the owner of the
   vehicle wrote. A read is `UNIT:block:BB` (blocks `F0`, `F5`, `FB`, `FC`),
-  `UNIT:identifier:IIII`, `UNIT:trouble-codes` or `UNIT:trouble-codes-with-status`.
-  The procedure sends one, with `--prove-read-path`.
+  `UNIT:identifier:IIII` or `UNIT:trouble-codes`. The procedure sends one, with
+  `--prove-read-path`.
   `--sanctions` and `--session-limit` stay at their defaults. What the entry does not name is refused before the adapter
   is opened, and a vehicle that does not give the entry's VIN gets no session: both
   end with exit 1 and no `stop:` line, and neither is worked around. A vehicle that
@@ -94,20 +93,28 @@ stop rules of step 5b hold for each.
 What a raw read prints of an answer in the framing's form:
 
 - `Joined: one message of N bytes from M frames`, then what the message holds:
-  trouble codes as four hex digits, a trouble code with its status byte as bits, part
-  numbers (masked), the length of the identity block, the length and a SHA-256 of the
-  configuration block, the data of an identifier. In JSON: `message.joined` is true
-  and `decoded` has a `kind`.
-- The tool has no text for a trouble code and no meaning for a status bit, a
-  configuration byte or a digest. Neither do you: say what was printed. The status
-  line says itself that the meaning of the bits is not confirmed.
+  trouble codes as four hex digits, part numbers (masked), the length of the identity
+  block, the length of the configuration block and that its checksum fits, the length
+  of an identifier's data. In JSON: `message.joined` is true and `decoded` has a
+  `kind`.
+- The tool has no text for a trouble code and no meaning for a configuration byte.
+  Neither do you: say what was printed.
+- Where the report says that a length `is not checked against anything`
+  (`"length_checked": false`), or that a list of trouble codes has no end marker
+  (`"end_marker": false`), the answer may have lost frames without a sign. Say so
+  with the result.
+- One read of a block is not a backup of it. A backup is two reads with the same
+  bytes (`docs/write-gate.md`, G2.1), and the tool does not make one.
+- With `--show-identifiers` the configuration block also has a SHA-256. It stands for
+  that vehicle's configuration: it stays under `local/` and is never posted.
 - `Not joined:` (`message.joined` false, with `not_joined`) and `Not decoded:`
   (`not_decoded`) end the command with exit 1 and no `stop:` line. The frame went out
   as written and the answer could not be used: a finding. Report the reason as
   printed. Do not run the read again to get a better answer, and never piece an
   answer together from frames yourself.
 - A negative answer of the unit is named (`negative_answer`), is `form: NO`, and is a
-  stop condition like any other.
+  stop condition like any other. So is a first frame that does not start the answer:
+  one that continues or ends a message, or counts fewer bytes than the answer needs.
 
 The proving read: `obd-data`, and `obd-codes` for stored and pending codes, first
 send `01 00` and say `framing check passed` or `framing check failed` on standard

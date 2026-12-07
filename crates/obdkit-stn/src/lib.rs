@@ -33,7 +33,7 @@
 //! [`RawSession::exchange`] sends one frame at a time, and only a frame that the framing
 //! admits as a read: a frame of the framing's length, with a length marker that fits,
 //! with a service and an identifier or block on the framing's read list, to a unit the
-//! sanction names, for an identifier, a block or a read of trouble codes the sanction
+//! sanction names, for an identifier, a block or the trouble codes the sanction
 //! names for that unit. The frames it returns are put together into one message by
 //! [`Framing::join_answer`], which refuses what the framing's rules do not make whole.
 //! Whole-frame patterns for a bus with no framing, and starting on
@@ -102,7 +102,7 @@ pub mod request;
 pub mod transmit;
 
 pub use adapter::{Adapter, CanId, CanTarget, Identity, Protocol, Responders};
-pub use answer::{FramingMessage, JoinError};
+pub use answer::{AnswerStart, FramingMessage, JoinError};
 pub use error::{Error, Fault};
 pub use framing::{Framing, FramingRead, UnitReads};
 pub use isotp::{CanFrame, IdBits, Message};

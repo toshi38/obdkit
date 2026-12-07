@@ -9,7 +9,7 @@
 //! - [`rawread`]: the sanctions file, and reads of a framing in a raw session.
 //! - `rawanswer`: what the joined answer to such a read holds, by the layout public
 //!   descriptions give, and nothing beyond it.
-//! - `digest`: SHA-256, for a block that is reported as a length and a digest.
+//! - `digest`: SHA-256, for the digest of a block that is printed with identifiers.
 //! - [`report`]: printing, as text or JSON.
 //! - [`privacy`]: masking vehicle identification numbers and serial numbers.
 //! - [`device`]: what the tool needs from an adapter.

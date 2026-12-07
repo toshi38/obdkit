@@ -43,9 +43,8 @@ docs/first-vehicle.md, step by step and in order.
   raw-read ENTRY READ...
                         read from control units that speak a manufacturer framing on raw
                         CAN, in one raw session, as far as ENTRY of the sanctions file
-                        allows. A READ is UNIT:block:BB, UNIT:identifier:IIII,
-                        UNIT:trouble-codes or UNIT:trouble-codes-with-status, in hex
-                        digits
+                        allows. A READ is UNIT:block:BB, UNIT:identifier:IIII or
+                        UNIT:trouble-codes, in hex digits
   watch                 serve the operator page, which shows the session log as it is
                         written. It opens no adapter and sends nothing. It takes only
                         --listen and --session-log
@@ -434,8 +433,7 @@ impl Given {
                 let reads = list(
                     reads,
                     "a read",
-                    "UNIT:block:BB, UNIT:identifier:IIII, UNIT:trouble-codes or \
-                     UNIT:trouble-codes-with-status, in hex digits",
+                    "UNIT:block:BB, UNIT:identifier:IIII or UNIT:trouble-codes, in hex digits",
                     Read::parse,
                 )?;
                 if reads.len() > MAX_RAW_READS {

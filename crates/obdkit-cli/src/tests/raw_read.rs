@@ -355,9 +355,10 @@ fn one_read_of_one_unit_is_sent_under_a_sanction_that_names_only_that_read() {
              \x20 Answered by the addressed unit in the framing's form: yes. The first frame \
              carries the unit address 50, F9 (service B9 plus 40) and the block FB\n\
              \x20 Joined: one message of 15 bytes from 3 frames\n\
-             \x20 Identity block: 13 bytes behind the block number. Nothing of it is \
-             decoded or shown: the public descriptions put a vehicle identification number \
-             in it\n\
+             \x20 Identity block: 13 bytes behind the block number. None of it is decoded: \
+             the public descriptions put a vehicle identification number in it. Its length \
+             is not checked against anything: a frame lost from the answer shortens it \
+             without a sign (#147)\n\
              Session closed: the adapter is back on hs-can-500\n\
              Read path check: not made (--prove-read-path makes it)\n"
         )
@@ -448,7 +449,7 @@ fn a_raw_read_in_json_has_counts_and_lengths_and_the_proof() {
                          first frame carries the unit address 50, F9 (service B9 plus 40) \
                          and the block FB",
                 "message": { "joined": true, "bytes": 15 },
-                "decoded": { "kind": "identity", "bytes": 13 },
+                "decoded": { "kind": "identity", "bytes": 13, "length_checked": false },
             }],
             "session_closed": { "confirmed": true },
             "read_path_check": { "made": false },
@@ -647,21 +648,22 @@ fn an_answer_that_is_not_the_addressed_units_in_the_framings_form_stops_the_proc
             vec![(ANSWERS, &[0xCC, 0x50, 0xF9, 0xFC, 0x01])],
             "NO. The first frame does not carry",
         ),
-        // The bytes one place to the left, as if the first byte were missing.
+        // The bytes one place to the left, as if the first byte were missing: the
+        // unit address stands where the marker does, and starts no message.
         (
             "shifted",
             vec![(ANSWERS, &[0x50, 0xF9, 0xFB, 0x01, 0x02])],
-            "NO. The first frame does not carry",
+            "NO. The first frame does not start a message of the framing",
         ),
         (
             "short",
             vec![(ANSWERS, &[0xCA, 0x50, 0xF9])],
-            "NO. The first frame is too short to carry",
+            "NO. The first frame is too short, or counts too few bytes, to carry",
         ),
         (
             "no-data",
             vec![(ANSWERS, &[])],
-            "NO. The first frame is too short to carry",
+            "NO. The first frame does not start a message of the framing",
         ),
         // A good first frame, and then a frame from the other unit the session reads.
         (
@@ -673,7 +675,7 @@ fn an_answer_that_is_not_the_addressed_units_in_the_framings_form_stops_the_proc
         (
             "second",
             vec![(ANSWERS, &SECOND), (ANSWERS, &FIRST)],
-            "NO. The first frame does not carry",
+            "NO. The first frame does not start a message of the framing",
         ),
     ];
     for (name, answers, said) in cases {

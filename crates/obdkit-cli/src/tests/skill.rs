@@ -152,6 +152,8 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
         "`NOT identified` means the vehicle was not checked against the entry",
         "A vehicle that gives another VIN is another vehicle: step 0",
         "or a finding about the answer that is not sent again either",
+        "the digest of a block goes nowhere public",
+        "One read of a block is no backup",
         "Never interrupt `obdkit listen` or `obdkit raw-read`",
         "pull the adapter, plug it in again, and\nrun `obdkit adapter` before anything else",
         "only if the operator says so",
@@ -187,8 +189,11 @@ fn the_skill_states_the_stop_rules_and_what_is_never_done() {
     let commands = flowed(COMMANDS);
     for needle in [
         "The stop rules of step 5b hold for each",
-        "The tool has no text for a trouble code and no meaning for a status bit, a \
-         configuration byte or a digest. Neither do you",
+        "The tool has no text for a trouble code and no meaning for a configuration byte. \
+         Neither do you",
+        "One read of a block is not a backup of it",
+        "it stays under `local/` and is never posted",
+        "the answer may have lost frames without a sign",
         "never piece an answer together from frames yourself",
         "Do not run the read again to get a better answer",
     ] {
