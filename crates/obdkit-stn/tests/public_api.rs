@@ -13,9 +13,8 @@ use obdkit_stn::{
 use std::collections::HashSet;
 use std::path::Path;
 
-const READ_ONLY: [u8; 17] = [
+const READ_ONLY: [u8; 16] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
-    0x3E,
 ];
 
 /// A small fixed-seed generator, so a failure can be replayed.
@@ -164,9 +163,8 @@ fn the_lengths_of_a_request_are_these_and_no_others() {
 #[test]
 fn a_longer_request_gives_no_other_service_a_form_of_its_own() {
     // What follows the service in a request above seven bytes is refused whatever it is:
-    // sub-functions with and without the bit that suppresses the positive response, the
-    // tester present variants, local identifiers with a transmission mode, lists of
-    // parameter identifiers.
+    // sub-functions with and without the bit that suppresses the positive response,
+    // local identifiers with a transmission mode, lists of parameter identifiers.
     let mut random = Random(0x0BD0_1003);
     for service in READ_ONLY {
         if service == 0x22 {

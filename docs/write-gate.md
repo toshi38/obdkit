@@ -32,9 +32,10 @@ gate in this document like any other.
 - **Write**: any request that is not on the read-only list in
   `crates/obdkit-stn/src/request.rs`. That includes requests that carry no data but
   change state: clearing trouble codes, changing session, security access, reset,
-  routines, input/output control. Tester present (3E) stays a read-only service, but
-  inside a write sequence it is sent by the gate, because there it keeps a non-default
-  session open. For a manufacturer framing on raw CAN, a write is any frame whose service
+  routines, input/output control. Tester present (3E) is not on the read-only list
+  either: it reads nothing and keeps a non-default session open. Inside a write
+  sequence that holds a session (stage 2 and later) it is sent by the gate, as a request
+  of the write module to the target's physical address, never as a `ReadRequest`. For a manufacturer framing on raw CAN, a write is any frame whose service
   is not on that framing's read list (`docs/raw-can.md`, section 5).
 - **Operation**: one reviewed, named thing the tool can do to one kind of control unit,
   for example "clear stored trouble codes". Operations are a list, not a general API.

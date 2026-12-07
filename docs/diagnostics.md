@@ -519,7 +519,8 @@ What is deliberately not sent:
 
 - **Tester present (3E).** Other tools use it as the probe because nearly every unit
   answers it. Its answer carries nothing but presence, while the answer to `22 F1 86`
-  carries the session, and its only purpose is to keep a session alive.
+  carries the session, and its only purpose is to keep a session alive. It is not on the
+  driver's read-only list, so it cannot be sent at all.
 - **Any KWP2000 request** (1A, 21). A unit that speaks UDS has no such service, and the
   KWP2000 identification options are not standard across manufacturers. A KWP2000 unit is
   still found, by its answer to service 22, but is not identified.

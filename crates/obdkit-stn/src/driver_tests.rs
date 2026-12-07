@@ -45,7 +45,7 @@ fn engine() -> Ecu {
         )
         .answer(&[0x22, 0x02, 0x00], &long_answer())
         .answer(&[0x22, 0x0F, 0xFF], &longest_answer())
-        .answer(&[0x3E, 0x00], &[0x7E, 0x00])
+        .answer(&[0x1A, 0x9B], &[0x5A, 0x9B])
 }
 
 fn gearbox() -> Ecu {
@@ -515,10 +515,10 @@ fn an_adapter_that_leaves_padding_off_the_line_gives_errors_that_name_the_mismat
         other => panic!("{other:?}"),
     }
     // A shorter answer, and the functional target.
-    match adapter.can_request(&engine_target(), &read(&[0x3E, 0x00])) {
+    match adapter.can_request(&engine_target(), &read(&[0x1A, 0x9B])) {
         Err(Error::Reassembly(text)) => assert!(
             text.contains(
-                "`7E88027E00`: the length digit says 8 data bytes but the line carries 3"
+                "`7E88025A9B`: the length digit says 8 data bytes but the line carries 3"
             ),
             "{text}"
         ),
@@ -709,11 +709,11 @@ fn target_setup_is_sent_once_per_target_and_again_after_a_protocol_change() {
         .can_request(&engine_target(), &read(&[0x09, 0x02]))
         .unwrap();
     adapter
-        .can_request(&engine_target(), &read(&[0x3E, 0x00]))
+        .can_request(&engine_target(), &read(&[0x1A, 0x9B]))
         .unwrap();
     assert_eq!(
         sent(&link, from),
-        ["STPX h:7E0, d:0902", "STPX h:7E0, d:3E00"]
+        ["STPX h:7E0, d:0902", "STPX h:7E0, d:1A9B"]
     );
 
     adapter
@@ -3928,7 +3928,7 @@ fn session_call(
         13 => adapter.set_adaptive_timing(true),
         14 => adapter.close_protocol(),
         15 => adapter.set_protocol(protocol),
-        16 => ask(adapter, &unit, &read(&[0x3E, 0x00])),
+        16 => ask(adapter, &unit, &read(&[0x1A, 0x9B])),
         LISTEN_CALL => {
             let (raw, filters) = if extended_ids {
                 (
@@ -4192,7 +4192,7 @@ fn the_session_of_the_sweep_writes_every_kind_of_line() {
             .iter()
             .filter_map(|command| command.rsplit_once("d:").map(|(_, data)| data))
             .collect();
-        assert!(data.contains(&"0104") && data.contains(&"221101") && data.contains(&"3E00"));
+        assert!(data.contains(&"0104") && data.contains(&"221101") && data.contains(&"1A9B"));
         assert!(data.iter().any(|data| data.len() > 14));
         // Frames went to one unit, to another, to all, and as flow control.
         let ids: std::collections::BTreeSet<u32> =

@@ -388,9 +388,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Written out here, not taken from the driver.
-    const READ_ONLY: [u8; 17] = [
+    const READ_ONLY: [u8; 16] = [
         0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21,
-        0x22, 0x3E,
+        0x22,
     ];
 
     /// A small fixed-seed generator, so a failure can be replayed.
@@ -1835,7 +1835,7 @@ mod tests {
 
     #[test]
     fn every_line_written_in_a_well_behaved_session_is_a_known_command_or_a_read_request() {
-        let outcome = session_outcome(0x0BD0_0001, 0, 250);
+        let outcome = session_outcome(0x0BD0_000A, 0, 250);
         assert!(outcome.requests > 40, "only {} requests", outcome.requests);
         // The framing rule was met from both sides: requests refused for want of the
         // proof, answers that gave it, and requests that went out on the strength of it.

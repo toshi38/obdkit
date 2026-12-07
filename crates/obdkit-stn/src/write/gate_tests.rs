@@ -418,9 +418,8 @@ impl Rig {
 }
 
 /// The services that only read, written out from `docs/driver.md`.
-const READ_ONLY: [u8; 17] = [
+const READ_ONLY: [u8; 16] = [
     0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x12, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x21, 0x22,
-    0x3E,
 ];
 
 /// Every frame the adapter put on the bus that is not a read: anything but a single
