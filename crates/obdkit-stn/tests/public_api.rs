@@ -705,6 +705,11 @@ fn the_adapter_module_exposes_exactly_these_functions() {
         public_functions(include_str!("../src/write/execute.rs")),
         ["confirm", "execute"]
     );
+    // The request of a write and the checks before it. Nothing here is public.
+    assert_eq!(
+        public_functions(include_str!("../src/write/sealed.rs")),
+        Vec::<&str>::new()
+    );
     assert_eq!(
         public_functions(include_str!("../src/write/operation.rs")),
         [
@@ -1778,6 +1783,12 @@ fn a_raw_frame_reaches_the_adapter_in_one_place_and_only_from_a_session() {
 
 #[test]
 fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
+    // What the types guarantee is in `src/write/sealed.rs`: a request is made from a
+    // proof that only the checks before a write produce, and is used up by the
+    // function that sends it. This test guards what the types cannot: that nothing
+    // is added to the sealed module, the channel or the adapter that makes or sends
+    // a request another way. Names are matched without their parentheses, so that a
+    // function taken as a value is found like a call.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sources = source_files(&root);
     let compiled = |name: &str| -> &str {
@@ -1791,10 +1802,27 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    // The line is composed once, in the channel, always with the identifier, the
-    // bytes and the timeout, from a write request and nothing else.
+    // Where a name stands in code that is compiled outside tests, by file.
+    let uses = |needle: &str| -> Vec<(String, usize)> {
+        sources
+            .iter()
+            .filter(|(name, _)| !name.ends_with("_tests.rs"))
+            .map(|(name, _)| {
+                let count: usize = code(name)
+                    .lines()
+                    .map(|line| occurrences(line, needle))
+                    .sum();
+                (name.clone(), count)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    };
+    let at = |name: &str, count: usize| (name.to_owned(), count);
+
+    // The line is composed once, in the channel, with the data last, from a write
+    // request and nothing else, and handed to the link once.
     let channel = code("channel.rs");
-    let line = "format!(\"STPX h:{target}, d:{bytes}, t:{timeout_ms}\")";
+    let line = "format!(\"STPX h:{target}, t:{timeout_ms}, d:{bytes}\")";
     assert_eq!(channel.matches(line).count(), 1);
     let start = channel
         .find("pub(crate) fn write_once(")
@@ -1802,8 +1830,6 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
     let body = &channel[start..];
     let body = &body[..body.find("\n    }\n").expect("its end")];
     assert!(body.contains("request: &WriteRequest,") && body.contains(line));
-    // It is written once: the function hands one line to the link, through the one
-    // function that writes lines, and has no loop.
     assert_eq!(body.matches("self.write_line(&line)").count(), 1);
     for word in [
         "for ",
@@ -1818,35 +1844,21 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
             "`{word}` in the function that writes a write"
         );
     }
-    // Where each of these names stands in code, in the whole crate, tests included.
-    let uses = |needle: &str| -> Vec<(&str, usize)> {
-        sources
-            .iter()
-            .map(|(name, text)| {
-                let count: usize = text
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                    .map(|line| occurrences(line, needle))
-                    .sum();
-                (name.as_str(), count)
-            })
-            .filter(|(_, count)| *count > 0)
-            .collect()
-    };
-    // The channel's function: defined once, called once, from the adapter's.
-    assert_eq!(uses("write_once"), [("adapter.rs", 1), ("channel.rs", 1)]);
-    // The adapter's function: defined once, called once, from the executor. It is not
-    // public, and it takes a write request and nothing else that could carry bytes.
-    let named: Vec<&str> = uses("send_write")
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    assert_eq!(named, ["adapter.rs", "write/execute.rs"]);
-    assert_eq!(uses("send_write")[0], ("adapter.rs", 1));
-    assert_eq!(occurrences(&code("write/execute.rs"), "send_write"), 1);
+    // The channel's function is named twice: where it is defined, and in the
+    // adapter's function. The adapter's is named twice: where it is defined, and in
+    // the executor.
+    assert_eq!(
+        uses("write_once"),
+        [at("adapter.rs", 1), at("channel.rs", 1)]
+    );
+    assert_eq!(
+        uses("send_write"),
+        [at("adapter.rs", 1), at("write/execute.rs", 1)]
+    );
+    // It takes the request by value, so a request is sent once, and it is not public.
     let adapter = code("adapter.rs");
     let signature =
-        "pub(crate) fn send_write(&mut self, request: &WriteRequest) -> Result<WriteAnswer>";
+        "pub(crate) fn send_write(&mut self, request: WriteRequest) -> Result<WriteAnswer>";
     assert_eq!(
         adapter
             .split_whitespace()
@@ -1857,79 +1869,158 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
         1
     );
     assert!(!adapter.contains("pub fn send_write"));
-    // A write request is written out as a value once in the crate, in the executor,
-    // and the type is not public.
     let executor = code("write/execute.rs");
-    let literal: Vec<(&str, usize)> = sources
-        .iter()
-        .map(|(name, text)| (name.as_str(), text.matches("WriteRequest {").count()))
-        .filter(|(_, count)| *count > 0)
-        .collect();
-    // The name stands before a brace in that one file. Outside its tests: the
-    // definition, the `impl` and the one value. Its tests have a helper that builds
-    // requests no plan would make, to show that the function which sends refuses
-    // them.
-    let named: Vec<&str> = literal.iter().map(|(name, _)| *name).collect();
-    assert_eq!(named, ["write/execute.rs"]);
-    assert_eq!(executor.matches("WriteRequest {").count(), 3);
     assert_eq!(
-        executor.matches("pub(crate) struct WriteRequest {").count(),
+        executor.matches("self.adapter.send_write(request)").count(),
         1
     );
-    assert_eq!(executor.matches("impl WriteRequest {").count(), 1);
-    assert_eq!(executor.matches("let request = WriteRequest {").count(), 1);
-    assert!(!executor.contains("pub struct WriteRequest") && !executor.contains("pub fn new"));
-    for field in ["target", "bytes", "window", "cap"] {
-        assert!(!executor.contains(&format!("    pub {field}:")), "{field}");
+
+    // The sealed module: the request, the proof, one constructor of each, and the
+    // checks. Nothing else.
+    let sealed = code("write/sealed.rs");
+    assert_eq!(
+        sealed.matches("pub(crate) struct WriteRequest {").count(),
+        1
+    );
+    assert_eq!(sealed.matches("pub(super) struct Prechecked {").count(), 1);
+    // Each is written out as a value once: the request in its constructor, the proof
+    // at the end of the checks.
+    assert_eq!(sealed.matches("Ok(WriteRequest {").count(), 1);
+    assert_eq!(sealed.matches("Ok(Prechecked {").count(), 1);
+    assert_eq!(sealed.matches("WriteRequest {").count(), 3);
+    assert_eq!(sealed.matches("Prechecked {").count(), 2);
+    // No second way to a value: no `Self {`, no path call on either type but the
+    // one constructor, no trait written out for either, nothing derived but `Debug`.
+    assert_eq!(
+        sealed.matches("Self {").count() + sealed.matches("Self(").count(),
+        0
+    );
+    assert_eq!(uses("WriteRequest::of"), [at("write/execute.rs", 1)]);
+    for (name, _) in &sources {
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = code(name);
+        let paths = text.matches("WriteRequest::").count();
+        assert_eq!(paths, usize::from(name == "write/execute.rs"), "{name}");
+        assert_eq!(text.matches("Prechecked::").count(), 0, "{name}");
+    }
+    let implementations: Vec<&str> = sealed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("impl"))
+        .collect();
+    assert_eq!(
+        implementations,
+        ["impl WriteRequest {", "impl Connected<'_> {"]
+    );
+    // No trait is written out here for anything, and nothing is done in a loop.
+    let traits_and_loops = sealed
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("for ")
+                || line.starts_with("while ")
+                || line.starts_with("loop ")
+                || (line.starts_with("impl") && line.contains(" for "))
+        })
+        .count();
+    assert_eq!(traits_and_loops, 0);
+    assert_eq!(sealed.matches("#[derive(").count(), 2);
+    assert_eq!(sealed.matches("#[derive(Debug)]").count(), 2);
+    for field in ["target", "bytes", "window", "cap", "gate", "digest"] {
+        assert!(!sealed.contains(&format!("    pub {field}:")), "{field}");
         assert!(
-            !executor.contains(&format!("    pub(crate) {field}:")),
+            !sealed.contains(&format!("    pub(crate) {field}:")),
+            "{field}"
+        );
+        assert!(
+            !sealed.contains(&format!("    pub(super) {field}:")),
             "{field}"
         );
     }
-    assert!(!executor.contains("for WriteRequest") && !executor.contains("derive(Debug, Clone"));
-    // The value is made inside `execute`, after everything before the intent has
-    // passed, and is handed to the one function that sends.
+    // The functions of the sealed module are these.
+    let functions: Vec<&str> = sealed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("fn ") && !line.starts_with("let "))
+        .map(|line| line.split("fn ").nth(1).unwrap().split('(').next().unwrap())
+        .collect();
+    assert_eq!(
+        functions,
+        ["of", "target", "bytes", "window", "cap", "until_the_intent",]
+    );
+    // The proof is made as the last thing the checks do, after the intent is on
+    // record and the last voltage reading.
+    let start = sealed.find("pub(super) fn until_the_intent(").unwrap();
+    let checks = &sealed[start..];
+    let order = [
+        "host_power(host)?;",
+        "listen_for_a_second_tester(",
+        "self.default_session(records)?;",
+        "self.adapter_voltages(records)?;",
+        "self.standing_still(records)?;",
+        "self.read_value(records)?",
+        ".set_adaptive_timing(false)",
+        ".intent(self.vehicle.vin()",
+        "self.adapter_voltage(records)?;",
+        "Ok(Prechecked {",
+    ];
+    let mut from = 0;
+    for step in order {
+        let found = checks[from..]
+            .find(step)
+            .unwrap_or_else(|| panic!("`{step}` is not where the order has it"));
+        from += found + step.len();
+    }
+    // In the executor the request is made from the proof and moved into the one
+    // function that sends, with nothing between.
     let start = executor.find("pub fn execute(").expect("the function");
     let body = &executor[start..];
     let body = &body[..body.find("\n    }\n").expect("its end")];
     let checked = body.find("self.until_the_intent(").expect("the checks");
     let made = body
-        .find("let request = WriteRequest {")
+        .find("WriteRequest::of(&plan, prechecked)")
         .expect("the request");
-    let sent = body.find("self.send_once(&request").expect("the send");
+    let sent = body.find("self.send_once(request").expect("the send");
     assert!(checked < made && made < sent, "{body}");
-    assert_eq!(
-        executor.matches("self.adapter.send_write(request)").count(),
-        1
-    );
-    // A confirmed plan is made in one place, by `confirm`.
-    // The definition, the value `confirm` returns, and the pattern `execute` takes
-    // it apart with.
-    assert_eq!(uses("ConfirmedPlan {"), [("write/execute.rs", 3)]);
+    assert_eq!(uses("until_the_intent").len(), 2);
+    assert_eq!(uses("send_once"), [at("write/execute.rs", 2)]);
+
+    // A confirmed plan is made in one place, by `confirm`, and a plan in one place,
+    // by `plan`.
     assert_eq!(executor.matches("Ok(ConfirmedPlan {").count(), 1);
-    // A plan is made in one place, by `plan`.
+    assert_eq!(executor.matches("ConfirmedPlan {").count(), 3);
     let gate = code("write/gate.rs");
     assert_eq!(gate.matches("Ok(Plan {").count(), 1);
-    // Everywhere the name stands before a brace: the definition, its `impl` and that
-    // one value in the gate, and in the executor a second `impl` and the three of a
-    // confirmed plan.
-    assert_eq!(
-        uses("Plan {"),
-        [("write/execute.rs", 4), ("write/gate.rs", 3)]
-    );
+    assert_eq!(gate.matches("Plan {").count(), 3);
     assert_eq!(executor.matches("impl Plan {").count(), 1);
     // Neither can be copied or built from data: each derives `Debug` and nothing
     // else, and no trait is written out for either.
     assert!(gate.contains("#[derive(Debug)]\npub struct Plan {"));
     assert!(executor.contains("#[derive(Debug)]\npub struct ConfirmedPlan {"));
-    for text in [&gate, &executor] {
-        for name in ["Plan", "ConfirmedPlan", "Connected<'_>", "WriteRequest"] {
+    for text in [&gate, &executor, &sealed] {
+        for name in [
+            "Plan",
+            "ConfirmedPlan",
+            "Connected<'_>",
+            "WriteRequest",
+            "Prechecked",
+        ] {
             for implemented in ["Clone", "Default", "From<"] {
                 assert!(!text.contains(&format!("impl {implemented} for {name}")));
             }
         }
         assert!(!text.contains("Deserialize"));
     }
+    // No trait is written out for a gate but `Debug`: a trait of the caller's on
+    // `Connected` would be a way to hand it bytes.
+    for (name, _) in &sources {
+        let text = code(name);
+        let traits = text.matches("for Connected<").count();
+        assert_eq!(traits, usize::from(name == "write/gate.rs"), "{name}");
+    }
+    assert!(gate.contains("impl std::fmt::Debug for Connected<'_> {"));
     // The read-only half of the gate does not reach the function that sends, and
     // the operations name no function of the adapter at all.
     assert!(!gate.contains("send_write") && !gate.contains("WriteRequest"));
@@ -1949,13 +2040,14 @@ fn a_write_reaches_the_adapter_in_one_place_and_only_from_a_confirmed_plan() {
             }
         }
     }
-    // No public function of the write module takes bytes, but the two that read
+    // No public function of the write module takes bytes, but the three that read
     // them: the digest of bytes, and the saved value `resolve` compares with.
     let mut taking_bytes = Vec::new();
     for name in [
         "write/mod.rs",
         "write/gate.rs",
         "write/execute.rs",
+        "write/sealed.rs",
         "write/run.rs",
         "write/operation.rs",
         "write/digest.rs",
@@ -2073,12 +2165,14 @@ fn a_write_target_is_one_control_unit_and_the_gate_takes_nothing_wider() {
 fn every_service_that_changes_state_stays_impossible_to_send_as_a_request() {
     // With the write module in the crate, a request is still only a read-only
     // service: the clear the gate sends is not one, and neither is anything else that
-    // changes state. Sessions, reset, security access, communication control, writes
-    // of data, input and output control, routines, download, upload, transfer, write
-    // memory by address, DTC settings, link control, and both ways to clear codes.
+    // changes state. Sessions, reset, security access, communication control, dynamic
+    // definitions, writes of data by identifier and by local identifier, input and
+    // output control by either, routines by either, download, upload, transfer, write
+    // memory by address, DTC settings, link control, OBD service 08, and both ways to
+    // clear codes.
     let state_changing = [
-        0x04u8, 0x10, 0x11, 0x14, 0x27, 0x28, 0x2E, 0x2F, 0x31, 0x34, 0x35, 0x36, 0x37, 0x3D, 0x85,
-        0x87,
+        0x04u8, 0x08, 0x10, 0x11, 0x14, 0x27, 0x28, 0x2C, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x34, 0x35,
+        0x36, 0x37, 0x3B, 0x3D, 0x85, 0x87,
     ];
     for service in state_changing {
         for tail in [

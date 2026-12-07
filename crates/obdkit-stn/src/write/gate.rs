@@ -93,6 +93,8 @@ pub struct Connected<'a> {
     pub(super) timing_off: bool,
     /// The response timeout the adapter had before the sequence set its own.
     pub(super) timeout_before: Option<u16>,
+    /// Whether adaptive timing was on before the sequence turned it off.
+    pub(super) adaptive_before: bool,
 }
 
 impl std::fmt::Debug for Connected<'_> {
@@ -322,7 +324,7 @@ pub(super) fn stored(codes: &[StoredCode]) -> usize {
 /// The value an operation changes, as it was read: the answer to the code list, and
 /// every request with its answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ReadValue {
+pub(super) struct ReadValue {
     codes_answer: Vec<u8>,
     parts: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -331,7 +333,7 @@ impl ReadValue {
     /// Every request and answer in one piece: a line that names the format, then for
     /// each part the length of the request in two bytes, the request, the length of
     /// the answer in four bytes and the answer.
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         let mut bytes = b"obdkit-saved-value 1\n".to_vec();
         for (request, answer) in &self.parts {
             bytes.extend_from_slice(&(request.len() as u16).to_be_bytes());
@@ -540,6 +542,7 @@ impl<'a> Connected<'a> {
             unit,
             timing_off: false,
             timeout_before: None,
+            adaptive_before: true,
         })
     }
 
@@ -861,7 +864,7 @@ impl<'a> Connected<'a> {
 
     /// G2.1 and G2.3 for a clear: every code with its status, and for each code with a
     /// stored status bit its snapshot records and its extended data records.
-    fn read_value(&mut self, records: &mut dyn Records) -> Result<ReadValue, Refusal> {
+    pub(super) fn read_value(&mut self, records: &mut dyn Records) -> Result<ReadValue, Refusal> {
         let codes_answer = self.read_codes(records)?;
         let codes = codes_in(&codes_answer).map_err(|why| Refusal::new(Rule::Value, why))?;
         if stored(&codes) > MOST_STORED_CODES {
@@ -963,7 +966,10 @@ impl<'a> Connected<'a> {
 
     /// G3.1: five readings over five seconds, each within the limits and all within
     /// the spread. The line has to stay silent between them.
-    fn adapter_voltages(&mut self, records: &mut dyn Records) -> Result<Vec<f32>, Refusal> {
+    pub(super) fn adapter_voltages(
+        &mut self,
+        records: &mut dyn Records,
+    ) -> Result<Vec<f32>, Refusal> {
         let mut readings = Vec::with_capacity(VOLTAGE_READINGS);
         for index in 0..VOLTAGE_READINGS {
             if index > 0 {
@@ -1000,7 +1006,7 @@ impl<'a> Connected<'a> {
 
     /// G3.2: the voltage that control units report over the legislated address (OBD
     /// service 01, PID 42), where one does.
-    fn unit_voltages(
+    pub(super) fn unit_voltages(
         &mut self,
         records: &mut dyn Records,
         adapter_volts: f32,
@@ -1161,7 +1167,7 @@ pub(super) fn saved_codes_answer(saved: &[u8]) -> Option<Vec<u8>> {
 /// G4.9: listens on the unit's request identifier and on the functional request
 /// identifier. The gate sends nothing while it listens, so a frame there is another
 /// tester's.
-fn listen_for_a_second_tester(
+pub(super) fn listen_for_a_second_tester(
     adapter: &mut Adapter,
     records: &mut dyn Records,
     protocol: Protocol,

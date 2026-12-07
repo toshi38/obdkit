@@ -69,6 +69,8 @@ fn gearbox() -> Ecu {
 struct Event {
     kind: String,
     writes_on_the_bus: usize,
+    /// The time on the simulator's clock.
+    at: std::time::Instant,
 }
 
 /// What a test has the store do when a record of a kind is appended for the nth time.
@@ -120,9 +122,11 @@ impl Store {
 
     fn note(&mut self, kind: &str) {
         let writes_on_the_bus = writes_on_the_bus(&self.link).len();
+        let at = self.link.0.borrow().now();
         self.events.push(Event {
             kind: kind.to_owned(),
             writes_on_the_bus,
+            at,
         });
     }
 
@@ -266,7 +270,8 @@ impl Operator for Person {
 
 /// The computer.
 struct Computer {
-    power: std::result::Result<Power, String>,
+    /// Shared, so that a test can change it while the person types.
+    power: Rc<RefCell<std::result::Result<Power, String>>>,
     awake: std::result::Result<(), String>,
     kept_awake: usize,
     released: usize,
@@ -274,7 +279,7 @@ struct Computer {
 
 impl Host for Computer {
     fn power(&mut self) -> std::result::Result<Power, String> {
-        self.power.clone()
+        self.power.borrow().clone()
     }
 
     fn stay_awake(&mut self) -> std::result::Result<(), String> {
@@ -319,7 +324,7 @@ fn rig_with(prepare: impl FnOnce(&mut Sim)) -> Rig {
             meanwhile: None,
         },
         host: Computer {
-            power: Ok(Power::Mains),
+            power: Rc::new(RefCell::new(Ok(Power::Mains))),
             awake: Ok(()),
             kept_awake: 0,
             released: 0,
@@ -637,7 +642,7 @@ fn the_write_line_names_its_identifier_its_bytes_and_its_timeout_and_is_written_
     assert_eq!(rig.run(), Outcome::Verified);
     let log = rig.sim(|sim| sim.log.clone());
     let writes: Vec<&String> = log.iter().filter(|line| line.contains("d:14")).collect();
-    assert_eq!(writes, ["STPX h:7E0, d:14FFFFFF, t:5100|ATSS"]);
+    assert_eq!(writes, ["STPX h:7E0, t:5100, d:14FFFFFF|ATSS"]);
     // No line of the session is hex digits, and every line after the initialisation
     // has the ending.
     let first_shaped = log.iter().position(|line| line == "STBC 1").unwrap() + 1;
@@ -650,7 +655,7 @@ fn the_write_line_names_its_identifier_its_bytes_and_its_timeout_and_is_written_
         let digits = line.split("d:").nth(1).unwrap();
         let service = u8::from_str_radix(&digits[..2], 16).unwrap();
         assert!(
-            READ_ONLY.contains(&service) || *line == "STPX h:7E0, d:14FFFFFF, t:5100|ATSS",
+            READ_ONLY.contains(&service) || *line == "STPX h:7E0, t:5100, d:14FFFFFF|ATSS",
             "{line}"
         );
     }
@@ -696,7 +701,7 @@ fn the_gate_works_on_a_bus_with_29_bit_identifiers() {
         [(0x18DA_10F1, CLEAR_FRAME.to_vec())]
     );
     let log = rig.sim(|sim| sim.log.clone());
-    assert!(log.contains(&"STPX h:18DA10F1, d:14FFFFFF, t:5100|ATSS".to_owned()));
+    assert!(log.contains(&"STPX h:18DA10F1, t:5100, d:14FFFFFF|ATSS".to_owned()));
 }
 
 // ---- one requirement violated at a time
@@ -964,12 +969,12 @@ const DRY_RUN_CASES: &[(&str, Spoil, Rule)] = &[
     ),
     (
         "G3.5: the host's battery is low",
-        |rig| rig.host.power = Ok(Power::Battery { percent: 49 }),
+        |rig| *rig.host.power.borrow_mut() = Ok(Power::Battery { percent: 49 }),
         Rule::HostPower,
     ),
     (
         "G3.5: the host's power cannot be read",
-        |rig| rig.host.power = Err("no power source is reported".into()),
+        |rig| *rig.host.power.borrow_mut() = Err("no power source is reported".into()),
         Rule::HostPower,
     ),
     (
@@ -998,7 +1003,7 @@ fn a_dry_run_is_refused_when_one_requirement_is_not_met_and_writes_nothing() {
     let mut rig = rig();
     voltages(&mut rig, &["12.2V", "12.5V", "12.2V", "12.5V", "12.3V"]);
     override_answer(&mut rig, &[0x01, 0x42], &[0x41, 0x42, 0x2E, 0xE0]);
-    rig.host.power = Ok(Power::Battery { percent: 50 });
+    *rig.host.power.borrow_mut() = Ok(Power::Battery { percent: 50 });
     let digest = rig.dry_run().unwrap();
     assert_eq!(rig.store.dry_runs.len(), 1);
     assert!(rig.store.dry_runs.contains_key(&digest));
@@ -1136,12 +1141,8 @@ const EXECUTE_CASES: &[(&str, Spoil, Rule)] = &[
         Rule::HostPower,
     ),
     (
-        "G3.5: the host's battery ran down while the person typed",
-        |rig| {
-            // The plan of the execute asks once, and the execute asks again.
-            rig.person.meanwhile = None;
-            rig.host.power = Ok(Power::Battery { percent: 20 });
-        },
+        "G3.5: the host's battery is low by the time of the execute",
+        |rig| *rig.host.power.borrow_mut() = Ok(Power::Battery { percent: 20 }),
         Rule::HostPower,
     ),
     (
@@ -1386,6 +1387,154 @@ fn a_digest_that_was_used_up_with_nothing_sent_is_followed_by_another_dry_run() 
     assert_eq!(rig.dry_run().unwrap_err().rule, Rule::Audit);
 }
 
+#[test]
+fn the_checks_are_made_again_after_the_person_typed_however_long_that_took() {
+    // What changes while the person types is found by the checks straight before the
+    // write, with the digest unused: a tester that starts, the host's battery, the
+    // supply, and a record of a stored code whose status stays as it was.
+    type Meanwhile = Box<dyn FnMut(&SimLink, &Rc<RefCell<std::result::Result<Power, String>>>)>;
+    let cases: Vec<(&str, Meanwhile, Rule)> = vec![
+        (
+            "G4.9: a tester starts on the unit's identifier",
+            Box::new(|link, _| {
+                link.0.borrow_mut().traffic =
+                    vec![Traffic::standard(700, 0x7E0, &[0x02, 0x3E, 0x00])]
+            }),
+            Rule::SecondTester,
+        ),
+        (
+            "G4.9: a tester starts on the functional identifier",
+            Box::new(|link, _| {
+                link.0.borrow_mut().traffic =
+                    vec![Traffic::standard(2400, 0x7DF, &[0x02, 0x01, 0x0C])]
+            }),
+            Rule::SecondTester,
+        ),
+        (
+            "G3.5: the host's battery runs down",
+            Box::new(|_, power| *power.borrow_mut() = Ok(Power::Battery { percent: 20 })),
+            Rule::HostPower,
+        ),
+        (
+            "G3.5: the host's power cannot be read any more",
+            Box::new(|_, power| *power.borrow_mut() = Err("gone".into())),
+            Rule::HostPower,
+        ),
+        (
+            "G3.1: the supply sags in the third reading",
+            Box::new(|link, _| {
+                let readings = ["12.6V", "12.6V", "12.0V"];
+                link.0.borrow_mut().voltages = readings.iter().map(|v| v.to_string()).collect();
+            }),
+            Rule::AdapterVoltage,
+        ),
+        (
+            "G3.1: the supply is unstable",
+            Box::new(|link, _| {
+                let readings = ["12.3V", "12.3V", "12.3V", "12.3V", "12.7V"];
+                link.0.borrow_mut().voltages = readings.iter().map(|v| v.to_string()).collect();
+            }),
+            Rule::AdapterVoltage,
+        ),
+        (
+            "G2.4: a snapshot record changes and no status does",
+            Box::new(|link, _| {
+                let sim = link.0.borrow();
+                let unit = &sim.bus.as_ref().unwrap()[0];
+                unit.memory.as_ref().unwrap().borrow_mut().snapshots[0].1[3] ^= 0x01;
+            }),
+            Rule::ValueChanged,
+        ),
+    ];
+    for (case, mut meanwhile, rule) in cases {
+        let mut rig = rig();
+        let digest = rig.dry_run().unwrap();
+        let (link, power) = (rig.link.clone(), Rc::clone(&rig.host.power));
+        rig.person.meanwhile = Some(Box::new(move || meanwhile(&link, &power)));
+        let outcome = rig.execute(&digest);
+        assert_eq!(refusal(&outcome).rule, rule, "{case}: {outcome:?}");
+        rig.assert_nothing_was_written(case);
+        assert!(!rig.store.used.contains(&digest), "{case}");
+        assert!(!rig.store.kinds().contains(&"intent"), "{case}");
+        assert_eq!(rig.host.released, 1, "{case}");
+    }
+    // The order straight before the write: the listen, the session, five voltage
+    // readings, the speed, the value, and then the intent.
+    let mut rig = rig();
+    let digest = rig.dry_run().unwrap();
+    assert_eq!(rig.execute(&digest), Outcome::Verified);
+    let kinds = rig.store.kinds();
+    let confirmed = kinds.iter().position(|kind| *kind == "confirmed").unwrap();
+    let intent = kinds.iter().position(|kind| *kind == "intent").unwrap();
+    let between = &kinds[confirmed + 1..intent];
+    assert_eq!(between[0], "listen");
+    assert_eq!(between.iter().filter(|kind| **kind == "voltage").count(), 5);
+    // The session, the control unit voltage, the speed, and the value with its two
+    // records.
+    assert_eq!(
+        between.iter().filter(|kind| **kind == "exchange").count(),
+        6
+    );
+    assert_eq!(kinds[intent + 1], "voltage");
+    assert_eq!(kinds[intent + 2], "write");
+}
+
+#[test]
+fn the_adapter_is_given_back_with_the_timing_the_caller_had() {
+    // The caller had adaptive timing off and a response timeout of its own.
+    let mut rig = rig();
+    rig.adapter.set_adaptive_timing(false).unwrap();
+    rig.adapter.set_response_timeout(250).unwrap();
+    assert_eq!(rig.run(), Outcome::Verified);
+    assert_eq!(rig.sim(|sim| sim.adaptive_timing_mode()), 0);
+    let log = rig.sim(|sim| sim.log.clone());
+    let write = log.iter().position(|line| line.contains("d:14")).unwrap();
+    // Set for the write, and put back straight after it, before the read back.
+    assert_eq!(
+        log[write - 3..write],
+        ["ATAT0|ATSS", "STPTO 5100|ATSS", "ATRV|ATSS"]
+    );
+    assert_eq!(log[write + 1..write + 3], ["STPTO 250|ATSS", "ATAT0|ATSS"]);
+    // A refusal after the timing was set puts it back as well.
+    let mut rig = self::rig();
+    let digest = rig.dry_run().unwrap();
+    rig.store.fail_intent = true;
+    assert_eq!(refusal(&rig.execute(&digest)).rule, Rule::Audit);
+    assert_eq!(rig.sim(|sim| sim.adaptive_timing_mode()), 1);
+    let log = rig.sim(|sim| sim.log.clone());
+    assert_eq!(log[log.len() - 2..], ["STPTO 102|ATSS", "ATAT1|ATSS"]);
+    // A timeout that cannot be put back is on record, and the driver is stopped: the
+    // next caller does not find a timeout it did not set. The read back does not
+    // happen, so the outcome is not known and stays unresolved.
+    let mut rig = self::rig();
+    let digest = rig.dry_run().unwrap();
+    rig.store.on("intent", 0, |sim| {
+        sim.overrides.push(("STPTO102".into(), vec!["?".into()]))
+    });
+    let outcome = rig.execute(&digest);
+    match &outcome {
+        Outcome::Unknown {
+            read_back: ReadBack::Unreadable(_),
+            ..
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    let restore = rig
+        .store
+        .records
+        .iter()
+        .find(|record| record.kind == "restore");
+    assert_eq!(
+        restore.unwrap().field("restored"),
+        Some(&Field::Flag(false))
+    );
+    assert!(matches!(
+        rig.adapter.voltage(),
+        Err(crate::Error::AdapterReset)
+    ));
+    assert_eq!(writes_on_the_bus(&rig.link).len(), 1);
+}
+
 // ---- what the control unit and the adapter do with the write
 
 /// Runs a dry run and an execute on a unit that treats the clear as `prepare` says.
@@ -1589,15 +1738,205 @@ fn an_error_message_of_the_adapter_in_answer_to_the_write_is_an_unknown_outcome(
         rig.store.on("write", 0, |sim| sim.fault_line = None);
         let outcome = rig.execute(&digest);
         match outcome {
+            // A frame line stands first in such a reply, and a first line of hex
+            // digits has the units on the functional address read as well.
             Outcome::Unknown {
                 read_back: ReadBack::AsExpected,
-                others: None,
                 ..
             } => {}
             other => panic!("{fault}: {other:?}"),
         }
         assert_eq!(writes_on_the_bus(&rig.link).len(), 1, "{fault}");
     }
+}
+
+/// How long after the write was on record the first read of the read back was made.
+fn read_back_after(rig: &Rig) -> Duration {
+    let events = &rig.store.events;
+    let write = events
+        .iter()
+        .position(|event| event.kind == "write")
+        .unwrap();
+    let read = events[write..]
+        .iter()
+        .find(|event| event.kind == "exchange")
+        .expect("a read back");
+    read.at - events[write].at
+}
+
+#[test]
+fn an_unknown_outcome_is_read_back_only_after_the_unit_has_had_its_whole_limit() {
+    // In each case the unit is still at work on the clear when the reply ends, and
+    // finishes it later. A read back made at once would find the old value, record
+    // the write as not having taken effect and lift the block on the vehicle.
+    type Prepare = fn(&mut Rig);
+    let cases: [(&str, Prepare); 5] = [
+        ("pending answers past the host's limit", |rig| {
+            rig.memory(0, |memory| {
+                memory.clear_pending_at = (1..=12).map(|n| Duration::from_secs(n * 4)).collect();
+                memory.clear_answers_after = Duration::from_secs(52);
+            })
+        }),
+        ("a frame of another unit beside a pending answer", |rig| {
+            rig.memory(0, |memory| {
+                memory.clear_pending_at = vec![Duration::from_millis(200)];
+                memory.clear_answers_after = Duration::from_secs(20);
+            });
+            rig.store.on("intent", 0, |sim| {
+                sim.ignore_filters = true;
+                sim.chatter = vec![(0x7E9, vec![0x01, 0x54, 0, 0, 0, 0, 0, 0])];
+            });
+            rig.store.on("write", 0, |sim| {
+                sim.ignore_filters = false;
+                sim.chatter.clear();
+            });
+        }),
+        ("an error message of the adapter", |rig| {
+            rig.memory(0, |memory| {
+                memory.clear_answers_after = Duration::from_secs(20)
+            });
+            rig.store
+                .on("intent", 0, |sim| sim.fault_line = Some("CAN ERROR"));
+            rig.store.on("write", 0, |sim| sim.fault_line = None);
+        }),
+        ("an adapter that restarts after it transmitted", |rig| {
+            rig.memory(0, |memory| {
+                memory.clear_answers_after = Duration::from_secs(20)
+            });
+            rig.store.on("voltage", 15, |sim| {
+                sim.restart_in_request = Some(Duration::from_millis(100))
+            });
+        }),
+        ("no answer in the adapter's window", |rig| {
+            rig.memory(0, |memory| {
+                memory.on_clear = OnClear::ClearsInSilence;
+                memory.clear_answers_after = Duration::from_secs(20);
+            })
+        }),
+    ];
+    for (case, prepare) in cases {
+        let mut rig = rig();
+        let digest = rig.dry_run().unwrap();
+        prepare(&mut rig);
+        let outcome = rig.execute(&digest);
+        match &outcome {
+            Outcome::Unknown {
+                read_back: ReadBack::AsExpected,
+                ..
+            } => {}
+            other => panic!("{case}: {other:?}"),
+        }
+        // The request went out once, the unit cleared once, and the read back came
+        // after the operation's whole limit.
+        assert_eq!(
+            writes_on_the_bus(&rig.link),
+            [(0x7E0, CLEAR_FRAME.to_vec())],
+            "{case}"
+        );
+        assert_eq!(
+            rig.memory(0, |memory| (memory.clear_requests, memory.cleared)),
+            (1, 1),
+            "{case}"
+        );
+        assert!(
+            read_back_after(&rig) >= clear().pending_cap(),
+            "{case}: {:?}",
+            read_back_after(&rig)
+        );
+        let last = rig.store.records.last().unwrap();
+        assert_eq!(last.field("resolved"), Some(&Field::Flag(true)), "{case}");
+    }
+    // An answer of the unit itself is read back at once.
+    let mut rig = self::rig();
+    assert_eq!(rig.run(), Outcome::Verified);
+    assert!(read_back_after(&rig) < Duration::from_secs(1));
+}
+
+#[test]
+fn the_host_waits_for_an_answer_up_to_the_limit_and_for_the_adapter_to_finish() {
+    // The unit says "response pending" every four seconds and then answers. Up to the
+    // operation's limit of 30 s the answer is taken: the adapter needs its window
+    // after it to return its prompt, and the host gives it that.
+    let answered_at = |seconds: u64| {
+        let mut rig = rig();
+        rig.memory(0, |memory| {
+            memory.clear_pending_at = (1..seconds.div_ceil(4))
+                .map(|n| Duration::from_secs(n * 4))
+                .collect();
+            memory.clear_answers_after = Duration::from_secs(seconds);
+        });
+        rig.run()
+    };
+    for seconds in [3, 24, 26, 29, 30] {
+        assert_eq!(answered_at(seconds), Outcome::Verified, "{seconds} s");
+    }
+    // Past the limit the host gives up, and the outcome is not known from the answer.
+    for seconds in [33, 40] {
+        match answered_at(seconds) {
+            Outcome::Unknown {
+                what,
+                read_back: ReadBack::AsExpected,
+                ..
+            } => assert_eq!(what, "no prompt from the adapter in time", "{seconds} s"),
+            other => panic!("{seconds} s: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_adapter_or_a_unit_that_behaves_another_way_the_manual_allows_is_never_verified_wrongly() {
+    // The adapter handles "response pending" itself and waits less after it than the
+    // unit takes (programmable parameter 2A, bit 2): the answer is not heard.
+    let mut rig = rig();
+    rig.sim(|sim| sim.pending_wait = Some(Duration::from_millis(500)));
+    rig.memory(0, |memory| {
+        memory.clear_pending_at = vec![Duration::from_millis(300)];
+        memory.clear_answers_after = Duration::from_secs(3);
+    });
+    match rig.run() {
+        Outcome::Unknown {
+            what,
+            read_back: ReadBack::AsExpected,
+            ..
+        } => assert!(what.contains("asked for more time"), "{what}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(read_back_after(&rig) >= clear().pending_cap());
+    // The adapter passes over the timeout written with the request and waits its
+    // own: the gate has set that one to the same time, so the answer is heard.
+    let mut rig = self::rig();
+    rig.sim(|sim| sim.message_timeout_ignored = true);
+    rig.memory(0, |memory| {
+        memory.clear_pending_at = vec![Duration::from_secs(2)];
+        memory.clear_answers_after = Duration::from_secs(6);
+    });
+    assert_eq!(rig.run(), Outcome::Verified);
+    // A unit that is still at work when its limit has passed, and answers reads with
+    // "busy" until it is done: the read back fails, and the write stays unresolved.
+    let mut rig = self::rig();
+    rig.memory(0, |memory| {
+        memory.on_clear = OnClear::ClearsInSilence;
+        memory.clear_answers_after = Duration::from_secs(120);
+        memory.busy_while_clearing = true;
+    });
+    match rig.run() {
+        Outcome::Unknown {
+            read_back: ReadBack::Unreadable(why),
+            ..
+        } => assert!(why.contains("negative response code 21"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let last = rig.store.records.last().unwrap();
+    assert_eq!(last.field("resolved"), Some(&Field::Flag(false)));
+    // A unit that supports four of the status bits: its codes are listed with those
+    // bits, and a cleared code is not listed at all.
+    let mut rig = self::rig();
+    rig.memory(0, |memory| memory.availability = 0x0F);
+    assert_eq!(rig.run(), Outcome::Verified);
+    let saved = rig.store.dry_runs.values().next().unwrap().saved.clone();
+    assert!(saved
+        .windows(4)
+        .any(|part| part == [0x59, 0x02, 0x0F, 0x01]));
 }
 
 // ---- restarts and lost characters
@@ -1609,9 +1948,10 @@ fn the_write_line() -> (usize, String) {
     let digest = rig.dry_run().unwrap();
     let seen = Rc::new(RefCell::new(None));
     let noted = Rc::clone(&seen);
-    // Five voltage readings in the dry run and five in the plan of the execute. The
-    // line after the next reading, which follows the intent, is the write.
-    rig.store.on("voltage", 10, move |sim| {
+    // Five voltage readings in the dry run, five in the plan of the execute and five
+    // straight before the write. The line after the next reading, which follows the
+    // intent, is the write.
+    rig.store.on("voltage", 15, move |sim| {
         *noted.borrow_mut() = Some(sim.lines_written());
     });
     assert_eq!(rig.execute(&digest), Outcome::Verified);
@@ -1623,7 +1963,7 @@ fn the_write_line() -> (usize, String) {
 #[test]
 fn a_restart_at_any_byte_of_the_write_line_transmits_nothing_and_is_never_retried() {
     let (number, line) = the_write_line();
-    assert_eq!(line, "STPX h:7E0, d:14FFFFFF, t:5100|ATSS");
+    assert_eq!(line, "STPX h:7E0, t:5100, d:14FFFFFF|ATSS");
     let mut outcomes = HashMap::new();
     // The line as written has its carriage return after it: one byte more.
     for lost in 0..=line.len() + 1 {
@@ -1672,7 +2012,7 @@ fn a_restart_banner_in_place_of_the_reply_is_an_unknown_outcome() {
     let mut rig = rig();
     let digest = rig.dry_run().unwrap();
     rig.store.on("intent", 0, |sim| {
-        sim.restart_on = Some("STPXH:7E0,D:14FFFFFF,T:5100".into());
+        sim.restart_on = Some("STPXH:7E0,T:5100,D:14FFFFFF".into());
     });
     let outcome = rig.execute(&digest);
     match outcome {
@@ -1691,7 +2031,7 @@ fn the_cable_pulled_as_the_line_is_written_is_an_unknown_outcome_with_no_read_ba
     let digest = rig.dry_run().unwrap();
     // The write to the serial link fails for the line after the voltage reading.
     rig.store
-        .on("voltage", 10, |sim| sim.fail_next_write = true);
+        .on("voltage", 15, |sim| sim.fail_next_write = true);
     let outcome = rig.execute(&digest);
     match &outcome {
         Outcome::Unknown {
@@ -1984,3 +2324,76 @@ fn an_error_in_words_quotes_nothing_the_adapter_printed() {
         assert!(!words.is_empty());
     }
 }
+
+/// What reaches the bus, and how the gate ends, when the characters `lost` of the
+/// write line never arrive at an adapter that has not restarted.
+fn with_characters_lost(
+    number: usize,
+    lost: std::ops::Range<usize>,
+) -> (Vec<(u32, Vec<u8>)>, Outcome) {
+    let mut rig = rig();
+    let digest = rig.dry_run().unwrap();
+    rig.store.on("intent", 0, move |sim| {
+        sim.lose_from_line = Some((number, lost.clone()));
+    });
+    let outcome = rig.execute(&digest);
+    (writes_on_the_bus(&rig.link), outcome)
+}
+
+#[test]
+fn every_loss_of_one_or_two_characters_from_the_write_line_is_the_clear_refused_or_listed() {
+    // `docs/write-gate.md`, decision D6, and #100: what one or two characters lost
+    // from the write line make of it, on the simulated adapter. Either the clear
+    // itself goes out (a character of the timeout or a space was lost), or the
+    // adapter refuses the line, or another request goes out, and every such request
+    // is in the list written out here and in the document.
+    let (number, line) = the_write_line();
+    assert_eq!(line, "STPX h:7E0, t:5100, d:14FFFFFF|ATSS");
+    let mut others = std::collections::BTreeMap::new();
+    let (mut clears, mut refused) = (0, 0);
+    for length in 1..=2 {
+        for start in 0..=line.len() - length {
+            let (writes, outcome) = with_characters_lost(number, start..start + length);
+            let lost = &line[start..start + length];
+            assert!(writes.len() <= 1, "`{lost}` at {start}: {writes:02X?}");
+            match writes.first() {
+                None => refused += 1,
+                Some((0x7E0, frame)) if frame[..] == CLEAR_FRAME => clears += 1,
+                Some((id, frame)) => {
+                    // Never taken for the clear: the outcome is not `Verified`.
+                    assert_ne!(outcome, Outcome::Verified, "`{lost}` at {start}");
+                    let digits: Vec<String> = frame.iter().map(|b| format!("{b:02X}")).collect();
+                    others
+                        .entry(format!("{id:03X}: {}", digits.join(" ")))
+                        .or_insert_with(Vec::new)
+                        .push(format!("`{lost}` at {start}"));
+                }
+            }
+            if writes.is_empty() {
+                assert!(
+                    matches!(outcome, Outcome::Refused(_) | Outcome::Unknown { .. }),
+                    "`{lost}` at {start}: {outcome:?}"
+                );
+            }
+        }
+    }
+    let listed: Vec<&str> = others.keys().map(String::as_str).collect();
+    assert_eq!(listed, LOST_CHARACTER_REQUESTS, "{others:#?}");
+    assert!(clears > 0 && refused > 0, "{clears} {refused}");
+}
+
+/// Every request other than the clear that a loss of one or two characters from the
+/// write line puts on the simulated bus: the identifier and the frame.
+///
+/// - `14 FF FF`: the clear with a group of two bytes, which a unit refuses for its
+///   length.
+/// - `1F FF FF` and `FF FF FF`: services ISO 14229-1 does not define.
+///
+/// With the data last in the line, no loss joins digits of the timeout to the data,
+/// and none leaves a service of the never list. A lost digit of the identifier is
+/// refused by the simulated adapter, which takes three digits or eight.
+const LOST_CHARACTER_REQUESTS: [&str; 3] = [
+    "7E0: 03 14 FF FF 00 00 00 00",
+    "7E0: 03 1F FF FF 00 00 00 00",
+    "7E0: 03 FF FF FF 00 00 00 00",
+];

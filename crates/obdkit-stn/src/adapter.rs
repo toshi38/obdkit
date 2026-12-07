@@ -1443,8 +1443,8 @@ impl Adapter {
     /// - the line is idle.
     ///
     /// Once the line has been written there is no error, only an answer, and the
-    /// request is never written again.
-    pub(crate) fn send_write(&mut self, request: &WriteRequest) -> Result<WriteAnswer> {
+    /// request is never written again: it is taken by value and used up here.
+    pub(crate) fn send_write(&mut self, request: WriteRequest) -> Result<WriteAnswer> {
         self.refuse_after_a_lost_session()?;
         if !self.ready {
             return Err(Error::AdapterReset);
@@ -1501,12 +1501,15 @@ impl Adapter {
                 ))
             }
         };
+        // The adapter is silent for at most its window before a frame and after one.
+        // An answer that comes at the cap is followed by one more window before the
+        // prompt, so the host gives the adapter the cap, the window and its slack.
         let silence = request.window() + self.host_timing.slack;
         let patience = Patience {
             silence,
-            limit: request.cap().max(silence),
+            limit: request.cap() + silence,
         };
-        let written = self.channel.write_once(request, timeout_ms, patience);
+        let written = self.channel.write_once(&request, timeout_ms, patience);
         let written = self.note_restart(written)?;
         // Whatever comes back, the setup is not relied on again without a fresh one.
         self.configured = None;
@@ -1588,6 +1591,18 @@ impl Adapter {
     /// How long the adapter has been told to wait for answers, in milliseconds.
     pub(crate) fn response_timeout_ms(&self) -> u16 {
         self.response_timeout_ms
+    }
+
+    /// Whether adaptive timing is on, or `None` when the adapter did not confirm the
+    /// last setting of it.
+    pub(crate) fn adaptive_timing(&self) -> Option<bool> {
+        self.adaptive_timing
+    }
+
+    /// Stops the driver until the adapter has been initialised again: something was
+    /// left on the adapter that the driver did not put there for the next caller.
+    pub(crate) fn stop_until_reinitialised(&mut self) {
+        self.ready = false;
     }
 
     /// The protocol that is selected, if one is.

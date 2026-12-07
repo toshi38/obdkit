@@ -66,9 +66,21 @@ pub(super) enum Kind {
 /// assert!(clear.irreversible());
 /// ```
 ///
+/// Its fields are read through its functions and cannot be set, so the unit types an
+/// operation has evidence for cannot be widened from outside:
+///
+/// ```
+/// use obdkit_stn::write::{Operation, UnitType};
+/// fn units(operation: &Operation) -> &'static [UnitType] {
+///     operation.units()
+/// }
+/// ```
+///
 /// ```compile_fail
-/// use obdkit_stn::write::Operation;
-/// let made_up = Operation { name: "write-anything" };
+/// use obdkit_stn::write::{Operation, UnitType};
+/// fn units(operation: &Operation) -> &'static [UnitType] {
+///     operation.units
+/// }
 /// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct Operation {

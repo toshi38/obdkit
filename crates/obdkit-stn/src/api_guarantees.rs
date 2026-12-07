@@ -245,14 +245,19 @@
 //! }
 //! ```
 //!
-//! and a gate comes from an adapter and one control unit, never from a session that
-//! was put together by hand:
+//! and what a plan would send can be shown and cannot be taken out as bytes to send:
+//!
+//! ```
+//! use obdkit_stn::write::Plan;
+//! fn shown(plan: &Plan) -> Vec<u8> {
+//!     plan.report().requests[0].bytes.clone()
+//! }
+//! ```
 //!
 //! ```compile_fail
-//! use obdkit_stn::write::Connected;
-//! use obdkit_stn::Adapter;
-//! fn skip_the_identification(adapter: &mut Adapter) -> Connected<'_> {
-//!     Connected { adapter }
+//! use obdkit_stn::write::Plan;
+//! fn taken(plan: &Plan) -> Vec<u8> {
+//!     plan.request.clone()
 //! }
 //! ```
 //!

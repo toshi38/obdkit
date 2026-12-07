@@ -153,8 +153,11 @@
 //! confirm, refuse with a response code, clear and stay silent, ignore it, or confirm
 //! and clear nothing, with "response pending" answers before the answer and a time
 //! for the answer itself, and it names the codes whose fault is still present, which
-//! are stored again at once. The unit counts the clears it was asked for and the ones
-//! it made.
+//! are stored again at once. The memory is cleared when the unit answers, or would
+//! have, and not when the request arrives. A test can have the unit answer reads of
+//! its memory with "busy, repeat request" until then, and give it a status
+//! availability mask other than `FF`. The unit counts the clears it was asked for and
+//! the ones it made.
 //!
 //! Bytes written to the adapter arrive one after another, a byte time apart, though the
 //! clock is not moved by a write. After a restart of its own the adapter can be deaf for
@@ -241,6 +244,13 @@ pub struct Memory {
     /// How many clear requests reached the unit, and how many times it cleared.
     pub clear_requests: usize,
     pub cleared: usize,
+    /// When a clear that the unit is at work on is done.
+    pub clears_at: Option<Instant>,
+    /// Whether the unit answers reads of its fault memory with "busy, repeat
+    /// request" while it is at work on a clear.
+    pub busy_while_clearing: bool,
+    /// The status bits the unit supports: its status availability mask.
+    pub availability: u8,
 }
 
 /// What a unit answers from its memory: when it says "response pending", when it
@@ -259,12 +269,35 @@ impl Memory {
             clear_answers_after: Duration::ZERO,
             clear_requests: 0,
             cleared: 0,
+            clears_at: None,
+            busy_while_clearing: false,
+            availability: 0xFF,
+        }
+    }
+
+    /// Clears the memory if a clear that was asked for is done by `now`.
+    pub fn settle(&mut self, now: Instant) {
+        if self.clears_at.is_some_and(|at| at <= now) {
+            self.clears_at = None;
+            self.cleared += 1;
+            self.snapshots.clear();
+            self.extended.clear();
+            for (code, status) in &mut self.codes {
+                let present = self.still_present.iter().find(|(known, _)| known == code);
+                *status = present.map_or(0x50, |(_, status)| *status);
+            }
         }
     }
 
     /// What the unit makes of `request`, if it is one for its fault memory.
-    fn take(&mut self, request: &[u8]) -> Option<FromMemory> {
+    fn take(&mut self, request: &[u8], now: Instant) -> Option<FromMemory> {
+        self.settle(now);
         let at_once = |answer: Vec<u8>| Some((Vec::new(), Duration::ZERO, answer));
+        // A unit that is at work on a clear and says so answers every read of its
+        // fault memory with "busy, repeat request".
+        if self.busy_while_clearing && self.clears_at.is_some() && request.first() == Some(&0x19) {
+            return at_once(vec![0x7F, 0x19, 0x21]);
+        }
         let record = |records: &[([u8; 3], Vec<u8>)], code: &[u8]| {
             records
                 .iter()
@@ -273,11 +306,13 @@ impl Memory {
         };
         match request {
             [0x19, 0x02, mask] => {
-                let mut answer = vec![0x59, 0x02, 0xFF];
+                // The unit reports the status bits it supports, and names them first.
+                let mut answer = vec![0x59, 0x02, self.availability];
                 for (code, status) in &self.codes {
+                    let status = status & self.availability;
                     if status & mask != 0 {
                         answer.extend_from_slice(code);
-                        answer.push(*status);
+                        answer.push(status);
                     }
                 }
                 at_once(answer)
@@ -319,13 +354,10 @@ impl Memory {
                     OnClear::ConfirmsAndKeeps => (false, vec![0x54]),
                 };
                 if clears {
-                    self.cleared += 1;
-                    self.snapshots.clear();
-                    self.extended.clear();
-                    for (code, status) in &mut self.codes {
-                        let present = self.still_present.iter().find(|(known, _)| known == code);
-                        *status = present.map_or(0x50, |(_, status)| *status);
-                    }
+                    // The memory is cleared when the unit has done the work, which is
+                    // when it answers, not when the request arrives.
+                    self.clears_at = Some(now + self.clear_answers_after);
+                    self.settle(now);
                 }
                 Some((
                     self.clear_pending_at.clone(),
@@ -733,6 +765,9 @@ pub struct Sim {
     pub raw_transmit_pads: bool,
     /// What becomes of an answer on an ISO 11898 preset.
     pub raw_answers: RawAnswers,
+    /// The adapter passes over the timeout given with a message (`t:`) and waits its
+    /// own. The manual says the one given "overrides" the other.
+    pub message_timeout_ignored: bool,
     /// What the adapter answers to the next questions for its voltage, one each. After
     /// them it answers `12.6V`.
     pub voltages: VecDeque<String>,
@@ -929,6 +964,7 @@ impl Sim {
             raw_transmit_adds_pci: false,
             raw_transmit_pads: false,
             raw_answers: RawAnswers::AsOnTheBus,
+            message_timeout_ignored: false,
             voltages: VecDeque::new(),
             fail_next_write: false,
             deaf_for: Duration::ZERO,
@@ -2358,7 +2394,11 @@ impl Sim {
         payload: Vec<u8>,
         response_timeout: Option<Duration>,
     ) -> Vec<String> {
-        let response_timeout = response_timeout.unwrap_or(self.response_timeout);
+        // A timeout given with the message stands in place of the adapter's own, unless
+        // a test has the adapter pass it over.
+        let response_timeout = response_timeout
+            .filter(|_| !self.message_timeout_ignored)
+            .unwrap_or(self.response_timeout);
         let started = self.clock;
         if let Some(after) = self.restart_in_request.take() {
             self.restart_due = Some(started + after);
@@ -2524,7 +2564,7 @@ impl Sim {
                 let from_memory = ecu
                     .memory
                     .as_ref()
-                    .and_then(|memory| memory.borrow_mut().take(payload));
+                    .and_then(|memory| memory.borrow_mut().take(payload, sent));
                 let (pending_at, answers_after, response) = match from_memory {
                     Some(answered) => answered,
                     None => {

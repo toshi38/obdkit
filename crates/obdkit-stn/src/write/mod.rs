@@ -59,10 +59,38 @@
 //! }
 //! ```
 //!
+//! A confirmed plan is the plan and the saved value of its dry run, and neither field
+//! can be set from outside. The first of these two differs from the second only in
+//! making the value:
+//!
+//! ```
+//! use obdkit_stn::write::ConfirmedPlan;
+//! fn pass_on(confirmed: ConfirmedPlan) -> ConfirmedPlan {
+//!     confirmed
+//! }
+//! ```
+//!
 //! ```compile_fail
 //! use obdkit_stn::write::{ConfirmedPlan, Plan};
-//! fn skip_the_confirmation(plan: Plan) -> ConfirmedPlan {
-//!     ConfirmedPlan { plan }
+//! fn skip_the_confirmation(plan: Plan, previewed: Vec<u8>) -> ConfirmedPlan {
+//!     ConfirmedPlan { plan, previewed }
+//! }
+//! ```
+//!
+//! The adapter a gate holds cannot be taken out of it, to be used beside it:
+//!
+//! ```
+//! use obdkit_stn::write::{Connected, Vehicle};
+//! fn vehicle<'a>(unit: &'a Connected<'_>) -> &'a Vehicle {
+//!     unit.vehicle()
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use obdkit_stn::write::Connected;
+//! use obdkit_stn::Adapter;
+//! fn adapter<'a>(unit: Connected<'a>) -> &'a mut Adapter {
+//!     unit.adapter
 //! }
 //! ```
 //!
@@ -124,16 +152,17 @@ mod execute;
 mod gate;
 mod operation;
 mod run;
+mod sealed;
 
 #[cfg(test)]
 mod gate_tests;
 
 pub use digest::Digest;
 pub use execute::ConfirmedPlan;
-pub(crate) use execute::WriteRequest;
 pub use gate::{Connected, Plan};
 pub use operation::{operation, operations, Operation, Source, Stage, UnitType};
 pub use run::{dry_run, execute, resolve, DryRun, Surroundings};
+pub(crate) use sealed::WriteRequest;
 
 use crate::adapter::{CanId, CanTarget, Responders};
 use crate::error::{Error, Result};

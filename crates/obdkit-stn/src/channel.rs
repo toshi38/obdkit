@@ -167,8 +167,8 @@ pub(crate) enum WriteLine {
     RefusedWhole,
     /// Anything else. The line may have been run, in whole or in part.
     Unknown {
-        /// Whether the reply began with an echo of hex digits that are digits of the
-        /// request: what an adapter on its defaults runs as a request of its own, on
+        /// Whether the reply began with a line of hex digits alone: what an adapter
+        /// on its defaults echoes of a line it then runs as a request of its own, on
         /// the functional address of an ISO 15765 preset.
         hex_digits_echoed: bool,
         /// What the reply was, in words that quote nothing the adapter printed.
@@ -370,8 +370,8 @@ impl Channel {
     /// Writes the one line that carries a write, once, and says what became of it.
     ///
     /// This is the one place that composes a write line: `STPX` with the identifier of
-    /// the one control unit (`h:`), the bytes (`d:`) and the response timeout in
-    /// milliseconds (`t:`), always all three and nothing else, with the ending every
+    /// the one control unit (`h:`), the response timeout in milliseconds (`t:`) and the
+    /// bytes (`d:`), always all three, in that order, and nothing else, with the ending every
     /// line has. The identifier, the bytes and the timeout are taken from a
     /// [`WriteRequest`], a value only the executor of the write module can make, so no
     /// other bytes can be handed to this function.
@@ -401,7 +401,9 @@ impl Channel {
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect();
-        let command = format!("STPX h:{target}, d:{bytes}, t:{timeout_ms}");
+        // The data stands last, so that no character lost from the line can join the
+        // digits of the timeout to the data.
+        let command = format!("STPX h:{target}, t:{timeout_ms}, d:{bytes}");
         self.check(&command)?;
         if !self.shaped || !self.echo_off {
             return Err(Error::InvalidCommand(
@@ -446,10 +448,10 @@ impl Channel {
         self.last_echoed = first == line;
         if first == line {
             // Echo was off: the adapter has lost its settings.
-            let banner = self.restart_seen;
             self.restart_seen = true;
             let answer = reply_lines(&body[first.len()..]);
-            return Ok(if answer == ["?"] && !banner && !self.trailing_input {
+            // `?` and nothing else, up to the prompt and with nothing behind it.
+            return Ok(if answer == ["?"] && !self.trailing_input {
                 WriteLine::RefusedWhole
             } else {
                 unknown(
@@ -473,12 +475,12 @@ impl Channel {
             let mut answers = reply.answers;
             return Ok(WriteLine::Ran(answers.swap_remove(0)));
         }
-        // A first line of hex digits that are digits of the request is an echo of what
-        // an adapter on its defaults read as a request of its own.
+        // A first line of hex digits alone may be the echo of what an adapter on its
+        // defaults read as a request of its own. A frame of an answer looks the same,
+        // and is taken the same way: the units on the functional address are read.
         let digits: String = first.chars().filter(|c| *c != ' ').collect();
-        let hex_digits_echoed = digits.len() >= 2
-            && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && bytes.contains(&digits);
+        let hex_digits_echoed =
+            digits.len() >= 2 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
         Ok(WriteLine::Unknown {
             hex_digits_echoed,
             what: "a reply without the `OK` of the terminator",

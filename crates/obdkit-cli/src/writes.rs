@@ -397,10 +397,11 @@ pub(crate) fn authenticate_with(call: Call<'_>) -> Result<(), String> {
             "{SUDO} authenticated the person and the authentication could not be dropped \
              again (`sudo -k`)"
         )),
-        (false, _) => Err(format!(
+        (false, _) => Err(
             "the operating system did not authenticate the person at the terminal (`sudo \
              -v`): a wrong password, nobody there, or an account that may not use sudo"
-        )),
+                .to_owned(),
+        ),
     }
 }
 
